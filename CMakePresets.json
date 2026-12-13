@@ -1,0 +1,56 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": { "major": 3, "minor": 27, "patch": 0 },
+    "configurePresets": [{
+        "name": "base",
+        "hidden": true,
+        "generator": "Ninja",
+        "binaryDir": "${sourceDir}/build-${presetName}"
+    }, {
+        "name": "debug",
+        "inherits": "base",
+        "displayName": "Debug Examples",
+        "cacheVariables": {
+            "CMAKE_BUILD_TYPE": "Debug",
+            "KOIVG_INCLUDE_TESTS": true,
+            "KOIVG_COMPILE_COMMANDS": true
+        }
+    }, {
+        "name": "release",
+        "inherits": "base",
+        "displayName": "Release Examples",
+        "cacheVariables": {
+            "CMAKE_BUILD_TYPE": "Release",
+            "KOIVG_COMPILE_COMMANDS": true
+        }
+    }, {
+        "name": "wasm-debug",
+        "inherits": "base",
+        "displayName": "WASM Debug Examples",
+        "toolchainFile": "${sourceDir}/cmake/EmscriptenSDK.cmake",
+        "cacheVariables": {
+            "CMAKE_BUILD_TYPE": "Debug"
+        }
+    }, {
+        "name": "wasm",
+        "inherits": "base",
+        "displayName": "WASM Release Examples",
+        "toolchainFile": "${sourceDir}/cmake/EmscriptenSDK.cmake",
+        "cacheVariables": {
+            "CMAKE_BUILD_TYPE": "Release"
+        }
+    }],
+    "buildPresets": [{
+        "name": "debug",
+        "configurePreset": "debug"
+    }, {
+        "name": "release",
+        "configurePreset": "release"
+    }, {
+        "name": "wasm-debug",
+        "configurePreset": "wasm-debug"
+    }, {
+        "name": "wasm",
+        "configurePreset": "wasm"
+    }]
+}
