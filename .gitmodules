@@ -7,3 +7,6 @@
 [submodule "dependencies/unity"]
 	path = dependencies/unity
 	url = https://github.com/ThrowTheSwitch/Unity.git
+[submodule "dependencies/koicc"]
+	path = dependencies/koicc
+	url = https://github.com/hollinwilkins/koicc.git

@@ -23,7 +23,8 @@ target_include_directories(
 
 target_include_directories(
     koivg_headers SYSTEM INTERFACE
-    "${CMAKE_SOURCE_DIR}/b_stacktrace"
+    "${CMAKE_SOURCE_DIR}/dependencies/b_stacktrace"
+    "${CMAKE_SOURCE_DIR}/dependencies/koicc"
 )
 
 target_include_directories(
@@ -35,4 +36,15 @@ target_include_directories(
 target_include_directories(
     koivg SYSTEM PUBLIC
     "${CMAKE_SOURCE_DIR}/dependencies/b_stacktrace"
+    "${CMAKE_SOURCE_DIR}/dependencies/koicc"
 )
+
+if (KOIVG_WEBGPU)
+  if (EMSCRIPTEN)
+    target_link_libraries(koivg PUBLIC dawn)
+    target_link_libraries(koivg_headers INTERFACE dawn)
+  else()
+    target_link_libraries(koivg PUBLIC wgpu_native)
+    target_link_libraries(koivg_headers INTERFACE wgpu_native)
+  endif()
+endif()

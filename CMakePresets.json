@@ -12,6 +12,7 @@
         "displayName": "Debug Examples",
         "cacheVariables": {
             "CMAKE_BUILD_TYPE": "Debug",
+            "KOIVG_WEBGPU": true,
             "KOIVG_INCLUDE_TESTS": true,
             "KOIVG_COMPILE_COMMANDS": true
         }
@@ -21,6 +22,7 @@
         "displayName": "Release Examples",
         "cacheVariables": {
             "CMAKE_BUILD_TYPE": "Release",
+            "KOIVG_WEBGPU": true,
             "KOIVG_COMPILE_COMMANDS": true
         }
     }, {
@@ -29,6 +31,7 @@
         "displayName": "WASM Debug Examples",
         "toolchainFile": "${sourceDir}/cmake/EmscriptenSDK.cmake",
         "cacheVariables": {
+            "KOIVG_WEBGPU": true,
             "CMAKE_BUILD_TYPE": "Debug"
         }
     }, {
@@ -37,6 +40,7 @@
         "displayName": "WASM Release Examples",
         "toolchainFile": "${sourceDir}/cmake/EmscriptenSDK.cmake",
         "cacheVariables": {
+            "KOIVG_WEBGPU": true,
             "CMAKE_BUILD_TYPE": "Release"
         }
     }],

@@ -1,12 +1,12 @@
-# yaml-language-server: $schema=https://json.schemastore.org/clangd.json
 CompileFlags:
   CompilationDatabase: build-debug
-  Add: [
-    "-DKOIVG_IMPLEMENTATION",
-
-    "-I .",
-    "-isystem ./dependencies/hw"
-  ]
+  Add:
+    - -DKOIVG_IMPLEMENTATION
+    - -I..
+    - -isystem../dependencies/hw
+    - -isystem../dependencies/koicc
+    - -isystem../dependencies/b_stacktrace
+    - -isystem_deps/wgpu_native-src/include
 
 Diagnostics:
   Suppress: [unused-function]

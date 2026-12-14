@@ -1,0 +1,6 @@
+if (EMSCRIPTEN)
+  add_library(dawn INTERFACE)
+  target_compile_options(dawn INTERFACE "SHELL:--use-port=emdawnwebgpu")
+  target_link_options(dawn INTERFACE "SHELL:--use-port=emdawnwebgpu")
+  target_compile_definitions(dawn INTERFACE WEBGPU_BACKEND_EMDAWNWEBGPU)
+endif()

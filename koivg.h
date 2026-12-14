@@ -460,16 +460,517 @@ KVG_INLINE kvg_size kvg__strlen(const char * str)
 #   define KVG_CLAMP(v, lo, hi) (((v) < (lo)) ? (lo) : (((v) > (hi)) ? (hi) : (v)))
 #endif
 
+#include "koi.h"
 #include "hw_mems.h"
 
+typedef enum kvg_result_enum
+{
+    kvg_ok = 0,
+    kvg_error = 1,
+    kvg_alloc = 2,
+} kvg_result_enum;
+typedef kvg_u32 kvg_result;
+
+typedef struct kvg_api kvg_api;
 typedef struct kvg_path kvg_path;
-typedef struct kvg_pathb kvg_pathb;
+typedef struct kvg_path_builder kvg_path_builder;
 
+typedef struct kvg_point
+{
+    float x, y;
+} kvg_point;
 
+typedef struct kvg_bounds
+{
+    kvg_point min;
+    kvg_point max;
+} kvg_bounds;
+
+typedef struct kvg_point_u16
+{
+    kvg_u16 x, y;
+} kvg_point_u16;
+
+typedef struct kvg_bounds_u16
+{
+    kvg_point_u16 min;
+    kvg_point_u16 max;
+} kvg_bounds_u16;
+
+typedef struct kvg_line
+{
+    kvg_point p0;
+    kvg_point p1;
+} kvg_line;
+
+typedef struct kvg_quadbez
+{
+    kvg_point p0;
+    kvg_point p1;
+    kvg_point p2;
+} kvg_quadbez;
+
+typedef struct kvg_cubicbez
+{
+    kvg_point p0;
+    kvg_point p1;
+    kvg_point p2;
+    kvg_point p3;
+} kvg_cubicbez;
+
+typedef struct kvg_transform
+{
+    float c[6];
+} kvg_transform;
+
+typedef struct kvg_rgba8
+{
+    kvg_u8 r, g, b, a;
+} kvg_rgba8;
+
+typedef struct kvg_rgba
+{
+    float r, g, b, a;
+} kvg_rgba;
+
+typedef union kvg_color
+{
+    float c[4];
+    kvg_rgba s;
+} kvg_color;
+
+typedef struct kvg_color_stop
+{
+    float offset;
+    kvg_color color;
+} kvg_color_stop;
+
+typedef struct kvg_stops
+{
+    kvg_u32 len;
+    kvg_color_stop * stops;
+} kvg_stops;
+
+typedef enum kvg_mix_enum
+{
+    kvg_mix_normal = 0,
+    kvg_mix_multiply = 1,
+    kvg_mix_screen = 2,
+    kvg_mix_overlay = 3,
+    kvg_mix_darken = 4,
+    kvg_mix_lighten = 5,
+    kvg_mix_color_dodge = 6,
+    kvg_mix_color_burn = 7,
+    kvg_mix_hard_light = 8,
+    kvg_mix_soft_light = 9,
+    kvg_mix_difference = 10,
+    kvg_mix_exclusion = 11,
+    kvg_mix_hue = 12,
+    kvg_mix_saturation = 13,
+    kvg_mix_color = 14,
+    kvg_mix_luminosity = 15,
+} kvg_mix_enum;
+typedef kvg_u32 kvg_mix;
+
+typedef enum kvg_compose_enum
+{
+    kvg_compose_clear = 0,
+    kvg_compose_src = 1,
+    kvg_compose_dst = 2,
+    kvg_compose_src_over = 3,
+    kvg_compose_dst_over = 4,
+    kvg_compose_src_in = 5,
+    kvg_compose_dst_in = 6,
+    kvg_compose_src_out = 7,
+    kvg_compose_dst_out = 8,
+    kvg_compose_src_atop = 9,
+    kvg_compose_dst_atop = 10,
+    kvg_compose_xor = 11,
+    kvg_compose_plus = 12,
+    kvg_compose_plus_lighter = 13,
+} kvg_compose_enum;
+typedef kvg_u32 kvg_compose;
+
+typedef struct kvg_blur
+{
+    const kvg_transform * transform;
+    kvg_bounds rect;
+    kvg_color color;
+    float radius;
+    float stddev;
+    kvg_bool invert;
+    kvg_bool border;
+    kvg_bounds inner_rect;
+    float inner_radius;
+} kvg_blur;
+
+typedef enum kvg_fill_kind_enum
+{
+    kvg_fill_none = 0,
+    kvg_fill_non_zero = 1,
+    kvg_fill_even_odd = 2,
+} kvg_fill_kind_enum;
+typedef kvg_u32 kvg_fill_kind;
+
+typedef kvg_u32 kvg_extend;
+typedef enum kvg_extend_enum
+{
+    kvg_extend_pad = 0,
+    kvg_extend_repeat = 1,
+    kvg_extend_reflect = 2,
+} kvg_extend_enum;
+
+typedef kvg_u32 kvg_pixel_format;
+typedef enum kvg_pixel_format_enum
+{
+    kvg_pixel_format_rgba8 = 0,
+    kvg_pixel_format_rgba16f = 1,
+    kvg_pixel_format_rgba32f = 2,
+} kvg_pixel_format_enum;
+
+typedef kvg_u32 kvg_quality;
+typedef enum kvg_quality_enum
+{
+    kvg_quality_low = 0,
+    kvg_quality_medium = 1,
+    kvg_quality_high = 2,
+} kvg_quality_enum;
+
+typedef struct kvg_linear_gradient
+{
+    const kvg_transform * transform;
+    kvg_extend extend;
+    kvg_stops stops;
+    kvg_line line;
+} kvg_linear_gradient;
+
+typedef struct kvg_radial_gradient
+{
+    const kvg_transform * transform;
+    kvg_extend extend;
+    kvg_stops stops;
+    kvg_point start_center;
+    float start_radius;
+    kvg_point end_center;
+    float end_radius;
+} kvg_radial_gradient;
+
+typedef struct kvg_sweep_gradient
+{
+    const kvg_transform * transform;
+    kvg_extend extend;
+    kvg_stops stops;
+    kvg_point center;
+    float start_angle;
+    float end_angle;
+} kvg_sweep_gradient;
+
+typedef enum kvg_tint_mode_enum
+{
+    kvg_tint_alpha_mask = 0,
+    kvg_tint_multiply = 1,
+} kvg_tint_mode_enum;
+typedef kvg_u32 kvg_tint_mode;
+
+typedef struct kvg_tint
+{
+    kvg_tint_mode mode;
+    kvg_color color;
+} kvg_tint;
+
+typedef struct kvg_image
+{
+    const kvg_transform * transform;
+    kvg_extend extend_x, extend_y;
+    kvg_quality quality;
+    kvg_u32 image_id;
+    const kvg_tint * tint;
+    const kvg_bounds_u16 * rect;
+} kvg_image;
+
+typedef struct kvg_texture
+{
+    const kvg_transform * transform;
+    void * texture;
+    kvg_bool is_opaque;
+    kvg_extend extend_x, extend_y;
+    kvg_quality quality;
+    const kvg_tint * tint;
+    const kvg_bounds_u16 * rect;
+} kvg_texture;
+
+typedef struct kvg_options
+{
+    kvg_bool is_initialized;
+
+    kvg_point_u16 max_dimensions;
+    kvg_size staging_capacity;
+    kvg_size frame_capacity;
+} kvg_options;
+
+typedef enum kvg_path_segment_kind_enum
+{
+    kvg_path_segment_kind_i16 = 0x0,
+    kvg_path_segment_kind_f32 = 0x8,
+
+    kvg_path_segment_kind_line_to = 0x1,
+    kvg_path_segment_kind_quad_to = 0x2,
+    kvg_path_segment_kind_cubic_to = 0x3,
+
+    kvg_path_segment_kind_line_to_i16 = kvg_path_segment_kind_line_to | kvg_path_segment_kind_i16,
+    kvg_path_segment_kind_quad_to_i16 = kvg_path_segment_kind_quad_to | kvg_path_segment_kind_i16,
+    kvg_path_segment_kind_cubic_to_i16 = kvg_path_segment_kind_cubic_to | kvg_path_segment_kind_i16,
+
+    kvg_path_segment_kind_line_to_f32 = kvg_path_segment_kind_line_to | kvg_path_segment_kind_f32,
+    kvg_path_segment_kind_quad_to_f32 = kvg_path_segment_kind_quad_to | kvg_path_segment_kind_f32,
+    kvg_path_segment_kind_cubic_to_f32 = kvg_path_segment_kind_cubic_to | kvg_path_segment_kind_f32,
+} kvg_path_segment_kind_enum;
+typedef kvg_u32 kvg_path_segment_kind;
+
+typedef enum kvg_path_tag_flag_enum
+{
+    kvg_path_tag_transform = 0x20,
+    kvg_path_tag_path = 0x10,
+    kvg_path_tag_style = 0x40,
+    kvg_path_tag_subpath_end = 0x4,
+} kvg_path_tag_flag_enum;
+typedef kvg_u32 kvg_path_tag_flag;
+
+typedef kvg_u32 kvg_path_tag;
+
+typedef struct kvg_path_monoid
+{
+    kvg_u32 transform_index;
+    kvg_u32 segment_index;
+    kvg_u32 segment_offset;
+    kvg_u32 style_index;
+    kvg_u32 path_index;
+} kvg_path_monoid;
+
+KVG_EXPORT void kvg_options_init(kvg_options * options);
+
+KVG_EXPORT kvg_result kvg_api_init(
+    kvg_api ** api,
+    kvg_size buffer_len,
+    void * buffer,
+    kvg_size * required_size
+);
+
+KVG_EXPORT kvg_result kvg_api_init_alloc(
+    kvg_api ** api,
+    const mems_allocator * allocator
+);
+
+KVG_EXPORT kvg_result kvg_api_deinit_alloc(
+    kvg_api * api,
+    const mems_allocator * allocator
+);
+
+KVG_EXPORT void kvg_set_api(kvg_api * api);
+KVG_EXPORT kvg_api * kvg_get_api();
+
+KVG_EXPORT kvg_result kvg_clear(kvg_color color);
+KVG_EXPORT kvg_result kvg_begin_frame();
+KVG_EXPORT kvg_result kvg_end_frame();
+
+KVG_EXPORT kvg_result kvg_push_scope();
+KVG_EXPORT kvg_result kvg_pop_scope();
+
+KVG_EXPORT kvg_result kvg_set_name(const char * name);
+KVG_EXPORT kvg_result kvg_set_transform(const kvg_transform * transform);
+KVG_EXPORT kvg_result kvg_mul_transform(const kvg_transform * transform);
+KVG_EXPORT kvg_result kvg_mul_transform_reverse(const kvg_transform * transform);
+KVG_EXPORT kvg_result kvg_scale(float x, float y);
+KVG_EXPORT kvg_result kvg_scale_uniform(float s);
+KVG_EXPORT kvg_result kvg_translate(float x, float y);
+KVG_EXPORT kvg_result kvg_translate_uniform(float s);
+KVG_EXPORT kvg_result kvg_rotate(float rot);
+
+KVG_EXPORT kvg_result kvg_push_layer();
+KVG_EXPORT kvg_result kvg_pop_layer();
+KVG_EXPORT kvg_result kvg_set_opacity(float opacity);
+KVG_EXPORT kvg_result kvg_set_blend(kvg_mix mix, kvg_compose compose);
+KVG_EXPORT kvg_result kvg_set_mix(kvg_mix mix);
+KVG_EXPORT kvg_result kvg_set_compose(kvg_compose compose);
+
+KVG_EXPORT kvg_result kvg_begin_path();
+KVG_EXPORT kvg_result kvg_end_path();
+KVG_EXPORT kvg_result kvg_draw_rect(float x, float y, float width, float height);
+KVG_EXPORT kvg_result kvg_draw_blur(const kvg_blur * blur);
+KVG_EXPORT kvg_result kvg_draw_slug();
+KVG_EXPORT kvg_result kvg_draw_mask();
+
+KVG_EXPORT kvg_result kvg_begin_clip();
+KVG_EXPORT kvg_result kvg_end_clip();
+KVG_EXPORT kvg_result kvg_pop_clip();
+KVG_EXPORT kvg_result kvg_clip_rect(float x, float y, float width, float height);
+KVG_EXPORT kvg_result kvg_clip_blur(const kvg_blur * blur);
+KVG_EXPORT kvg_result kvg_clip_slug();
+KVG_EXPORT kvg_result kvg_clip_mask();
+
+KVG_EXPORT kvg_result kvg_move_to(float x0, float y0);
+KVG_EXPORT kvg_result kvg_line_to(float x1, float y1);
+KVG_EXPORT kvg_result kvg_quad_to(float x1, float y1, float x2, float y2);
+KVG_EXPORT kvg_result kvg_cubic_to(float x1, float y1, float x2, float y2, float x3, float y3);
+KVG_EXPORT kvg_result kvg_close();
+
+KVG_EXPORT kvg_result kvg_set_fill(kvg_fill_kind kind);
+KVG_EXPORT kvg_result kvg_set_fill_color(kvg_color color);
+KVG_EXPORT kvg_result kvg_set_fill_linear_gradient(const kvg_linear_gradient * gradient);
+KVG_EXPORT kvg_result kvg_set_fill_radial_gradient(const kvg_radial_gradient * gradient);
+KVG_EXPORT kvg_result kvg_set_fill_sweep_gradient(const kvg_sweep_gradient * gradient);
+KVG_EXPORT kvg_result kvg_set_fill_image(const kvg_image * image);
+KVG_EXPORT kvg_result kvg_set_fill_texture(const kvg_texture * texture);
+
+KVG_EXPORT kvg_result kvg_set_stroke();
+KVG_EXPORT kvg_result kvg_set_stroke_color(kvg_color color);
+KVG_EXPORT kvg_result kvg_set_stroke_linear_gradient(const kvg_linear_gradient * gradient);
+KVG_EXPORT kvg_result kvg_set_stroke_radial_gradient(const kvg_radial_gradient * gradient);
+KVG_EXPORT kvg_result kvg_set_stroke_sweep_gradient(const kvg_sweep_gradient * gradient);
+KVG_EXPORT kvg_result kvg_set_stroke_image(const kvg_image * image);
+KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * texture);
+
+KVG_EXPORT kvg_size kvg_path_shrink(kvg_path * path);
+
+KVG_EXPORT kvg_result kvg_path_builder_init(
+    kvg_path_builder ** builder,
+    kvg_size buffer_len,
+    void * buffer,
+    kvg_size * required_size
+);
+
+KVG_EXPORT kvg_result kvg_path_builder_init_alloc(
+    kvg_path_builder ** builder,
+    const mems_allocator * allocator
+);
+
+KVG_EXPORT void kvg_path_builder_deinit_alloc(
+    kvg_path_builder * builder,
+    const mems_allocator * allocator
+);
+
+KVG_EXPORT kvg_result kvg_path_builder_begin(
+    kvg_path_builder * builder,
+    kvg_size buffer_len,
+    void * buffer
+);
+
+KVG_EXPORT kvg_result kvg_path_builder_move_to(
+    kvg_path_builder * builder,
+    float x0, float y0
+);
+
+KVG_EXPORT kvg_result kvg_path_builder_line_to(
+    kvg_path_builder * builder,
+    float x1, float y1
+);
+
+KVG_EXPORT kvg_result kvg_path_builder_quad_to(
+    kvg_path_builder * builder,
+    float x1, float y1,
+    float x2, float y2
+);
+
+KVG_EXPORT kvg_result kvg_path_builder_cubic_to(
+    kvg_path_builder * builder,
+    float x1, float y1,
+    float x2, float y2,
+    float x3, float y3
+);
+
+KVG_EXPORT kvg_result kvg_path_builder_close(
+    kvg_path_builder * builder
+);
+
+KVG_EXPORT kvg_result kvg_path_builder_end(
+    kvg_path_builder * builder,
+    kvg_path ** path
+);
+
+// KVG_EXPORT kvg_path_tag kvg_path_tag_create(kvg_path_segment_kind kind, kvg_path_tag_flag flags);
 
 #endif // KOIVG_H
 
 #ifdef KOIVG_IMPLEMENTATION
-#define KOIVG_IMPLEMENTATION
+#ifndef KOIVG_IMPLEMENTED
+#define KOIVG_IMPLEMENTED
 
+typedef struct kvg__device
+{
+    koi_texture2d target;
+    koi_texture2d swap;
+    koi_texture2d_array atlas;
+} kvg__device;
+
+struct kvg_api
+{
+    kvg_options options;
+    kvg__device device;
+    mems_bump staging_arena;
+    mems_bump frame_arena;
+    kvg_result last_error;
+};
+
+static kvg_bool kvg__global_api_is_set = kvg_false;
+static kvg_api * kvg__global_api = KVG_NULL;
+
+KVG_EXPORT void kvg_set_api(kvg_api * const api)
+{
+    kvg__global_api = api;
+}
+
+KVG_EXPORT kvg_api * kvg_get_api()
+{
+    return kvg__global_api;
+}
+
+KVG_EXPORT kvg_result kvg_clear(const kvg_color color)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+
+    koi_clear_value v;
+
+    if (koi_texture_clear(api->device.target, &(koi_clear_value) {
+        .color = { color.s.r, color.s.g, color.s.b, color.s.a },
+    }) != KOI_SUCCESS)
+    {
+        KVG_SET_ERROR(api, kvg_error);
+    }
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_begin_frame();
+KVG_EXPORT kvg_result kvg_end_frame();
+
+KVG_EXPORT kvg_result kvg_push_scope();
+KVG_EXPORT kvg_result kvg_pop_scope();
+
+#ifndef KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_X
+#   define KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_X 2048
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_Y
+#   define KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_Y 2048
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_STAGING_CAPACITY
+#   define KVG_OPTIONS_DEFAULT_STAGING_CAPACITY 4 * 1024 * 1024
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_FRAME_CAPACITY
+#   define KVG_OPTIONS_DEFAULT_FRAME_CAPACITY 256 * 1024 * 1024
+#endif
+
+KVG_EXPORT void kvg_options_init(kvg_options * options)
+{
+    if (options->is_initialized) return;
+
+    options->max_dimensions.x = options->max_dimensions.x == 0 ? KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_X : options->max_dimensions.x;
+    options->max_dimensions.y = options->max_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_Y : options->max_dimensions.y;
+    options->staging_capacity = options->staging_capacity == 0 ? KVG_OPTIONS_DEFAULT_STAGING_CAPACITY : options->staging_capacity;
+    options->frame_capacity = options->frame_capacity == 0 ? KVG_OPTIONS_DEFAULT_FRAME_CAPACITY : options->frame_capacity;
+
+    options->is_initialized = kvg_true;
+}
+
+#endif
 #endif // KOIVG_IMPLEMENTATION
