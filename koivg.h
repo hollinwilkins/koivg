@@ -462,6 +462,8 @@ KVG_INLINE kvg_size kvg__strlen(const char * str)
 
 #include "koi.h"
 #include "hw_mems.h"
+#include "hw_ds.h"
+#include "hw_simd.h"
 
 typedef enum kvg_result_enum
 {
@@ -472,8 +474,6 @@ typedef enum kvg_result_enum
 typedef kvg_u32 kvg_result;
 
 typedef struct kvg_api kvg_api;
-typedef struct kvg_path kvg_path;
-typedef struct kvg_path_builder kvg_path_builder;
 
 typedef struct kvg_point
 {
@@ -612,6 +612,34 @@ typedef enum kvg_fill_kind_enum
 } kvg_fill_kind_enum;
 typedef kvg_u32 kvg_fill_kind;
 
+typedef enum kvg_join_enum
+{
+    kvg_join_bevel = 0,
+    kvg_join_miter = 1,
+    kvg_join_round = 2,
+} kvg_join_enum;
+typedef kvg_u32 kvg_join;
+
+typedef enum kvg_cap_enum
+{
+    kvg_cap_butt = 0,
+    kvg_cap_square = 1,
+    kvg_cap_round = 2,
+} kvg_cap_enum;
+typedef kvg_u32 kvg_cap;
+
+typedef struct kvg_stroke
+{
+    float width;
+    kvg_join join;
+    float miter_limit;
+    kvg_cap start_cap;
+    kvg_cap end_cap;
+    float dash_offset;
+    kvg_size dashes_len;
+    float * dashes;
+} kvg_stroke;
+
 typedef kvg_u32 kvg_extend;
 typedef enum kvg_extend_enum
 {
@@ -708,45 +736,6 @@ typedef struct kvg_options
     kvg_size frame_capacity;
 } kvg_options;
 
-typedef enum kvg_path_segment_kind_enum
-{
-    kvg_path_segment_kind_i16 = 0x0,
-    kvg_path_segment_kind_f32 = 0x8,
-
-    kvg_path_segment_kind_line_to = 0x1,
-    kvg_path_segment_kind_quad_to = 0x2,
-    kvg_path_segment_kind_cubic_to = 0x3,
-
-    kvg_path_segment_kind_line_to_i16 = kvg_path_segment_kind_line_to | kvg_path_segment_kind_i16,
-    kvg_path_segment_kind_quad_to_i16 = kvg_path_segment_kind_quad_to | kvg_path_segment_kind_i16,
-    kvg_path_segment_kind_cubic_to_i16 = kvg_path_segment_kind_cubic_to | kvg_path_segment_kind_i16,
-
-    kvg_path_segment_kind_line_to_f32 = kvg_path_segment_kind_line_to | kvg_path_segment_kind_f32,
-    kvg_path_segment_kind_quad_to_f32 = kvg_path_segment_kind_quad_to | kvg_path_segment_kind_f32,
-    kvg_path_segment_kind_cubic_to_f32 = kvg_path_segment_kind_cubic_to | kvg_path_segment_kind_f32,
-} kvg_path_segment_kind_enum;
-typedef kvg_u32 kvg_path_segment_kind;
-
-typedef enum kvg_path_tag_flag_enum
-{
-    kvg_path_tag_transform = 0x20,
-    kvg_path_tag_path = 0x10,
-    kvg_path_tag_style = 0x40,
-    kvg_path_tag_subpath_end = 0x4,
-} kvg_path_tag_flag_enum;
-typedef kvg_u32 kvg_path_tag_flag;
-
-typedef kvg_u32 kvg_path_tag;
-
-typedef struct kvg_path_monoid
-{
-    kvg_u32 transform_index;
-    kvg_u32 segment_index;
-    kvg_u32 segment_offset;
-    kvg_u32 style_index;
-    kvg_u32 path_index;
-} kvg_path_monoid;
-
 KVG_EXPORT void kvg_options_init(kvg_options * options);
 
 KVG_EXPORT kvg_result kvg_api_init(
@@ -830,70 +819,96 @@ KVG_EXPORT kvg_result kvg_set_stroke_sweep_gradient(const kvg_sweep_gradient * g
 KVG_EXPORT kvg_result kvg_set_stroke_image(const kvg_image * image);
 KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * texture);
 
-KVG_EXPORT kvg_size kvg_path_shrink(kvg_path * path);
-
-KVG_EXPORT kvg_result kvg_path_builder_init(
-    kvg_path_builder ** builder,
-    kvg_size buffer_len,
-    void * buffer,
-    kvg_size * required_size
-);
-
-KVG_EXPORT kvg_result kvg_path_builder_init_alloc(
-    kvg_path_builder ** builder,
-    const mems_allocator * allocator
-);
-
-KVG_EXPORT void kvg_path_builder_deinit_alloc(
-    kvg_path_builder * builder,
-    const mems_allocator * allocator
-);
-
-KVG_EXPORT kvg_result kvg_path_builder_begin(
-    kvg_path_builder * builder,
-    kvg_size buffer_len,
-    void * buffer
-);
-
-KVG_EXPORT kvg_result kvg_path_builder_move_to(
-    kvg_path_builder * builder,
-    float x0, float y0
-);
-
-KVG_EXPORT kvg_result kvg_path_builder_line_to(
-    kvg_path_builder * builder,
-    float x1, float y1
-);
-
-KVG_EXPORT kvg_result kvg_path_builder_quad_to(
-    kvg_path_builder * builder,
-    float x1, float y1,
-    float x2, float y2
-);
-
-KVG_EXPORT kvg_result kvg_path_builder_cubic_to(
-    kvg_path_builder * builder,
-    float x1, float y1,
-    float x2, float y2,
-    float x3, float y3
-);
-
-KVG_EXPORT kvg_result kvg_path_builder_close(
-    kvg_path_builder * builder
-);
-
-KVG_EXPORT kvg_result kvg_path_builder_end(
-    kvg_path_builder * builder,
-    kvg_path ** path
-);
-
-// KVG_EXPORT kvg_path_tag kvg_path_tag_create(kvg_path_segment_kind kind, kvg_path_tag_flag flags);
-
 #endif // KOIVG_H
 
 #ifdef KOIVG_IMPLEMENTATION
 #ifndef KOIVG_IMPLEMENTED
 #define KOIVG_IMPLEMENTED
+
+typedef enum kvg__path_segment_kind_enum
+{
+    kvg__path_segment_kind_i16 = 0x0,
+    kvg__path_segment_kind_f32 = 0x8,
+
+    kvg__path_segment_kind_line_to = 0x1,
+    kvg__path_segment_kind_quad_to = 0x2,
+    kvg__path_segment_kind_cubic_to = 0x3,
+
+    kvg__path_segment_kind_line_to_i16 = kvg__path_segment_kind_line_to | kvg__path_segment_kind_i16,
+    kvg__path_segment_kind_quad_to_i16 = kvg__path_segment_kind_quad_to | kvg__path_segment_kind_i16,
+    kvg__path_segment_kind_cubic_to_i16 = kvg__path_segment_kind_cubic_to | kvg__path_segment_kind_i16,
+
+    kvg__path_segment_kind_line_to_f32 = kvg__path_segment_kind_line_to | kvg__path_segment_kind_f32,
+    kvg__path_segment_kind_quad_to_f32 = kvg__path_segment_kind_quad_to | kvg__path_segment_kind_f32,
+    kvg__path_segment_kind_cubic_to_f32 = kvg__path_segment_kind_cubic_to | kvg__path_segment_kind_f32,
+} kvg__path_segment_kind_enum;
+typedef kvg_u32 kvg__path_segment_kind;
+
+typedef enum kvg__path_tag_flag_enum
+{
+    kvg__path_tag_transform = 0x20,
+    kvg__path_tag_path = 0x10,
+    kvg__path_tag_style = 0x40,
+    kvg__path_tag_subpath_end = 0x4,
+} kvg__path_tag_flag_enum;
+typedef kvg_u32 kvg__path_tag_flag;
+
+typedef kvg_u32 kvg__path_tag;
+
+typedef struct kvg__path_monoid
+{
+    kvg_u32 transform_index;
+    kvg_u32 segment_index;
+    kvg_u32 segment_offset;
+    kvg_u32 style_index;
+    kvg_u32 path_index;
+} kvg__path_monoid;
+
+typedef enum kvg__style_kind_enum
+{
+    kvg__style_kind_fill = 0,
+    kvg__style_kind_stroke = 0x80000000u,
+} kvg__style_kind_enum;
+
+typedef enum kvg__style_fill_kind_enum
+{
+    kvg__style_fill_kind_non_zero = 0,
+    kvg__style_fill_kind_even_odd = 0x40000000u,
+} kvg__style_fill_kind_enum;
+
+typedef enum kvg__style_join_enum
+{
+    kvg__style_join_bevel = 0,
+    kvg__style_join_miter = 0x10000000u,
+    kvg__style_join_round = 0x20000000u,
+    kvg__style_join_mask = 0x30000000u,
+} kvg__style_join_enum;
+
+typedef enum kvg__style_cap_enum
+{
+    kvg__style_cap_butt = 0,
+    kvg__style_cap_square = 0x01000000u,
+    kvg__style_cap_round = 0x02000000u,
+
+    kvg__style_start_cap_butt = kvg__style_cap_butt << 2u,
+    kvg__style_start_cap_square = kvg__style_cap_square << 2u,
+    kvg__style_start_cap_round = kvg__style_cap_round << 2u,
+
+    kvg__style_end_cap_butt = kvg__style_cap_butt,
+    kvg__style_end_cap_square = kvg__style_cap_square,
+    kvg__style_end_cap_round = kvg__style_cap_round,
+
+    kvg__style_start_cap_mask = 0x0c000000u,
+    kvg__style_end_cap_mask = 0x03000000u,
+} kvg__style_cap_enum;
+
+#define KVG__STYLE_MITER_LIMIT_MASK (0xffffu)
+
+typedef struct kvg__style
+{
+    kvg_u32 flags;
+    float line_width;
+} kvg__style;
 
 typedef struct kvg__device
 {
@@ -910,6 +925,86 @@ struct kvg_api
     mems_bump frame_arena;
     kvg_result last_error;
 };
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__path_tags
+#define HWDS_ITEM kvg__path_tag
+#include "hw_ds.h"
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__points
+#define HWDS_ITEM kvg_point
+#include "hw_ds.h"
+
+typedef enum kvg__encoder_bits_enum
+{
+    kvg__encoder_bits_style_pending = 1u << 0u,
+    kvg__encoder_bits_transform_pending = 1u << 1u,
+} kvg__encoder_bits_enum;
+
+typedef struct kvg__encoder
+{
+    mems_bump arena;
+    const mems_allocator * allocator;
+    kvg__path_tags path_tags;
+    kvg__points points;
+} kvg__encoder;
+
+static kvg__path_tag kvg__path_tag_create(kvg__path_segment_kind kind, kvg__path_tag_flag flags);
+
+static kvg_result kvg__encoder_init(
+    kvg__encoder ** encoder,
+    kvg_size capacity,
+    kvg_size buffer_len,
+    void * buffer,
+    kvg_size * required_size
+);
+
+static kvg_result kvg__encoder_push_style(
+    kvg__encoder * const encoder,
+    const kvg_fill_kind fill
+);
+
+static kvg_result kvg__encoder_push_transform(
+    kvg__encoder * encoder,
+    const kvg_transform transform
+);
+
+static kvg_result kvg__encoder_begin_path(
+    kvg__encoder * encoder,
+    kvg_size buffer_len,
+    void * buffer
+);
+
+static kvg_result kvg__encoder_end_path(kvg__encoder * encoder);
+
+static kvg_result kvg__encoder_move_to(
+    kvg__encoder * encoder,
+    float x0, float y0
+);
+
+static kvg_result kvg__encoder_line_to(
+    kvg__encoder * encoder,
+    float x1, float y1
+);
+
+static kvg_result kvg__encoder_quad_to(
+    kvg__encoder * encoder,
+    float x1, float y1,
+    float x2, float y2
+);
+
+static kvg_result kvg__encoder_cubic_to(
+    kvg__encoder * encoder,
+    float x1, float y1,
+    float x2, float y2,
+    float x3, float y3
+);
+
+static kvg_result kvg__encoder_close(kvg__encoder * encoder);
+
 
 static kvg_bool kvg__global_api_is_set = kvg_false;
 static kvg_api * kvg__global_api = KVG_NULL;
@@ -971,6 +1066,132 @@ KVG_EXPORT void kvg_options_init(kvg_options * options)
 
     options->is_initialized = kvg_true;
 }
+
+/************** PRIVATE ****************/
+
+static kvg__path_tag kvg__path_tag_create(const kvg__path_segment_kind kind, const kvg__path_tag_flag flags)
+{
+    return kind | flags;
+}
+
+static kvg__style kvg__style_from_fill(const kvg_fill_kind fill)
+{
+    const kvg_u32 fill_bit = fill == kvg_fill_non_zero ?
+        kvg__style_fill_kind_non_zero :
+        kvg__style_fill_kind_even_odd;
+
+    return (kvg__style){
+        .flags = fill_bit,
+        .line_width = 0.0f,
+    };
+}
+
+static kvg__style kvg__style_from_stroke(const kvg_stroke * const stroke)
+{
+    if (stroke->width <= 0.0f) return (kvg__style){ 0 };
+
+    const kvg_u32 style = kvg__style_kind_stroke;
+
+    kvg_u32 join = 0;
+    switch (stroke->join)
+    {
+        case kvg_join_bevel: join = kvg__style_join_bevel; break;
+        case kvg_join_miter: join = kvg__style_join_round; break;
+        case kvg_join_round: join = kvg__style_join_round; break;
+        default: KVG_ABORT();
+    }
+
+    kvg_u32 start_cap = 0;
+    switch (stroke->start_cap)
+    {
+        case kvg_cap_butt: start_cap = kvg__style_start_cap_butt; break;
+        case kvg_cap_square: start_cap = kvg__style_start_cap_square; break;
+        case kvg_cap_round: start_cap = kvg__style_start_cap_round; break;
+        default: KVG_ABORT();
+    }
+
+    kvg_u32 end_cap = 0;
+    switch (stroke->end_cap)
+    {
+        case kvg_cap_butt: end_cap = kvg__style_end_cap_butt; break;
+        case kvg_cap_square: end_cap = kvg__style_end_cap_square; break;
+        case kvg_cap_round: end_cap = kvg__style_end_cap_round; break;
+        default: KVG_ABORT();
+    }
+
+    const kvg_u32 miter_limit = (kvg_u32)hwsimd_float_to_half(stroke->miter_limit);
+
+    return (kvg__style){
+        .flags = style | join | start_cap | end_cap | miter_limit,
+        .line_width = stroke->width,
+    };
+}
+
+static kvg_result kvg__encoder_init(
+    kvg__encoder ** const encoder,
+    const kvg_size capacity,
+    const kvg_size buffer_len,
+    void * const buffer,
+    kvg_size * const required_size
+)
+{
+    *required_size = 0;
+    *required_size += sizeof(kvg__encoder);
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
+    *required_size += capacity;
+
+    if (buffer_len < *required_size) return kvg_alloc;
+
+    kvg_size buffer_offset = 0;
+
+    *encoder = (kvg__encoder *)((mems_ptr)buffer + buffer_offset);
+    **encoder = (kvg__encoder){0};
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
+
+    mems_bump_alloc(
+        &(*encoder)->arena,
+        MEMS_ALIGN_DEFAULT,
+        capacity
+    );
+
+    buffer_offset += capacity;
+    KVG_ASSERT(buffer_offset == *required_size);
+
+    return kvg_ok;
+}
+
+static kvg_result kvg__encoder_begin_path(
+    kvg__encoder * encoder,
+    kvg_size buffer_len,
+    void * buffer
+);
+
+static kvg_result kvg__encoder_end_path(kvg__encoder * encoder);
+
+static kvg_result kvg__encoder_move_to(
+    kvg__encoder * encoder,
+    float x0, float y0
+);
+
+static kvg_result kvg__encoder_line_to(
+    kvg__encoder * encoder,
+    float x1, float y1
+);
+
+static kvg_result kvg__encoder_quad_to(
+    kvg__encoder * encoder,
+    float x1, float y1,
+    float x2, float y2
+);
+
+static kvg_result kvg__encoder_cubic_to(
+    kvg__encoder * encoder,
+    float x1, float y1,
+    float x2, float y2,
+    float x3, float y3
+);
+
+static kvg_result kvg__encoder_close(kvg__encoder * encoder);
 
 #endif
 #endif // KOIVG_IMPLEMENTATION
