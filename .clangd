@@ -1,5 +1,7 @@
 CompileFlags:
   CompilationDatabase: build-debug
+  Remove:
+    - --koi-*
   Add:
     - -DKOIVG_IMPLEMENTATION
     - -I..

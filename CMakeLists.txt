@@ -1,10 +1,18 @@
 cmake_minimum_required(VERSION 3.27)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+# koicc (from dependencies/koicc) compiles koi's device code and links the koi
+# runtime. It must be chosen before project(); not under Emscripten.
+option(KOIVG_KOICC "Build koicc from dependencies/koicc and compile with it" ON)
+if (KOIVG_KOICC AND NOT CMAKE_TOOLCHAIN_FILE)
+  include(Koicc)
+endif()
+
 project(koivg)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-
-list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 option(KOIVG_INCLUDE_ALL_EXAMPLES "Build all examples" ON)
 option(KOIVG_INCLUDE_TESTS "Build Test Suite" OFF)
@@ -24,6 +32,9 @@ if (KOIVG_WEBGPU)
     include(Dawn)
   else()
     include(WgpuNative)
+    if (COMMAND KoiccWebGPU)
+      KoiccWebGPU("${wgpu_native_SOURCE_DIR}/include")
+    endif()
   endif()
 endif()
 
