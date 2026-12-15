@@ -480,16 +480,37 @@ typedef struct kvg_point
     float x, y;
 } kvg_point;
 
+#define KVG_POINT_ZERO { .x = 0.0, .y = 0.0 }
+#define KVG_POINT_MIN { .x = -(1.0 / 0.0), .y = -(1.0 / 0.0) }
+#define KVG_POINT_MAX { .x = (1.0 / 0.0), .y = (1.0 / 0.0) }
+
 typedef struct kvg_bounds
 {
     kvg_point min;
     kvg_point max;
 } kvg_bounds;
 
+#define KVG_BOUNDS_ZERO { \
+    .min = KVG_POINT_ZERO, \
+    .max = KVG_POINT_ZERO, \
+}
+
+#define KVG_BOUNDS_EMPTY { \
+    .min = KVG_POINT_MAX, \
+    .max = KVG_POINT_MIN, \
+}
+
+#define KVG_BOUNDS_UNBOUNDED { \
+    .min = KVG_POINT_MIN, \
+    .max = KVG_POINT_MAX, \
+}
+
 typedef struct kvg_point_u16
 {
     kvg_u16 x, y;
 } kvg_point_u16;
+
+#define KVG_POINT_U16_MAX { .x = 0 - 1, .y = 0 - 1 }
 
 typedef struct kvg_bounds_u16
 {
@@ -522,6 +543,22 @@ typedef struct kvg_transform
 {
     float c[6];
 } kvg_transform;
+
+#define KVG_SCALE(x, y) { \
+    .c = { x, 0.0, 0.0, y, 0.0, 0.0 } \
+}
+#define KVG_SCALE_UNIFORM(s) { \
+    .c = { s, 0.0, 0.0, s, 0.0, 0.0 } \
+}
+#define KVG_TRANSLATE(x, y) { \
+    .c = { 1.0, 0.0, 0.0, 1.0, x, y } \
+}
+#define KVG_TRANSLATE_UNIFORM(s) { \
+    .c = { 1.0, 0.0, 0.0, 1.0, s, s } \
+}
+#define KVG_IDENTITY { \
+    .c = { 1.0, 0.0, 0.0, 1.0, 0.0, 0.0 } \
+}
 
 typedef struct kvg_rgba8
 {
@@ -819,41 +856,63 @@ KVG_EXPORT kvg_result kvg_set_stroke_sweep_gradient(const kvg_sweep_gradient * g
 KVG_EXPORT kvg_result kvg_set_stroke_image(const kvg_image * image);
 KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * texture);
 
+KVG_EXPORT kvg_point kvg_point_create(float x, float y);
+KVG_EXPORT kvg_bool kvg_point_equal(kvg_point a, kvg_point b);
+KVG_EXPORT kvg_point kvg_point_min(kvg_point a, kvg_point b);
+KVG_EXPORT kvg_point kvg_point_max(kvg_point a, kvg_point b);
+KVG_EXPORT kvg_point kvg_point_add(kvg_point a, kvg_point b);
+KVG_EXPORT kvg_point kvg_point_sub(kvg_point a, kvg_point b);
+KVG_EXPORT kvg_point kvg_point_div(kvg_point a, kvg_point b);
+KVG_EXPORT kvg_point kvg_point_div_scalar(kvg_point a, float v);
+KVG_EXPORT kvg_point kvg_point_mul(kvg_point a, kvg_point b);
+KVG_EXPORT kvg_point kvg_point_mul_scalar(kvg_point a, float v);
+KVG_EXPORT kvg_point kvg_point_normalize(kvg_point a);
+KVG_EXPORT kvg_point kvg_point_midpoint(kvg_point a, kvg_point b);
+KVG_EXPORT kvg_point kvg_point_lerp(kvg_point a, kvg_point b, float t);
+KVG_EXPORT float kvg_point_dot(kvg_point a, kvg_point b);
+KVG_EXPORT float kvg_point_length(kvg_point a);
+KVG_EXPORT float kvg_point_length_squared(kvg_point a);
+KVG_EXPORT kvg_point kvg_point_rotate(kvg_point p, float angle);
+KVG_EXPORT kvg_point kvg_point_transform(kvg_point p, const kvg_transform * z);
+
+KVG_EXPORT kvg_point_u16 kvg_point_u16_add(kvg_point_u16 a, kvg_point_u16 b);
+KVG_EXPORT kvg_point_u16 kvg_point_u16_sub(kvg_point_u16 a, kvg_point_u16 b);
+KVG_EXPORT kvg_point_u16 kvg_point_u16_mul(kvg_point_u16 a, kvg_point_u16 b);
+KVG_EXPORT kvg_point_u16 kvg_point_u16_div(kvg_point_u16 a, kvg_point_u16 b);
+KVG_EXPORT kvg_point_u16 kvg_point_u16_grid_location(kvg_point_u16 grid, kvg_size index);
+
+KVG_EXPORT void kvg_bounds_init(kvg_bounds * bounds, float x0, float y0, float x1, float y1);
+KVG_EXPORT float kvg_bounds_area(const kvg_bounds * bounds);
+KVG_EXPORT void kvg_bounds_translate_in_place(kvg_bounds * bounds, kvg_point point);
+KVG_EXPORT void kvg_bounds_extend_point_in_place(kvg_bounds * bounds, kvg_point point);
+KVG_EXPORT void kvg_bounds_transform_in_place(kvg_bounds * bounds, const kvg_transform * transform);
+KVG_EXPORT void kvg_bounds_inflate_in_place(kvg_bounds * bounds, kvg_point point);
+KVG_EXPORT void kvg_bounds_extend_in_place(kvg_bounds * bounds, const kvg_bounds * other);
+KVG_EXPORT void kvg_bounds_intersect_in_place(kvg_bounds * bounds, const kvg_bounds * other);
+
 #endif // KOIVG_H
 
 #ifdef KOIVG_IMPLEMENTATION
 #ifndef KOIVG_IMPLEMENTED
 #define KOIVG_IMPLEMENTED
 
-typedef enum kvg__path_segment_kind_enum
+typedef enum kvg__path_tag_bits_enum
 {
-    kvg__path_segment_kind_i16 = 0x0,
-    kvg__path_segment_kind_f32 = 0x8,
+    kvg__path_tag_line_to = 1u,
+    kvg__path_tag_quad_to = 2u,
+    kvg__path_tag_cubic_to = 3u,
+    kvg__path_tag_segment_mask = 3u,
 
-    kvg__path_segment_kind_line_to = 0x1,
-    kvg__path_segment_kind_quad_to = 0x2,
-    kvg__path_segment_kind_cubic_to = 0x3,
+    kvg__path_tag_subpath_start = 1u << 2u,
+    kvg__path_tag_subpath_end = 1u << 3u,
+    kvg__path_tag_subpath_closed = 1u << 4u,
+    kvg__path_tag_path = 1u << 5u,
+    kvg__path_tag_transform = 1u << 6u,
+    kvg__path_tag_style = 1u << 7u,
+} kvg__path_tag_bits_enum;
+typedef kvg_u32 kvg__path_tag_bits;
 
-    kvg__path_segment_kind_line_to_i16 = kvg__path_segment_kind_line_to | kvg__path_segment_kind_i16,
-    kvg__path_segment_kind_quad_to_i16 = kvg__path_segment_kind_quad_to | kvg__path_segment_kind_i16,
-    kvg__path_segment_kind_cubic_to_i16 = kvg__path_segment_kind_cubic_to | kvg__path_segment_kind_i16,
-
-    kvg__path_segment_kind_line_to_f32 = kvg__path_segment_kind_line_to | kvg__path_segment_kind_f32,
-    kvg__path_segment_kind_quad_to_f32 = kvg__path_segment_kind_quad_to | kvg__path_segment_kind_f32,
-    kvg__path_segment_kind_cubic_to_f32 = kvg__path_segment_kind_cubic_to | kvg__path_segment_kind_f32,
-} kvg__path_segment_kind_enum;
-typedef kvg_u32 kvg__path_segment_kind;
-
-typedef enum kvg__path_tag_flag_enum
-{
-    kvg__path_tag_transform = 0x20,
-    kvg__path_tag_path = 0x10,
-    kvg__path_tag_style = 0x40,
-    kvg__path_tag_subpath_end = 0x4,
-} kvg__path_tag_flag_enum;
-typedef kvg_u32 kvg__path_tag_flag;
-
-typedef kvg_u32 kvg__path_tag;
+typedef kvg_u8 kvg__path_tag;
 
 typedef struct kvg__path_monoid
 {
@@ -910,6 +969,18 @@ typedef struct kvg__style
     float line_width;
 } kvg__style;
 
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__styles
+#define HWDS_ITEM kvg__style
+#include "hw_ds.h"
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__transforms
+#define HWDS_ITEM kvg_transform
+#include "hw_ds.h"
+
 typedef struct kvg__device
 {
     koi_texture2d target;
@@ -947,12 +1018,351 @@ typedef enum kvg__encoder_bits_enum
 typedef struct kvg__encoder
 {
     mems_bump arena;
-    const mems_allocator * allocator;
-    kvg__path_tags path_tags;
+    mems_allocator allocator;
+    kvg__styles styles;
+    kvg__transforms transforms;
+    kvg__path_tags tags;
     kvg__points points;
 } kvg__encoder;
 
-static kvg__path_tag kvg__path_tag_create(kvg__path_segment_kind kind, kvg__path_tag_flag flags);
+typedef enum kvg__path_builder_state_enum
+{
+    kvg__path_builder_state_init = 0,
+    kvg__path_builder_state_move_to = 1,
+    kvg__path_builder_state_draw = 2,
+} kvg__path_builder_state_enum;
+typedef kvg_u32 kvg__path_builder_state;
+
+typedef struct kvg__path_builder
+{
+    mems_allocator allocator;
+    kvg__path_tags tags;
+    kvg__points points;
+    kvg__path_builder_state state;
+    kvg__path_tag * subpath_start;
+    kvg_point * start_point;
+    kvg_bool is_fill;
+    kvg_result last_error;
+} kvg__path_builder;
+
+KVG_INLINE kvg_u32 kvg__ctz(kvg_u32 n)
+{
+    if (n == 0) return 32;
+    int count = 0;
+    while ((n & 1) == 0) {
+        n >>= 1;
+        count++;
+    }
+    return count;
+}
+
+KVG_INLINE kvg_u32 kvg__sat_mul(kvg_u32 a, kvg_u32 b)
+{
+#ifdef __has_builtin
+#if __has_builtin(__builtin_mul_overflow)
+#define KVG_SAT_MUL_EXISTS
+
+    kvg_u32 c;
+    if (__builtin_mul_overflow(a, b, &c)) return ((kvg_u32)0 - 1);
+    return c;
+
+#endif
+#endif
+
+#ifndef KVG_SAT_MUL_EXISTS
+
+    if (a > 0 && b > 0 && a > ((kvg_u32)0 - (kvg_u32)1) / b) return ((kvg_u32)0 - (kvg_u32)1);
+    return a * b;
+
+#endif
+
+}
+
+KVG_INLINE void kvg__sincosf(const float angle, float * const s, float * const c)
+{
+#if (defined(__GNU_LIBRARY__) || defined(__GLIBC__)) && defined(_GNU_SOURCE)
+    sincosf(angle, s, c);
+#elif defined(__APPLE__)
+    __sincosf(angle, s, c);
+#else
+    *s = KVG_SINF(angle);
+    *c = KVG_COSF(angle);
+#endif
+}
+
+KVG_EXPORT kvg_point kvg_point_create(const float x, const float y)
+{
+    return (kvg_point){ .x = x, .y = y };
+}
+
+KVG_EXPORT kvg_bool kvg_point_equal(const kvg_point a, const kvg_point b)
+{
+    return a.x == b.x && a.y == b.y;
+}
+
+KVG_EXPORT kvg_point kvg_point_min(const kvg_point a, const kvg_point b)
+{
+    return (kvg_point) {
+        .x = KVG_MIN(a.x, b.x),
+        .y = KVG_MIN(a.y, b.y),
+    };
+}
+
+KVG_EXPORT kvg_point kvg_point_max(const kvg_point a, const kvg_point b)
+{
+    return (kvg_point) {
+        .x = KVG_MAX(a.x, b.x),
+        .y = KVG_MAX(a.y, b.y),
+    };
+}
+
+KVG_EXPORT kvg_point kvg_point_add(const kvg_point a, const kvg_point b)
+{
+    return (kvg_point) {
+        .x = a.x + b.x,
+        .y = a.y + b.y,
+    };
+}
+
+KVG_EXPORT kvg_point kvg_point_sub(const kvg_point a, const kvg_point b)
+{
+    return (kvg_point) {
+        .x = a.x - b.x,
+        .y = a.y - b.y,
+    };
+}
+
+KVG_EXPORT kvg_point kvg_point_mul(const kvg_point a, const kvg_point b)
+{
+    return (kvg_point) {
+        .x = a.x * b.x,
+        .y = a.y * b.y,
+    };
+}
+
+
+KVG_EXPORT kvg_point kvg_point_mul_scalar(const kvg_point a, const float v)
+{
+    return (kvg_point) {
+        .x = a.x * v,
+        .y = a.y * v,
+    };
+}
+
+KVG_EXPORT kvg_point kvg_point_div(const kvg_point a, const kvg_point b)
+{
+    return (kvg_point) {
+        .x = a.x / b.x,
+        .y = a.y / b.y,
+    };
+}
+
+KVG_EXPORT kvg_point kvg_point_div_scalar(const kvg_point a, const float v)
+{
+    return (kvg_point) {
+        .x = a.x / v,
+        .y = a.y / v,
+    };
+}
+
+KVG_EXPORT kvg_point kvg_point_normalize(const kvg_point a)
+{
+    return kvg_point_div_scalar(a, kvg_point_length(a));
+}
+
+KVG_EXPORT kvg_point kvg_point_midpoint(const kvg_point a, const kvg_point b)
+{
+    return kvg_point_mul_scalar(
+        kvg_point_add(a, b),
+        0.5f
+    );
+}
+
+KVG_EXPORT kvg_point kvg_point_lerp(kvg_point a, kvg_point b, float t)
+{
+    return (kvg_point){
+        .x = a.x + (b.x - a.x) * t,
+        .y = a.y + (b.y - a.y) * t,
+    };
+}
+
+KVG_EXPORT float kvg_point_dot(const kvg_point a, const kvg_point b)
+{
+    return a.x * b.x + a.y * b.y;
+}
+
+KVG_EXPORT float kvg_point_length(const kvg_point a)
+{
+    return hypotf(a.x, a.y);
+}
+
+KVG_EXPORT float kvg_point_length_squared(const kvg_point a)
+{
+    return kvg_point_dot(a, a);
+}
+
+KVG_EXPORT kvg_point kvg_point_rotate(const kvg_point p, const float angle)
+{
+    float angle_sin, angle_cos;
+    KVG_SINCOSF(angle, &angle_sin, &angle_cos);
+
+    return (kvg_point){
+        .x = p.x * angle_cos - p.y * angle_sin,
+        .y = p.x * angle_sin + p.y * angle_cos,
+    };
+}
+
+KVG_EXPORT kvg_point kvg_point_transform(const kvg_point p, const kvg_transform * const z)
+{
+    const float x = z->c[0] * p.x + z->c[2] * p.y + z->c[4];
+    const float y = z->c[1] * p.x + z->c[3] * p.y + z->c[5];
+
+    return (kvg_point){
+        .x = x,
+        .y = y,
+    };
+}
+
+KVG_EXPORT kvg_point_u16 kvg_point_u16_add(kvg_point_u16 a, kvg_point_u16 b)
+{
+    return (kvg_point_u16){
+        .x = a.x + b.x,
+        .y = a.y + b.y,
+    };
+}
+
+KVG_EXPORT kvg_point_u16 kvg_point_u16_sub(kvg_point_u16 a, kvg_point_u16 b)
+{
+    return (kvg_point_u16){
+        .x = a.x - b.x,
+        .y = a.y - b.y,
+    };
+}
+
+KVG_EXPORT kvg_point_u16 kvg_point_u16_mul(const kvg_point_u16 a, const kvg_point_u16 b)
+{
+    return (kvg_point_u16){
+        .x = a.x * b.x,
+        .y = a.y * b.y,
+    };
+}
+
+KVG_EXPORT kvg_point_u16 kvg_point_u16_div(kvg_point_u16 a, kvg_point_u16 b)
+{
+    return (kvg_point_u16){
+        .x = a.x / b.x,
+        .y = a.y / b.y,
+    };
+}
+
+KVG_EXPORT kvg_point_u16 kvg_point_u16_grid_location(const kvg_point_u16 grid, const kvg_size index)
+{
+    return (kvg_point_u16){
+        .x = index % grid.x,
+        .y = index / grid.x,
+    };
+}
+
+KVG_EXPORT void kvg_bounds_init(kvg_bounds * bounds, float x0, float y0, float x1, float y1)
+{
+    bounds->min = (kvg_point){
+        .x = KVG_MIN(x0, x1),
+        .y = KVG_MIN(y0, y1),
+    };
+
+    bounds->max = (kvg_point){
+        .x = KVG_MAX(x0, x1),
+        .y = KVG_MAX(y0, y1),
+    };
+}
+
+KVG_EXPORT float kvg_bounds_area(const kvg_bounds * const bounds)
+{
+    return (bounds->max.x - bounds->min.x) * (bounds->max.y - bounds->min.y);
+}
+
+KVG_EXPORT void kvg_bounds_translate_in_place(kvg_bounds * const bounds, const kvg_point translate)
+{
+    bounds->min = kvg_point_add(bounds->min, translate);
+    bounds->max = kvg_point_add(bounds->max, translate);
+}
+
+KVG_EXPORT void kvg_bounds_extend_point_in_place(kvg_bounds * bounds, const kvg_point point)
+{
+    bounds->min = kvg_point_min(bounds->min, point);
+    bounds->max = kvg_point_max(bounds->max, point);
+}
+
+KVG_EXPORT void kvg_bounds_transform_in_place(kvg_bounds * const bounds, const kvg_transform * const transform)
+{
+    const kvg_point p0 = kvg_point_transform(bounds->min, transform);
+    const kvg_point p1 = kvg_point_transform(bounds->max, transform);
+
+    kvg_bounds_init(bounds, p0.x, p0.y, p1.x, p1.y);
+}
+
+KVG_EXPORT void kvg_bounds_inflate_in_place(kvg_bounds * const bounds, const kvg_point point)
+{
+    bounds->min = kvg_point_sub(bounds->min, point);
+    bounds->max = kvg_point_add(bounds->max, point);
+}
+
+
+KVG_EXPORT void kvg_bounds_extend_in_place(kvg_bounds * const bounds, const kvg_bounds * const other)
+{
+    bounds->min = kvg_point_min(bounds->min, other->min);
+    bounds->max = kvg_point_max(bounds->max, other->max);
+}
+
+KVG_EXPORT void kvg_bounds_intersect_in_place(kvg_bounds * const bounds, const kvg_bounds * const other)
+{
+    const kvg_point p0 = kvg_point_max(bounds->min, other->min);
+    const kvg_point p1 = kvg_point_min(bounds->max, other->max);
+
+    if (p0.x < p1.x && p0.y < p1.y)
+    {
+        bounds->min = p0;
+        bounds->max = p1;
+        return;
+    }
+
+    *bounds = (kvg_bounds)KVG_BOUNDS_ZERO;
+}
+
+static kvg_result kvg__path_builder_init(
+    kvg__path_builder * builder,
+    kvg_bool is_fill,
+    const mems_allocator * allocator
+);
+
+static kvg_result kvg__path_builder_move_to(
+    kvg__path_builder * builder,
+    float x0, float y0
+);
+
+static kvg_result kvg__path_builder_line_to(
+    kvg__path_builder * builder,
+    float x1, float y1
+);
+
+static kvg_result kvg__path_builder_quad_to(
+    kvg__path_builder * builder,
+    float x1, float y1,
+    float x2, float y2
+);
+
+static kvg_result kvg__path_builder_cubic_to(
+    kvg__path_builder * builder,
+    float x1, float y1,
+    float x2, float y2,
+    float x3, float y3
+);
+
+static kvg_result kvg__path_builder_close(kvg__path_builder * builder);
+
+static kvg_result kvg__path_builder_subpath_finish(kvg__path_builder * builder);
+
+static kvg_result kvg__path_builder_finish(kvg__path_builder * builder);
 
 static kvg_result kvg__encoder_init(
     kvg__encoder ** encoder,
@@ -963,47 +1373,20 @@ static kvg_result kvg__encoder_init(
 );
 
 static kvg_result kvg__encoder_push_style(
-    kvg__encoder * const encoder,
-    const kvg_fill_kind fill
+    kvg__encoder * encoder,
+    kvg__style style
 );
 
 static kvg_result kvg__encoder_push_transform(
     kvg__encoder * encoder,
-    const kvg_transform transform
+    kvg_transform transform
 );
 
-static kvg_result kvg__encoder_begin_path(
+static kvg_result kvg__encoder_push_path(
     kvg__encoder * encoder,
-    kvg_size buffer_len,
-    void * buffer
+    const kvg__path_tags * tags,
+    const kvg__points * points
 );
-
-static kvg_result kvg__encoder_end_path(kvg__encoder * encoder);
-
-static kvg_result kvg__encoder_move_to(
-    kvg__encoder * encoder,
-    float x0, float y0
-);
-
-static kvg_result kvg__encoder_line_to(
-    kvg__encoder * encoder,
-    float x1, float y1
-);
-
-static kvg_result kvg__encoder_quad_to(
-    kvg__encoder * encoder,
-    float x1, float y1,
-    float x2, float y2
-);
-
-static kvg_result kvg__encoder_cubic_to(
-    kvg__encoder * encoder,
-    float x1, float y1,
-    float x2, float y2,
-    float x3, float y3
-);
-
-static kvg_result kvg__encoder_close(kvg__encoder * encoder);
 
 
 static kvg_bool kvg__global_api_is_set = kvg_false;
@@ -1069,11 +1452,6 @@ KVG_EXPORT void kvg_options_init(kvg_options * options)
 
 /************** PRIVATE ****************/
 
-static kvg__path_tag kvg__path_tag_create(const kvg__path_segment_kind kind, const kvg__path_tag_flag flags)
-{
-    return kind | flags;
-}
-
 static kvg__style kvg__style_from_fill(const kvg_fill_kind fill)
 {
     const kvg_u32 fill_bit = fill == kvg_fill_non_zero ?
@@ -1127,6 +1505,322 @@ static kvg__style kvg__style_from_stroke(const kvg_stroke * const stroke)
     };
 }
 
+static kvg_result kvg__path_builder_init(
+    kvg__path_builder * const builder,
+    const kvg_bool is_fill,
+    const mems_allocator * allocator
+)
+{
+    *builder = (kvg__path_builder){
+        .allocator = *allocator,
+        .is_fill = is_fill,
+    };
+
+    return kvg_ok;
+}
+
+static kvg_result kvg__path_builder_move_to(
+    kvg__path_builder * const builder,
+    const float x0, const float y0
+)
+{
+    KVG_GUARD(builder);
+
+    switch (builder->state)
+    {
+        case kvg__path_builder_state_init:
+        {
+            kvg_point * const add_point = kvg__points_append_alloc(&builder->points, &builder->allocator);
+            if (add_point == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
+            *add_point = (kvg_point){ x0, y0 };
+            builder->start_point = add_point;
+            builder->state = kvg__path_builder_state_move_to;
+        } break;
+        case kvg__path_builder_state_move_to:
+        {
+            kvg_point * const last_point = kvg__points_get_last(&builder->points);
+            KVG_ASSERT(last_point != KVG_NULL);
+            *last_point = (kvg_point){ x0, y0 };
+        } break;
+        case kvg__path_builder_state_draw:
+        {
+            if (builder->is_fill)
+            {
+                KVG_TRY(kvg__path_builder_close(builder));
+            }
+            else
+            {
+                KVG_TRY(kvg__path_builder_subpath_finish(builder));
+            }
+
+            kvg_point * const add_point = kvg__points_append_alloc(&builder->points, &builder->allocator);
+            if (add_point == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
+            *add_point = (kvg_point){ x0, y0 };
+            builder->start_point = add_point;
+            builder->state = kvg__path_builder_state_move_to;
+        } break;
+        default: KVG_ABORT();
+    }
+
+    return kvg_ok;
+}
+
+static kvg_result kvg__path_builder_line_to(
+    kvg__path_builder * const builder,
+    const float x1, const float y1
+)
+{
+    KVG_GUARD(builder);
+
+    if (builder->state == kvg__path_builder_state_init)
+    {
+        if (builder->start_point != KVG_NULL)
+        {
+            KVG_TRY(kvg__path_builder_move_to(builder, builder->start_point->x, builder->start_point->y));
+        }
+        else
+        {
+            return kvg__path_builder_move_to(builder, x1, y1);
+        }
+    }
+
+    switch (builder->state)
+    {
+        case kvg__path_builder_state_move_to:
+        case kvg__path_builder_state_draw:
+        {
+            const kvg_point * const last_point = kvg__points_get_last(&builder->points);
+
+            if (kvg_point_equal((kvg_point){ x1, y1 }, *last_point)) return kvg_ok;
+
+            kvg__path_tag * const add_tag = kvg__path_tags_append_alloc(&builder->tags, &builder->allocator);
+            kvg_point * const add_point = kvg__points_append_alloc(&builder->points, &builder->allocator);
+
+            if (add_tag == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
+            if (add_point == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
+
+            if (builder->state == kvg__path_builder_state_move_to)
+            {
+                builder->subpath_start = kvg__path_tags_get_last(&builder->tags);
+                builder->state = kvg__path_builder_state_draw;
+            }
+
+            *add_tag = kvg__path_tag_line_to;
+            *add_point = (kvg_point){ x1, y1 };
+        } break;
+        default: KVG_ABORT();
+    }
+
+    return kvg_ok;
+}
+
+static kvg_result kvg__path_builder_quad_to(
+    kvg__path_builder * const builder,
+    const float x1, const float y1,
+    const float x2, const float y2
+)
+{
+    KVG_GUARD(builder);
+
+    if (builder->state == kvg__path_builder_state_init)
+    {
+        if (builder->start_point != KVG_NULL)
+        {
+            KVG_TRY(kvg__path_builder_move_to(builder, builder->start_point->x, builder->start_point->y));
+        }
+        else
+        {
+            return kvg__path_builder_move_to(builder, x2, y2);
+        }
+    }
+
+    switch (builder->state)
+    {
+        case kvg__path_builder_state_move_to:
+        case kvg__path_builder_state_draw:
+        {
+            const kvg_point * const last_point = kvg__points_get_last(&builder->points);
+
+            if (
+                kvg_point_equal((kvg_point){ x1, y1 }, *last_point) &&
+                kvg_point_equal((kvg_point){ x2, y2 }, *last_point)
+            ) return kvg_ok;
+
+            kvg__path_tag * const add_tag = kvg__path_tags_append_alloc(&builder->tags, &builder->allocator);
+            kvg_point * const add_point1 = kvg__points_append_alloc(&builder->points, &builder->allocator);
+            kvg_point * const add_point2 = kvg__points_append_alloc(&builder->points, &builder->allocator);
+
+            if (add_tag == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
+            if (add_point1 == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
+            if (add_point2 == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
+
+            if (builder->state == kvg__path_builder_state_move_to)
+            {
+                builder->subpath_start = kvg__path_tags_get_last(&builder->tags);
+                builder->state = kvg__path_builder_state_draw;
+            }
+
+            *add_tag = kvg__path_tag_quad_to;
+            *add_point1 = (kvg_point){ x1, y1 };
+            *add_point2 = (kvg_point){ x2, y2 };
+        } break;
+        default: KVG_ABORT();
+    }
+
+    return kvg_ok;
+}
+
+static kvg_result kvg__path_builder_cubic_to(
+    kvg__path_builder * const builder,
+    const float x1, const float y1,
+    const float x2, const float y2,
+    const float x3, const float y3
+)
+{
+    KVG_GUARD(builder);
+
+    if (builder->state == kvg__path_builder_state_init)
+    {
+        if (builder->start_point != KVG_NULL)
+        {
+            KVG_TRY(kvg__path_builder_move_to(builder, builder->start_point->x, builder->start_point->y));
+        }
+        else
+        {
+            return kvg__path_builder_move_to(builder, x3, y3);
+        }
+    }
+
+    switch (builder->state)
+    {
+        case kvg__path_builder_state_move_to:
+        case kvg__path_builder_state_draw:
+        {
+            const kvg_point * const last_point = kvg__points_get_last(&builder->points);
+
+            if (
+                kvg_point_equal((kvg_point){ x1, y1 }, *last_point) &&
+                kvg_point_equal((kvg_point){ x2, y2 }, *last_point) &&
+                kvg_point_equal((kvg_point){ x3, y3 }, *last_point)
+            ) return kvg_ok;
+
+            kvg__path_tag * const add_tag = kvg__path_tags_append_alloc(&builder->tags, &builder->allocator);
+            kvg_point * const add_point1 = kvg__points_append_alloc(&builder->points, &builder->allocator);
+            kvg_point * const add_point2 = kvg__points_append_alloc(&builder->points, &builder->allocator);
+            kvg_point * const add_point3 = kvg__points_append_alloc(&builder->points, &builder->allocator);
+
+            if (add_tag == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
+            if (add_point1 == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
+            if (add_point2 == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
+            if (add_point3 == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
+
+            if (builder->state == kvg__path_builder_state_move_to)
+            {
+                builder->subpath_start = kvg__path_tags_get_last(&builder->tags);
+                builder->state = kvg__path_builder_state_draw;
+            }
+
+            *add_tag = kvg__path_tag_cubic_to;
+            *add_point1 = (kvg_point){ x1, y1 };
+            *add_point2 = (kvg_point){ x2, y2 };
+            *add_point3 = (kvg_point){ x3, y3 };
+        } break;
+        default: KVG_ABORT();
+    }
+
+    return kvg_ok;
+}
+
+static kvg_result kvg__path_builder_close(kvg__path_builder * const builder)
+{
+    KVG_GUARD(builder);
+
+    switch (builder->state)
+    {
+        case kvg__path_builder_state_draw:
+        {
+            const kvg_point * const last_point = kvg__points_get_last(&builder->points);
+
+            KVG_ASSERT(last_point != KVG_NULL);
+            KVG_ASSERT(builder->subpath_start != KVG_NULL);
+
+            if (!kvg_point_equal(*builder->start_point, *last_point))
+            {
+                KVG_TRY(kvg__path_builder_line_to(builder, builder->start_point->x, builder->start_point->y));
+            }
+
+            *builder->subpath_start |= kvg__path_tag_subpath_closed;
+            KVG_TRY(kvg__path_builder_subpath_finish(builder));
+        } break;
+        case kvg__path_builder_state_init:
+        case kvg__path_builder_state_move_to:
+        {
+            KVG_TRY(kvg__path_builder_subpath_finish(builder));
+        } break;
+        default: KVG_ABORT();
+    }
+
+    return kvg_ok;
+}
+
+static kvg_result kvg__path_builder_subpath_finish(kvg__path_builder * const builder)
+{
+    KVG_GUARD(builder);
+
+    switch (builder->state)
+    {
+        case kvg__path_builder_state_draw:
+        {
+            kvg__path_tag * const subpath_end = kvg__path_tags_get_last(&builder->tags);
+
+            KVG_ASSERT(builder->subpath_start != KVG_NULL);
+            KVG_ASSERT(subpath_end != KVG_NULL);
+
+            *builder->subpath_start |= kvg__path_tag_subpath_start;
+            *subpath_end |= kvg__path_tag_subpath_end;
+
+            builder->subpath_start = KVG_NULL;
+            builder->start_point = kvg__points_get_last(&builder->points);
+            builder->state = kvg__path_builder_state_init;
+        } break;
+        case kvg__path_builder_state_init: break;
+        case kvg__path_builder_state_move_to:
+        {
+            builder->points.len--;
+            builder->start_point = KVG_NULL;
+            builder->state = kvg__path_builder_state_init;
+        } break;
+        default: KVG_ABORT();
+    }
+
+    return kvg_ok;
+}
+
+static kvg_result kvg__path_builder_finish(kvg__path_builder * const builder)
+{
+    KVG_GUARD(builder);
+
+    switch (builder->state)
+    {
+        case kvg__path_builder_state_init: return kvg_ok;
+        case kvg__path_builder_state_move_to:
+        case kvg__path_builder_state_draw:
+        {
+            if (builder->is_fill)
+            {
+                KVG_TRY(kvg__path_builder_close(builder));
+            }
+            else
+            {
+                KVG_TRY(kvg__path_builder_subpath_finish(builder));
+            }
+        } break;
+        default: KVG_ABORT();
+    }
+
+    return kvg_ok;
+}
+
 static kvg_result kvg__encoder_init(
     kvg__encoder ** const encoder,
     const kvg_size capacity,
@@ -1160,38 +1854,52 @@ static kvg_result kvg__encoder_init(
     return kvg_ok;
 }
 
-static kvg_result kvg__encoder_begin_path(
-    kvg__encoder * encoder,
-    kvg_size buffer_len,
-    void * buffer
-);
+static kvg_result kvg__encoder_push_style(
+    kvg__encoder * const encoder,
+    const kvg__style style
+)
+{
+    kvg__style * const add_style = kvg__styles_append_alloc(&encoder->styles, &encoder->allocator);
+    if (add_style == KVG_NULL) return kvg_error;
 
-static kvg_result kvg__encoder_end_path(kvg__encoder * encoder);
+    *add_style = style;
 
-static kvg_result kvg__encoder_move_to(
-    kvg__encoder * encoder,
-    float x0, float y0
-);
+    return kvg_ok;
+}
 
-static kvg_result kvg__encoder_line_to(
-    kvg__encoder * encoder,
-    float x1, float y1
-);
+static kvg_result kvg__encoder_push_transform(
+    kvg__encoder * const encoder,
+    const kvg_transform transform
+)
+{
+    kvg_transform * const add_transform = kvg__transforms_append_alloc(&encoder->transforms, &encoder->allocator);
+    if (add_transform == KVG_NULL) return kvg_error;
 
-static kvg_result kvg__encoder_quad_to(
-    kvg__encoder * encoder,
-    float x1, float y1,
-    float x2, float y2
-);
+    *add_transform = transform;
 
-static kvg_result kvg__encoder_cubic_to(
-    kvg__encoder * encoder,
-    float x1, float y1,
-    float x2, float y2,
-    float x3, float y3
-);
+    return kvg_ok;
+}
 
-static kvg_result kvg__encoder_close(kvg__encoder * encoder);
+static kvg_result kvg__encoder_push_path(
+    kvg__encoder * const encoder,
+    const kvg__path_tags * const tags,
+    const kvg__points * const points
+)
+{
+    if (!kvg__path_tags_append_list_alloc(
+        &encoder->tags,
+        &encoder->allocator,
+        tags
+    )) return kvg_alloc;
+
+    if (!kvg__points_append_list_alloc(
+        &encoder->points,
+        &encoder->allocator,
+        points
+    )) return kvg_alloc;
+
+    return kvg_ok;
+}
 
 #endif
 #endif // KOIVG_IMPLEMENTATION
