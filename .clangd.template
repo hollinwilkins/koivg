@@ -1,0 +1,17 @@
+# Include paths come from build-debug/compile_commands.json, whose compiler is
+# koicc; clangd needs --query-driver=**/koicc (see .vscode/settings.json) to
+# ask it for its system includes (koi.h).
+CompileFlags:
+  CompilationDatabase: build-debug
+  Remove:
+    # koicc's own options, which clang doesn't know
+    - --koi-*
+  Add:
+    # analyze koivg.h's implementation section too
+    - -DKOIVG_IMPLEMENTATION
+
+Diagnostics:
+  Suppress: [unused-function]
+  Includes:
+    IgnoreHeader:
+      - math\.h
