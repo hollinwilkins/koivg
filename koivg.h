@@ -436,6 +436,11 @@ KVG_INLINE kvg_size kvg__strlen(const char * str)
     if (ctx->last_error != kvg_ok) return ctx->last_error; \
 } while (0)
 
+#define KVG_TRY_GUARD(ctx, error, expr) do { \
+    const kvg_result _kvg_try_result = (expr); \
+    if (_kvg_try_result != kvg_ok) KVG_SET_ERROR(ctx, error); \
+} while (0)
+
 #define KVG_SET_ERROR(ctx, error) do { \
     ctx->last_error = error; \
     return error; \
@@ -587,6 +592,25 @@ typedef struct kvg_stops
     kvg_u32 len;
     kvg_color_stop * stops;
 } kvg_stops;
+
+typedef union kvg_brush_data
+{
+    kvg_color color;
+    kvg_u32 index;
+} kvg_brush_data;
+
+typedef enum kvg_brush_kind_enum
+{
+    kvg_brush_kind_color = 0,
+    kvg_brush_kind_index = 1,
+} kvg_brush_kind_enum;
+typedef kvg_u32 kvg_brush_kind;
+
+typedef struct kvg_brush
+{
+    kvg_brush_kind kind;
+    kvg_brush_data data;
+} kvg_brush;
 
 typedef enum kvg_mix_enum
 {
@@ -769,7 +793,7 @@ typedef struct kvg_options
     kvg_bool is_initialized;
 
     kvg_point_u16 max_dimensions;
-    kvg_size staging_capacity;
+    kvg_size path_capacity;
     kvg_size frame_capacity;
 } kvg_options;
 
@@ -777,6 +801,7 @@ KVG_EXPORT void kvg_options_init(kvg_options * options);
 
 KVG_EXPORT kvg_result kvg_api_init(
     kvg_api ** api,
+    const kvg_options * options,
     kvg_size buffer_len,
     void * buffer,
     kvg_size * required_size
@@ -784,10 +809,11 @@ KVG_EXPORT kvg_result kvg_api_init(
 
 KVG_EXPORT kvg_result kvg_api_init_alloc(
     kvg_api ** api,
+    const kvg_options * options,
     const mems_allocator * allocator
 );
 
-KVG_EXPORT kvg_result kvg_api_deinit_alloc(
+KVG_EXPORT void kvg_api_deinit_alloc(
     kvg_api * api,
     const mems_allocator * allocator
 );
@@ -981,22 +1007,6 @@ typedef struct kvg__style
 #define HWDS_ITEM kvg_transform
 #include "hw_ds.h"
 
-typedef struct kvg__device
-{
-    koi_texture2d target;
-    koi_texture2d swap;
-    koi_texture2d_array atlas;
-} kvg__device;
-
-struct kvg_api
-{
-    kvg_options options;
-    kvg__device device;
-    mems_bump staging_arena;
-    mems_bump frame_arena;
-    kvg_result last_error;
-};
-
 #define HWDS_SEGMENT_LIST_DECLARATION
 #define HWDS_SEGMENT_LIST_IMPLEMENTATION
 #define HWDS_NAME kvg__path_tags
@@ -1045,6 +1055,61 @@ typedef struct kvg__path_builder
     kvg_result last_error;
 } kvg__path_builder;
 
+typedef struct kvg__scope
+{
+    kvg_transform transform;
+    kvg_fill_kind fill;
+    kvg_stroke stroke;
+    kvg_brush brushes[2];
+} kvg__scope;
+
+#define HWDS_LIST_DECLARATION
+#define HWDS_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__scopes
+#define HWDS_ITEM kvg__scope
+#include "hw_ds.h"
+
+typedef struct kvg__device
+{
+    koi_texture2d target;
+    koi_texture2d swap;
+    koi_texture2d_array atlas;
+} kvg__device;
+
+typedef enum kvg__api_state_enum
+{
+    // bits 0-1 - api state
+    kvg__api_state_init = 0u,
+    kvg__api_state_frame = 1u,
+    kvg__api_state_draw = 2u,
+    kvg__api_state_mask = 3u,
+
+    // bits 2-4 - draw state
+    kvg__api_state_draw_path = 0u << 2u,
+    kvg__api_state_draw_clip = 1u << 2u,
+    kvg__api_state_draw_mask = 3u << 2u,
+} kvg__api_state_enum;
+typedef kvg_u32 kvg__api_state;
+
+struct kvg_api
+{
+    kvg_options options;
+    void * buffer;
+
+    kvg__api_state state;
+    kvg__device device;
+    mems_bump path_arena;
+    mems_allocator path_allocator;
+    mems_bump frame_arena;
+    mems_allocator frame_allocator;
+    kvg__path_builder path_builder;
+    kvg__scopes scopes;
+
+    kvg_result last_error;
+};
+
+/*************** FUNCTIONS *****************/
+
 KVG_INLINE kvg_u32 kvg__ctz(kvg_u32 n)
 {
     if (n == 0) return 32;
@@ -1088,6 +1153,193 @@ KVG_INLINE void kvg__sincosf(const float angle, float * const s, float * const c
     *s = KVG_SINF(angle);
     *c = KVG_COSF(angle);
 #endif
+}
+
+static void kvg__api_set_state(const kvg__api_state state)
+{
+    kvg_api * const api = kvg_get_api();
+    api->state &= ~kvg__api_state_mask;
+    api->state |= state & kvg__api_state_mask;
+}
+
+static void kvg__api_set_draw_state(const kvg__api_state state)
+{
+    kvg_api * const api = kvg_get_api();
+    api->state &= ~kvg__api_state_draw_mask;
+    api->state |= state & kvg__api_state_draw_mask;
+}
+
+static kvg__api_state kvg__api_get_state()
+{
+    return kvg_get_api()->state & kvg__api_state_mask;
+}
+
+static kvg__api_state kvg__api_get_draw_state()
+{
+    return kvg_get_api()->state & kvg__api_state_draw_mask;
+}
+
+static kvg_result kvg__path_builder_init(
+    kvg__path_builder * builder,
+    kvg_bool is_fill,
+    const mems_allocator * allocator
+);
+
+static kvg_result kvg__path_builder_move_to(
+    kvg__path_builder * builder,
+    float x0, float y0
+);
+
+static kvg_result kvg__path_builder_line_to(
+    kvg__path_builder * builder,
+    float x1, float y1
+);
+
+static kvg_result kvg__path_builder_quad_to(
+    kvg__path_builder * builder,
+    float x1, float y1,
+    float x2, float y2
+);
+
+static kvg_result kvg__path_builder_cubic_to(
+    kvg__path_builder * builder,
+    float x1, float y1,
+    float x2, float y2,
+    float x3, float y3
+);
+
+static kvg_result kvg__path_builder_close(kvg__path_builder * builder);
+
+static kvg_result kvg__path_builder_subpath_finish(kvg__path_builder * builder);
+
+static kvg_result kvg__path_builder_finish(kvg__path_builder * builder);
+
+static kvg_result kvg__encoder_init(
+    kvg__encoder ** encoder,
+    kvg_size capacity,
+    kvg_size buffer_len,
+    void * buffer,
+    kvg_size * required_size
+);
+
+static kvg_result kvg__encoder_push_style(
+    kvg__encoder * encoder,
+    kvg__style style
+);
+
+static kvg_result kvg__encoder_push_transform(
+    kvg__encoder * encoder,
+    kvg_transform transform
+);
+
+static kvg_result kvg__encoder_push_path(
+    kvg__encoder * encoder,
+    const kvg__path_tags * tags,
+    const kvg__points * points
+);
+
+
+static kvg_bool kvg__global_api_is_set = kvg_false;
+static kvg_api * kvg__global_api = KVG_NULL;
+
+/************** PUBLIC API ***************/
+
+KVG_EXPORT kvg_result kvg_api_init(
+    kvg_api ** const api,
+    const kvg_options * const options,
+    const kvg_size buffer_len,
+    void * const buffer,
+    kvg_size * const required_size
+)
+{
+    kvg_options options2 = *options;
+    kvg_options_init(&options2);
+
+    *required_size = 0;
+    *required_size += sizeof(kvg_api);
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
+    *required_size += options2.path_capacity;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
+    *required_size += options2.frame_capacity;
+
+    if (buffer_len < *required_size) return kvg_alloc;
+
+    kvg_size buffer_offset = 0;
+
+    *api = (kvg_api *)((mems_ptr)buffer + buffer_offset);
+    **api = (kvg_api){
+        .buffer = buffer,
+    };
+
+    buffer_offset += sizeof(kvg_api);
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
+
+    mems_bump_init(
+        &(*api)->path_arena,
+        options2.path_capacity,
+        (void *)((mems_ptr)buffer + buffer_offset)
+    );
+    mems_bump_allocator_init(
+        &(*api)->path_arena,
+        &(*api)->path_allocator
+    );
+
+    buffer_offset += options2.path_capacity;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
+
+    mems_bump_init(
+        &(*api)->frame_arena,
+        options2.frame_capacity,
+        (void *)((mems_ptr)buffer + buffer_offset)
+    );
+    mems_bump_allocator_init(
+        &(*api)->frame_arena,
+        &(*api)->frame_allocator
+    );
+
+    buffer_offset += options2.frame_capacity;
+    KVG_ASSERT(buffer_offset == *required_size);
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_api_init_alloc(
+    kvg_api ** const api,
+    const kvg_options * const options,
+    const mems_allocator * const allocator
+)
+{
+    kvg_size required_size;
+    KVG_ENSURE(kvg_api_init(
+        api,
+        options,
+        0,
+        KVG_NULL,
+        &required_size
+    ) == kvg_alloc);
+
+    void * const buffer = mems_allocator_alloc(
+        allocator,
+        MEMS_ALIGN_DEFAULT,
+        required_size
+    );
+    if (buffer == KVG_NULL) return kvg_alloc;
+
+    return kvg_api_init(
+        api,
+        options,
+        required_size,
+        buffer,
+        &required_size
+    );
+}
+
+KVG_EXPORT void kvg_api_deinit_alloc(
+    kvg_api * const api,
+    const mems_allocator * const allocator
+)
+{
+    mems_allocator_free(allocator, api->buffer);
 }
 
 KVG_EXPORT kvg_point kvg_point_create(const float x, const float y)
@@ -1329,69 +1581,6 @@ KVG_EXPORT void kvg_bounds_intersect_in_place(kvg_bounds * const bounds, const k
     *bounds = (kvg_bounds)KVG_BOUNDS_ZERO;
 }
 
-static kvg_result kvg__path_builder_init(
-    kvg__path_builder * builder,
-    kvg_bool is_fill,
-    const mems_allocator * allocator
-);
-
-static kvg_result kvg__path_builder_move_to(
-    kvg__path_builder * builder,
-    float x0, float y0
-);
-
-static kvg_result kvg__path_builder_line_to(
-    kvg__path_builder * builder,
-    float x1, float y1
-);
-
-static kvg_result kvg__path_builder_quad_to(
-    kvg__path_builder * builder,
-    float x1, float y1,
-    float x2, float y2
-);
-
-static kvg_result kvg__path_builder_cubic_to(
-    kvg__path_builder * builder,
-    float x1, float y1,
-    float x2, float y2,
-    float x3, float y3
-);
-
-static kvg_result kvg__path_builder_close(kvg__path_builder * builder);
-
-static kvg_result kvg__path_builder_subpath_finish(kvg__path_builder * builder);
-
-static kvg_result kvg__path_builder_finish(kvg__path_builder * builder);
-
-static kvg_result kvg__encoder_init(
-    kvg__encoder ** encoder,
-    kvg_size capacity,
-    kvg_size buffer_len,
-    void * buffer,
-    kvg_size * required_size
-);
-
-static kvg_result kvg__encoder_push_style(
-    kvg__encoder * encoder,
-    kvg__style style
-);
-
-static kvg_result kvg__encoder_push_transform(
-    kvg__encoder * encoder,
-    kvg_transform transform
-);
-
-static kvg_result kvg__encoder_push_path(
-    kvg__encoder * encoder,
-    const kvg__path_tags * tags,
-    const kvg__points * points
-);
-
-
-static kvg_bool kvg__global_api_is_set = kvg_false;
-static kvg_api * kvg__global_api = KVG_NULL;
-
 KVG_EXPORT void kvg_set_api(kvg_api * const api)
 {
     kvg__global_api = api;
@@ -1419,8 +1608,28 @@ KVG_EXPORT kvg_result kvg_clear(const kvg_color color)
     return kvg_ok;
 }
 
-KVG_EXPORT kvg_result kvg_begin_frame();
-KVG_EXPORT kvg_result kvg_end_frame();
+KVG_EXPORT kvg_result kvg_begin_frame()
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_init);
+
+    mems_bump_reset(&api->frame_arena);
+    kvg__api_set_state(kvg__api_state_frame);
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_end_frame()
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_frame);
+
+    kvg__api_set_state(kvg__api_state_init);
+
+    return kvg_ok;
+}
 
 KVG_EXPORT kvg_result kvg_push_scope();
 KVG_EXPORT kvg_result kvg_pop_scope();
@@ -1431,8 +1640,8 @@ KVG_EXPORT kvg_result kvg_pop_scope();
 #ifndef KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_Y
 #   define KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_Y 2048
 #endif
-#ifndef KVG_OPTIONS_DEFAULT_STAGING_CAPACITY
-#   define KVG_OPTIONS_DEFAULT_STAGING_CAPACITY 4 * 1024 * 1024
+#ifndef KVG_OPTIONS_DEFAULT_PATH_CAPACITY
+#   define KVG_OPTIONS_DEFAULT_PATH_CAPACITY 4 * 1024 * 1024
 #endif
 #ifndef KVG_OPTIONS_DEFAULT_FRAME_CAPACITY
 #   define KVG_OPTIONS_DEFAULT_FRAME_CAPACITY 256 * 1024 * 1024
@@ -1444,7 +1653,7 @@ KVG_EXPORT void kvg_options_init(kvg_options * options)
 
     options->max_dimensions.x = options->max_dimensions.x == 0 ? KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_X : options->max_dimensions.x;
     options->max_dimensions.y = options->max_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_Y : options->max_dimensions.y;
-    options->staging_capacity = options->staging_capacity == 0 ? KVG_OPTIONS_DEFAULT_STAGING_CAPACITY : options->staging_capacity;
+    options->path_capacity = options->path_capacity == 0 ? KVG_OPTIONS_DEFAULT_PATH_CAPACITY : options->path_capacity;
     options->frame_capacity = options->frame_capacity == 0 ? KVG_OPTIONS_DEFAULT_FRAME_CAPACITY : options->frame_capacity;
 
     options->is_initialized = kvg_true;
