@@ -34,14 +34,9 @@ void tearDown(void)
 {
 }
 
-static void begin_fill(void)
+static void begin(void)
 {
-    TEST_ASSERT_EQUAL(kvg_ok, kvg__path_builder_init(&pb, kvg_true, &test_allocator));
-}
-
-static void begin_stroke(void)
-{
-    TEST_ASSERT_EQUAL(kvg_ok, kvg__path_builder_init(&pb, kvg_false, &test_allocator));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__path_builder_init(&pb, &test_allocator));
 }
 
 static void assert_tags(const kvg_u8 * const expected, const kvg_size n)
@@ -96,9 +91,9 @@ static void assert_point_count_matches_tags(void)
 
 /************** open / closed subpaths ****************/
 
-void test_stroke_open_subpath(void)
+void test_open_subpath(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 1.0f);
@@ -109,9 +104,9 @@ void test_stroke_open_subpath(void)
     assert_point_count_matches_tags();
 }
 
-void test_stroke_close_adds_closing_line(void)
+void test_close_adds_closing_line(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 1.0f);
@@ -123,9 +118,9 @@ void test_stroke_close_adds_closing_line(void)
     assert_point_count_matches_tags();
 }
 
-void test_stroke_close_at_start_point_adds_no_line(void)
+void test_close_at_start_point_adds_no_line(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 1.0f);
@@ -138,7 +133,7 @@ void test_stroke_close_at_start_point_adds_no_line(void)
 
 void test_single_segment_subpath_is_start_and_end(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 0.0f);
     kvg__path_builder_finish(&pb);
@@ -147,9 +142,9 @@ void test_single_segment_subpath_is_start_and_end(void)
     ASSERT_POINTS(P(0, 0), P(1, 0));
 }
 
-void test_stroke_move_to_ends_subpath_open(void)
+void test_move_to_ends_subpath_open(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 0.0f);
     kvg__path_builder_move_to(&pb, 5.0f, 5.0f);
@@ -161,26 +156,31 @@ void test_stroke_move_to_ends_subpath_open(void)
     assert_point_count_matches_tags();
 }
 
-/************** fills ****************/
+/************** no implicit close ****************/
 
-void test_fill_finish_closes_implicitly(void)
+// Paths are encoded the same for fills and strokes: only close() closes a
+// subpath. Fills close open subpaths implicitly when they're rendered.
+
+void test_finish_leaves_subpath_open(void)
 {
-    begin_fill();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 1.0f);
     TEST_ASSERT_EQUAL(kvg_ok, kvg__path_builder_finish(&pb));
 
-    ASSERT_TAGS(LINE | START | CLOSED, LINE, LINE | END);
-    ASSERT_POINTS(P(0, 0), P(1, 0), P(1, 1), P(0, 0));
+    ASSERT_TAGS(LINE | START, LINE | END);
+    ASSERT_POINTS(P(0, 0), P(1, 0), P(1, 1));
+    assert_point_count_matches_tags();
 }
 
-void test_fill_move_to_closes_implicitly(void)
+void test_closed_then_open_subpath(void)
 {
-    begin_fill();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 1.0f);
+    kvg__path_builder_close(&pb);
     kvg__path_builder_move_to(&pb, 5.0f, 5.0f);
     kvg__path_builder_line_to(&pb, 6.0f, 5.0f);
     kvg__path_builder_line_to(&pb, 6.0f, 6.0f);
@@ -188,11 +188,11 @@ void test_fill_move_to_closes_implicitly(void)
 
     ASSERT_TAGS(
         LINE | START | CLOSED, LINE, LINE | END,
-        LINE | START | CLOSED, LINE, LINE | END
+        LINE | START, LINE | END
     );
     ASSERT_POINTS(
         P(0, 0), P(1, 0), P(1, 1), P(0, 0),
-        P(5, 5), P(6, 5), P(6, 6), P(5, 5)
+        P(5, 5), P(6, 5), P(6, 6)
     );
     assert_point_count_matches_tags();
 }
@@ -201,7 +201,7 @@ void test_fill_move_to_closes_implicitly(void)
 
 void test_repeated_move_to_replaces_point(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_move_to(&pb, 2.0f, 2.0f);
     kvg__path_builder_line_to(&pb, 3.0f, 3.0f);
@@ -213,7 +213,7 @@ void test_repeated_move_to_replaces_point(void)
 
 void test_trailing_move_to_is_dropped(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 0.0f);
     kvg__path_builder_move_to(&pb, 9.0f, 9.0f);
@@ -226,7 +226,7 @@ void test_trailing_move_to_is_dropped(void)
 
 void test_move_to_only_produces_nothing(void)
 {
-    begin_fill();
+    begin();
     kvg__path_builder_move_to(&pb, 1.0f, 1.0f);
     TEST_ASSERT_EQUAL(kvg_ok, kvg__path_builder_finish(&pb));
 
@@ -238,7 +238,7 @@ void test_move_to_only_produces_nothing(void)
 
 void test_initial_line_is_move_to(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_line_to(&pb, 2.0f, 2.0f);
     kvg__path_builder_line_to(&pb, 3.0f, 3.0f);
     kvg__path_builder_finish(&pb);
@@ -249,7 +249,7 @@ void test_initial_line_is_move_to(void)
 
 void test_initial_quad_is_move_to_end_point(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_quad_to(&pb, 1.0f, 1.0f, 2.0f, 2.0f);
     kvg__path_builder_line_to(&pb, 3.0f, 3.0f);
     kvg__path_builder_finish(&pb);
@@ -260,7 +260,7 @@ void test_initial_quad_is_move_to_end_point(void)
 
 void test_initial_cubic_is_move_to_end_point(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_cubic_to(&pb, 1.0f, 1.0f, 2.0f, 2.0f, 3.0f, 3.0f);
     kvg__path_builder_line_to(&pb, 4.0f, 4.0f);
     kvg__path_builder_finish(&pb);
@@ -273,7 +273,7 @@ void test_initial_cubic_is_move_to_end_point(void)
 
 void test_segment_after_close_starts_at_closed_start_point(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 1.0f);
@@ -294,7 +294,7 @@ void test_segment_after_close_starts_at_closed_start_point(void)
 
 void test_segment_after_empty_close_is_move_to(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_close(&pb);
     kvg__path_builder_line_to(&pb, 5.0f, 5.0f);
@@ -309,7 +309,7 @@ void test_segment_after_empty_close_is_move_to(void)
 
 void test_close_on_empty_builder_is_noop(void)
 {
-    begin_stroke();
+    begin();
     TEST_ASSERT_EQUAL(kvg_ok, kvg__path_builder_close(&pb));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__path_builder_close(&pb));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__path_builder_finish(&pb));
@@ -321,7 +321,7 @@ void test_close_on_empty_builder_is_noop(void)
 
 void test_move_close_drops_move_point(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_move_to(&pb, 1.0f, 1.0f);
     TEST_ASSERT_EQUAL(kvg_ok, kvg__path_builder_close(&pb));
 
@@ -331,7 +331,7 @@ void test_move_close_drops_move_point(void)
 
 void test_double_close_is_noop(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 0.0f);
     kvg__path_builder_close(&pb);
@@ -345,7 +345,7 @@ void test_double_close_is_noop(void)
 
 void test_zero_length_segments_are_dropped(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_quad_to(&pb, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -360,7 +360,7 @@ void test_zero_length_segments_are_dropped(void)
 
 void test_partially_degenerate_curves_are_kept(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_quad_to(&pb, 0.0f, 0.0f, 1.0f, 0.0f);
     kvg__path_builder_cubic_to(&pb, 1.0f, 0.0f, 2.0f, 0.0f, 3.0f, 0.0f);
@@ -373,7 +373,7 @@ void test_partially_degenerate_curves_are_kept(void)
 
 void test_subpath_of_only_zero_length_segments_is_dropped(void)
 {
-    begin_stroke();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_line_to(&pb, 1.0f, 0.0f);
     kvg__path_builder_move_to(&pb, 5.0f, 5.0f);
@@ -388,7 +388,7 @@ void test_subpath_of_only_zero_length_segments_is_dropped(void)
 
 void test_mixed_segments_point_layout(void)
 {
-    begin_fill();
+    begin();
     kvg__path_builder_move_to(&pb, 0.0f, 0.0f);
     kvg__path_builder_quad_to(&pb, 1.0f, 1.0f, 2.0f, 0.0f);
     kvg__path_builder_cubic_to(&pb, 3.0f, 1.0f, 4.0f, -1.0f, 5.0f, 0.0f);
@@ -397,12 +397,12 @@ void test_mixed_segments_point_layout(void)
     kvg__path_builder_finish(&pb);
 
     ASSERT_TAGS(
-        QUAD | START | CLOSED, CUBIC, LINE | END,
-        CUBIC | START | CLOSED, LINE | END
+        QUAD | START, CUBIC | END,
+        CUBIC | START | END
     );
     ASSERT_POINTS(
-        P(0, 0), P(1, 1), P(2, 0), P(3, 1), P(4, -1), P(5, 0), P(0, 0),
-        P(10, 10), P(11, 11), P(12, 11), P(13, 10), P(10, 10)
+        P(0, 0), P(1, 1), P(2, 0), P(3, 1), P(4, -1), P(5, 0),
+        P(10, 10), P(11, 11), P(12, 11), P(13, 10)
     );
     assert_point_count_matches_tags();
 }
@@ -411,14 +411,14 @@ int main(void)
 {
     UNITY_BEGIN();
 
-    RUN_TEST(test_stroke_open_subpath);
-    RUN_TEST(test_stroke_close_adds_closing_line);
-    RUN_TEST(test_stroke_close_at_start_point_adds_no_line);
+    RUN_TEST(test_open_subpath);
+    RUN_TEST(test_close_adds_closing_line);
+    RUN_TEST(test_close_at_start_point_adds_no_line);
     RUN_TEST(test_single_segment_subpath_is_start_and_end);
-    RUN_TEST(test_stroke_move_to_ends_subpath_open);
+    RUN_TEST(test_move_to_ends_subpath_open);
 
-    RUN_TEST(test_fill_finish_closes_implicitly);
-    RUN_TEST(test_fill_move_to_closes_implicitly);
+    RUN_TEST(test_finish_leaves_subpath_open);
+    RUN_TEST(test_closed_then_open_subpath);
 
     RUN_TEST(test_repeated_move_to_replaces_point);
     RUN_TEST(test_trailing_move_to_is_dropped);

@@ -436,9 +436,13 @@ KVG_INLINE kvg_size kvg__strlen(const char * str)
     if (ctx->last_error != kvg_ok) return ctx->last_error; \
 } while (0)
 
-#define KVG_TRY_GUARD(ctx, error, expr) do { \
+#define KVG_ENSURE_GUARD(ctx, error, expr) do { \
+    if (!(expr)) KVG_SET_ERROR(ctx, error); \
+} while (0)
+
+#define KVG_TRY_GUARD(ctx, expr) do { \
     const kvg_result _kvg_try_result = (expr); \
-    if (_kvg_try_result != kvg_ok) KVG_SET_ERROR(ctx, error); \
+    if (_kvg_try_result != kvg_ok) KVG_SET_ERROR(ctx, _kvg_try_result); \
 } while (0)
 
 #define KVG_SET_ERROR(ctx, error) do { \
@@ -924,16 +928,23 @@ KVG_EXPORT void kvg_bounds_inflate_in_place(kvg_bounds * bounds, kvg_point point
 KVG_EXPORT void kvg_bounds_extend_in_place(kvg_bounds * bounds, const kvg_bounds * other);
 KVG_EXPORT void kvg_bounds_intersect_in_place(kvg_bounds * bounds, const kvg_bounds * other);
 
+KVG_EXPORT kvg_bool kvg_transform_equal(const kvg_transform * a, const kvg_transform * b);
 KVG_EXPORT kvg_bool kvg_transform_is_identity(const kvg_transform * transform);
 KVG_EXPORT kvg_bool kvg_transform_is_scale_uniform(const kvg_transform * transform);
-KVG_EXPORT kvg_bool kvg_transform_get_scale_x(const kvg_transform * transform);
-KVG_EXPORT kvg_bool kvg_transform_get_scale_y(const kvg_transform * transform);
+KVG_EXPORT float kvg_transform_get_scale_x(const kvg_transform * transform);
+KVG_EXPORT float kvg_transform_get_scale_y(const kvg_transform * transform);
 
 KVG_EXPORT void kvg_transform_init_scale(kvg_transform * transform, float x, float y);
 KVG_EXPORT void kvg_transform_init_scale_uniform(kvg_transform * transform, float s);
 KVG_EXPORT void kvg_transform_init_translate(kvg_transform * transform, float x, float y);
 KVG_EXPORT void kvg_transform_init_translate_uniform(kvg_transform * transform, float s);
 KVG_EXPORT void kvg_transform_init_rotate(kvg_transform * transform, float r);
+
+KVG_EXPORT void kvg_transform_scale(kvg_transform * transform, float x, float y);
+KVG_EXPORT void kvg_transform_scale_uniform(kvg_transform * transform, float s);
+KVG_EXPORT void kvg_transform_translate(kvg_transform * transform, float x, float y);
+KVG_EXPORT void kvg_transform_translate_uniform(kvg_transform * transform, float s);
+KVG_EXPORT void kvg_transform_rotate(kvg_transform * transform, float radians);
 
 KVG_EXPORT void kvg_transform_then_scale(kvg_transform * transform, float x, float y);
 KVG_EXPORT void kvg_transform_then_scale_uniform(kvg_transform * transform, float s);
@@ -969,8 +980,8 @@ typedef enum kvg__path_tag_bits_enum
     kvg__path_tag_cubic_to = 3u,
     kvg__path_tag_segment_mask = 3u,
 
-    kvg__path_tag_subpath_start = 1u << 2u,
-    kvg__path_tag_subpath_end = 1u << 3u,
+    kvg__path_tag_subpath_start = 1u << 2u, // or fill
+    kvg__path_tag_subpath_end = 1u << 3u, // or stroke
     kvg__path_tag_subpath_closed = 1u << 4u,
     kvg__path_tag_path = 1u << 5u,
     kvg__path_tag_transform = 1u << 6u,
@@ -1067,12 +1078,15 @@ typedef enum kvg__encoder_bits_enum
 
 typedef struct kvg__encoder
 {
-    mems_bump arena;
     mems_allocator allocator;
+    kvg_size last_styles_len;
+    kvg__style last_styles[2];
     kvg__styles styles;
     kvg__transforms transforms;
     kvg__path_tags tags;
     kvg__points points;
+
+    kvg_size paths_n;
 } kvg__encoder;
 
 typedef enum kvg__path_builder_state_enum
@@ -1091,14 +1105,12 @@ typedef struct kvg__path_builder
     kvg__path_builder_state state;
     kvg__path_tag * subpath_start;
     kvg_point * start_point;
-    kvg_bool is_fill;
     kvg_result last_error;
 } kvg__path_builder;
 
 typedef struct kvg__scope
 {
     const char * name;
-    kvg_bool transform_staged;
     kvg_transform transform;
     kvg_fill_kind fill;
     kvg_stroke stroke;
@@ -1127,8 +1139,9 @@ typedef enum kvg__api_state_enum
     kvg__api_state_mask = 3u,
 
     // bits 2-4 - draw state
-    kvg__api_state_draw_path = 0u << 2u,
-    kvg__api_state_draw_clip = 1u << 2u,
+    kvg__api_state_draw_init = 0u << 2u,
+    kvg__api_state_draw_path = 1u << 2u,
+    kvg__api_state_draw_clip = 2u << 2u,
     kvg__api_state_draw_mask = 3u << 2u,
 } kvg__api_state_enum;
 typedef kvg_u32 kvg__api_state;
@@ -1143,9 +1156,11 @@ struct kvg_api
     kvg__device device;
     mems_bump path_arena;
     mems_allocator path_allocator;
+    kvg__path_builder path_builder;
+
     mems_bump frame_arena;
     mems_allocator frame_allocator;
-    kvg__path_builder path_builder;
+    kvg__encoder encoder;
     kvg__scopes scopes;
 
     kvg_result last_error;
@@ -1200,6 +1215,17 @@ KVG_INLINE void kvg__sincosf(const float angle, float * const s, float * const c
 #endif
 }
 
+static kvg_result kvg__result_from_hwds(const hwds_result result)
+{
+    switch (result)
+    {
+        case hwds_ok: return kvg_ok;
+        case hwds_error: return kvg_error;
+        case hwds_alloc: return kvg_alloc;
+        default: KVG_ABORT();
+    }
+}
+
 static void kvg__api_set_state(const kvg__api_state state)
 {
     kvg_api * const api = kvg_get_api();
@@ -1230,9 +1256,32 @@ static kvg__scope * kvg__api_get_current_scope()
     return api->scopes.items + (api->scopes.len - 1);
 }
 
+static kvg_bool kvg__scope_has_fill(const kvg__scope * const scope)
+{
+    return scope->fill != kvg_fill_none;
+}
+
+static kvg_bool kvg__scope_has_stroke(const kvg__scope * const scope)
+{
+    return scope->stroke.width > 0.0f;
+}
+
+static kvg_bool kvg__scope_has_dashes(const kvg__scope * const scope)
+{
+    return kvg__scope_has_stroke(scope) && scope->stroke.dashes_len > 0;
+}
+
+static kvg_bool kvg__style_equal(const kvg__style a, const kvg__style b)
+{
+    return a.flags == b.flags && a.line_width == b.line_width;
+}
+
+static kvg__style kvg__style_from_fill(kvg_fill_kind fill);
+
+static kvg__style kvg__style_from_stroke(const kvg_stroke * stroke);
+
 static kvg_result kvg__path_builder_init(
     kvg__path_builder * builder,
-    kvg_bool is_fill,
     const mems_allocator * allocator
 );
 
@@ -1266,25 +1315,25 @@ static kvg_result kvg__path_builder_subpath_finish(kvg__path_builder * builder);
 static kvg_result kvg__path_builder_finish(kvg__path_builder * builder);
 
 static kvg_result kvg__encoder_init(
-    kvg__encoder ** encoder,
-    kvg_size capacity,
-    kvg_size buffer_len,
-    void * buffer,
-    kvg_size * required_size
+    kvg__encoder * encoder,
+    const mems_allocator * allocator
 );
 
-static kvg_result kvg__encoder_push_style(
+static kvg_result kvg__encoder_push_styles(
     kvg__encoder * encoder,
-    kvg__style style
+    kvg_size styles_len,
+    const kvg__style * styles,
+    kvg_bool * pushed
 );
 
 static kvg_result kvg__encoder_push_transform(
     kvg__encoder * encoder,
-    kvg_transform transform
+    const kvg_transform * transform
 );
 
 static kvg_result kvg__encoder_push_path(
     kvg__encoder * encoder,
+    kvg__path_tag flags,
     const kvg__path_tags * tags,
     const kvg__points * points
 );
@@ -1659,6 +1708,11 @@ KVG_EXPORT void kvg_bounds_intersect_in_place(kvg_bounds * const bounds, const k
     *bounds = (kvg_bounds)KVG_BOUNDS_ZERO;
 }
 
+KVG_EXPORT kvg_bool kvg_transform_equal(const kvg_transform * const a, const kvg_transform * const b)
+{
+    return KVG_MEMCMP(a, b, sizeof(kvg_transform)) == 0;
+}
+
 KVG_EXPORT kvg_bool kvg_transform_is_identity(const kvg_transform * transform)
 {
     return transform->c[0] == 1.0 &&
@@ -1674,17 +1728,17 @@ KVG_EXPORT kvg_bool kvg_transform_is_scale_uniform(const kvg_transform * const t
     return KVG_FABSF(transform->c[0] - transform->c[3]) < KVG__NEAR_ZERO_TOLERANCE;
 }
 
-KVG_EXPORT kvg_bool kvg_transform_get_scale_x(const kvg_transform * const transform)
+KVG_EXPORT float kvg_transform_get_scale_x(const kvg_transform * const transform)
 {
     return KVG_SQRTF(
-        (transform->c[0] * transform->c[0]) + (transform->c[2] * transform->c[2])
+        (transform->c[0] * transform->c[0]) + (transform->c[1] * transform->c[1])
     );
 }
 
-KVG_EXPORT kvg_bool kvg_transform_get_scale_y(const kvg_transform * const transform)
+KVG_EXPORT float kvg_transform_get_scale_y(const kvg_transform * const transform)
 {
     return KVG_SQRTF(
-        (transform->c[1] * transform->c[1]) + (transform->c[3] * transform->c[3])
+        (transform->c[2] * transform->c[2]) + (transform->c[3] * transform->c[3])
     );
 }
 
@@ -1719,6 +1773,33 @@ KVG_EXPORT void kvg_transform_init_rotate(kvg_transform * const transform, const
     transform->c[3] = c;
     transform->c[4] = 0.0;
     transform->c[5] = 0.0;
+}
+
+KVG_EXPORT void kvg_transform_scale(kvg_transform * const transform, const float x, const float y)
+{
+    kvg_transform_mul(transform, &(kvg_transform)KVG_SCALE(x, y));
+}
+
+KVG_EXPORT void kvg_transform_scale_uniform(kvg_transform * const transform, const float s)
+{
+    kvg_transform_mul(transform, &(kvg_transform)KVG_SCALE_UNIFORM(s));
+}
+
+KVG_EXPORT void kvg_transform_translate(kvg_transform * const transform, const float x, const float y)
+{
+    kvg_transform_mul(transform, &(kvg_transform)KVG_TRANSLATE(x, y));
+}
+
+KVG_EXPORT void kvg_transform_translate_uniform(kvg_transform * const transform, const float s)
+{
+    kvg_transform_mul(transform, &(kvg_transform)KVG_TRANSLATE_UNIFORM(s));
+}
+
+KVG_EXPORT void kvg_transform_rotate(kvg_transform * const transform, const float radians)
+{
+    kvg_transform rot;
+    kvg_transform_init_rotate(&rot, radians);
+    kvg_transform_mul(transform, &rot);
 }
 
 KVG_EXPORT void kvg_transform_then_scale(kvg_transform * const transform, const float x, const float y)
@@ -1872,9 +1953,14 @@ KVG_EXPORT kvg_result kvg_begin_frame()
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_init);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_init);
 
     mems_bump_reset(&api->frame_arena);
+    kvg__encoder_init(
+        &api->encoder,
+        &api->frame_allocator
+    );
+
     kvg__scopes_reset(&api->scopes);
     kvg__scope * const scope = kvg__scopes_append(&api->scopes);
     KVG_ASSERT(scope != KVG_NULL);
@@ -1892,7 +1978,7 @@ KVG_EXPORT kvg_result kvg_end_frame()
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
 
     kvg__api_set_state(kvg__api_state_init);
 
@@ -1903,10 +1989,10 @@ KVG_EXPORT kvg_result kvg_push_scope()
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
 
     kvg__scope * const scope = kvg__scopes_append(&api->scopes);
-    KVG_TRY_GUARD(api, kvg_alloc, scope != KVG_NULL);
+    KVG_ENSURE_GUARD(api, kvg_alloc, scope != KVG_NULL);
     *scope = api->scopes.items[api->scopes.len - 2];
 
     return kvg_ok;
@@ -1916,8 +2002,8 @@ KVG_EXPORT kvg_result kvg_pop_scope()
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_frame);
-    KVG_TRY_GUARD(api, kvg_error, api->scopes.len > 1);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ASSERT(api->scopes.len > 1);
 
     api->scopes.len--;
 
@@ -1928,10 +2014,11 @@ KVG_EXPORT kvg_result kvg_set_name(const char * const name)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
 
     const kvg_size name_len = strlen(name);
     char * const copy_name = mems_bump_alloc(&api->frame_arena, MEMS_ALIGNOF(char), name_len + 1);
+    KVG_ENSURE_GUARD(api, kvg_alloc, copy_name != KVG_NULL);
     strncpy(copy_name, name, name_len);
     copy_name[name_len] = 0;
 
@@ -1945,11 +2032,10 @@ KVG_EXPORT kvg_result kvg_set_transform(const kvg_transform * const transform)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
 
     kvg__scope * const scope = kvg__api_get_current_scope();
     scope->transform = *transform;
-    scope->transform_staged = kvg_true;
 
     return kvg_ok;
 }
@@ -1958,11 +2044,10 @@ KVG_EXPORT kvg_result kvg_mul_transform(const kvg_transform * const transform)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
 
     kvg__scope * const scope = kvg__api_get_current_scope();
     kvg_transform_mul(&scope->transform, transform);
-    scope->transform_staged = kvg_true;
 
     return kvg_ok;
 }
@@ -1971,11 +2056,10 @@ KVG_EXPORT kvg_result kvg_mul_transform_reverse(const kvg_transform * const tran
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
 
     kvg__scope * const scope = kvg__api_get_current_scope();
     kvg_transform_mul_reverse(&scope->transform, transform);
-    scope->transform_staged = kvg_true;
 
     return kvg_ok;
 }
@@ -1984,11 +2068,10 @@ KVG_EXPORT kvg_result kvg_scale(const float x, const float y)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
 
     kvg__scope * const scope = kvg__api_get_current_scope();
-    kvg_transform_then_scale(&scope->transform, x, y);
-    scope->transform_staged = kvg_true;
+    kvg_transform_scale(&scope->transform, x, y);
 
     return kvg_ok;
 }
@@ -1997,11 +2080,10 @@ KVG_EXPORT kvg_result kvg_scale_uniform(const float s)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
 
     kvg__scope * const scope = kvg__api_get_current_scope();
-    kvg_transform_then_scale_uniform(&scope->transform, s);
-    scope->transform_staged = kvg_true;
+    kvg_transform_scale_uniform(&scope->transform, s);
 
     return kvg_ok;
 }
@@ -2010,11 +2092,10 @@ KVG_EXPORT kvg_result kvg_translate(const float x, const float y)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
 
     kvg__scope * const scope = kvg__api_get_current_scope();
-    kvg_transform_then_translate(&scope->transform, x, y);
-    scope->transform_staged = kvg_true;
+    kvg_transform_translate(&scope->transform, x, y);
 
     return kvg_ok;
 }
@@ -2023,11 +2104,10 @@ KVG_EXPORT kvg_result kvg_translate_uniform(const float s)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
 
     kvg__scope * const scope = kvg__api_get_current_scope();
-    kvg_transform_then_translate_uniform(&scope->transform, s);
-    scope->transform_staged = kvg_true;
+    kvg_transform_translate_uniform(&scope->transform, s);
 
     return kvg_ok;
 }
@@ -2036,14 +2116,240 @@ KVG_EXPORT kvg_result kvg_rotate(const float rot)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
 
     kvg__scope * const scope = kvg__api_get_current_scope();
-    kvg_transform_then_rotate(&scope->transform, rot);
-    scope->transform_staged = kvg_true;
+    kvg_transform_rotate(&scope->transform, rot);
 
     return kvg_ok;
 }
+
+KVG_EXPORT kvg_result kvg_push_layer();
+
+KVG_EXPORT kvg_result kvg_pop_layer();
+
+KVG_EXPORT kvg_result kvg_set_opacity(float opacity);
+
+KVG_EXPORT kvg_result kvg_set_blend(kvg_mix mix, kvg_compose compose);
+
+KVG_EXPORT kvg_result kvg_set_mix(kvg_mix mix);
+
+KVG_EXPORT kvg_result kvg_set_compose(kvg_compose compose);
+
+KVG_EXPORT kvg_result kvg_begin_path()
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+
+    mems_bump_reset(&api->path_arena);
+    kvg__path_builder_init(
+        &api->path_builder,
+        &api->path_allocator
+    );
+    kvg__api_set_state(kvg__api_state_draw);
+    kvg__api_set_draw_state(kvg__api_state_draw_path);
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_end_path()
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_draw);
+    KVG_ASSERT(kvg__api_get_draw_state() != kvg__api_state_draw_init);
+
+    kvg__api_set_state(kvg__api_state_frame);
+    kvg__api_set_draw_state(kvg__api_state_draw_init);
+
+    if (api->path_builder.tags.len == 0) return kvg_ok;
+
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    if (kvg__scope_has_dashes(scope))
+    {
+        KVG_PANIC("dashes not yet supported");
+    }
+
+    if (!kvg__scope_has_fill(scope) && !kvg__scope_has_stroke(scope)) return kvg_ok;
+
+    const kvg_transform * const current_transform = kvg__transforms_get_last(&api->encoder.transforms);
+    if (
+        current_transform == KVG_NULL ||
+        !kvg_transform_equal(current_transform, &scope->transform)
+    )
+    {
+        KVG_TRY_GUARD(api, kvg__encoder_push_transform(&api->encoder, &scope->transform));
+    }
+
+    KVG_TRY_GUARD(api, kvg__path_builder_finish(&api->path_builder));
+
+    const kvg_bool is_fill = kvg__scope_has_fill(scope);
+    const kvg_bool is_stroke = kvg__scope_has_stroke(scope);
+    kvg__style styles[2];
+    kvg_bool pushed_styles;
+
+    kvg_size style_i = 0;
+    if (is_fill) styles[style_i++] = kvg__style_from_fill(scope->fill);
+    if (is_stroke) styles[style_i++] = kvg__style_from_stroke(&scope->stroke);
+
+    KVG_TRY_GUARD(api, kvg__encoder_push_styles(
+        &api->encoder,
+        style_i,
+        styles,
+        &pushed_styles
+    ));
+
+    const kvg__path_tag flags = ((kvg__path_tag)is_fill * kvg__path_tag_subpath_start) |
+        ((kvg__path_tag)is_stroke * kvg__path_tag_subpath_end) |
+        ((kvg__path_tag)pushed_styles * kvg__path_tag_style);
+    KVG_TRY_GUARD(api, kvg__encoder_push_path(
+        &api->encoder,
+        flags,
+        &api->path_builder.tags,
+        &api->path_builder.points
+    ));
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_draw_rect(float x, float y, float width, float height);
+
+KVG_EXPORT kvg_result kvg_draw_blur(const kvg_blur * blur);
+
+KVG_EXPORT kvg_result kvg_draw_slug();
+
+KVG_EXPORT kvg_result kvg_draw_mask();
+
+KVG_EXPORT kvg_result kvg_begin_clip();
+
+KVG_EXPORT kvg_result kvg_end_clip();
+
+KVG_EXPORT kvg_result kvg_pop_clip();
+
+KVG_EXPORT kvg_result kvg_clip_rect(float x, float y, float width, float height);
+
+KVG_EXPORT kvg_result kvg_clip_blur(const kvg_blur * blur);
+
+KVG_EXPORT kvg_result kvg_clip_slug();
+
+KVG_EXPORT kvg_result kvg_clip_mask();
+
+KVG_EXPORT kvg_result kvg_move_to(
+    const float x0, const float y0
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_draw);
+    KVG_ASSERT(kvg__api_get_draw_state() != kvg__api_state_draw_init);
+
+    KVG_TRY_GUARD(api, kvg__path_builder_move_to(
+        &api->path_builder,
+        x0, y0
+    ));
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_line_to(
+    const float x1, const float y1
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_draw);
+    KVG_ASSERT(kvg__api_get_draw_state() != kvg__api_state_draw_init);
+
+    KVG_TRY_GUARD(api, kvg__path_builder_line_to(
+        &api->path_builder,
+        x1, y1
+    ));
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_quad_to(
+    const float x1, const float y1,
+    const float x2, const float y2
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_draw);
+    KVG_ASSERT(kvg__api_get_draw_state() != kvg__api_state_draw_init);
+
+    KVG_TRY_GUARD(api, kvg__path_builder_quad_to(
+        &api->path_builder,
+        x1, y1,
+        x2, y2
+    ));
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_cubic_to(
+    const float x1, const float y1,
+    const float x2, const float y2,
+    const float x3, const float y3
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_draw);
+    KVG_ASSERT(kvg__api_get_draw_state() != kvg__api_state_draw_init);
+
+    KVG_TRY_GUARD(api, kvg__path_builder_cubic_to(
+        &api->path_builder,
+        x1, y1,
+        x2, y2,
+        x3, y3
+    ));
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_close()
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_draw);
+    KVG_ASSERT(kvg__api_get_draw_state() != kvg__api_state_draw_init);
+
+    KVG_TRY_GUARD(api, kvg__path_builder_close(
+        &api->path_builder
+    ));
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_set_fill(kvg_fill_kind kind);
+
+KVG_EXPORT kvg_result kvg_set_fill_color(kvg_color color);
+
+KVG_EXPORT kvg_result kvg_set_fill_linear_gradient(const kvg_linear_gradient * gradient);
+
+KVG_EXPORT kvg_result kvg_set_fill_radial_gradient(const kvg_radial_gradient * gradient);
+
+KVG_EXPORT kvg_result kvg_set_fill_sweep_gradient(const kvg_sweep_gradient * gradient);
+
+KVG_EXPORT kvg_result kvg_set_fill_image(const kvg_image * image);
+
+KVG_EXPORT kvg_result kvg_set_fill_texture(const kvg_texture * texture);
+
+KVG_EXPORT kvg_result kvg_set_stroke();
+
+KVG_EXPORT kvg_result kvg_set_stroke_color(kvg_color color);
+
+KVG_EXPORT kvg_result kvg_set_stroke_linear_gradient(const kvg_linear_gradient * gradient);
+
+KVG_EXPORT kvg_result kvg_set_stroke_radial_gradient(const kvg_radial_gradient * gradient);
+
+KVG_EXPORT kvg_result kvg_set_stroke_sweep_gradient(const kvg_sweep_gradient * gradient);
+
+KVG_EXPORT kvg_result kvg_set_stroke_image(const kvg_image * image);
+
+KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * texture);
 
 #ifndef KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_X
 #   define KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_X 2048
@@ -2098,7 +2404,7 @@ static kvg__style kvg__style_from_stroke(const kvg_stroke * const stroke)
     switch (stroke->join)
     {
         case kvg_join_bevel: join = kvg__style_join_bevel; break;
-        case kvg_join_miter: join = kvg__style_join_round; break;
+        case kvg_join_miter: join = kvg__style_join_miter; break;
         case kvg_join_round: join = kvg__style_join_round; break;
         default: KVG_ABORT();
     }
@@ -2131,13 +2437,11 @@ static kvg__style kvg__style_from_stroke(const kvg_stroke * const stroke)
 
 static kvg_result kvg__path_builder_init(
     kvg__path_builder * const builder,
-    const kvg_bool is_fill,
     const mems_allocator * allocator
 )
 {
     *builder = (kvg__path_builder){
         .allocator = *allocator,
-        .is_fill = is_fill,
     };
 
     return kvg_ok;
@@ -2168,14 +2472,7 @@ static kvg_result kvg__path_builder_move_to(
         } break;
         case kvg__path_builder_state_draw:
         {
-            if (builder->is_fill)
-            {
-                KVG_TRY(kvg__path_builder_close(builder));
-            }
-            else
-            {
-                KVG_TRY(kvg__path_builder_subpath_finish(builder));
-            }
+            KVG_TRY(kvg__path_builder_subpath_finish(builder));
 
             kvg_point * const add_point = kvg__points_append_alloc(&builder->points, &builder->allocator);
             if (add_point == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
@@ -2430,14 +2727,7 @@ static kvg_result kvg__path_builder_finish(kvg__path_builder * const builder)
         case kvg__path_builder_state_move_to:
         case kvg__path_builder_state_draw:
         {
-            if (builder->is_fill)
-            {
-                KVG_TRY(kvg__path_builder_close(builder));
-            }
-            else
-            {
-                KVG_TRY(kvg__path_builder_subpath_finish(builder));
-            }
+            KVG_TRY(kvg__path_builder_subpath_finish(builder));
         } break;
         default: KVG_ABORT();
     }
@@ -2446,70 +2736,83 @@ static kvg_result kvg__path_builder_finish(kvg__path_builder * const builder)
 }
 
 static kvg_result kvg__encoder_init(
-    kvg__encoder ** const encoder,
-    const kvg_size capacity,
-    const kvg_size buffer_len,
-    void * const buffer,
-    kvg_size * const required_size
+    kvg__encoder * const encoder,
+    const mems_allocator * const allocator
 )
 {
-    *required_size = 0;
-    *required_size += sizeof(kvg__encoder);
-    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
-    *required_size += capacity;
-
-    if (buffer_len < *required_size) return kvg_alloc;
-
-    kvg_size buffer_offset = 0;
-
-    *encoder = (kvg__encoder *)((mems_ptr)buffer + buffer_offset);
-    **encoder = (kvg__encoder){0};
-    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
-
-    mems_bump_alloc(
-        &(*encoder)->arena,
-        MEMS_ALIGN_DEFAULT,
-        capacity
-    );
-
-    buffer_offset += capacity;
-    KVG_ASSERT(buffer_offset == *required_size);
+    *encoder = (kvg__encoder){
+        .allocator = *allocator,
+    };
 
     return kvg_ok;
 }
 
-static kvg_result kvg__encoder_push_style(
+static kvg_result kvg__encoder_push_styles(
     kvg__encoder * const encoder,
-    const kvg__style style
+    const kvg_size styles_len,
+    const kvg__style * const styles,
+    kvg_bool * const pushed
 )
 {
-    kvg__style * const add_style = kvg__styles_append_alloc(&encoder->styles, &encoder->allocator);
-    if (add_style == KVG_NULL) return kvg_error;
+    if (encoder->last_styles_len == styles_len)
+    {
+        kvg_bool is_equal = kvg_true;
+        for (kvg_size i = 0; i < styles_len; i++)
+        {
+            is_equal &= kvg__style_equal(encoder->last_styles[i], styles[i]);
+        }
 
-    *add_style = style;
+        if (is_equal)
+        {
+            *pushed = kvg_false;
+            return kvg_ok;
+        }
+    }
+
+    for (kvg_size i = 0; i < styles_len; i++)
+    {
+        kvg__style * const add_style = kvg__styles_append_alloc(&encoder->styles, &encoder->allocator);
+        if (add_style == KVG_NULL) return kvg_alloc;
+        *add_style = styles[i];
+        encoder->last_styles[i] = styles[i];
+    }
+
+    encoder->last_styles_len = styles_len;
+    *pushed = kvg_true;
 
     return kvg_ok;
 }
 
 static kvg_result kvg__encoder_push_transform(
     kvg__encoder * const encoder,
-    const kvg_transform transform
+    const kvg_transform * const transform
 )
 {
     kvg_transform * const add_transform = kvg__transforms_append_alloc(&encoder->transforms, &encoder->allocator);
-    if (add_transform == KVG_NULL) return kvg_error;
+    if (add_transform == KVG_NULL) return kvg_alloc;
+    kvg__path_tag * const add_tag = kvg__path_tags_append_alloc(&encoder->tags, &encoder->allocator);
+    if (add_tag == KVG_NULL) return kvg_alloc;
 
-    *add_transform = transform;
+    *add_transform = *transform;
+    *add_tag = kvg__path_tag_transform;
 
     return kvg_ok;
 }
 
 static kvg_result kvg__encoder_push_path(
     kvg__encoder * const encoder,
+    const kvg__path_tag flags,
     const kvg__path_tags * const tags,
     const kvg__points * const points
 )
 {
+    kvg__path_tag * const end_tag = kvg__path_tags_append_alloc(
+        &encoder->tags,
+        &encoder->allocator
+    );
+    if (end_tag == KVG_NULL) return kvg_alloc;
+    *end_tag = kvg__path_tag_path | flags;
+
     if (!kvg__path_tags_append_list_alloc(
         &encoder->tags,
         &encoder->allocator,
@@ -2521,6 +2824,8 @@ static kvg_result kvg__encoder_push_path(
         &encoder->allocator,
         points
     )) return kvg_alloc;
+
+    encoder->paths_n++;
 
     return kvg_ok;
 }
