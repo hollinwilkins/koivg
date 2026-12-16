@@ -795,7 +795,15 @@ typedef struct kvg_options
     kvg_point_u16 max_dimensions;
     kvg_size path_capacity;
     kvg_size frame_capacity;
+    kvg_size max_scopes;
 } kvg_options;
+
+typedef struct kvg_memory
+{
+    kvg_size path_bytes;
+    kvg_size frame_bytes;
+    kvg_size scopes_bytes;
+} kvg_memory;
 
 KVG_EXPORT void kvg_options_init(kvg_options * options);
 
@@ -915,6 +923,38 @@ KVG_EXPORT void kvg_bounds_transform_in_place(kvg_bounds * bounds, const kvg_tra
 KVG_EXPORT void kvg_bounds_inflate_in_place(kvg_bounds * bounds, kvg_point point);
 KVG_EXPORT void kvg_bounds_extend_in_place(kvg_bounds * bounds, const kvg_bounds * other);
 KVG_EXPORT void kvg_bounds_intersect_in_place(kvg_bounds * bounds, const kvg_bounds * other);
+
+KVG_EXPORT kvg_bool kvg_transform_is_identity(const kvg_transform * transform);
+KVG_EXPORT kvg_bool kvg_transform_is_scale_uniform(const kvg_transform * transform);
+KVG_EXPORT kvg_bool kvg_transform_get_scale_x(const kvg_transform * transform);
+KVG_EXPORT kvg_bool kvg_transform_get_scale_y(const kvg_transform * transform);
+
+KVG_EXPORT void kvg_transform_init_scale(kvg_transform * transform, float x, float y);
+KVG_EXPORT void kvg_transform_init_scale_uniform(kvg_transform * transform, float s);
+KVG_EXPORT void kvg_transform_init_translate(kvg_transform * transform, float x, float y);
+KVG_EXPORT void kvg_transform_init_translate_uniform(kvg_transform * transform, float s);
+KVG_EXPORT void kvg_transform_init_rotate(kvg_transform * transform, float r);
+
+KVG_EXPORT void kvg_transform_then_scale(kvg_transform * transform, float x, float y);
+KVG_EXPORT void kvg_transform_then_scale_uniform(kvg_transform * transform, float s);
+KVG_EXPORT void kvg_transform_then_translate(kvg_transform * transform, float x, float y);
+KVG_EXPORT void kvg_transform_then_translate_uniform(kvg_transform * transform, float s);
+KVG_EXPORT void kvg_transform_then_rotate(kvg_transform * transform, float radians);
+
+KVG_EXPORT void kvg_transform_apply_xy(const kvg_transform * transform, float * x, float * y);
+KVG_EXPORT void kvg_transform_mul(kvg_transform * transform, const kvg_transform * other);
+KVG_EXPORT void kvg_transform_mul_reverse(kvg_transform * transform, const kvg_transform * other);
+KVG_EXPORT void kvg_transform_inverse(kvg_transform * transform);
+KVG_EXPORT float kvg_transform_determinant(const kvg_transform * transform);
+KVG_EXPORT void kvg_transform_unit_to_line(
+    kvg_transform * transform,
+    const kvg_line * line
+);
+KVG_EXPORT void kvg_transform_line_to_line(
+    kvg_transform * transform,
+    const kvg_line * from,
+    const kvg_line * to
+);
 
 #endif // KOIVG_H
 
@@ -1057,6 +1097,8 @@ typedef struct kvg__path_builder
 
 typedef struct kvg__scope
 {
+    const char * name;
+    kvg_bool transform_staged;
     kvg_transform transform;
     kvg_fill_kind fill;
     kvg_stroke stroke;
@@ -1094,6 +1136,7 @@ typedef kvg_u32 kvg__api_state;
 struct kvg_api
 {
     kvg_options options;
+    kvg_memory memory;
     void * buffer;
 
     kvg__api_state state;
@@ -1107,6 +1150,8 @@ struct kvg_api
 
     kvg_result last_error;
 };
+
+#define KVG__NEAR_ZERO_TOLERANCE (1.0 / (float)(1 << 12))
 
 /*************** FUNCTIONS *****************/
 
@@ -1177,6 +1222,12 @@ static kvg__api_state kvg__api_get_state()
 static kvg__api_state kvg__api_get_draw_state()
 {
     return kvg_get_api()->state & kvg__api_state_draw_mask;
+}
+
+static kvg__scope * kvg__api_get_current_scope()
+{
+    kvg_api * const api = kvg_get_api();
+    return api->scopes.items + (api->scopes.len - 1);
 }
 
 static kvg_result kvg__path_builder_init(
@@ -1255,12 +1306,27 @@ KVG_EXPORT kvg_result kvg_api_init(
     kvg_options options2 = *options;
     kvg_options_init(&options2);
 
+    kvg_memory memory = (kvg_memory){0};
+
+    memory.path_bytes = options2.path_capacity;
+    memory.frame_bytes = options2.frame_capacity;
+
+    KVG_ENSURE(kvg__scopes_init(
+        KVG_NULL,
+        options2.max_scopes,
+        0,
+        KVG_NULL,
+        &memory.scopes_bytes
+    ) == kvg_alloc);
+
     *required_size = 0;
     *required_size += sizeof(kvg_api);
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
-    *required_size += options2.path_capacity;
+    *required_size += memory.path_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
-    *required_size += options2.frame_capacity;
+    *required_size += memory.frame_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
+    *required_size += memory.scopes_bytes;
 
     if (buffer_len < *required_size) return kvg_alloc;
 
@@ -1268,6 +1334,7 @@ KVG_EXPORT kvg_result kvg_api_init(
 
     *api = (kvg_api *)((mems_ptr)buffer + buffer_offset);
     **api = (kvg_api){
+        .memory = memory,
         .buffer = buffer,
     };
 
@@ -1276,7 +1343,7 @@ KVG_EXPORT kvg_result kvg_api_init(
 
     mems_bump_init(
         &(*api)->path_arena,
-        options2.path_capacity,
+        memory.path_bytes,
         (void *)((mems_ptr)buffer + buffer_offset)
     );
     mems_bump_allocator_init(
@@ -1284,12 +1351,12 @@ KVG_EXPORT kvg_result kvg_api_init(
         &(*api)->path_allocator
     );
 
-    buffer_offset += options2.path_capacity;
+    buffer_offset += memory.path_bytes;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
 
     mems_bump_init(
         &(*api)->frame_arena,
-        options2.frame_capacity,
+        memory.frame_bytes,
         (void *)((mems_ptr)buffer + buffer_offset)
     );
     mems_bump_allocator_init(
@@ -1297,7 +1364,18 @@ KVG_EXPORT kvg_result kvg_api_init(
         &(*api)->frame_allocator
     );
 
-    buffer_offset += options2.frame_capacity;
+    buffer_offset += memory.frame_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
+
+    KVG_ENSURE(kvg__scopes_init(
+        &(*api)->scopes,
+        options2.max_scopes,
+        memory.scopes_bytes,
+        (void *)((mems_ptr)buffer + buffer_offset),
+        &memory.scopes_bytes
+    ) == kvg_ok);
+
+    buffer_offset += memory.scopes_bytes;
     KVG_ASSERT(buffer_offset == *required_size);
 
     return kvg_ok;
@@ -1581,6 +1659,188 @@ KVG_EXPORT void kvg_bounds_intersect_in_place(kvg_bounds * const bounds, const k
     *bounds = (kvg_bounds)KVG_BOUNDS_ZERO;
 }
 
+KVG_EXPORT kvg_bool kvg_transform_is_identity(const kvg_transform * transform)
+{
+    return transform->c[0] == 1.0 &&
+        transform->c[1] == 0.0 &&
+        transform->c[2] == 0.0 &&
+        transform->c[3] == 1.0 &&
+        transform->c[4] == 0.0 &&
+        transform->c[5] == 0.0;
+}
+
+KVG_EXPORT kvg_bool kvg_transform_is_scale_uniform(const kvg_transform * const transform)
+{
+    return KVG_FABSF(transform->c[0] - transform->c[3]) < KVG__NEAR_ZERO_TOLERANCE;
+}
+
+KVG_EXPORT kvg_bool kvg_transform_get_scale_x(const kvg_transform * const transform)
+{
+    return KVG_SQRTF(
+        (transform->c[0] * transform->c[0]) + (transform->c[2] * transform->c[2])
+    );
+}
+
+KVG_EXPORT kvg_bool kvg_transform_get_scale_y(const kvg_transform * const transform)
+{
+    return KVG_SQRTF(
+        (transform->c[1] * transform->c[1]) + (transform->c[3] * transform->c[3])
+    );
+}
+
+KVG_EXPORT void kvg_transform_init_scale(kvg_transform * const transform, const float x, const float y)
+{
+    *transform = (kvg_transform)KVG_SCALE(x, y);
+}
+
+KVG_EXPORT void kvg_transform_init_scale_uniform(kvg_transform * const transform, const float s)
+{
+    *transform = (kvg_transform)KVG_SCALE_UNIFORM(s);
+}
+
+KVG_EXPORT void kvg_transform_init_translate(kvg_transform * const transform, const float x, const float y)
+{
+    *transform = (kvg_transform)KVG_TRANSLATE(x, y);
+}
+
+KVG_EXPORT void kvg_transform_init_translate_uniform(kvg_transform * const transform, const float s)
+{
+    *transform = (kvg_transform)KVG_TRANSLATE_UNIFORM(s);
+}
+
+KVG_EXPORT void kvg_transform_init_rotate(kvg_transform * const transform, const float r)
+{
+    float s, c;
+    KVG_SINCOSF(r, &s, &c);
+
+    transform->c[0] = c;
+    transform->c[1] = s;
+    transform->c[2] = -s;
+    transform->c[3] = c;
+    transform->c[4] = 0.0;
+    transform->c[5] = 0.0;
+}
+
+KVG_EXPORT void kvg_transform_then_scale(kvg_transform * const transform, const float x, const float y)
+{
+    kvg_transform_mul_reverse(transform, &(kvg_transform)KVG_SCALE(x, y));
+}
+
+KVG_EXPORT void kvg_transform_then_scale_uniform(kvg_transform * const transform, const float s)
+{
+    kvg_transform_mul_reverse(transform, &(kvg_transform)KVG_SCALE_UNIFORM(s));
+}
+
+KVG_EXPORT void kvg_transform_then_translate(kvg_transform * const transform, const float x, const float y)
+{
+    kvg_transform_mul_reverse(transform, &(kvg_transform)KVG_TRANSLATE(x, y));
+}
+
+KVG_EXPORT void kvg_transform_then_translate_uniform(kvg_transform * const transform, const float s)
+{
+    kvg_transform_mul_reverse(transform, &(kvg_transform)KVG_TRANSLATE_UNIFORM(s));
+}
+
+KVG_EXPORT void kvg_transform_then_rotate(kvg_transform * const transform, const float radians)
+{
+    kvg_transform rot;
+    kvg_transform_init_rotate(&rot, radians);
+    kvg_transform_mul_reverse(transform, &rot);
+}
+
+KVG_EXPORT void kvg_transform_apply_xy(const kvg_transform * const transform, float * const x, float * const y)
+{
+    const float tx = *x;
+    const float ty = *y;
+
+    *x = transform->c[0] * tx + transform->c[2] * ty + transform->c[4];
+    *y = transform->c[1] * tx + transform->c[3] * ty + transform->c[5];
+}
+
+KVG_EXPORT void kvg_transform_mul(kvg_transform * const transform, const kvg_transform * const other)
+{
+    const float c0 = transform->c[0];
+    const float c1 = transform->c[1];
+    const float c2 = transform->c[2];
+    const float c3 = transform->c[3];
+    const float c4 = transform->c[4];
+    const float c5 = transform->c[5];
+
+    transform->c[0] = c0 * other->c[0] + c2 * other->c[1];
+    transform->c[1] = c1 * other->c[0] + c3 * other->c[1];
+    transform->c[2] = c0 * other->c[2] + c2 * other->c[3];
+    transform->c[3] = c1 * other->c[2] + c3 * other->c[3];
+    transform->c[4] = c0 * other->c[4] + c2 * other->c[5] + c4;
+    transform->c[5] = c1 * other->c[4] + c3 * other->c[5] + c5;
+}
+
+KVG_EXPORT void kvg_transform_mul_reverse(kvg_transform * const transform, const kvg_transform * const other)
+{
+    const float c0 = transform->c[0];
+    const float c1 = transform->c[1];
+    const float c2 = transform->c[2];
+    const float c3 = transform->c[3];
+    const float c4 = transform->c[4];
+    const float c5 = transform->c[5];
+
+    transform->c[0] = other->c[0] * c0 + other->c[2] * c1;
+    transform->c[1] = other->c[1] * c0 + other->c[3] * c1;
+    transform->c[2] = other->c[0] * c2 + other->c[2] * c3;
+    transform->c[3] = other->c[1] * c2 + other->c[3] * c3;
+    transform->c[4] = other->c[0] * c4 + other->c[2] * c5 + other->c[4];
+    transform->c[5] = other->c[1] * c4 + other->c[3] * c5 + other->c[5];
+}
+
+KVG_EXPORT void kvg_transform_inverse(kvg_transform * const transform)
+{
+    const float inv_det = 1.0 / kvg_transform_determinant(transform);
+    const float c0 = transform->c[0];
+    const float c1 = transform->c[1];
+    const float c2 = transform->c[2];
+    const float c3 = transform->c[3];
+    const float c4 = transform->c[4];
+    const float c5 = transform->c[5];
+
+    transform->c[0] = inv_det * c3;
+    transform->c[1] = -inv_det * c1;
+    transform->c[2] = -inv_det * c2;
+    transform->c[3] = inv_det * c0;
+    transform->c[4] = inv_det * (c2 * c5 - c3 * c4);
+    transform->c[5] = inv_det * (c1 * c4 - c0 * c5);
+}
+
+KVG_EXPORT float kvg_transform_determinant(const kvg_transform * const transform)
+{
+    return transform->c[0] * transform->c[3] - transform->c[1] * transform->c[2];
+}
+
+KVG_EXPORT void kvg_transform_unit_to_line(
+    kvg_transform * const transform,
+    const kvg_line * const line
+)
+{
+    transform->c[0] = line->p1.y - line->p0.y;
+    transform->c[1] = line->p0.x - line->p1.x;
+    transform->c[2] = line->p1.x - line->p0.x;
+    transform->c[3] = line->p1.y - line->p0.y;
+    transform->c[4] = line->p0.x;
+    transform->c[5] = line->p0.y;
+}
+
+KVG_EXPORT void kvg_transform_line_to_line(
+    kvg_transform * const transform,
+    const kvg_line * const from,
+    const kvg_line * const to
+)
+{
+    kvg_transform unit_to_line2;
+
+    kvg_transform_unit_to_line(transform, from);
+    kvg_transform_inverse(transform);
+    kvg_transform_unit_to_line(&unit_to_line2, to);
+    kvg_transform_mul(transform, &unit_to_line2);
+}
+
 KVG_EXPORT void kvg_set_api(kvg_api * const api)
 {
     kvg__global_api = api;
@@ -1615,6 +1875,14 @@ KVG_EXPORT kvg_result kvg_begin_frame()
     KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_init);
 
     mems_bump_reset(&api->frame_arena);
+    kvg__scopes_reset(&api->scopes);
+    kvg__scope * const scope = kvg__scopes_append(&api->scopes);
+    KVG_ASSERT(scope != KVG_NULL);
+
+    *scope = (kvg__scope){
+        .transform = (kvg_transform)KVG_IDENTITY,
+    };
+
     kvg__api_set_state(kvg__api_state_frame);
 
     return kvg_ok;
@@ -1631,8 +1899,151 @@ KVG_EXPORT kvg_result kvg_end_frame()
     return kvg_ok;
 }
 
-KVG_EXPORT kvg_result kvg_push_scope();
-KVG_EXPORT kvg_result kvg_pop_scope();
+KVG_EXPORT kvg_result kvg_push_scope()
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_frame);
+
+    kvg__scope * const scope = kvg__scopes_append(&api->scopes);
+    KVG_TRY_GUARD(api, kvg_alloc, scope != KVG_NULL);
+    *scope = api->scopes.items[api->scopes.len - 2];
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_pop_scope()
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_frame);
+    KVG_TRY_GUARD(api, kvg_error, api->scopes.len > 1);
+
+    api->scopes.len--;
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_set_name(const char * const name)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+
+    const kvg_size name_len = strlen(name);
+    char * const copy_name = mems_bump_alloc(&api->frame_arena, MEMS_ALIGNOF(char), name_len + 1);
+    strncpy(copy_name, name, name_len);
+    copy_name[name_len] = 0;
+
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    scope->name = copy_name;
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_set_transform(const kvg_transform * const transform)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    scope->transform = *transform;
+    scope->transform_staged = kvg_true;
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_mul_transform(const kvg_transform * const transform)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    kvg_transform_mul(&scope->transform, transform);
+    scope->transform_staged = kvg_true;
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_mul_transform_reverse(const kvg_transform * const transform)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    kvg_transform_mul_reverse(&scope->transform, transform);
+    scope->transform_staged = kvg_true;
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_scale(const float x, const float y)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    kvg_transform_then_scale(&scope->transform, x, y);
+    scope->transform_staged = kvg_true;
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_scale_uniform(const float s)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    kvg_transform_then_scale_uniform(&scope->transform, s);
+    scope->transform_staged = kvg_true;
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_translate(const float x, const float y)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    kvg_transform_then_translate(&scope->transform, x, y);
+    scope->transform_staged = kvg_true;
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_translate_uniform(const float s)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    kvg_transform_then_translate_uniform(&scope->transform, s);
+    scope->transform_staged = kvg_true;
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_rotate(const float rot)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_TRY_GUARD(api, kvg_error, kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    kvg_transform_then_rotate(&scope->transform, rot);
+    scope->transform_staged = kvg_true;
+
+    return kvg_ok;
+}
 
 #ifndef KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_X
 #   define KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_X 2048
@@ -1646,6 +2057,9 @@ KVG_EXPORT kvg_result kvg_pop_scope();
 #ifndef KVG_OPTIONS_DEFAULT_FRAME_CAPACITY
 #   define KVG_OPTIONS_DEFAULT_FRAME_CAPACITY 256 * 1024 * 1024
 #endif
+#ifndef KVG_OPTIONS_DEFAULT_MAX_SCOPES
+#   define KVG_OPTIONS_DEFAULT_MAX_SCOPES 512
+#endif
 
 KVG_EXPORT void kvg_options_init(kvg_options * options)
 {
@@ -1655,6 +2069,7 @@ KVG_EXPORT void kvg_options_init(kvg_options * options)
     options->max_dimensions.y = options->max_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_Y : options->max_dimensions.y;
     options->path_capacity = options->path_capacity == 0 ? KVG_OPTIONS_DEFAULT_PATH_CAPACITY : options->path_capacity;
     options->frame_capacity = options->frame_capacity == 0 ? KVG_OPTIONS_DEFAULT_FRAME_CAPACITY : options->frame_capacity;
+    options->max_scopes = options->max_scopes == 0 ? KVG_OPTIONS_DEFAULT_MAX_SCOPES : options->max_scopes;
 
     options->is_initialized = kvg_true;
 }
