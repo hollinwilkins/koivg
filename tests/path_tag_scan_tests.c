@@ -11,7 +11,8 @@
 
 #include <stdlib.h>
 
-// Runs the GPU path tag scan (kvg__path_tag_reduce / _scan_reduced / _scan)
+// Runs the GPU path tag scan (koi_algo.h's prefix sum, instanced as
+// kvg__path_tag_prefix_*)
 // and checks every tag's monoid against a sequential CPU reference that reads
 // the tag bits one at a time. Every test runs on Koi's CPU runtime, then again
 // on the default GPU backend when one starts.
@@ -28,8 +29,9 @@ void tearDown(void)
 
 /************** reference ****************/
 
-// one tag's contribution, bit by bit (no packed-byte tricks)
-static kvg__path_monoid reference_tag_monoid(const kvg_u8 tag)
+// one tag's contribution, bit by bit (no packed-byte tricks); tag_i is its
+// position in the stream, for the subpath_start lane
+static kvg__path_monoid reference_tag_monoid(const kvg_u8 tag, const kvg_size tag_i)
 {
     const kvg_u32 seg = tag & kvg__path_tag_segment_mask;
     const kvg_u32 is_seg = seg != 0;
@@ -39,6 +41,7 @@ static kvg__path_monoid reference_tag_monoid(const kvg_u8 tag)
     m.segment_index = is_seg;
     m.segment_offset = seg + (is_seg ? end : 0);
     m.path_index = (tag & kvg__path_tag_path) != 0;
+    m.subpath_start = (tag & kvg__path_tag_subpath_start) ? (kvg_u32)tag_i + 1u : 0u;
     return m;
 }
 
@@ -53,6 +56,7 @@ static void assert_monoid_equal(
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(expected.segment_index, actual.segment_index, message);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(expected.segment_offset, actual.segment_offset, message);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(expected.path_index, actual.path_index, message);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(expected.subpath_start, actual.subpath_start, message);
 }
 
 /************** running the scan ****************/
@@ -67,14 +71,14 @@ void expand_tags(
 )
 {
     const unsigned i = koi_global_id.x;
-    if (i < tags_n) tag_monoids[i] = kvg__path_monoid_for_tag(tag_words, word_monoids, i);
+    if (i < tags_n) tag_monoids[i] = kvg__path_tag_prefix_tag_monoid(tag_words, word_monoids, i);
 }
 
 // Scans tags_n tags (packed into words) on the current context and returns
 // the per-word monoids (words_n of them), which the caller frees.
 static kvg__path_monoid * gpu_scan(const kvg_u32 * const words, const kvg_size tags_n)
 {
-    const kvg_u32 words_n = kvg__path_tag_scan_words_n(tags_n);
+    const kvg_u32 words_n = kvg__path_tag_prefix_tag_words_n((unsigned)tags_n);
     const kvg_u32 groups_n = kvg__path_tag_scan_groups_n(tags_n);
     const kvg_size monoids_n = words_n;
 
@@ -92,6 +96,16 @@ static kvg__path_monoid * gpu_scan(const kvg_u32 * const words, const kvg_size t
     TEST_ASSERT_NOT_NULL(monoids);
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(monoids, d_monoids, monoids_n * sizeof(kvg__path_monoid)));
 
+    // the sequential host version (the CPU / GLES20 fallback) agrees
+    kvg__path_monoid * const sequential = malloc((monoids_n > 0 ? monoids_n : 1) * sizeof(kvg__path_monoid));
+    TEST_ASSERT_NOT_NULL(sequential);
+    kvg__path_tag_prefix_sum_sequential(words, sequential, words_n);
+    for (kvg_size i = 0; i < monoids_n; i++)
+    {
+        assert_monoid_equal(sequential[i], monoids[i], i * 4u);
+    }
+    free(sequential);
+
     // the same expansion on the device must agree with the host's
     if (tags_n > 0)
     {
@@ -107,7 +121,7 @@ static kvg__path_monoid * gpu_scan(const kvg_u32 * const words, const kvg_size t
         TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(tag_monoids, d_tag_monoids, tags_n * sizeof(kvg__path_monoid)));
         for (kvg_size i = 0; i < tags_n; i++)
         {
-            assert_monoid_equal(kvg__path_monoid_for_tag(words, monoids, (unsigned)i), tag_monoids[i], i);
+            assert_monoid_equal(kvg__path_tag_prefix_tag_monoid(words, monoids, (unsigned)i), tag_monoids[i], i);
         }
         free(tag_monoids);
         koi_free(d_tag_monoids);
@@ -122,7 +136,7 @@ static kvg__path_monoid * gpu_scan(const kvg_u32 * const words, const kvg_size t
 // scans the tags and checks every tag's exclusive monoid against the reference
 static void check_scan(const kvg_u8 * const tags, const kvg_size tags_n)
 {
-    const kvg_u32 words_n = kvg__path_tag_scan_words_n(tags_n);
+    const kvg_u32 words_n = kvg__path_tag_prefix_tag_words_n((unsigned)tags_n);
     kvg_u32 * const words = calloc(words_n > 0 ? words_n : 1, sizeof(kvg_u32));
     TEST_ASSERT_NOT_NULL(words);
     memcpy(words, tags, tags_n);
@@ -134,8 +148,9 @@ static void check_scan(const kvg_u8 * const tags, const kvg_size tags_n)
     {
         // the word's monoid is its first tag's
         if ((i & 3u) == 0) assert_monoid_equal(expected, monoids[i / 4u], i);
-        assert_monoid_equal(expected, kvg__path_monoid_for_tag(words, monoids, (unsigned)i), i);
-        expected = kvg__path_monoid_combine(expected, reference_tag_monoid(tags[i]));
+        assert_monoid_equal(expected, kvg__path_tag_prefix_tag_monoid(words, monoids, (unsigned)i), i);
+        expected = kvg__path_monoid_combine(expected, reference_tag_monoid(tags[i], i));
+        assert_monoid_equal(expected, kvg__path_tag_prefix_tag_monoid_inclusive(words, monoids, (unsigned)i), i);
     }
 
     free(monoids);
@@ -164,11 +179,12 @@ void test_word_monoid_matches_reference_for_every_tag(void)
 {
     for (unsigned tag = 0; tag < 256; tag++)
     {
-        // in each byte position of the word
+        // in each byte position of the word, at a nonzero word index
+        const unsigned word_i = 5;
         for (unsigned k = 0; k < 4; k++)
         {
-            const kvg__path_monoid actual = kvg__path_monoid_from_word(tag << (8u * k));
-            assert_monoid_equal(reference_tag_monoid((kvg_u8)tag), actual, tag);
+            const kvg__path_monoid actual = kvg__path_monoid_from_word(tag << (8u * k), word_i);
+            assert_monoid_equal(reference_tag_monoid((kvg_u8)tag, word_i * 4u + k), actual, tag);
         }
     }
 }
@@ -177,11 +193,24 @@ void test_word_monoid_sums_four_maximal_tags(void)
 {
     // the largest per-byte values in all four bytes: no carries between bytes
     const kvg_u8 tag = 0xff;
-    const kvg__path_monoid one = reference_tag_monoid(tag);
-    const kvg__path_monoid actual = kvg__path_monoid_from_word(0xffffffffu);
+    const kvg__path_monoid one = reference_tag_monoid(tag, 0);
+    const kvg__path_monoid actual = kvg__path_monoid_from_word(0xffffffffu, 0);
     TEST_ASSERT_EQUAL_UINT32(4 * one.segment_index, actual.segment_index);
     TEST_ASSERT_EQUAL_UINT32(4 * one.segment_offset, actual.segment_offset);
     TEST_ASSERT_EQUAL_UINT32(4 * one.path_index, actual.path_index);
+    // the last of the four STARTs wins
+    TEST_ASSERT_EQUAL_UINT32(4, actual.subpath_start);
+}
+
+void test_word_monoid_picks_last_start(void)
+{
+    const kvg_u8 seg_start = kvg__path_tag_line_to | kvg__path_tag_subpath_start;
+    const kvg_u8 seg = kvg__path_tag_line_to;
+    // START in bytes 0 and 2, not 3: the last is byte 2 -> tag 4 * 7 + 2
+    const kvg_u32 word = seg_start | (seg << 8u) | ((kvg_u32)seg_start << 16u) | ((kvg_u32)seg << 24u);
+    TEST_ASSERT_EQUAL_UINT32(4u * 7u + 2u + 1u, kvg__path_monoid_from_word(word, 7).subpath_start);
+    // no START at all
+    TEST_ASSERT_EQUAL_UINT32(0, kvg__path_monoid_from_word(seg * 0x01010101u, 7).subpath_start);
 }
 
 /************** sizes ****************/
@@ -190,6 +219,21 @@ void test_single_tag(void)
 {
     const kvg_u8 tags[] = { kvg__path_tag_path };
     check_scan(tags, 1);
+}
+
+// one subpath longer than many workgroups: every tag's start is carried
+// through the reduce and scan_reduced from tag 1
+void test_subpath_start_crosses_workgroups(void)
+{
+    const kvg_size tags_n = KVG__PATH_TAG_SCAN_TAGS_PER_WG * 5 + 17;
+    kvg_u8 * const tags = malloc(tags_n);
+    TEST_ASSERT_NOT_NULL(tags);
+    tags[0] = kvg__path_tag_path;
+    tags[1] = kvg__path_tag_line_to | kvg__path_tag_subpath_start;
+    for (kvg_size i = 2; i < tags_n; i++) tags[i] = kvg__path_tag_cubic_to;
+    tags[tags_n - 1] |= kvg__path_tag_subpath_end;
+    check_scan(tags, tags_n);
+    free(tags);
 }
 
 void test_partial_word(void)
@@ -283,7 +327,7 @@ void test_encoder_stream(void)
     const kvg_size tags_n = encoder->tags.len;
     TEST_ASSERT_TRUE(tags_n > KVG__PATH_TAG_SCAN_TAGS_PER_WG * 2);
 
-    const kvg_u32 words_n = kvg__path_tag_scan_words_n(tags_n);
+    const kvg_u32 words_n = kvg__path_tag_prefix_tag_words_n((unsigned)tags_n);
     kvg_u32 * const words = malloc(words_n * sizeof(kvg_u32));
     TEST_ASSERT_NOT_NULL(words);
     kvg__encoder_pack_tags(encoder, words);
@@ -306,9 +350,9 @@ void test_encoder_stream(void)
     for (kvg_size i = 0; i < tags_n; i++)
     {
         const kvg_u8 tag = bytes[i];
-        const kvg__path_monoid m = kvg__path_monoid_for_tag(words, monoids, (unsigned)i);
+        const kvg__path_monoid m = kvg__path_tag_prefix_tag_monoid(words, monoids, (unsigned)i);
         assert_monoid_equal(expected, m, i);
-        expected = kvg__path_monoid_combine(expected, reference_tag_monoid(tag));
+        expected = kvg__path_monoid_combine(expected, reference_tag_monoid(tag, i));
 
         const kvg_u32 seg = tag & kvg__path_tag_segment_mask;
         if (seg != 0)
@@ -316,6 +360,15 @@ void test_encoder_stream(void)
             TEST_ASSERT_TRUE(m.path_index >= 1);
             // the segment's last point is inside the point stream
             TEST_ASSERT_TRUE(m.segment_offset + seg < encoder->points.len);
+
+            // the subpath starts at a START segment of the same path
+            const kvg_bool is_start = (tag & kvg__path_tag_subpath_start) != 0;
+            TEST_ASSERT_TRUE_MESSAGE(is_start || m.subpath_start > 0, "segment outside a subpath");
+            const kvg_size start = is_start ? i : m.subpath_start - 1u;
+            TEST_ASSERT_TRUE(start <= i);
+            TEST_ASSERT_TRUE(bytes[start] & kvg__path_tag_subpath_start);
+            const kvg__path_monoid start_m = kvg__path_tag_prefix_tag_monoid(words, monoids, (unsigned)start);
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(m.path_index, start_m.path_index, "subpath start in another path");
         }
     }
 
@@ -333,6 +386,7 @@ void test_encoder_stream(void)
 static void run_all(void)
 {
     RUN_TEST(test_single_tag);
+    RUN_TEST(test_subpath_start_crosses_workgroups);
     RUN_TEST(test_partial_word);
     RUN_TEST(test_one_word);
     RUN_TEST(test_one_workgroup_minus_one);
@@ -349,6 +403,7 @@ int main(void)
 
     RUN_TEST(test_word_monoid_matches_reference_for_every_tag);
     RUN_TEST(test_word_monoid_sums_four_maximal_tags);
+    RUN_TEST(test_word_monoid_picks_last_start);
 
     koi_context * cpu = KVG_NULL;
     if (koi_init_host(&cpu) == KOI_SUCCESS)

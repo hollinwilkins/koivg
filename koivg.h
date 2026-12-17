@@ -639,20 +639,20 @@ typedef kvg_u32 kvg_mix;
 
 typedef enum kvg_compose_enum
 {
-    kvg_compose_clear = 0,
-    kvg_compose_src = 1,
-    kvg_compose_dst = 2,
-    kvg_compose_src_over = 3,
-    kvg_compose_dst_over = 4,
-    kvg_compose_src_in = 5,
-    kvg_compose_dst_in = 6,
-    kvg_compose_src_out = 7,
-    kvg_compose_dst_out = 8,
-    kvg_compose_src_atop = 9,
-    kvg_compose_dst_atop = 10,
-    kvg_compose_xor = 11,
-    kvg_compose_plus = 12,
-    kvg_compose_plus_lighter = 13,
+    kvg_compose_src_over = 0,
+    kvg_compose_dst_over = 1,
+    kvg_compose_src = 2,
+    kvg_compose_dst = 3,
+    kvg_compose_src_in = 4,
+    kvg_compose_dst_in = 5,
+    kvg_compose_src_out = 6,
+    kvg_compose_dst_out = 7,
+    kvg_compose_src_atop = 8,
+    kvg_compose_dst_atop = 9,
+    kvg_compose_xor = 10,
+    kvg_compose_plus = 11,
+    kvg_compose_plus_lighter = 12,
+    kvg_compose_clear = 13,
 } kvg_compose_enum;
 typedef kvg_u32 kvg_compose;
 
@@ -994,6 +994,11 @@ typedef struct kvg__path_monoid
     kvg_u32 segment_index;
     kvg_u32 segment_offset;
     kvg_u32 path_index;
+    // tag index + 1 of the last subpath START tag (0 = none). A max, not a
+    // sum: positions are absolute, so combine stays commutative. The scan is
+    // exclusive, so for tag i the subpath starts at i if the tag has START,
+    // else at subpath_start - 1.
+    kvg_u32 subpath_start;
 } kvg__path_monoid;
 
 typedef enum kvg__coverage_tag_enum
@@ -1005,13 +1010,68 @@ typedef enum kvg__coverage_tag_enum
     kvg__coverage_tag_mask = 3u,
     kvg__coverage_tag_slug = 4u,
     kvg__coverage_tag_rectangle = 5u,
-    kvg__coverage_tag_type_mask = 7u,
+    kvg__coverage_tag_kind_mask = 7u,
 
     kvg__coverage_tag_style = 1u << 3u,
     kvg__coverage_tag_fill = 1u << 4u,
     kvg__coverage_tag_stroke = 1u << 5u,
+    kvg__coverage_tag_previous = 1u << 6u,
+    kvg__coverage_tag_transform = 1u << 7u,
 } kvg__coverage_tag_enum;
 typedef kvg_u8 kvg__coverage_tag;
+
+typedef struct kvg__coverage_monoid
+{
+    kvg_u32 transform_index;     // Σ TRANSFORM                    (−1 at use)
+    kvg_u32 fill_style_index;    // Σ STYLE & FILL                 (−1 at use)
+    kvg_u32 stroke_style_index;  // Σ STYLE & STROKE               (+ stroke_base − 1 at use)
+    kvg_u32 path_index;          // Σ kind == path & !PREVIOUS
+    kvg_u32 data_offset;         // Σ data_size(kind) & !PREVIOUS  (vec4<u32> units)
+} kvg__coverage_monoid;
+
+typedef enum kvg__draw_tag_enum
+{
+    // bits 0-3 - draw kind
+    kvg__draw_tag_none = 0u,
+    kvg__draw_tag_solid = 1u,
+    kvg__draw_tag_linear_gradient = 2u,
+    kvg__draw_tag_radial_gradient = 3u,
+    kvg__draw_tag_sweep_gradient = 4u,
+    kvg__draw_tag_image = 5u,
+    kvg__draw_tag_external_texture = 6u,
+    kvg__draw_tag_begin_layer = 7u,
+    kvg__draw_tag_end_layer = 8u,
+    kvg__draw_tag_kind_mask = 0xfu,
+
+    // bits 4-7 - flags
+    kvg__draw_tag_coarse = 1u << 4u,  // 0 = fast path, 1 = coarse path
+
+    // bits 8-15 - draw data size in vec4<u32>
+    kvg__draw_tag_data_size_shift = 8u,
+    kvg__draw_tag_data_size_mask = 0xffu << 8u,
+
+    // bits 16-23 - draw info size in vec4<u32>
+    kvg__draw_tag_info_size_shift = 16u,
+    kvg__draw_tag_info_size_mask = 0xffu << 16u,
+
+    // bits 24-31 - blend mode (reserved, 0 = src-over)
+    kvg__draw_tag_blend_shift = 24u,
+    kvg__draw_tag_blend_mask = 0xffu << 24u,
+} kvg__draw_tag_enum;
+typedef kvg_u32 kvg__draw_tag;
+
+typedef struct kvg__draw_monoid
+{
+    kvg_u32 data_offset;   // Σ data_size  (vec4<u32>)
+    kvg_u32 info_offset;   // Σ info_size  (vec4<u32>) — drop if resolved on CPU
+    kvg_u32 layer_index;   // Σ kind ∈ {begin_layer, end_layer}  — compaction lane for pairing
+} kvg__draw_monoid;
+
+typedef struct kvg__layer_monoid    // bicyclic: unmatched (pops, pushes)
+{
+    kvg_u32 pops;
+    kvg_u32 pushes;
+} kvg__layer_monoid;
 
 typedef enum kvg__style_kind_enum
 {
@@ -2883,7 +2943,6 @@ static kvg_result kvg__encoder_push_path(
 /************** GPU: PATH TAG SCAN ****************/
 
 #define KVG__PATH_TAG_SCAN_WG 256u
-#define KVG__PATH_TAG_SCAN_LG 8u
 #define KVG__PATH_TAG_SCAN_TAGS_PER_WG (KVG__PATH_TAG_SCAN_WG * 4u)
 
 __host__ __device__ static unsigned kvg__byte_sum(const unsigned x)
@@ -2905,152 +2964,60 @@ __host__ __device__ static kvg__path_monoid kvg__path_monoid_combine(
         .segment_index = a.segment_index + b.segment_index,
         .segment_offset = a.segment_offset + b.segment_offset,
         .path_index = a.path_index + b.path_index,
+        .subpath_start = a.subpath_start > b.subpath_start ? a.subpath_start : b.subpath_start,
     };
 }
 
-__host__ __device__ static kvg__path_monoid kvg__path_monoid_from_word(const unsigned word)
+// word_i is the word's index in the tag stream, for the absolute positions
+// of the subpath_start lane
+__host__ __device__ static kvg__path_monoid kvg__path_monoid_from_word(
+    const unsigned word,
+    const unsigned word_i
+)
 {
     const unsigned ones = 0x01010101u;
     const unsigned seg = word & (ones * 3u);
     const unsigned is_seg = (seg | (seg >> 1u)) & ones;
+    const unsigned start = (word >> 2u) & ones;
     const unsigned end = (word >> 3u) & ones;
     const unsigned path = (word >> 5u) & ones;
+
+    // 1 + byte position of the last START in the word, 0 if none
+    const unsigned last_start =
+        (start & 0x01000000u) ? 4u :
+        (start & 0x00010000u) ? 3u :
+        (start & 0x00000100u) ? 2u :
+        (start & 0x00000001u) ? 1u : 0u;
 
     kvg__path_monoid m;
     m.segment_index = kvg__byte_sum(is_seg);
     m.segment_offset = kvg__byte_sum(seg + (end & is_seg));
     m.path_index = kvg__byte_sum(path);
+    m.subpath_start = last_start != 0u ? word_i * 4u + last_start : 0u;
     return m;
 }
 
-__host__ __device__ static kvg__path_monoid kvg__path_monoid_for_tag(
-    const unsigned * const tag_words,
-    const kvg__path_monoid * const word_monoids,
-    const unsigned tag_i
-)
-{
-    const unsigned word_i = tag_i >> 2u;
-    const unsigned below = (1u << ((tag_i & 3u) * 8u)) - 1u;
-    return kvg__path_monoid_combine(
-        word_monoids[word_i],
-        kvg__path_monoid_from_word(tag_words[word_i] & below)
-    );
-}
-
-__device__ static kvg__path_monoid kvg__path_monoid_workgroup_scan(
-    kvg__path_monoid * const sh,
-    kvg__path_monoid agg
-)
-{
-    const unsigned l = koi_local_index;
-    sh[l] = agg;
-    for (unsigned i = 0u; i < KVG__PATH_TAG_SCAN_LG; i++)
-    {
-        koi_workgroup_barrier();
-        const unsigned offset = 1u << i;
-        if (l >= offset)
-        {
-            agg = kvg__path_monoid_combine(sh[l - offset], agg);
-        }
-        koi_workgroup_barrier();
-        sh[l] = agg;
-    }
-    koi_workgroup_barrier();
-    return agg;
-}
-
-__compute__ koi_workgroup_size(KVG__PATH_TAG_SCAN_WG, 1, 1)
-void kvg__path_tag_reduce(
-    const unsigned * const tag_words,
-    kvg__path_monoid * const reduced,
-    const unsigned words_n
-)
-{
-    __workgroup__ kvg__path_monoid sh[KVG__PATH_TAG_SCAN_WG];
-
-    const unsigned l = koi_local_index;
-    const unsigned i = koi_global_id.x;
-
-    kvg__path_monoid agg = i < words_n ?
-        kvg__path_monoid_from_word(tag_words[i]) :
-        kvg__path_monoid_identity();
-
-    sh[l] = agg;
-    for (unsigned s = KVG__PATH_TAG_SCAN_WG / 2u; s > 0u; s >>= 1u)
-    {
-        koi_workgroup_barrier();
-        if (l < s)
-        {
-            agg = kvg__path_monoid_combine(agg, sh[l + s]);
-            sh[l] = agg;
-        }
-    }
-
-    if (l == 0u) reduced[koi_workgroup_id.x] = agg;
-}
-
-__compute__ koi_workgroup_size(KVG__PATH_TAG_SCAN_WG, 1, 1)
-void kvg__path_tag_scan_reduced(
-    kvg__path_monoid * const reduced,
-    const unsigned groups_n
-)
-{
-    __workgroup__ kvg__path_monoid sh[KVG__PATH_TAG_SCAN_WG];
-
-    const unsigned l = koi_local_index;
-    kvg__path_monoid carry = kvg__path_monoid_identity();
-
-    for (unsigned base = 0u; base < groups_n; base += KVG__PATH_TAG_SCAN_WG)
-    {
-        const unsigned i = base + l;
-        const kvg__path_monoid value = i < groups_n ?
-            reduced[i] :
-            kvg__path_monoid_identity();
-
-        const kvg__path_monoid inclusive = kvg__path_monoid_workgroup_scan(sh, value);
-
-        const kvg__path_monoid exclusive = l > 0u ?
-            sh[l - 1u] :
-            kvg__path_monoid_identity();
-        if (i < groups_n) reduced[i] = kvg__path_monoid_combine(carry, exclusive);
-
-        carry = kvg__path_monoid_combine(carry, sh[KVG__PATH_TAG_SCAN_WG - 1u]);
-        (void)inclusive;
-
-        koi_workgroup_barrier();
-    }
-}
-
-__compute__ koi_workgroup_size(KVG__PATH_TAG_SCAN_WG, 1, 1)
-void kvg__path_tag_scan(
-    const unsigned * const tag_words,
-    const kvg__path_monoid * const reduced,
-    kvg__path_monoid * const monoids,
-    const unsigned words_n
-)
-{
-    __workgroup__ kvg__path_monoid sh[KVG__PATH_TAG_SCAN_WG];
-
-    const unsigned l = koi_local_index;
-    const unsigned i = koi_global_id.x;
-    const unsigned word = i < words_n ? tag_words[i] : 0u;
-
-    kvg__path_monoid_workgroup_scan(sh, kvg__path_monoid_from_word(word));
-
-    kvg__path_monoid prefix = reduced[koi_workgroup_id.x];
-    if (l > 0u) prefix = kvg__path_monoid_combine(prefix, sh[l - 1u]);
-
-    if (i < words_n) monoids[i] = prefix;
-}
-
-static kvg_u32 kvg__path_tag_scan_words_n(const kvg_size tags_n)
-{
-    return (kvg_u32)((tags_n + 3u) / 4u);
-}
+// kernels kvg__path_tag_prefix_reduce / _prefix_scan_reduced / _prefix_scan
+// and host kvg__path_tag_prefix_sum / _prefix_sum_sequential, over packed tag
+// words (4 tags each): one exclusive monoid per word. With U8_TAG it also
+// generates kvg__path_tag_prefix_tag_words_n and
+// kvg__path_tag_prefix_tag_monoid(_inclusive) to read one tag's monoid.
+#define KOI_ALGO_PREFIX_SUM_DECLARATION
+#define KOI_ALGO_PREFIX_SUM_U8_TAG
+#define KOI_ALGO_PREFIX_SUM_IMPLEMENTATION
+#define KOI_ALGO_STATIC
+#define KOI_ALGO_NAME kvg__path_tag
+#define KOI_ALGO_INPUT unsigned
+#define KOI_ALGO_MONOID kvg__path_monoid
+#define KOI_ALGO_IDENTITY kvg__path_monoid_identity
+#define KOI_ALGO_COMBINE kvg__path_monoid_combine
+#define KOI_ALGO_FROM_INPUT kvg__path_monoid_from_word
+#define KOI_ALGO_WORKGROUP_SIZE KVG__PATH_TAG_SCAN_WG
+#include "koi_algo.h"
 
 static kvg_u32 kvg__path_tag_scan_groups_n(const kvg_size tags_n)
 {
-    return (kvg_u32)((tags_n + KVG__PATH_TAG_SCAN_TAGS_PER_WG - 1u) / KVG__PATH_TAG_SCAN_TAGS_PER_WG);
+    return kvg__path_tag_prefix_groups_n(kvg__path_tag_prefix_tag_words_n((unsigned)tags_n));
 }
 
 static void kvg__encoder_pack_tags(
@@ -3059,7 +3026,7 @@ static void kvg__encoder_pack_tags(
 )
 {
     const kvg_size tags_n = encoder->tags.len;
-    const kvg_u32 words_n = kvg__path_tag_scan_words_n(tags_n);
+    const kvg_u32 words_n = kvg__path_tag_prefix_tag_words_n((unsigned)tags_n);
     if (words_n > 0) words[words_n - 1] = 0;
 
     kvg_u8 * const bytes = (kvg_u8 *)words;
@@ -3076,17 +3043,14 @@ static kvg_result kvg__path_tag_scan_launch(
     const kvg_size tags_n
 )
 {
-    if (tags_n == 0) return kvg_ok;
-
-    const kvg_u32 words_n = kvg__path_tag_scan_words_n(tags_n);
-    const kvg_u32 groups_n = kvg__path_tag_scan_groups_n(tags_n);
-    const koi_dim3 groups = koi_dim3_make(groups_n, 1, 1);
-
-    if (koi_launch(kvg__path_tag_reduce, groups, tag_words, reduced, words_n) != KOI_SUCCESS) return kvg_error;
-    if (koi_launch(kvg__path_tag_scan_reduced, koi_dim3_make(1, 1, 1), reduced, groups_n) != KOI_SUCCESS) return kvg_error;
-    if (koi_launch(kvg__path_tag_scan, groups, tag_words, reduced, monoids, words_n) != KOI_SUCCESS) return kvg_error;
-
-    return kvg_ok;
+    // too many tags for one dispatch (65535 workgroups * 1024 tags) is an error
+    const koi_algo_result result = kvg__path_tag_prefix_sum(
+        tag_words,
+        reduced,
+        monoids,
+        kvg__path_tag_prefix_tag_words_n((unsigned)tags_n)
+    );
+    return result == koi_algo_ok ? kvg_ok : kvg_error;
 }
 
 #endif
