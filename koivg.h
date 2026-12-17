@@ -886,7 +886,7 @@ KVG_EXPORT kvg_result kvg_set_fill_sweep_gradient(const kvg_sweep_gradient * gra
 KVG_EXPORT kvg_result kvg_set_fill_image(const kvg_image * image);
 KVG_EXPORT kvg_result kvg_set_fill_texture(const kvg_texture * texture);
 
-KVG_EXPORT kvg_result kvg_set_stroke();
+KVG_EXPORT kvg_result kvg_set_stroke(const kvg_stroke * stroke);
 KVG_EXPORT kvg_result kvg_set_stroke_color(kvg_color color);
 KVG_EXPORT kvg_result kvg_set_stroke_linear_gradient(const kvg_linear_gradient * gradient);
 KVG_EXPORT kvg_result kvg_set_stroke_radial_gradient(const kvg_radial_gradient * gradient);
@@ -1256,6 +1256,16 @@ static kvg__scope * kvg__api_get_current_scope()
     return api->scopes.items + (api->scopes.len - 1);
 }
 
+static kvg_bool kvg__stroke_has_width(const kvg_stroke * const stroke)
+{
+    return stroke->width > 0.0f;
+}
+
+static kvg_bool kvg__stroke_has_dashes(const kvg_stroke * const stroke)
+{
+    return kvg__stroke_has_width(stroke) && stroke->dashes_len > 0;
+}
+
 static kvg_bool kvg__scope_has_fill(const kvg__scope * const scope)
 {
     return scope->fill != kvg_fill_none;
@@ -1263,12 +1273,12 @@ static kvg_bool kvg__scope_has_fill(const kvg__scope * const scope)
 
 static kvg_bool kvg__scope_has_stroke(const kvg__scope * const scope)
 {
-    return scope->stroke.width > 0.0f;
+    return kvg__stroke_has_width(&scope->stroke);
 }
 
 static kvg_bool kvg__scope_has_dashes(const kvg__scope * const scope)
 {
-    return kvg__scope_has_stroke(scope) && scope->stroke.dashes_len > 0;
+    return kvg__scope_has_stroke(scope) && kvg__stroke_has_dashes(&scope->stroke);
 }
 
 static kvg_bool kvg__style_equal(const kvg__style a, const kvg__style b)
@@ -2166,7 +2176,7 @@ KVG_EXPORT kvg_result kvg_end_path()
     if (api->path_builder.tags.len == 0) return kvg_ok;
 
     const kvg__scope * const scope = kvg__api_get_current_scope();
-    if (kvg__scope_has_dashes(scope))
+    if (kvg__stroke_has_dashes(&scope->stroke))
     {
         KVG_PANIC("dashes not yet supported");
     }
@@ -2323,7 +2333,17 @@ KVG_EXPORT kvg_result kvg_close()
     return kvg_ok;
 }
 
-KVG_EXPORT kvg_result kvg_set_fill(kvg_fill_kind kind);
+KVG_EXPORT kvg_result kvg_set_fill(const kvg_fill_kind kind)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    scope->fill = kind;
+
+    return kvg_ok;
+}
 
 KVG_EXPORT kvg_result kvg_set_fill_color(kvg_color color);
 
@@ -2337,7 +2357,32 @@ KVG_EXPORT kvg_result kvg_set_fill_image(const kvg_image * image);
 
 KVG_EXPORT kvg_result kvg_set_fill_texture(const kvg_texture * texture);
 
-KVG_EXPORT kvg_result kvg_set_stroke();
+KVG_EXPORT kvg_result kvg_set_stroke(const kvg_stroke * const stroke)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    scope->stroke = *stroke;
+
+    if (kvg__stroke_has_dashes(&scope->stroke))
+    {
+        KVG_ASSERT(stroke->dashes != KVG_NULL);
+        
+        float * const copy_dashes = (float *)mems_allocator_alloc(
+            &api->frame_allocator,
+            MEMS_ALIGNOF(float),
+            scope->stroke.dashes_len * sizeof(float)
+        );
+        KVG_ENSURE_GUARD(api, kvg_alloc, copy_dashes != KVG_NULL);
+
+        KVG_MEMCPY(copy_dashes, scope->stroke.dashes, scope->stroke.dashes_len * sizeof(float));
+        scope->stroke.dashes = copy_dashes;
+    }
+
+    return kvg_ok;
+}
 
 KVG_EXPORT kvg_result kvg_set_stroke_color(kvg_color color);
 

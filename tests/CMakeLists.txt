@@ -2,3 +2,4 @@ cmake_minimum_required(VERSION 3.27)
 project(tests)
 
 include(path_tests.cmake)
+include(encoder_tests.cmake)
