@@ -985,7 +985,7 @@ typedef enum kvg__path_tag_bits_enum
     kvg__path_tag_subpath_closed = 1u << 4u,
     kvg__path_tag_path = 1u << 5u,
     kvg__path_tag_transform = 1u << 6u,
-    kvg__path_tag_style = 1u << 7u,
+    kvg__path_tag_reserved0 = 1u << 7u,
 } kvg__path_tag_bits_enum;
 typedef kvg_u32 kvg__path_tag_bits;
 
@@ -996,7 +996,6 @@ typedef struct kvg__path_monoid
     kvg_u32 transform_index;
     kvg_u32 segment_index;
     kvg_u32 segment_offset;
-    kvg_u32 style_index;
     kvg_u32 path_index;
 } kvg__path_monoid;
 
@@ -2211,8 +2210,7 @@ KVG_EXPORT kvg_result kvg_end_path()
     ));
 
     const kvg__path_tag flags = ((kvg__path_tag)is_fill * kvg__path_tag_subpath_start) |
-        ((kvg__path_tag)is_stroke * kvg__path_tag_subpath_end) |
-        ((kvg__path_tag)pushed_styles * kvg__path_tag_style);
+        ((kvg__path_tag)is_stroke * kvg__path_tag_subpath_end);
     KVG_TRY_GUARD(api, kvg__encoder_push_path(
         &api->encoder,
         flags,
@@ -2900,7 +2898,6 @@ __host__ __device__ static kvg__path_monoid kvg__path_monoid_combine(
         .transform_index = a.transform_index + b.transform_index,
         .segment_index = a.segment_index + b.segment_index,
         .segment_offset = a.segment_offset + b.segment_offset,
-        .style_index = a.style_index + b.style_index,
         .path_index = a.path_index + b.path_index,
     };
 }
@@ -2910,17 +2907,14 @@ __host__ __device__ static kvg__path_monoid kvg__path_monoid_from_word(const uns
     const unsigned ones = 0x01010101u;
     const unsigned seg = word & (ones * 3u);
     const unsigned is_seg = (seg | (seg >> 1u)) & ones;
-    const unsigned start = (word >> 2u) & ones;
     const unsigned end = (word >> 3u) & ones;
     const unsigned path = (word >> 5u) & ones;
     const unsigned transform = (word >> 6u) & ones;
-    const unsigned style = (word >> 7u) & ones;
 
     kvg__path_monoid m;
     m.transform_index = kvg__byte_sum(transform);
     m.segment_index = kvg__byte_sum(is_seg);
     m.segment_offset = kvg__byte_sum(seg + (end & is_seg));
-    m.style_index = kvg__byte_sum((start + end) & (style * 0xffu));
     m.path_index = kvg__byte_sum(path);
     return m;
 }
