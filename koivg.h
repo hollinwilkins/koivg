@@ -2875,5 +2875,221 @@ static kvg_result kvg__encoder_push_path(
     return kvg_ok;
 }
 
+/************** GPU: PATH TAG SCAN ****************/
+
+#define KVG__PATH_TAG_SCAN_WG 256u
+#define KVG__PATH_TAG_SCAN_LG 8u
+#define KVG__PATH_TAG_SCAN_TAGS_PER_WG (KVG__PATH_TAG_SCAN_WG * 4u)
+
+__host__ __device__ static unsigned kvg__byte_sum(const unsigned x)
+{
+    return (x * 0x01010101u) >> 24u;
+}
+
+__host__ __device__ static kvg__path_monoid kvg__path_monoid_identity(void)
+{
+    return (kvg__path_monoid){};
+}
+
+__host__ __device__ static kvg__path_monoid kvg__path_monoid_combine(
+    const kvg__path_monoid a,
+    const kvg__path_monoid b
+)
+{
+    return (kvg__path_monoid){
+        .transform_index = a.transform_index + b.transform_index,
+        .segment_index = a.segment_index + b.segment_index,
+        .segment_offset = a.segment_offset + b.segment_offset,
+        .style_index = a.style_index + b.style_index,
+        .path_index = a.path_index + b.path_index,
+    };
+}
+
+__host__ __device__ static kvg__path_monoid kvg__path_monoid_from_word(const unsigned word)
+{
+    const unsigned ones = 0x01010101u;
+    const unsigned seg = word & (ones * 3u);
+    const unsigned is_seg = (seg | (seg >> 1u)) & ones;
+    const unsigned start = (word >> 2u) & ones;
+    const unsigned end = (word >> 3u) & ones;
+    const unsigned path = (word >> 5u) & ones;
+    const unsigned transform = (word >> 6u) & ones;
+    const unsigned style = (word >> 7u) & ones;
+
+    kvg__path_monoid m;
+    m.transform_index = kvg__byte_sum(transform);
+    m.segment_index = kvg__byte_sum(is_seg);
+    m.segment_offset = kvg__byte_sum(seg + (end & is_seg));
+    m.style_index = kvg__byte_sum((start + end) & (style * 0xffu));
+    m.path_index = kvg__byte_sum(path);
+    return m;
+}
+
+__host__ __device__ static kvg__path_monoid kvg__path_monoid_for_tag(
+    const unsigned * const tag_words,
+    const kvg__path_monoid * const word_monoids,
+    const unsigned tag_i
+)
+{
+    const unsigned word_i = tag_i >> 2u;
+    const unsigned below = (1u << ((tag_i & 3u) * 8u)) - 1u;
+    return kvg__path_monoid_combine(
+        word_monoids[word_i],
+        kvg__path_monoid_from_word(tag_words[word_i] & below)
+    );
+}
+
+__device__ static kvg__path_monoid kvg__path_monoid_workgroup_scan(
+    kvg__path_monoid * const sh,
+    kvg__path_monoid agg
+)
+{
+    const unsigned l = koi_local_index;
+    sh[l] = agg;
+    for (unsigned i = 0u; i < KVG__PATH_TAG_SCAN_LG; i++)
+    {
+        koi_workgroup_barrier();
+        const unsigned offset = 1u << i;
+        if (l >= offset)
+        {
+            agg = kvg__path_monoid_combine(sh[l - offset], agg);
+        }
+        koi_workgroup_barrier();
+        sh[l] = agg;
+    }
+    koi_workgroup_barrier();
+    return agg;
+}
+
+__compute__ koi_workgroup_size(KVG__PATH_TAG_SCAN_WG, 1, 1)
+void kvg__path_tag_reduce(
+    const unsigned * const tag_words,
+    kvg__path_monoid * const reduced,
+    const unsigned words_n
+)
+{
+    __workgroup__ kvg__path_monoid sh[KVG__PATH_TAG_SCAN_WG];
+
+    const unsigned l = koi_local_index;
+    const unsigned i = koi_global_id.x;
+
+    kvg__path_monoid agg = i < words_n ?
+        kvg__path_monoid_from_word(tag_words[i]) :
+        kvg__path_monoid_identity();
+
+    sh[l] = agg;
+    for (unsigned s = KVG__PATH_TAG_SCAN_WG / 2u; s > 0u; s >>= 1u)
+    {
+        koi_workgroup_barrier();
+        if (l < s)
+        {
+            agg = kvg__path_monoid_combine(agg, sh[l + s]);
+            sh[l] = agg;
+        }
+    }
+
+    if (l == 0u) reduced[koi_workgroup_id.x] = agg;
+}
+
+__compute__ koi_workgroup_size(KVG__PATH_TAG_SCAN_WG, 1, 1)
+void kvg__path_tag_scan_reduced(
+    kvg__path_monoid * const reduced,
+    const unsigned groups_n
+)
+{
+    __workgroup__ kvg__path_monoid sh[KVG__PATH_TAG_SCAN_WG];
+
+    const unsigned l = koi_local_index;
+    kvg__path_monoid carry = kvg__path_monoid_identity();
+
+    for (unsigned base = 0u; base < groups_n; base += KVG__PATH_TAG_SCAN_WG)
+    {
+        const unsigned i = base + l;
+        const kvg__path_monoid value = i < groups_n ?
+            reduced[i] :
+            kvg__path_monoid_identity();
+
+        const kvg__path_monoid inclusive = kvg__path_monoid_workgroup_scan(sh, value);
+
+        const kvg__path_monoid exclusive = l > 0u ?
+            sh[l - 1u] :
+            kvg__path_monoid_identity();
+        if (i < groups_n) reduced[i] = kvg__path_monoid_combine(carry, exclusive);
+
+        carry = kvg__path_monoid_combine(carry, sh[KVG__PATH_TAG_SCAN_WG - 1u]);
+        (void)inclusive;
+
+        koi_workgroup_barrier();
+    }
+}
+
+__compute__ koi_workgroup_size(KVG__PATH_TAG_SCAN_WG, 1, 1)
+void kvg__path_tag_scan(
+    const unsigned * const tag_words,
+    const kvg__path_monoid * const reduced,
+    kvg__path_monoid * const monoids,
+    const unsigned words_n
+)
+{
+    __workgroup__ kvg__path_monoid sh[KVG__PATH_TAG_SCAN_WG];
+
+    const unsigned l = koi_local_index;
+    const unsigned i = koi_global_id.x;
+    const unsigned word = i < words_n ? tag_words[i] : 0u;
+
+    kvg__path_monoid_workgroup_scan(sh, kvg__path_monoid_from_word(word));
+
+    kvg__path_monoid prefix = reduced[koi_workgroup_id.x];
+    if (l > 0u) prefix = kvg__path_monoid_combine(prefix, sh[l - 1u]);
+
+    if (i < words_n) monoids[i] = prefix;
+}
+
+static kvg_u32 kvg__path_tag_scan_words_n(const kvg_size tags_n)
+{
+    return (kvg_u32)((tags_n + 3u) / 4u);
+}
+
+static kvg_u32 kvg__path_tag_scan_groups_n(const kvg_size tags_n)
+{
+    return (kvg_u32)((tags_n + KVG__PATH_TAG_SCAN_TAGS_PER_WG - 1u) / KVG__PATH_TAG_SCAN_TAGS_PER_WG);
+}
+
+static void kvg__encoder_pack_tags(
+    const kvg__encoder * const encoder,
+    kvg_u32 * const words
+)
+{
+    const kvg_size tags_n = encoder->tags.len;
+    const kvg_u32 words_n = kvg__path_tag_scan_words_n(tags_n);
+    if (words_n > 0) words[words_n - 1] = 0;
+
+    kvg_u8 * const bytes = (kvg_u8 *)words;
+    for (kvg_size i = 0; i < tags_n; i++)
+    {
+        bytes[i] = *kvg__path_tags_get(&encoder->tags, i);
+    }
+}
+
+static kvg_result kvg__path_tag_scan_launch(
+    koi_dptr(kvg_u32) tag_words,
+    koi_dptr(kvg__path_monoid) reduced,
+    koi_dptr(kvg__path_monoid) monoids,
+    const kvg_size tags_n
+)
+{
+    if (tags_n == 0) return kvg_ok;
+
+    const kvg_u32 words_n = kvg__path_tag_scan_words_n(tags_n);
+    const kvg_u32 groups_n = kvg__path_tag_scan_groups_n(tags_n);
+    const koi_dim3 groups = koi_dim3_make(groups_n, 1, 1);
+
+    if (koi_launch(kvg__path_tag_reduce, groups, tag_words, reduced, words_n) != KOI_SUCCESS) return kvg_error;
+    if (koi_launch(kvg__path_tag_scan_reduced, koi_dim3_make(1, 1, 1), reduced, groups_n) != KOI_SUCCESS) return kvg_error;
+    if (koi_launch(kvg__path_tag_scan, groups, tag_words, reduced, monoids, words_n) != KOI_SUCCESS) return kvg_error;
+
+    return kvg_ok;
+}
+
 #endif
 #endif // KOIVG_IMPLEMENTATION
