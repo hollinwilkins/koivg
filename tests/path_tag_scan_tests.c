@@ -36,7 +36,6 @@ static kvg__path_monoid reference_tag_monoid(const kvg_u8 tag)
     const kvg_u32 end = (tag & kvg__path_tag_subpath_end) != 0;
 
     kvg__path_monoid m = { 0 };
-    m.transform_index = (tag & kvg__path_tag_transform) != 0;
     m.segment_index = is_seg;
     m.segment_offset = seg + (is_seg ? end : 0);
     m.path_index = (tag & kvg__path_tag_path) != 0;
@@ -51,7 +50,6 @@ static void assert_monoid_equal(
 {
     char message[128];
     snprintf(message, sizeof(message), "%s: tag %zu", backend_name, (size_t)tag_i);
-    TEST_ASSERT_EQUAL_UINT32_MESSAGE(expected.transform_index, actual.transform_index, message);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(expected.segment_index, actual.segment_index, message);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(expected.segment_offset, actual.segment_offset, message);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(expected.path_index, actual.path_index, message);
@@ -181,7 +179,6 @@ void test_word_monoid_sums_four_maximal_tags(void)
     const kvg_u8 tag = 0xff;
     const kvg__path_monoid one = reference_tag_monoid(tag);
     const kvg__path_monoid actual = kvg__path_monoid_from_word(0xffffffffu);
-    TEST_ASSERT_EQUAL_UINT32(4 * one.transform_index, actual.transform_index);
     TEST_ASSERT_EQUAL_UINT32(4 * one.segment_index, actual.segment_index);
     TEST_ASSERT_EQUAL_UINT32(4 * one.segment_offset, actual.segment_offset);
     TEST_ASSERT_EQUAL_UINT32(4 * one.path_index, actual.path_index);
@@ -191,7 +188,7 @@ void test_word_monoid_sums_four_maximal_tags(void)
 
 void test_single_tag(void)
 {
-    const kvg_u8 tags[] = { kvg__path_tag_transform };
+    const kvg_u8 tags[] = { kvg__path_tag_path };
     check_scan(tags, 1);
 }
 
@@ -317,7 +314,6 @@ void test_encoder_stream(void)
         if (seg != 0)
         {
             TEST_ASSERT_TRUE(m.path_index >= 1);
-            TEST_ASSERT_TRUE(m.transform_index >= 1);
             // the segment's last point is inside the point stream
             TEST_ASSERT_TRUE(m.segment_offset + seg < encoder->points.len);
         }
@@ -325,7 +321,6 @@ void test_encoder_stream(void)
 
     // the totals are the encoder's counts
     TEST_ASSERT_EQUAL_UINT32(encoder->paths_n, expected.path_index);
-    TEST_ASSERT_EQUAL_UINT32(encoder->transforms.len, expected.transform_index);
     TEST_ASSERT_EQUAL_UINT32(encoder->points.len, expected.segment_offset);
 
     free(monoids);

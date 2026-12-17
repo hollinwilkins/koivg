@@ -973,31 +973,45 @@ KVG_EXPORT void kvg_transform_line_to_line(
 #ifndef KOIVG_IMPLEMENTED
 #define KOIVG_IMPLEMENTED
 
-typedef enum kvg__path_tag_bits_enum
+typedef enum kvg__path_tag_enum
 {
     kvg__path_tag_line_to = 1u,
     kvg__path_tag_quad_to = 2u,
     kvg__path_tag_cubic_to = 3u,
     kvg__path_tag_segment_mask = 3u,
 
-    kvg__path_tag_subpath_start = 1u << 2u, // or fill
-    kvg__path_tag_subpath_end = 1u << 3u, // or stroke
+    kvg__path_tag_subpath_start = 1u << 2u,
+    kvg__path_tag_subpath_end = 1u << 3u,
     kvg__path_tag_subpath_closed = 1u << 4u,
     kvg__path_tag_path = 1u << 5u,
-    kvg__path_tag_transform = 1u << 6u,
-    kvg__path_tag_reserved0 = 1u << 7u,
-} kvg__path_tag_bits_enum;
-typedef kvg_u32 kvg__path_tag_bits;
-
+    kvg__path_tag_reserved0 = 1u << 6u,
+    kvg__path_tag_reserved1 = 1u << 7u,
+} kvg__path_tag_enum;
 typedef kvg_u8 kvg__path_tag;
 
 typedef struct kvg__path_monoid
 {
-    kvg_u32 transform_index;
     kvg_u32 segment_index;
     kvg_u32 segment_offset;
     kvg_u32 path_index;
 } kvg__path_monoid;
+
+typedef enum kvg__coverage_tag_enum
+{
+    // bits 0-2 - coverage type
+    kvg__coverage_tag_none = 0u,
+    kvg__coverage_tag_path = 1u,
+    kvg__coverage_tag_blur = 2u,
+    kvg__coverage_tag_mask = 3u,
+    kvg__coverage_tag_slug = 4u,
+    kvg__coverage_tag_rectangle = 5u,
+    kvg__coverage_tag_type_mask = 7u,
+
+    kvg__coverage_tag_style = 1u << 3u,
+    kvg__coverage_tag_fill = 1u << 4u,
+    kvg__coverage_tag_stroke = 1u << 5u,
+} kvg__coverage_tag_enum;
+typedef kvg_u8 kvg__coverage_tag;
 
 typedef enum kvg__style_kind_enum
 {
@@ -1342,7 +1356,6 @@ static kvg_result kvg__encoder_push_transform(
 
 static kvg_result kvg__encoder_push_path(
     kvg__encoder * encoder,
-    kvg__path_tag flags,
     const kvg__path_tags * tags,
     const kvg__points * points
 );
@@ -2209,11 +2222,8 @@ KVG_EXPORT kvg_result kvg_end_path()
         &pushed_styles
     ));
 
-    const kvg__path_tag flags = ((kvg__path_tag)is_fill * kvg__path_tag_subpath_start) |
-        ((kvg__path_tag)is_stroke * kvg__path_tag_subpath_end);
     KVG_TRY_GUARD(api, kvg__encoder_push_path(
         &api->encoder,
-        flags,
         &api->path_builder.tags,
         &api->path_builder.points
     ));
@@ -2833,18 +2843,15 @@ static kvg_result kvg__encoder_push_transform(
 {
     kvg_transform * const add_transform = kvg__transforms_append_alloc(&encoder->transforms, &encoder->allocator);
     if (add_transform == KVG_NULL) return kvg_alloc;
-    kvg__path_tag * const add_tag = kvg__path_tags_append_alloc(&encoder->tags, &encoder->allocator);
-    if (add_tag == KVG_NULL) return kvg_alloc;
 
     *add_transform = *transform;
-    *add_tag = kvg__path_tag_transform;
+    // TODO: need to push a transform tag to coverage stream when it exists
 
     return kvg_ok;
 }
 
 static kvg_result kvg__encoder_push_path(
     kvg__encoder * const encoder,
-    const kvg__path_tag flags,
     const kvg__path_tags * const tags,
     const kvg__points * const points
 )
@@ -2854,7 +2861,7 @@ static kvg_result kvg__encoder_push_path(
         &encoder->allocator
     );
     if (end_tag == KVG_NULL) return kvg_alloc;
-    *end_tag = kvg__path_tag_path | flags;
+    *end_tag = kvg__path_tag_path;
 
     if (!kvg__path_tags_append_list_alloc(
         &encoder->tags,
@@ -2895,7 +2902,6 @@ __host__ __device__ static kvg__path_monoid kvg__path_monoid_combine(
 )
 {
     return (kvg__path_monoid){
-        .transform_index = a.transform_index + b.transform_index,
         .segment_index = a.segment_index + b.segment_index,
         .segment_offset = a.segment_offset + b.segment_offset,
         .path_index = a.path_index + b.path_index,
@@ -2909,10 +2915,8 @@ __host__ __device__ static kvg__path_monoid kvg__path_monoid_from_word(const uns
     const unsigned is_seg = (seg | (seg >> 1u)) & ones;
     const unsigned end = (word >> 3u) & ones;
     const unsigned path = (word >> 5u) & ones;
-    const unsigned transform = (word >> 6u) & ones;
 
     kvg__path_monoid m;
-    m.transform_index = kvg__byte_sum(transform);
     m.segment_index = kvg__byte_sum(is_seg);
     m.segment_offset = kvg__byte_sum(seg + (end & is_seg));
     m.path_index = kvg__byte_sum(path);

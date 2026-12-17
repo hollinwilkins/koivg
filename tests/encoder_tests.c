@@ -14,7 +14,8 @@
 
 // Drives the public path API (begin_frame/set_fill/set_stroke/begin_path/...
 // /end_path) and checks the streams the encoder produces: path tags, points,
-// transforms and styles.
+// transforms and styles. Paths link to their styles and transforms through
+// the coverage stream, which these tests don't cover yet.
 
 static void * api_buffer;
 static kvg_api * api;
@@ -29,11 +30,6 @@ enum
     END = kvg__path_tag_subpath_end,
     CLOSED = kvg__path_tag_subpath_closed,
     PATH = kvg__path_tag_path,
-    T = kvg__path_tag_transform,
-
-    // on PATH markers, the subpath start/end bits mean fill/stroke
-    F = kvg__path_tag_subpath_start,
-    S = kvg__path_tag_subpath_end,
 };
 
 // the tags of one closed triangle (see triangle())
@@ -164,50 +160,6 @@ static kvg_transform translation(const float x, const float y)
     return transform;
 }
 
-/************** GPU-side resolution ****************/
-
-// What the GPU derives for one path from the tag monoid alone.
-typedef struct resolved_path
-{
-    kvg_bool is_fill;
-    kvg_bool is_stroke;
-    kvg_u32 transform_ix;
-} resolved_path;
-
-// Mirrors the GPU monoid lanes over the tag stream, branchless like the shader:
-//   transform_n += TRANSFORM
-// At the path's marker: transform = transform_n - 1. Styles are not reachable
-// from the path stream: they will be linked through the coverage stream.
-static resolved_path resolve_path(const kvg_size path_ix)
-{
-    kvg_u32 transform_n = 0;
-    kvg_u32 path_n = 0;
-
-    for (kvg_size i = 0; i < api->encoder.tags.len; i++)
-    {
-        const kvg_u32 tag = tag_at(i);
-        const kvg_u32 is_path = (tag >> 5u) & 1u;
-        const kvg_u32 fill = (tag >> 2u) & 1u;
-        const kvg_u32 stroke = (tag >> 3u) & 1u;
-
-        transform_n += (tag >> 6u) & 1u;
-        path_n += is_path;
-
-        if (is_path && path_n - 1 == path_ix)
-        {
-            TEST_ASSERT_TRUE_MESSAGE(transform_n > 0, "path has no transform");
-            return (resolved_path){
-                .is_fill = fill != 0,
-                .is_stroke = stroke != 0,
-                .transform_ix = transform_n - 1,
-            };
-        }
-    }
-
-    TEST_FAIL_MESSAGE("path index out of range");
-    return (resolved_path){ 0 };
-}
-
 // Invariants that hold for any encoding, checked after every test that
 // encodes something.
 static void assert_stream_invariants(void)
@@ -215,53 +167,43 @@ static void assert_stream_invariants(void)
     const kvg__encoder * const encoder = &api->encoder;
 
     kvg_size path_n = 0;
-    kvg_size transform_n = 0;
-    kvg_size coverage_n = 0;
     kvg_size point_n = 0;
 
     for (kvg_size i = 0; i < encoder->tags.len; i++)
     {
         const kvg_u32 tag = tag_at(i);
         const kvg_u32 seg = tag & kvg__path_tag_segment_mask;
-        const kvg_u32 fill = (tag >> 2u) & 1u;
-        const kvg_u32 stroke = (tag >> 3u) & 1u;
+        const kvg_u32 end = (tag >> 3u) & 1u;
 
+        // the path stream is geometry only: markers carry no other bits
         if (tag & PATH)
         {
-            // a marker is not a segment and always has some coverage
-            TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, seg, "PATH marker with a segment type");
-            TEST_ASSERT_TRUE_MESSAGE(fill + stroke > 0, "PATH marker with neither fill nor stroke");
-            TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tag & CLOSED, "PATH marker with CLOSED");
-            TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tag & T, "PATH marker with TRANSFORM");
-            coverage_n += fill + stroke;
+            TEST_ASSERT_EQUAL_HEX8_MESSAGE(PATH, tag, "PATH marker with other bits");
             path_n++;
         }
-
-        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tag & kvg__path_tag_reserved0, "reserved bit 7 set");
-
-        if (tag & T)
+        else
         {
-            TEST_ASSERT_EQUAL_HEX8_MESSAGE(T, tag, "TRANSFORM tag with other bits");
-            transform_n++;
+            TEST_ASSERT_TRUE_MESSAGE(seg != 0, "tag that is neither a marker nor a segment");
         }
 
-        // the point lane must ignore the fill/stroke bits on markers, which
-        // share bits with subpath start/end: only count on segments
-        const kvg_u32 is_seg = seg != 0;
-        point_n += seg + (stroke & is_seg);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(
+            0,
+            tag & (kvg__path_tag_reserved0 | kvg__path_tag_reserved1),
+            "reserved bits set"
+        );
+
+        // matches the GPU point lane (masked, though markers no longer set END)
+        point_n += seg + (end & (seg != 0));
     }
 
     TEST_ASSERT_EQUAL_UINT64_MESSAGE(encoder->paths_n, path_n, "paths_n != PATH markers");
-    TEST_ASSERT_EQUAL_UINT64_MESSAGE(encoder->transforms.len, transform_n, "transforms != TRANSFORM tags");
-    // dedupe can only remove styles: at most one per fill/stroke on a marker
-    TEST_ASSERT_TRUE_MESSAGE(encoder->styles.len <= coverage_n, "more styles than fills + strokes");
     TEST_ASSERT_EQUAL_UINT64_MESSAGE(encoder->points.len, point_n, "points != point lane");
 
-    // every path resolves to a transform in range
-    for (kvg_size p = 0; p < path_n; p++)
-    {
-        TEST_ASSERT_TRUE(resolve_path(p).transform_ix < encoder->transforms.len);
-    }
+    // dedupe can only remove: at most a fill and a stroke style and one
+    // transform per path, and every path has a transform
+    TEST_ASSERT_TRUE_MESSAGE(encoder->styles.len <= 2 * path_n, "more styles than fills + strokes");
+    TEST_ASSERT_TRUE_MESSAGE(encoder->transforms.len <= path_n, "more transforms than paths");
+    TEST_ASSERT_EQUAL_MESSAGE(path_n > 0, encoder->transforms.len > 0, "paths without a transform");
 }
 
 /************** markers ****************/
@@ -271,7 +213,7 @@ void test_fill_path(void)
     set_fill(kvg_fill_non_zero);
     triangle(0.0f);
 
-    ASSERT_TAGS(T, PATH | F, TRI);
+    ASSERT_TAGS(PATH, TRI);
     TEST_ASSERT_EQUAL_UINT64(4, api->encoder.points.len);
     TEST_ASSERT_EQUAL_UINT64(1, api->encoder.paths_n);
     TEST_ASSERT_EQUAL_UINT64(1, api->encoder.styles.len);
@@ -284,7 +226,7 @@ void test_stroke_path(void)
     set_stroke_width(2.0f);
     triangle(0.0f);
 
-    ASSERT_TAGS(T, PATH | S, TRI);
+    ASSERT_TAGS(PATH, TRI);
     TEST_ASSERT_EQUAL_UINT64(1, api->encoder.styles.len);
     TEST_ASSERT_TRUE(is_stroke_style(style_at(0)));
     TEST_ASSERT_EQUAL_FLOAT(2.0f, style_at(0).line_width);
@@ -298,7 +240,7 @@ void test_fill_and_stroke_path_shares_geometry(void)
     triangle(0.0f);
 
     // one copy of the segments serves both the fill and the stroke
-    ASSERT_TAGS(T, PATH | F | S, TRI);
+    ASSERT_TAGS(PATH, TRI);
     TEST_ASSERT_EQUAL_UINT64(4, api->encoder.points.len);
 
     // the group is fill then stroke
@@ -306,10 +248,6 @@ void test_fill_and_stroke_path_shares_geometry(void)
     TEST_ASSERT_EQUAL_HEX32(kvg__style_kind_fill | kvg__style_fill_kind_even_odd, style_at(0).flags);
     TEST_ASSERT_TRUE(is_stroke_style(style_at(1)));
     TEST_ASSERT_EQUAL_FLOAT(2.0f, style_at(1).line_width);
-
-    const resolved_path r = resolve_path(0);
-    TEST_ASSERT_TRUE(r.is_fill);
-    TEST_ASSERT_TRUE(r.is_stroke);
     assert_stream_invariants();
 }
 
@@ -344,7 +282,7 @@ void test_dropped_path_does_not_disturb_next_path(void)
     set_fill(kvg_fill_non_zero);
     triangle(5.0f);
 
-    ASSERT_TAGS(T, PATH | F, TRI);
+    ASSERT_TAGS(PATH, TRI);
     TEST_ASSERT_EQUAL_FLOAT(5.0f, kvg__points_get(&api->encoder.points, 0)->x);
     assert_stream_invariants();
 }
@@ -360,9 +298,9 @@ void test_same_styles_are_pushed_once(void)
     triangle(10.0f);
 
     ASSERT_TAGS(
-        T, PATH | F | S, TRI,
-        PATH | F | S, TRI,
-        PATH | F | S, TRI
+        PATH, TRI,
+        PATH, TRI,
+        PATH, TRI
     );
     TEST_ASSERT_EQUAL_UINT64(2, api->encoder.styles.len);
     TEST_ASSERT_FALSE(is_stroke_style(style_at(0)));
@@ -380,9 +318,9 @@ void test_changed_stroke_pushes_whole_group(void)
     triangle(10.0f);
 
     ASSERT_TAGS(
-        T, PATH | F | S, TRI,
-        PATH | F | S, TRI,
-        PATH | F | S, TRI
+        PATH, TRI,
+        PATH, TRI,
+        PATH, TRI
     );
     // the unchanged fill is pushed again with the new stroke
     TEST_ASSERT_EQUAL_UINT64(4, api->encoder.styles.len);
@@ -400,7 +338,7 @@ void test_changed_fill_rule_pushes(void)
     set_fill(kvg_fill_even_odd);
     triangle(5.0f);
 
-    ASSERT_TAGS(T, PATH | F, TRI, PATH | F, TRI);
+    ASSERT_TAGS(PATH, TRI, PATH, TRI);
     TEST_ASSERT_EQUAL_UINT64(2, api->encoder.styles.len);
     TEST_ASSERT_EQUAL_HEX32(kvg__style_kind_fill | kvg__style_fill_kind_even_odd, style_at(1).flags);
     assert_stream_invariants();
@@ -454,9 +392,9 @@ void test_group_length_change_pushes(void)
     triangle(10.0f);
 
     ASSERT_TAGS(
-        T, PATH | F | S, TRI,
-        PATH | F, TRI,
-        PATH | F | S, TRI
+        PATH, TRI,
+        PATH, TRI,
+        PATH, TRI
     );
     // groups [fill, stroke] [fill] [fill, stroke]
     TEST_ASSERT_EQUAL_UINT64(5, api->encoder.styles.len);
@@ -475,7 +413,7 @@ void test_fill_only_and_stroke_only_do_not_alias(void)
     set_stroke_width(2.0f);
     triangle(5.0f);
 
-    ASSERT_TAGS(T, PATH | F, TRI, PATH | S, TRI);
+    ASSERT_TAGS(PATH, TRI, PATH, TRI);
     TEST_ASSERT_EQUAL_UINT64(2, api->encoder.styles.len);
     TEST_ASSERT_FALSE(is_stroke_style(style_at(0)));
     TEST_ASSERT_TRUE(is_stroke_style(style_at(1)));
@@ -489,8 +427,9 @@ void test_dedupe_spans_transform_changes(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(10.0f, 0.0f));
     triangle(0.0f);
 
-    ASSERT_TAGS(T, PATH | F, TRI, T, PATH | F, TRI);
+    ASSERT_TAGS(PATH, TRI, PATH, TRI);
     TEST_ASSERT_EQUAL_UINT64(1, api->encoder.styles.len);
+    TEST_ASSERT_EQUAL_UINT64(2, api->encoder.transforms.len);
     assert_stream_invariants();
 }
 
@@ -502,7 +441,7 @@ void test_same_transform_is_pushed_once(void)
     triangle(0.0f);
     triangle(5.0f);
 
-    ASSERT_TAGS(T, PATH | F, TRI, PATH | F, TRI);
+    ASSERT_TAGS(PATH, TRI, PATH, TRI);
     TEST_ASSERT_EQUAL_UINT64(1, api->encoder.transforms.len);
     assert_transform_equal((kvg_transform)KVG_IDENTITY, transform_at(0));
     assert_stream_invariants();
@@ -516,8 +455,7 @@ void test_changed_transform_is_pushed(void)
     triangle(0.0f);
 
     TEST_ASSERT_EQUAL_UINT64(2, api->encoder.transforms.len);
-    TEST_ASSERT_EQUAL_UINT32(0, resolve_path(0).transform_ix);
-    TEST_ASSERT_EQUAL_UINT32(1, resolve_path(1).transform_ix);
+    assert_transform_equal((kvg_transform)KVG_IDENTITY, transform_at(0));
     assert_transform_equal(translation(3.0f, 4.0f), transform_at(1));
     assert_stream_invariants();
 }
@@ -533,8 +471,8 @@ void test_transform_restored_by_pop_scope_is_pushed_again(void)
     triangle(0.0f);
 
     // dedupe only compares against the last transform pushed
-    ASSERT_TAGS(T, PATH | F, TRI, T, PATH | F, TRI, T, PATH | F, TRI);
-    TEST_ASSERT_EQUAL_UINT32(2, resolve_path(2).transform_ix);
+    ASSERT_TAGS(PATH, TRI, PATH, TRI, PATH, TRI);
+    TEST_ASSERT_EQUAL_UINT64(3, api->encoder.transforms.len);
     assert_transform_equal((kvg_transform)KVG_IDENTITY, transform_at(2));
     assert_stream_invariants();
 }
@@ -570,7 +508,7 @@ void test_nan_stroke_width_is_no_stroke(void)
     // and doesn't add a stroke to a filled path
     set_fill(kvg_fill_non_zero);
     triangle(0.0f);
-    ASSERT_TAGS(T, PATH | F, TRI);
+    ASSERT_TAGS(PATH, TRI);
     assert_stream_invariants();
 }
 
@@ -590,7 +528,7 @@ void test_styles_set_inside_path_apply_at_end_path(void)
     set_stroke_width(2.0f);
     TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
 
-    ASSERT_TAGS(T, PATH | F | S, LINE | START | END);
+    ASSERT_TAGS(PATH, LINE | START | END);
     assert_stream_invariants();
 }
 
@@ -609,9 +547,9 @@ void test_pop_scope_restores_styles(void)
 
     // back to fill only: a new group, since dedupe only knows the last one
     ASSERT_TAGS(
-        T, PATH | F, TRI,
-        PATH | F | S, TRI,
-        PATH | F, TRI
+        PATH, TRI,
+        PATH, TRI,
+        PATH, TRI
     );
     // groups [fill] [fill, stroke] [fill]
     TEST_ASSERT_EQUAL_UINT64(4, api->encoder.styles.len);
@@ -656,7 +594,7 @@ void test_new_frame_starts_a_fresh_encoding(void)
     triangle(0.0f);
 
     // the style and transform caches reset with the frame
-    ASSERT_TAGS(T, PATH | F | S, TRI);
+    ASSERT_TAGS(PATH, TRI);
     TEST_ASSERT_EQUAL_UINT64(2, api->encoder.styles.len);
     TEST_ASSERT_EQUAL_UINT64(1, api->encoder.transforms.len);
     TEST_ASSERT_EQUAL_UINT64(1, api->encoder.paths_n);
