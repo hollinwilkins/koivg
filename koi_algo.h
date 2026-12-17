@@ -52,11 +52,12 @@ PREFIX SUM
     Generated:
         unsigned NAME_prefix_groups_n(unsigned n)
             workgroups for n inputs: the length of the reduced buffer
-        koi_algo_result NAME_prefix_sum(inputs, reduced, monoids, n)
+        koi_result NAME_prefix_sum(inputs, reduced, monoids, n)
             launches the scan on the current koi context: monoids[i] is the
             combine of inputs [0, i), in order. reduced holds groups_n
-            monoids of scratch. Fails with koi_algo_too_large if groups_n
-            exceeds KOI_ALGO_MAX_GROUPS.
+            monoids of scratch. Returns KOI_ERROR_LIMIT_EXCEEDED, launching
+            nothing, if groups_n exceeds KOI_ALGO_MAX_GROUPS, and otherwise
+            the first failing koi_launch's result.
         KOI_ALGO_MONOID NAME_prefix_sum_sequential(inputs, monoids, n)
             the same exclusive scan as a host loop over host memory; returns
             the total. monoids may be NULL to only compute the total.
@@ -85,7 +86,7 @@ PREFIX SUM
         ... the same configuration ...
         #include "koi_algo.h"
 
-        koi_algo_result r = u32_sum_prefix_sum(d_in, d_reduced, d_out, n);
+        koi_result r = u32_sum_prefix_sum(d_in, d_reduced, d_out, n);
 
     Algorithm: three launches. reduce gives each workgroup's total with an
     ordered upsweep; scan_reduced turns the totals into exclusive workgroup
@@ -131,14 +132,6 @@ COMPILING & LINKING
 // macro that expands it first
 #define KOI_ALGO_LAUNCH(kernel, ...) koi_launch(kernel, __VA_ARGS__)
 
-typedef unsigned koi_algo_result;
-typedef enum koi_algo_result_enum
-{
-    koi_algo_ok = 0u,
-    koi_algo_error = 1u,       // a koi call failed
-    koi_algo_too_large = 2u,   // more workgroups than KOI_ALGO_MAX_GROUPS
-} koi_algo_result_enum;
-
 #endif // KOI_ALGO_H
 
 /************** PREFIX SUM ****************/
@@ -155,7 +148,7 @@ typedef enum koi_algo_result_enum
 
 KOI_ALGO_EXPORT unsigned KOI_ALGO_NAME_(prefix_groups_n)(unsigned n);
 
-KOI_ALGO_EXPORT koi_algo_result KOI_ALGO_NAME_(prefix_sum)(
+KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum)(
     koi_dptr(KOI_ALGO_INPUT) inputs,
     koi_dptr(KOI_ALGO_MONOID) reduced,
     koi_dptr(KOI_ALGO_MONOID) monoids,
@@ -340,34 +333,28 @@ KOI_ALGO_EXPORT unsigned KOI_ALGO_NAME_(prefix_groups_n)(const unsigned n)
     return (unsigned)(((unsigned long long)n + KOI_ALGO_WORKGROUP_SIZE - 1u) / KOI_ALGO_WORKGROUP_SIZE);
 }
 
-KOI_ALGO_EXPORT koi_algo_result KOI_ALGO_NAME_(prefix_sum)(
+KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum)(
     koi_dptr(KOI_ALGO_INPUT) inputs,
     koi_dptr(KOI_ALGO_MONOID) reduced,
     koi_dptr(KOI_ALGO_MONOID) monoids,
     const unsigned n
 )
 {
-    if (n == 0u) return koi_algo_ok;
+    if (n == 0u) return KOI_SUCCESS;
 
     const unsigned groups_n = KOI_ALGO_NAME_(prefix_groups_n)(n);
-    if (groups_n > KOI_ALGO_MAX_GROUPS) return koi_algo_too_large;
+    if (groups_n > KOI_ALGO_MAX_GROUPS) return KOI_ERROR_LIMIT_EXCEEDED;
 
     const koi_dim3 groups = koi_dim3_make(groups_n, 1, 1);
+    koi_result result;
 
-    if (KOI_ALGO_LAUNCH(KOI_ALGO_NAME_(prefix_reduce), groups, inputs, reduced, n) != KOI_SUCCESS)
-    {
-        return koi_algo_error;
-    }
-    if (KOI_ALGO_LAUNCH(KOI_ALGO_NAME_(prefix_scan_reduced), koi_dim3_make(1, 1, 1), reduced, groups_n) != KOI_SUCCESS)
-    {
-        return koi_algo_error;
-    }
-    if (KOI_ALGO_LAUNCH(KOI_ALGO_NAME_(prefix_scan), groups, inputs, reduced, monoids, n) != KOI_SUCCESS)
-    {
-        return koi_algo_error;
-    }
+    result = KOI_ALGO_LAUNCH(KOI_ALGO_NAME_(prefix_reduce), groups, inputs, reduced, n);
+    if (result != KOI_SUCCESS) return result;
 
-    return koi_algo_ok;
+    result = KOI_ALGO_LAUNCH(KOI_ALGO_NAME_(prefix_scan_reduced), koi_dim3_make(1, 1, 1), reduced, groups_n);
+    if (result != KOI_SUCCESS) return result;
+
+    return KOI_ALGO_LAUNCH(KOI_ALGO_NAME_(prefix_scan), groups, inputs, reduced, monoids, n);
 }
 
 KOI_ALGO_EXPORT KOI_ALGO_MONOID KOI_ALGO_NAME_(prefix_sum_sequential)(

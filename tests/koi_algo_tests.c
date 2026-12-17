@@ -213,7 +213,7 @@ static MONOID * NAME##_gpu_scan(const INPUT * const inputs, const unsigned n) \
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_reduced, (groups_n > 0 ? groups_n : 1) * sizeof(MONOID))); \
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_monoids, alloc_n * sizeof(MONOID))); \
     if (n > 0) TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(d_inputs, inputs, n * sizeof(INPUT))); \
-    TEST_ASSERT_EQUAL(koi_algo_ok, NAME##_prefix_sum(d_inputs, d_reduced, d_monoids, n)); \
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, NAME##_prefix_sum(d_inputs, d_reduced, d_monoids, n)); \
     MONOID * const monoids = malloc(alloc_n * sizeof(MONOID)); \
     TEST_ASSERT_NOT_NULL(monoids); \
     if (n > 0) TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(monoids, d_monoids, n * sizeof(MONOID))); \
@@ -450,7 +450,7 @@ void test_too_many_workgroups_is_refused(void)
     // one workgroup too many: refused before anything is launched
     const unsigned n = KOI_ALGO_MAX_GROUPS * WG + 1u;
     TEST_ASSERT_EQUAL_UINT32(KOI_ALGO_MAX_GROUPS + 1u, last_prefix_groups_n(n));
-    TEST_ASSERT_EQUAL(koi_algo_too_large, last_prefix_sum(d_inputs, d_reduced, d_monoids, n));
+    TEST_ASSERT_EQUAL(KOI_ERROR_LIMIT_EXCEEDED, last_prefix_sum(d_inputs, d_reduced, d_monoids, n));
 
     koi_free(d_inputs);
     koi_free(d_reduced);

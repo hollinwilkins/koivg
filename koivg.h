@@ -3044,13 +3044,13 @@ static kvg_result kvg__path_tag_scan_launch(
 )
 {
     // too many tags for one dispatch (65535 workgroups * 1024 tags) is an error
-    const koi_algo_result result = kvg__path_tag_prefix_sum(
+    const koi_result result = kvg__path_tag_prefix_sum(
         tag_words,
         reduced,
         monoids,
         kvg__path_tag_prefix_tag_words_n((unsigned)tags_n)
     );
-    return result == koi_algo_ok ? kvg_ok : kvg_error;
+    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
 #endif
