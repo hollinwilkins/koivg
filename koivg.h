@@ -994,10 +994,6 @@ typedef struct kvg__path_monoid
     kvg_u32 segment_index;
     kvg_u32 segment_offset;
     kvg_u32 path_index;
-    // tag index + 1 of the last subpath START tag (0 = none). A max, not a
-    // sum: positions are absolute, so combine stays commutative. The scan is
-    // exclusive, so for tag i the subpath starts at i if the tag has START,
-    // else at subpath_start - 1.
     kvg_u32 subpath_start;
 } kvg__path_monoid;
 
@@ -1139,6 +1135,18 @@ typedef struct kvg__style
 
 #define HWDS_SEGMENT_LIST_DECLARATION
 #define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__coverage_tags
+#define HWDS_ITEM kvg__coverage_tag
+#include "hw_ds.h"
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__draw_tags
+#define HWDS_ITEM kvg__draw_tag
+#include "hw_ds.h"
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
 #define HWDS_NAME kvg__points
 #define HWDS_ITEM kvg_point
 #include "hw_ds.h"
@@ -1152,12 +1160,16 @@ typedef enum kvg__encoder_bits_enum
 typedef struct kvg__encoder
 {
     mems_allocator allocator;
-    kvg_size last_styles_len;
-    kvg__style last_styles[2];
-    kvg__styles styles;
-    kvg__transforms transforms;
-    kvg__path_tags tags;
+
+    kvg__path_tags path_tags;
+    kvg__coverage_tags coverage_tags;
+    kvg__draw_tags draw_tags;
     kvg__points points;
+
+    kvg__transforms transforms;
+
+    kvg__styles fill_styles;
+    kvg__styles stroke_styles;
 
     kvg_size paths_n;
 } kvg__encoder;
@@ -1402,22 +1414,36 @@ static kvg_result kvg__encoder_init(
     const mems_allocator * allocator
 );
 
-static kvg_result kvg__encoder_push_styles(
+static kvg_result kvg__encoder_push_fill_style(
     kvg__encoder * encoder,
-    kvg_size styles_len,
-    const kvg__style * styles,
+    kvg_fill_kind kind,
+    kvg_bool * pushed
+);
+
+static kvg_result kvg__encoder_push_stroke_style(
+    kvg__encoder * encoder,
+    const kvg_stroke * stroke,
     kvg_bool * pushed
 );
 
 static kvg_result kvg__encoder_push_transform(
     kvg__encoder * encoder,
-    const kvg_transform * transform
+    const kvg_transform * transform,
+    kvg_bool * pushed
 );
 
 static kvg_result kvg__encoder_push_path(
     kvg__encoder * encoder,
     const kvg__path_tags * tags,
     const kvg__points * points
+);
+
+static kvg_result kvg__encoder_push_coverage(
+    kvg__encoder * encoder,
+    kvg__coverage_tag kind,
+    kvg_fill_kind fill,
+    const kvg_stroke * stroke,
+    const kvg_transform * transform
 );
 
 
@@ -2255,32 +2281,15 @@ KVG_EXPORT kvg_result kvg_end_path()
 
     if (!kvg__scope_has_fill(scope) && !kvg__scope_has_stroke(scope)) return kvg_ok;
 
-    const kvg_transform * const current_transform = kvg__transforms_get_last(&api->encoder.transforms);
-    if (
-        current_transform == KVG_NULL ||
-        !kvg_transform_equal(current_transform, &scope->transform)
-    )
-    {
-        KVG_TRY_GUARD(api, kvg__encoder_push_transform(&api->encoder, &scope->transform));
-    }
+    KVG_TRY_GUARD(api, kvg__encoder_push_coverage(
+        &api->encoder,
+        kvg__coverage_tag_path,
+        scope->fill,
+        &scope->stroke,
+        &scope->transform
+    ));
 
     KVG_TRY_GUARD(api, kvg__path_builder_finish(&api->path_builder));
-
-    const kvg_bool is_fill = kvg__scope_has_fill(scope);
-    const kvg_bool is_stroke = kvg__scope_has_stroke(scope);
-    kvg__style styles[2];
-    kvg_bool pushed_styles;
-
-    kvg_size style_i = 0;
-    if (is_fill) styles[style_i++] = kvg__style_from_fill(scope->fill);
-    if (is_stroke) styles[style_i++] = kvg__style_from_stroke(&scope->stroke);
-
-    KVG_TRY_GUARD(api, kvg__encoder_push_styles(
-        &api->encoder,
-        style_i,
-        styles,
-        &pushed_styles
-    ));
 
     KVG_TRY_GUARD(api, kvg__encoder_push_path(
         &api->encoder,
@@ -2860,37 +2869,55 @@ static kvg_result kvg__encoder_init(
     return kvg_ok;
 }
 
-static kvg_result kvg__encoder_push_styles(
+static kvg_result kvg__encoder_push_fill_style(
     kvg__encoder * const encoder,
-    const kvg_size styles_len,
-    const kvg__style * const styles,
+    const kvg_fill_kind kind,
     kvg_bool * const pushed
 )
 {
-    if (encoder->last_styles_len == styles_len)
-    {
-        kvg_bool is_equal = kvg_true;
-        for (kvg_size i = 0; i < styles_len; i++)
-        {
-            is_equal &= kvg__style_equal(encoder->last_styles[i], styles[i]);
-        }
+    const kvg__style * const last_style = kvg__styles_get_last(&encoder->fill_styles);
+    const kvg__style style = kvg__style_from_fill(kind);
 
-        if (is_equal)
-        {
-            *pushed = kvg_false;
-            return kvg_ok;
-        }
+    if (
+        last_style != KVG_NULL &&
+        kvg__style_equal(style, *last_style)
+    )
+    {
+        *pushed = kvg_false;
+        return kvg_ok;
     }
 
-    for (kvg_size i = 0; i < styles_len; i++)
+    kvg__style * const add_style = kvg__styles_append_alloc(&encoder->fill_styles, &encoder->allocator);
+    if (add_style == KVG_NULL) return kvg_alloc;
+
+    *add_style = style;
+    *pushed = kvg_true;
+
+    return kvg_ok;
+}
+
+static kvg_result kvg__encoder_push_stroke_style(
+    kvg__encoder * const encoder,
+    const kvg_stroke * const stroke,
+    kvg_bool * const pushed
+)
+{
+    const kvg__style * const last_style = kvg__styles_get_last(&encoder->stroke_styles);
+    const kvg__style style = kvg__style_from_stroke(stroke);
+
+    if (
+        last_style != KVG_NULL &&
+        kvg__style_equal(style, *last_style)
+    )
     {
-        kvg__style * const add_style = kvg__styles_append_alloc(&encoder->styles, &encoder->allocator);
-        if (add_style == KVG_NULL) return kvg_alloc;
-        *add_style = styles[i];
-        encoder->last_styles[i] = styles[i];
+        *pushed = kvg_false;
+        return kvg_ok;
     }
 
-    encoder->last_styles_len = styles_len;
+    kvg__style * const add_style = kvg__styles_append_alloc(&encoder->stroke_styles, &encoder->allocator);
+    if (add_style == KVG_NULL) return kvg_alloc;
+
+    *add_style = style;
     *pushed = kvg_true;
 
     return kvg_ok;
@@ -2898,14 +2925,25 @@ static kvg_result kvg__encoder_push_styles(
 
 static kvg_result kvg__encoder_push_transform(
     kvg__encoder * const encoder,
-    const kvg_transform * const transform
+    const kvg_transform * const transform,
+    kvg_bool * const pushed
 )
 {
+    const kvg_transform * const last_transform = kvg__transforms_get_last(&encoder->transforms);
+    if (
+        last_transform != KVG_NULL &&
+        kvg_transform_equal(last_transform, transform)
+    )
+    {
+        *pushed = kvg_false;
+        return kvg_ok;
+    }
+
     kvg_transform * const add_transform = kvg__transforms_append_alloc(&encoder->transforms, &encoder->allocator);
     if (add_transform == KVG_NULL) return kvg_alloc;
 
     *add_transform = *transform;
-    // TODO: need to push a transform tag to coverage stream when it exists
+    *pushed = kvg_true;
 
     return kvg_ok;
 }
@@ -2916,15 +2954,16 @@ static kvg_result kvg__encoder_push_path(
     const kvg__points * const points
 )
 {
-    kvg__path_tag * const end_tag = kvg__path_tags_append_alloc(
-        &encoder->tags,
+    kvg__path_tag * const path_tag = kvg__path_tags_append_alloc(
+        &encoder->path_tags,
         &encoder->allocator
     );
-    if (end_tag == KVG_NULL) return kvg_alloc;
-    *end_tag = kvg__path_tag_path;
+    if (path_tag == KVG_NULL) return kvg_alloc;
+
+    *path_tag = kvg__path_tag_path;
 
     if (!kvg__path_tags_append_list_alloc(
-        &encoder->tags,
+        &encoder->path_tags,
         &encoder->allocator,
         tags
     )) return kvg_alloc;
@@ -2936,6 +2975,74 @@ static kvg_result kvg__encoder_push_path(
     )) return kvg_alloc;
 
     encoder->paths_n++;
+
+    return kvg_ok;
+}
+
+static kvg_result kvg__encoder_push_coverage(
+    kvg__encoder * const encoder,
+    const kvg__coverage_tag kind,
+    const kvg_fill_kind fill,
+    const kvg_stroke * const stroke,
+    const kvg_transform * const transform
+)
+{
+    kvg_bool pushed_fill_style = kvg_false,
+        pushed_stroke_style = kvg_false,
+        pushed_transform = kvg_false;
+
+    const kvg_bool is_fill = fill != kvg_fill_none;
+
+    KVG_TRY(kvg__encoder_push_transform(
+        encoder,
+        transform,
+        &pushed_transform
+    ));
+
+    if (is_fill)
+    {
+        KVG_TRY(kvg__encoder_push_fill_style(
+            encoder,
+            fill,
+            &pushed_fill_style
+        ));
+
+        kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(
+            &encoder->coverage_tags,
+            &encoder->allocator
+        );
+        if (coverage_tag == KVG_NULL) return kvg_alloc;
+
+        *coverage_tag = kind |
+            kvg__coverage_tag_fill |
+            (kvg__coverage_tag)pushed_fill_style * kvg__coverage_tag_style |
+            (kvg__coverage_tag)pushed_transform * kvg__coverage_tag_transform;
+
+        pushed_transform = kvg_false;
+    }
+
+    if (kvg__stroke_has_width(stroke))
+    {
+        KVG_TRY(kvg__encoder_push_stroke_style(
+            encoder,
+            stroke,
+            &pushed_stroke_style
+        ));
+
+        kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(
+            &encoder->coverage_tags,
+            &encoder->allocator
+        );
+        if (coverage_tag == KVG_NULL) return kvg_alloc;
+
+        *coverage_tag = kind |
+            kvg__coverage_tag_stroke |
+            (kvg__coverage_tag)pushed_stroke_style * kvg__coverage_tag_style |
+            (kvg__coverage_tag)pushed_transform * kvg__coverage_tag_transform |
+            (is_fill ? kvg__coverage_tag_previous : 0);
+
+        pushed_transform = kvg_false;
+    }
 
     return kvg_ok;
 }
@@ -3025,14 +3132,14 @@ static void kvg__encoder_pack_tags(
     kvg_u32 * const words
 )
 {
-    const kvg_size tags_n = encoder->tags.len;
+    const kvg_size tags_n = encoder->path_tags.len;
     const kvg_u32 words_n = kvg__path_tag_prefix_tag_words_n((unsigned)tags_n);
     if (words_n > 0) words[words_n - 1] = 0;
 
     kvg_u8 * const bytes = (kvg_u8 *)words;
     for (kvg_size i = 0; i < tags_n; i++)
     {
-        bytes[i] = *kvg__path_tags_get(&encoder->tags, i);
+        bytes[i] = *kvg__path_tags_get(&encoder->path_tags, i);
     }
 }
 

@@ -324,7 +324,7 @@ void test_encoder_stream(void)
 {
     encode_scene();
     const kvg__encoder * const encoder = &kvg_get_api()->encoder;
-    const kvg_size tags_n = encoder->tags.len;
+    const kvg_size tags_n = encoder->path_tags.len;
     TEST_ASSERT_TRUE(tags_n > KVG__PATH_TAG_SCAN_TAGS_PER_WG * 2);
 
     const kvg_u32 words_n = kvg__path_tag_prefix_tag_words_n((unsigned)tags_n);
@@ -335,7 +335,7 @@ void test_encoder_stream(void)
     const kvg_u8 * const bytes = (const kvg_u8 *)words;
     for (kvg_size i = 0; i < tags_n; i++)
     {
-        TEST_ASSERT_EQUAL_HEX8(*kvg__path_tags_get(&encoder->tags, i), bytes[i]);
+        TEST_ASSERT_EQUAL_HEX8(*kvg__path_tags_get(&encoder->path_tags, i), bytes[i]);
     }
     for (kvg_size i = tags_n; i < (kvg_size)words_n * 4u; i++)
     {
