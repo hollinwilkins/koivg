@@ -172,7 +172,8 @@ KOI_ALGO_EXPORT KOI_ALGO_MONOID KOI_ALGO_NAME_(prefix_sum_sequential)(
 // words holding tags_n tags
 __host__ __device__ static unsigned KOI_ALGO_NAME_(prefix_tag_words_n)(const unsigned tags_n)
 {
-    return (unsigned)(((unsigned long long)tags_n + 3u) / 4u);
+    // no 64-bit integers in device code, and no overflow near UINT_MAX
+    return (tags_n >> 2u) + ((tags_n & 3u) != 0u ? 1u : 0u);
 }
 
 // combine of tags [0, tag_i)

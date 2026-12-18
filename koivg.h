@@ -1044,6 +1044,8 @@ KVG_EXPORT void kvg_transform_line_to_line(
 #ifndef KOIVG_IMPLEMENTED
 #define KOIVG_IMPLEMENTED
 
+#include <stdatomic.h>
+
 typedef enum kvg__path_tag_enum
 {
     kvg__path_tag_line_to = 1u,
@@ -1173,6 +1175,43 @@ typedef struct kvg__layer_monoid
     kvg_u32 pops;
     kvg_u32 pushes;
 } kvg__layer_monoid;
+
+typedef struct kvg__line
+{
+    koi_f32_2 p0;
+    koi_f32_2 p1;
+    kvg_u32 coverage_index;
+    kvg_u32 _reserved;
+} kvg__line;
+
+typedef struct kvg__segment
+{
+    koi_f32_2 fill_start;
+    koi_f32_2 stroke_front;
+    koi_f32_2 stroke_back;
+    kvg_u32 coverage_index;
+    kvg_u32 _reserved;
+} kvg__segment;
+
+typedef struct kvg__bump
+{
+    kvg_u32 failed;
+    kvg_u32 lines;
+} kvg__bump;
+
+typedef enum kvg__bump_stage_enum
+{
+    kvg__bump_stage_flatten = 1u << 0u,
+} kvg__bump_stage_enum;
+
+typedef enum kvg__bump_slot_enum
+{
+    kvg__bump_slot_failed = 0,
+    kvg__bump_slot_lines = 1,
+    kvg__bump_slot_n,
+} kvg__bump_slot_enum;
+
+typedef char kvg__bump_size_check[sizeof(kvg__bump) == kvg__bump_slot_n * sizeof(kvg_u32) ? 1 : -1];
 
 typedef enum kvg__style_kind_enum
 {
@@ -1554,6 +1593,10 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg_u32) layer_events;
     koi_dptr(kvg__layer_monoid) layer_monoids;
     koi_dptr(kvg__layer_monoid) layer_reduced;
+
+    koi_dptr(kvg__bump) bump;
+    koi_dptr(kvg__segment) segments;
+    koi_dptr(kvg__line) lines;
 } kvg__frame_buffers;
 
 typedef struct kvg__device
@@ -4669,7 +4712,6 @@ static void kvg__focal_data_init(
 
     const float fr1 = sr1 / KVG_FABSF(1.0f - focal_x);
 
-    // is focal on the circle
     if (KVG_FABSF(1.0f - fr1) < KVG__NEAR_ZERO_TOLERANCE)
     {
         kvg_transform_then_scale_uniform(&t2, 0.5);
@@ -4693,8 +4735,6 @@ static void kvg__focal_data_init(
     };
 }
 
-// base = canonicalization; after this it also undoes the brush's own
-// transform. Unlike scriblz, the scope transform is not baked in.
 static void kvg__brush_space(kvg_transform * const base, const kvg_transform * const brush_transform)
 {
     if (brush_transform == KVG_NULL) return;
@@ -5006,7 +5046,6 @@ KVG_EXPORT kvg_result kvg_create_image_brush(
     }
     else
     {
-        // rect is relative to the image
         KVG_ENSURE_GUARD(api, kvg_error, image->rect->min.x <= image->rect->max.x);
         KVG_ENSURE_GUARD(api, kvg_error, image->rect->min.y <= image->rect->max.y);
         x = allocation->rect.x + image->rect->min.x;
@@ -5181,8 +5220,6 @@ __host__ __device__ static kvg__path_monoid kvg__path_monoid_combine(
     };
 }
 
-// word_i is the word's index in the tag stream, for the absolute positions
-// of the subpath_start lane
 __host__ __device__ static kvg__path_monoid kvg__path_monoid_from_word(
     const unsigned word,
     const unsigned word_i
@@ -5195,7 +5232,6 @@ __host__ __device__ static kvg__path_monoid kvg__path_monoid_from_word(
     const unsigned end = (word >> 3u) & ones;
     const unsigned path = (word >> 5u) & ones;
 
-    // 1 + byte position of the last START in the word, 0 if none
     const unsigned last_start =
         (start & 0x01000000u) ? 4u :
         (start & 0x00010000u) ? 3u :
@@ -5566,9 +5602,1270 @@ static kvg_result kvg__layer_scan_launch(
     return result == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
+/************** GPU: TAG SEARCH ****************/
+
+#define KVG__NOT_FOUND 0xffffffffu
+
+#define KVG__DEFINE_TAG_SEARCH(NAME, MONOID, FROM_WORD, LANE, WG) \
+__host__ __device__ static unsigned NAME( \
+    const unsigned * const tag_words, \
+    const MONOID * const word_monoids, \
+    const MONOID * const group_prefixes, \
+    const unsigned words_n, \
+    const unsigned k \
+) \
+{ \
+    if (words_n == 0u) return KVG__NOT_FOUND; \
+\
+    unsigned lo = 0u; \
+    unsigned hi = (words_n + (WG) - 1u) / (WG); \
+    while (hi - lo > 1u) \
+    { \
+        const unsigned mid = (lo + hi) >> 1u; \
+        if (group_prefixes[mid].LANE <= k) lo = mid; \
+        else hi = mid; \
+    } \
+\
+    hi = lo * (WG) + (WG) < words_n ? lo * (WG) + (WG) : words_n; \
+    lo = lo * (WG); \
+    while (hi - lo > 1u) \
+    { \
+        const unsigned mid = (lo + hi) >> 1u; \
+        if (word_monoids[mid].LANE <= k) lo = mid; \
+        else hi = mid; \
+    } \
+\
+    const unsigned base = word_monoids[lo].LANE; \
+    const unsigned word = tag_words[lo]; \
+    for (unsigned b = 0u; b < 4u; b++) \
+    { \
+        const unsigned through = 0xffffffffu >> ((3u - b) * 8u); \
+        if (base + FROM_WORD(word & through, lo).LANE > k) return lo * 4u + b; \
+    } \
+    return KVG__NOT_FOUND; \
+}
+
+KVG__DEFINE_TAG_SEARCH(
+    kvg__coverage_find_path,
+    kvg__coverage_monoid,
+    kvg__coverage_monoid_from_word,
+    path_index,
+    KVG__COVERAGE_TAG_SCAN_WG
+)
+
+__host__ __device__ static unsigned kvg__tag_byte(const unsigned * const tag_words, const unsigned tag_i)
+{
+    return (tag_words[tag_i >> 2u] >> ((tag_i & 3u) * 8u)) & 0xffu;
+}
+
+/************** GPU: FLATTEN ****************/
+
+
+#define KVG__FLATTEN_WG 256u
+#define KVG__FLATTEN_TOLERANCE 0.25f
+#define KVG__FLATTEN_MAX_LINES 100.0f
+
+#define KVG__DERIV_THRESH 1e-6f
+#define KVG__DERIV_THRESH_SQUARED (KVG__DERIV_THRESH * KVG__DERIV_THRESH)
+#define KVG__DERIV_EPS 1e-6f
+#define KVG__SUBDIV_LIMIT (1.0f / 65536.0f)
+#define KVG__K1_THRESH 1e-3f
+#define KVG__DIST_THRESH 1e-3f
+
+typedef struct kvg__cubic
+{
+    koi_f32_2 p0;
+    koi_f32_2 p1;
+    koi_f32_2 p2;
+    koi_f32_2 p3;
+} kvg__cubic;
+
+typedef struct kvg__cubic_params
+{
+    float th0;
+    float th1;
+    float chord_len;
+    float err;
+} kvg__cubic_params;
+
+typedef struct kvg__euler_params
+{
+    float th0;
+    float k0;
+    float k1;
+    float ch;
+} kvg__euler_params;
+
+typedef struct kvg__euler_seg
+{
+    koi_f32_2 p0;
+    koi_f32_2 p1;
+    kvg__euler_params params;
+} kvg__euler_seg;
+
+typedef struct kvg__point_deriv
+{
+    koi_f32_2 point;
+    koi_f32_2 deriv;
+} kvg__point_deriv;
+
+typedef enum kvg__espc_robust_enum
+{
+    kvg__espc_robust_normal = 0,
+    kvg__espc_robust_low_k1 = 1,
+    kvg__espc_robust_low_dist = 2,
+} kvg__espc_robust_enum;
+
+typedef struct kvg__line_sink
+{
+    unsigned capacity;
+    unsigned coverage_index;
+} kvg__line_sink;
+
+__device__ static kvg_transform kvg__transform_identity(void)
+{
+    return (kvg_transform){ .c = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f } };
+}
+
+__device__ static koi_f32_2 kvg__transform_apply(const kvg_transform t, const koi_f32_2 p)
+{
+    return koi_f32_2_make(
+        t.c[0] * p.x + t.c[2] * p.y + t.c[4],
+        t.c[1] * p.x + t.c[3] * p.y + t.c[5]
+    );
+}
+
+__device__ static kvg_bool kvg__f2_equal(const koi_f32_2 a, const koi_f32_2 b)
+{
+    return a.x == b.x && a.y == b.y;
+}
+
+__device__ static float kvg__signf(const float x)
+{
+    return x > 0.0f ? 1.0f : (x < 0.0f ? -1.0f : 0.0f);
+}
+
+__device__ static float kvg__pow_1_5_signed(const float x)
+{
+    return x * sqrtf(fabsf(x));
+}
+
+__device__ static float kvg__pow_2_3_signed(const float x)
+{
+    return powf(fabsf(x), 2.0f / 3.0f) * kvg__signf(x);
+}
+
+__device__ static kvg__cubic_params kvg__cubic_from_points_derivs(
+    const koi_f32_2 p0,
+    const koi_f32_2 p1,
+    const koi_f32_2 q0,
+    const koi_f32_2 q1,
+    const float dt
+)
+{
+    const koi_f32_2 chord = koi_f32_2_sub(p1, p0);
+    const float chord_squared = koi_f32_2_dot(chord, chord);
+    const float chord_len = sqrtf(chord_squared);
+    if (chord_squared < KVG__DERIV_THRESH_SQUARED)
+    {
+        const float chord_err = sqrtf((9.0f / 32.0f) * (koi_f32_2_dot(q0, q0) + koi_f32_2_dot(q1, q1))) * dt;
+        return (kvg__cubic_params){ 0.0f, 0.0f, KVG__DERIV_THRESH, chord_err };
+    }
+
+    const float scale = dt / chord_squared;
+    const koi_f32_2 h0 = koi_f32_2_make(q0.x * chord.x + q0.y * chord.y, q0.y * chord.x - q0.x * chord.y);
+    const float th0 = atan2f(h0.y, h0.x);
+    const float d0 = koi_f32_2_length(h0) * scale;
+    const koi_f32_2 h1 = koi_f32_2_make(q1.x * chord.x + q1.y * chord.y, q1.x * chord.y - q1.y * chord.x);
+    const float th1 = atan2f(h1.y, h1.x);
+    const float d1 = koi_f32_2_length(h1) * scale;
+
+    // error of geometric Hermite interpolation to an Euler spiral
+    const float cth0 = cosf(th0);
+    const float cth1 = cosf(th1);
+    float err = 2.0f;
+    if (cth0 * cth1 >= 0.0f)
+    {
+        const float e0 = (2.0f / 3.0f) / fmaxf(1.0f + cth0, 1e-9f);
+        const float e1 = (2.0f / 3.0f) / fmaxf(1.0f + cth1, 1e-9f);
+        const float s0 = sinf(th0);
+        const float s1 = sinf(th1);
+        const float s01 = cth0 * s1 + cth1 * s0;
+        const float amin = 0.15f * (2.0f * e0 * s0 + 2.0f * e1 * s1 - e0 * e1 * s01);
+        const float a = 0.15f * (2.0f * d0 * s0 + 2.0f * d1 * s1 - d0 * d1 * s01);
+        const float aerr = fabsf(a - amin);
+        const float symm = fabsf(th0 + th1);
+        const float asymm = fabsf(th0 - th1);
+        const float dist = koi_f32_2_length(koi_f32_2_make(d0 - e0, d1 - e1));
+        const float symm2 = symm * symm;
+        const float ctr = (4.625e-6f * symm * symm2 + 7.5e-3f * asymm) * symm2;
+        const float halo = (5e-3f * symm + 7e-2f * asymm) * dist;
+        err = ctr + 1.55f * aerr + halo;
+    }
+    err *= chord_len;
+    return (kvg__cubic_params){ th0, th1, chord_len, err };
+}
+
+__device__ static kvg__euler_params kvg__es_params_from_angles(const float th0, const float th1)
+{
+    const float k0 = th0 + th1;
+    const float dth = th1 - th0;
+    const float d2 = dth * dth;
+    const float k2 = k0 * k0;
+    float a = 6.0f;
+    a -= d2 * (1.0f / 70.0f);
+    a -= (d2 * d2) * (1.0f / 10780.0f);
+    a += (d2 * d2 * d2) * 2.769178184818219e-07f;
+    const float b = -0.1f + d2 * (1.0f / 4200.0f) + d2 * d2 * 1.6959677820260655e-05f;
+    const float c = -1.0f / 1400.0f + d2 * 6.84915970574303e-05f - k2 * 7.936475029053326e-06f;
+    a += (b + c * k2) * k2;
+    const float k1 = dth * a;
+
+    // chord
+    float ch = 1.0f;
+    ch -= d2 * (1.0f / 40.0f);
+    ch += (d2 * d2) * 0.00034226190482569864f;
+    ch -= (d2 * d2 * d2) * 1.9349474568904524e-06f;
+    const float b_ = -1.0f / 24.0f + d2 * 0.0024702380951963226f - d2 * d2 * 3.7297408997537985e-05f;
+    const float c_ = 1.0f / 1920.0f - d2 * 4.87350869747975e-05f - k2 * 3.1001936068463107e-06f;
+    ch += (b_ + c_ * k2) * k2;
+    return (kvg__euler_params){ th0, k0, k1, ch };
+}
+
+__device__ static float kvg__es_params_eval_th(const kvg__euler_params params, const float t)
+{
+    return (params.k0 + 0.5f * params.k1 * (t - 1.0f)) * t - params.th0;
+}
+
+__device__ static koi_f32_2 kvg__integ_euler_10(const float k0, const float k1)
+{
+    const float t1_1 = k0;
+    const float t1_2 = 0.5f * k1;
+    const float t2_2 = t1_1 * t1_1;
+    const float t2_3 = 2.0f * (t1_1 * t1_2);
+    const float t2_4 = t1_2 * t1_2;
+    const float t3_4 = t2_2 * t1_2 + t2_3 * t1_1;
+    const float t3_6 = t2_4 * t1_2;
+    const float t4_4 = t2_2 * t2_2;
+    const float t4_5 = 2.0f * (t2_2 * t2_3);
+    const float t4_6 = 2.0f * (t2_2 * t2_4) + t2_3 * t2_3;
+    const float t4_7 = 2.0f * (t2_3 * t2_4);
+    const float t4_8 = t2_4 * t2_4;
+    const float t5_6 = t4_4 * t1_2 + t4_5 * t1_1;
+    const float t5_8 = t4_6 * t1_2 + t4_7 * t1_1;
+    const float t6_6 = t4_4 * t2_2;
+    const float t6_7 = t4_4 * t2_3 + t4_5 * t2_2;
+    const float t6_8 = t4_4 * t2_4 + t4_5 * t2_3 + t4_6 * t2_2;
+    const float t7_8 = t6_6 * t1_2 + t6_7 * t1_1;
+    const float t8_8 = t6_6 * t2_2;
+    float u = 1.0f;
+    u -= (1.0f / 24.0f) * t2_2 + (1.0f / 160.0f) * t2_4;
+    u += (1.0f / 1920.0f) * t4_4 + (1.0f / 10752.0f) * t4_6 + (1.0f / 55296.0f) * t4_8;
+    u -= (1.0f / 322560.0f) * t6_6 + (1.0f / 1658880.0f) * t6_8;
+    u += (1.0f / 92897280.0f) * t8_8;
+    float v = (1.0f / 12.0f) * t1_2;
+    v -= (1.0f / 480.0f) * t3_4 + (1.0f / 2688.0f) * t3_6;
+    v += (1.0f / 53760.0f) * t5_6 + (1.0f / 276480.0f) * t5_8;
+    v -= (1.0f / 11612160.0f) * t7_8;
+    return koi_f32_2_make(u, v);
+}
+
+__device__ static koi_f32_2 kvg__es_params_eval(const kvg__euler_params params, const float t)
+{
+    const float thm = kvg__es_params_eval_th(params, t * 0.5f);
+    const float k0 = params.k0;
+    const float k1 = params.k1;
+    const koi_f32_2 uv = kvg__integ_euler_10((k0 + k1 * (0.5f * t - 0.5f)) * t, k1 * t * t);
+    const float scale = t / params.ch;
+    const float s = scale * sinf(thm);
+    const float c = scale * cosf(thm);
+    return koi_f32_2_make(uv.x * c - uv.y * s, -uv.y * c - uv.x * s);
+}
+
+__device__ static koi_f32_2 kvg__es_params_eval_with_offset(
+    const kvg__euler_params params,
+    const float t,
+    const float offset
+)
+{
+    const float th = kvg__es_params_eval_th(params, t);
+    const koi_f32_2 v = koi_f32_2_make(offset * sinf(th), offset * cosf(th));
+    return koi_f32_2_add(kvg__es_params_eval(params, t), v);
+}
+
+__device__ static koi_f32_2 kvg__es_seg_eval_with_offset(
+    const kvg__euler_seg es,
+    const float t,
+    const float normalized_offset
+)
+{
+    const koi_f32_2 chord = koi_f32_2_sub(es.p1, es.p0);
+    const koi_f32_2 xy = kvg__es_params_eval_with_offset(es.params, t, normalized_offset);
+    return koi_f32_2_add(es.p0, koi_f32_2_make(
+        chord.x * xy.x - chord.y * xy.y,
+        chord.x * xy.y + chord.y * xy.x
+    ));
+}
+
+#define KVG__ESPC_BREAK1 0.8f
+#define KVG__ESPC_BREAK2 1.25f
+#define KVG__ESPC_BREAK3 2.1f
+#define KVG__ESPC_SIN_SCALE 1.0976991822760038f
+#define KVG__ESPC_QUAD_A1 0.6406f
+#define KVG__ESPC_QUAD_B1 -0.81f
+#define KVG__ESPC_QUAD_C1 0.9148117935952064f
+#define KVG__ESPC_QUAD_A2 0.5f
+#define KVG__ESPC_QUAD_B2 -0.156f
+#define KVG__ESPC_QUAD_C2 0.16145779359520596f
+#define KVG__ESPC_QUAD_W1 (0.5f * KVG__ESPC_QUAD_B1 / KVG__ESPC_QUAD_A1)
+#define KVG__ESPC_QUAD_V1 (1.0f / KVG__ESPC_QUAD_A1)
+#define KVG__ESPC_QUAD_U1 (KVG__ESPC_QUAD_W1 * KVG__ESPC_QUAD_W1 - KVG__ESPC_QUAD_C1 / KVG__ESPC_QUAD_A1)
+#define KVG__ESPC_QUAD_W2 (0.5f * KVG__ESPC_QUAD_B2 / KVG__ESPC_QUAD_A2)
+#define KVG__ESPC_QUAD_V2 (1.0f / KVG__ESPC_QUAD_A2)
+#define KVG__ESPC_QUAD_U2 (KVG__ESPC_QUAD_W2 * KVG__ESPC_QUAD_W2 - KVG__ESPC_QUAD_C2 / KVG__ESPC_QUAD_A2)
+#define KVG__FRAC_PI_4 0.7853981633974483f
+#define KVG__CBRT_9_8 1.040041911525952f
+
+__device__ static float kvg__espc_int_approx(const float x)
+{
+    const float y = fabsf(x);
+    float a;
+    if (y < KVG__ESPC_BREAK1)
+    {
+        a = sinf(KVG__ESPC_SIN_SCALE * y) * (1.0f / KVG__ESPC_SIN_SCALE);
+    }
+    else if (y < KVG__ESPC_BREAK2)
+    {
+        a = (2.8284271247461903f / 3.0f) * kvg__pow_1_5_signed(y - 1.0f) + KVG__FRAC_PI_4;
+    }
+    else if (y < KVG__ESPC_BREAK3)
+    {
+        a = (KVG__ESPC_QUAD_A1 * y + KVG__ESPC_QUAD_B1) * y + KVG__ESPC_QUAD_C1;
+    }
+    else
+    {
+        a = (KVG__ESPC_QUAD_A2 * y + KVG__ESPC_QUAD_B2) * y + KVG__ESPC_QUAD_C2;
+    }
+    return a * kvg__signf(x);
+}
+
+__device__ static float kvg__espc_int_inv_approx(const float x)
+{
+    const float y = fabsf(x);
+    float a;
+    if (y < 0.7010707591262915f)
+    {
+        a = asinf(y * KVG__ESPC_SIN_SCALE) * (1.0f / KVG__ESPC_SIN_SCALE);
+    }
+    else if (y < 0.903249293595206f)
+    {
+        a = kvg__pow_2_3_signed(y - KVG__FRAC_PI_4) * KVG__CBRT_9_8 + 1.0f;
+    }
+    else if (y < 2.038857793595206f)
+    {
+        a = sqrtf(KVG__ESPC_QUAD_U1 + KVG__ESPC_QUAD_V1 * y) - KVG__ESPC_QUAD_W1;
+    }
+    else
+    {
+        a = sqrtf(KVG__ESPC_QUAD_U2 + KVG__ESPC_QUAD_V2 * y) - KVG__ESPC_QUAD_W2;
+    }
+    return a * kvg__signf(x);
+}
+
+__device__ static kvg__point_deriv kvg__eval_cubic_and_deriv(const kvg__cubic c, const float t)
+{
+    const float m = 1.0f - t;
+    const float mm = m * m;
+    const float mt = m * t;
+    const float tt = t * t;
+    const koi_f32_2 p = koi_f32_2_add(
+        koi_f32_2_scale(c.p0, mm * m),
+        koi_f32_2_scale(
+            koi_f32_2_add(
+                koi_f32_2_add(koi_f32_2_scale(c.p1, 3.0f * mm), koi_f32_2_scale(c.p2, 3.0f * mt)),
+                koi_f32_2_scale(c.p3, tt)
+            ),
+            t
+        )
+    );
+    const koi_f32_2 q = koi_f32_2_add(
+        koi_f32_2_add(
+            koi_f32_2_scale(koi_f32_2_sub(c.p1, c.p0), mm),
+            koi_f32_2_scale(koi_f32_2_sub(c.p2, c.p1), 2.0f * mt)
+        ),
+        koi_f32_2_scale(koi_f32_2_sub(c.p3, c.p2), tt)
+    );
+    return (kvg__point_deriv){ p, q };
+}
+
+__device__ static unsigned kvg__lines_alloc(
+    _Atomic unsigned * const bump,
+    const kvg__line_sink sink,
+    const unsigned n
+)
+{
+    const unsigned line_i = atomic_fetch_add_explicit(&bump[kvg__bump_slot_lines], n, memory_order_relaxed);
+    if (line_i + n > sink.capacity || line_i + n < line_i)
+    {
+        atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_flatten, memory_order_relaxed);
+    }
+    return line_i;
+}
+
+__device__ static void kvg__line_write(
+    kvg__line * const lines,
+    const kvg__line_sink sink,
+    const unsigned line_i,
+    const koi_f32_2 p0,
+    const koi_f32_2 p1
+)
+{
+    if (line_i < sink.capacity)
+    {
+        lines[line_i] = (kvg__line){ .p0 = p0, .p1 = p1, .coverage_index = sink.coverage_index };
+    }
+}
+
+__device__ static void kvg__flatten_euler(
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    const kvg__line_sink sink,
+    const kvg__cubic cubic,
+    const kvg_transform local_to_device,
+    const float offset,
+    const koi_f32_2 device_start,
+    const koi_f32_2 device_end
+)
+{
+    kvg__cubic c;
+    float scale;
+    kvg_bool transform_lines;
+    if (offset == 0.0f)
+    {
+        c.p0 = kvg__transform_apply(local_to_device, cubic.p0);
+        c.p1 = kvg__transform_apply(local_to_device, cubic.p1);
+        c.p2 = kvg__transform_apply(local_to_device, cubic.p2);
+        c.p3 = kvg__transform_apply(local_to_device, cubic.p3);
+        scale = 1.0f;
+        transform_lines = kvg_false;
+    }
+    else
+    {
+        c = cubic;
+        const kvg_transform m = local_to_device;
+        scale = 0.5f * (
+            koi_f32_2_length(koi_f32_2_make(m.c[0] + m.c[3], m.c[1] - m.c[2])) +
+            koi_f32_2_length(koi_f32_2_make(m.c[0] - m.c[3], m.c[1] + m.c[2]))
+        );
+        transform_lines = kvg_true;
+    }
+
+    if (kvg__f2_equal(c.p0, c.p1) && kvg__f2_equal(c.p0, c.p2) && kvg__f2_equal(c.p0, c.p3)) return;
+
+    const float tol = KVG__FLATTEN_TOLERANCE;
+    unsigned t0_u = 0u;
+    float dt = 1.0f;
+    koi_f32_2 last_p = c.p0;
+    koi_f32_2 last_q = koi_f32_2_sub(c.p1, c.p0);
+    if (koi_f32_2_dot(last_q, last_q) < KVG__DERIV_THRESH_SQUARED)
+    {
+        last_q = kvg__eval_cubic_and_deriv(c, KVG__DERIV_EPS).deriv;
+    }
+    float last_t = 0.0f;
+    koi_f32_2 dp0 = device_start;
+
+    for (;;)
+    {
+        const float t0 = (float)t0_u * dt;
+        if (t0 == 1.0f) break;
+
+        float t1 = t0 + dt;
+        const koi_f32_2 this_p0 = last_p;
+        const koi_f32_2 this_q0 = last_q;
+        kvg__point_deriv this_pq1 = kvg__eval_cubic_and_deriv(c, t1);
+        if (koi_f32_2_dot(this_pq1.deriv, this_pq1.deriv) < KVG__DERIV_THRESH_SQUARED)
+        {
+            const kvg__point_deriv new_pq1 = kvg__eval_cubic_and_deriv(c, t1 - KVG__DERIV_EPS);
+            this_pq1.deriv = new_pq1.deriv;
+            if (t1 < 1.0f)
+            {
+                this_pq1.point = new_pq1.point;
+                t1 = t1 - KVG__DERIV_EPS;
+            }
+        }
+
+        const float actual_dt = t1 - last_t;
+        const kvg__cubic_params cubic_params = kvg__cubic_from_points_derivs(
+            this_p0,
+            this_pq1.point,
+            this_q0,
+            this_pq1.deriv,
+            actual_dt
+        );
+
+        if (cubic_params.err * scale <= tol || dt <= KVG__SUBDIV_LIMIT)
+        {
+            const kvg__euler_params euler_params = kvg__es_params_from_angles(cubic_params.th0, cubic_params.th1);
+            const kvg__euler_seg es = { this_p0, this_pq1.point, euler_params };
+            const float k0 = es.params.k0 - 0.5f * es.params.k1;
+            const float k1 = es.params.k1;
+            const float normalized_offset = offset / cubic_params.chord_len;
+            const float dist_scaled = normalized_offset * es.params.ch;
+            const float scale_multiplier = sqrtf(0.125f * scale * cubic_params.chord_len / (es.params.ch * tol));
+
+            float a = 0.0f;
+            float b = 0.0f;
+            float integral = 0.0f;
+            float int0 = 0.0f;
+            float n_frac;
+            unsigned robust = kvg__espc_robust_normal;
+            if (fabsf(k1) < KVG__K1_THRESH)
+            {
+                const float k = es.params.k0;
+                n_frac = sqrtf(fabsf(k * (k * dist_scaled + 1.0f)));
+                robust = kvg__espc_robust_low_k1;
+            }
+            else if (fabsf(dist_scaled) < KVG__DIST_THRESH)
+            {
+                a = k1;
+                b = k0;
+                int0 = kvg__pow_1_5_signed(b);
+                const float int1 = kvg__pow_1_5_signed(a + b);
+                integral = int1 - int0;
+                n_frac = (2.0f / 3.0f) * integral / a;
+                robust = kvg__espc_robust_low_dist;
+            }
+            else
+            {
+                a = -2.0f * dist_scaled * k1;
+                b = -1.0f - 2.0f * dist_scaled * k0;
+                int0 = kvg__espc_int_approx(b);
+                const float int1 = kvg__espc_int_approx(a + b);
+                integral = int1 - int0;
+                const float k_peak = k0 - k1 * b / a;
+                const float integrand_peak = sqrtf(fabsf(k_peak * (k_peak * dist_scaled + 1.0f)));
+                n_frac = integral * integrand_peak / a;
+            }
+
+            // bounds the lines when the scale is huge: slightly wrong
+            // rendering rather than a hang
+            const float n = fminf(fmaxf(ceilf(n_frac * scale_multiplier), 1.0f), KVG__FLATTEN_MAX_LINES);
+            const unsigned n_u = (unsigned)n;
+            const unsigned line_i = kvg__lines_alloc(bump, sink, n_u);
+            for (unsigned i = 0u; i < n_u; i++)
+            {
+                koi_f32_2 dp1;
+                if (i + 1u == n_u && t1 == 1.0f)
+                {
+                    dp1 = device_end;
+                }
+                else
+                {
+                    const float t = (float)(i + 1u) / n;
+                    float s = t;
+                    if (robust != kvg__espc_robust_low_k1)
+                    {
+                        const float u = integral * t + int0;
+                        const float inv = robust == kvg__espc_robust_low_dist ?
+                            kvg__pow_2_3_signed(u) :
+                            kvg__espc_int_inv_approx(u);
+                        s = (inv - b) / a;
+                    }
+                    const koi_f32_2 lp1 = kvg__es_seg_eval_with_offset(es, s, normalized_offset);
+                    dp1 = transform_lines ? kvg__transform_apply(local_to_device, lp1) : lp1;
+                }
+
+                // the negative side runs backwards, so both sides wind the same way
+                kvg__line_write(
+                    lines,
+                    sink,
+                    line_i + i,
+                    offset >= 0.0f ? dp0 : dp1,
+                    offset >= 0.0f ? dp1 : dp0
+                );
+                dp0 = dp1;
+            }
+
+            last_p = this_pq1.point;
+            last_q = this_pq1.deriv;
+            last_t = t1;
+            t0_u += 1u;
+            while ((t0_u & 1u) == 0u)
+            {
+                t0_u >>= 1u;
+                dt *= 2.0f;
+            }
+        }
+        else
+        {
+            t0_u = t0_u * 2u;
+            dt *= 0.5f;
+        }
+    }
+}
+
+__device__ static koi_f32_2 kvg__point_load(const kvg_point * const points, const unsigned i)
+{
+    const kvg_point p = points[i];
+    return koi_f32_2_make(p.x, p.y);
+}
+
+__device__ static kvg__cubic kvg__segment_cubic(
+    const kvg_point * const points,
+    const unsigned offset,
+    const unsigned seg
+)
+{
+    const koi_f32_2 p0 = kvg__point_load(points, offset);
+    const koi_f32_2 p1 = kvg__point_load(points, offset + 1u);
+    if (seg == kvg__path_tag_line_to)
+    {
+        return (kvg__cubic){
+            p0,
+            koi_f32_2_add(p0, koi_f32_2_scale(koi_f32_2_sub(p1, p0), 1.0f / 3.0f)),
+            koi_f32_2_add(p1, koi_f32_2_scale(koi_f32_2_sub(p0, p1), 1.0f / 3.0f)),
+            p1,
+        };
+    }
+
+    const koi_f32_2 p2 = kvg__point_load(points, offset + 2u);
+    if (seg == kvg__path_tag_quad_to)
+    {
+        return (kvg__cubic){
+            p0,
+            koi_f32_2_add(p1, koi_f32_2_scale(koi_f32_2_sub(p0, p1), 1.0f / 3.0f)),
+            koi_f32_2_add(p1, koi_f32_2_scale(koi_f32_2_sub(p2, p1), 1.0f / 3.0f)),
+            p2,
+        };
+    }
+
+    return (kvg__cubic){ p0, p1, p2, kvg__point_load(points, offset + 3u) };
+}
+
+/************** GPU: STROKE EXPANSION ****************/
+
+#define KVG__TANGENT_THRESH 1e-6f
+#define KVG__PI 3.1415927f
+
+__device__ static koi_f32_2 kvg__tangent_or_x(const koi_f32_2 t)
+{
+    return koi_f32_2_dot(t, t) < KVG__TANGENT_THRESH * KVG__TANGENT_THRESH ?
+        koi_f32_2_make(KVG__TANGENT_THRESH, 0.0f) :
+        t;
+}
+
+__device__ static koi_f32_2 kvg__stroke_normal(const koi_f32_2 tangent, const float offset)
+{
+    const koi_f32_2 t = koi_f32_2_scale(koi_f32_2_normalize(tangent), offset);
+    return koi_f32_2_make(-t.y, t.x);
+}
+
+__device__ static koi_f32_2 kvg__segment_start_tangent(
+    const kvg_point * const points,
+    const unsigned offset,
+    const unsigned seg
+)
+{
+    const float eps = 1e-12f;
+    const koi_f32_2 p0 = kvg__point_load(points, offset);
+    const koi_f32_2 d01 = koi_f32_2_sub(kvg__point_load(points, offset + 1u), p0);
+    if (seg == kvg__path_tag_line_to) return d01;
+
+    const koi_f32_2 d02 = koi_f32_2_sub(kvg__point_load(points, offset + 2u), p0);
+    if (koi_f32_2_dot(d01, d01) > eps) return d01;
+    if (seg == kvg__path_tag_quad_to) return d02;
+
+    if (koi_f32_2_dot(d02, d02) > eps) return d02;
+    return koi_f32_2_sub(kvg__point_load(points, offset + 3u), p0);
+}
+
+__device__ static koi_f32_2 kvg__cubic_end_tangent(const kvg__cubic c)
+{
+    const float eps = 1e-12f;
+    const koi_f32_2 d23 = koi_f32_2_sub(c.p3, c.p2);
+    const koi_f32_2 d13 = koi_f32_2_sub(c.p3, c.p1);
+    const koi_f32_2 d03 = koi_f32_2_sub(c.p3, c.p0);
+    if (koi_f32_2_dot(d23, d23) > eps) return d23;
+    if (koi_f32_2_dot(d13, d13) > eps) return d13;
+    return d03;
+}
+
+__device__ static void kvg__flatten_arc(
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    const kvg__line_sink sink,
+    const koi_f32_2 begin,
+    const koi_f32_2 center,
+    const koi_f32_2 device_begin,
+    const koi_f32_2 device_end,
+    const float angle,
+    const kvg_transform transform
+)
+{
+    const float min_theta = 0.0001f;
+    const float tol = KVG__FLATTEN_TOLERANCE;
+    koi_f32_2 p0 = device_begin;
+    koi_f32_2 r = koi_f32_2_sub(begin, center);
+    const float radius = fmaxf(tol, koi_f32_2_length(koi_f32_2_sub(p0, kvg__transform_apply(transform, center))));
+    const float theta = fmaxf(min_theta, 2.0f * acosf(1.0f - tol / radius));
+
+    // at least one line, so the chord is always drawn
+    const float n_f = ceilf(angle / theta);
+    const unsigned n = n_f > 1.0f ? (unsigned)n_f : 1u;
+
+    const float c = cosf(theta);
+    const float s = sinf(theta);
+    const unsigned line_i = kvg__lines_alloc(bump, sink, n);
+    for (unsigned i = 0u; i + 1u < n; i++)
+    {
+        r = koi_f32_2_make(c * r.x + s * r.y, -s * r.x + c * r.y);
+        const koi_f32_2 p1 = kvg__transform_apply(transform, koi_f32_2_add(center, r));
+        kvg__line_write(lines, sink, line_i + i, p0, p1);
+        p0 = p1;
+    }
+    kvg__line_write(lines, sink, line_i + n - 1u, p0, device_end);
+}
+
+__device__ static void kvg__draw_cap(
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    const kvg__line_sink sink,
+    const kvg_u32 cap,
+    const koi_f32_2 point,
+    const koi_f32_2 cap0,
+    const koi_f32_2 cap1,
+    const koi_f32_2 device_cap0,
+    const koi_f32_2 device_cap1,
+    const koi_f32_2 offset_tangent,
+    const kvg_transform transform
+)
+{
+    if (cap == kvg__style_cap_round)
+    {
+        kvg__flatten_arc(lines, bump, sink, cap0, point, device_cap0, device_cap1, KVG__PI, transform);
+        return;
+    }
+
+    if (cap == kvg__style_cap_square)
+    {
+        const koi_f32_2 p0 = kvg__transform_apply(transform, koi_f32_2_add(cap0, offset_tangent));
+        const koi_f32_2 p1 = kvg__transform_apply(transform, koi_f32_2_add(cap1, offset_tangent));
+        const unsigned line_i = kvg__lines_alloc(bump, sink, 3u);
+        kvg__line_write(lines, sink, line_i, device_cap0, p0);
+        kvg__line_write(lines, sink, line_i + 1u, p0, p1);
+        kvg__line_write(lines, sink, line_i + 2u, p1, device_cap1);
+        return;
+    }
+
+    kvg__line_write(lines, sink, kvg__lines_alloc(bump, sink, 1u), device_cap0, device_cap1);
+}
+
+__device__ static float kvg__half_to_float(const unsigned h)
+{
+    const unsigned sign = (h & 0x8000u) << 16u;
+    const unsigned e = (h >> 10u) & 0x1fu;
+    const unsigned m = h & 0x3ffu;
+    if (e == 0u) return koi_u32_as_f32(sign | koi_f32_as_u32((float)m * (1.0f / 16777216.0f)));
+    if (e == 31u) return koi_u32_as_f32(sign | 0x7f800000u | (m << 13u));
+    return koi_u32_as_f32(sign | ((e + 112u) << 23u) | (m << 13u));
+}
+
+typedef struct kvg__stroke_ends
+{
+    koi_f32_2 front;
+    koi_f32_2 back;
+} kvg__stroke_ends;
+
+__device__ static void kvg__draw_join(
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    const kvg__line_sink sink,
+    const kvg_u32 style_flags,
+    const koi_f32_2 p0,
+    const koi_f32_2 tan_prev,
+    const koi_f32_2 tan_next,
+    const koi_f32_2 n_prev,
+    const koi_f32_2 n_next,
+    const kvg__stroke_ends prev,
+    const kvg__stroke_ends next,
+    const kvg_transform transform
+)
+{
+    const koi_f32_2 front0 = prev.front;
+    const koi_f32_2 front1 = next.front;
+    const koi_f32_2 back0 = next.back;
+    const koi_f32_2 back1 = prev.back;
+
+    const float cr = tan_prev.x * tan_next.y - tan_prev.y * tan_next.x;
+    const float d = koi_f32_2_dot(tan_prev, tan_next);
+    const kvg_u32 join = style_flags & kvg__style_join_mask;
+
+    if (join == kvg__style_join_round)
+    {
+        const kvg_bool back = cr > 0.0f;
+        kvg__flatten_arc(
+            lines,
+            bump,
+            sink,
+            back ? koi_f32_2_sub(p0, n_next) : koi_f32_2_add(p0, n_prev),
+            p0,
+            back ? back0 : front0,
+            back ? back1 : front1,
+            fabsf(atan2f(cr, d)),
+            transform
+        );
+        kvg__line_write(
+            lines,
+            sink,
+            kvg__lines_alloc(bump, sink, 1u),
+            back ? front0 : back0,
+            back ? front1 : back1
+        );
+        return;
+    }
+
+    if (join == kvg__style_join_miter)
+    {
+        const float hypot = koi_f32_2_length(koi_f32_2_make(cr, d));
+        const float miter_limit = kvg__half_to_float(style_flags & KVG__STYLE_MITER_LIMIT_MASK);
+
+        if (
+            2.0f * hypot < (hypot + d) * miter_limit * miter_limit &&
+            fabsf(cr) > KVG__TANGENT_THRESH * KVG__TANGENT_THRESH
+        )
+        {
+            const kvg_bool is_backside = cr > 0.0f;
+            const koi_f32_2 fp_last = is_backside ? koi_f32_2_sub(p0, n_prev) : koi_f32_2_add(p0, n_prev);
+            const koi_f32_2 fp_this = is_backside ? koi_f32_2_sub(p0, n_next) : koi_f32_2_add(p0, n_next);
+
+            const koi_f32_2 v = koi_f32_2_sub(fp_this, fp_last);
+            const float h = (tan_prev.x * v.y - tan_prev.y * v.x) / cr;
+            const koi_f32_2 miter = kvg__transform_apply(
+                transform,
+                koi_f32_2_sub(fp_this, koi_f32_2_scale(tan_next, h))
+            );
+
+            const unsigned line_i = kvg__lines_alloc(bump, sink, 3u);
+            if (is_backside)
+            {
+                kvg__line_write(lines, sink, line_i, back0, miter);
+                kvg__line_write(lines, sink, line_i + 1u, miter, back1);
+                kvg__line_write(lines, sink, line_i + 2u, front0, front1);
+            }
+            else
+            {
+                kvg__line_write(lines, sink, line_i, front0, miter);
+                kvg__line_write(lines, sink, line_i + 1u, miter, front1);
+                kvg__line_write(lines, sink, line_i + 2u, back0, back1);
+            }
+            return;
+        }
+    }
+
+    const unsigned line_i = kvg__lines_alloc(bump, sink, 2u);
+    kvg__line_write(lines, sink, line_i, front0, front1);
+    kvg__line_write(lines, sink, line_i + 1u, back0, back1);
+}
+
+/************** GPU: FLATTEN ****************/
+
+typedef struct kvg__subpath
+{
+    kvg_bool is_start;
+    kvg_bool is_end;
+    kvg_bool is_closed;
+    unsigned start_tag;
+    unsigned start_offset;
+} kvg__subpath;
+
+typedef struct kvg__segment_entries
+{
+    unsigned fill;
+    unsigned stroke;
+} kvg__segment_entries;
+
+__device__ static kvg__segment_entries kvg__segment_entries_of(
+    const unsigned * const coverage_tag_words,
+    const unsigned coverage_tags_n,
+    const unsigned coverage_i
+)
+{
+    kvg__segment_entries e = { KVG__NOT_FOUND, KVG__NOT_FOUND };
+    if (coverage_i == KVG__NOT_FOUND) return e;
+
+    const unsigned tag = kvg__tag_byte(coverage_tag_words, coverage_i);
+    if ((tag & kvg__coverage_tag_fill) != 0u)
+    {
+        e.fill = coverage_i;
+        if (
+            coverage_i + 1u < coverage_tags_n &&
+            (kvg__tag_byte(coverage_tag_words, coverage_i + 1u) & kvg__coverage_tag_previous) != 0u
+        ) e.stroke = coverage_i + 1u;
+    }
+    else if ((tag & kvg__coverage_tag_stroke) != 0u)
+    {
+        e.stroke = coverage_i;
+    }
+    return e;
+}
+
+__device__ static kvg_transform kvg__entry_transform(const kvg__coverage_monoid inclusive, const kvg_transform * const transforms)
+{
+    return inclusive.transform_index > 0u ?
+        transforms[inclusive.transform_index - 1u] :
+        kvg__transform_identity();
+}
+
+__device__ static kvg__coverage_monoid kvg__entry_monoid(
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const unsigned entry
+)
+{
+    return kvg__coverage_tag_prefix_tag_monoid_inclusive(coverage_tag_words, coverage_monoids, entry);
+}
+
+__compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
+void kvg__flatten_segments(
+    const unsigned * const path_tag_words,
+    const kvg__path_monoid * const path_monoids,
+    const kvg_point * const points,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const kvg__coverage_monoid * const coverage_reduced,
+    const kvg_transform * const transforms,
+    const kvg__style * const styles,
+    kvg__segment * const segments,
+    const unsigned path_tags_n,
+    const unsigned coverage_tags_n,
+    const unsigned stroke_base
+)
+{
+    const unsigned tag_i = koi_global_id.x;
+    if (tag_i >= path_tags_n) return;
+
+    const unsigned seg = kvg__tag_byte(path_tag_words, tag_i) & kvg__path_tag_segment_mask;
+    if (seg == 0u) return;
+
+    const kvg__path_monoid m = kvg__path_tag_prefix_tag_monoid(path_tag_words, path_monoids, tag_i);
+    const unsigned coverage_i = kvg__coverage_find_path(
+        coverage_tag_words,
+        coverage_monoids,
+        coverage_reduced,
+        kvg__coverage_tag_prefix_tag_words_n(coverage_tags_n),
+        m.path_index - 1u
+    );
+    const kvg__segment_entries entries = kvg__segment_entries_of(coverage_tag_words, coverage_tags_n, coverage_i);
+    const koi_f32_2 p0 = kvg__point_load(points, m.segment_offset);
+
+    kvg__segment out;
+    out.fill_start = koi_f32_2_make(0.0f, 0.0f);
+    out.stroke_front = out.fill_start;
+    out.stroke_back = out.fill_start;
+    out.coverage_index = coverage_i;
+    out._reserved = 0u;
+
+    if (entries.fill != KVG__NOT_FOUND)
+    {
+        const kvg_transform transform = kvg__entry_transform(
+            kvg__entry_monoid(coverage_tag_words, coverage_monoids, entries.fill),
+            transforms
+        );
+        out.fill_start = kvg__transform_apply(transform, p0);
+    }
+
+    if (entries.stroke != KVG__NOT_FOUND)
+    {
+        const kvg__coverage_monoid cm = kvg__entry_monoid(coverage_tag_words, coverage_monoids, entries.stroke);
+        const kvg_transform transform = kvg__entry_transform(cm, transforms);
+        const float offset = 0.5f * styles[stroke_base + cm.stroke_style_index - 1u].line_width;
+        const koi_f32_2 n = kvg__stroke_normal(
+            kvg__tangent_or_x(kvg__segment_start_tangent(points, m.segment_offset, seg)),
+            offset
+        );
+        out.stroke_front = kvg__transform_apply(transform, koi_f32_2_add(p0, n));
+        out.stroke_back = kvg__transform_apply(transform, koi_f32_2_sub(p0, n));
+    }
+
+    segments[tag_i] = out;
+}
+
+__device__ static void kvg__stroke_segment(
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    const kvg__line_sink sink,
+    const unsigned * const path_tag_words,
+    const kvg_point * const points,
+    const kvg__segment * const segments,
+    const unsigned tag_i,
+    const unsigned seg,
+    const unsigned segment_offset,
+    const kvg__subpath subpath,
+    const kvg__cubic cubic,
+    const kvg__style style,
+    const kvg_transform transform
+)
+{
+    const float offset = 0.5f * style.line_width;
+    const kvg_u32 start_cap = (style.flags & kvg__style_start_cap_mask) >> 2u;
+    const kvg_u32 end_cap = style.flags & kvg__style_end_cap_mask;
+
+    const kvg__segment this_segment = segments[tag_i];
+    const kvg__stroke_ends start = { this_segment.stroke_front, this_segment.stroke_back };
+
+    const koi_f32_2 tan_prev = kvg__tangent_or_x(kvg__cubic_end_tangent(cubic));
+    const koi_f32_2 n_prev = kvg__stroke_normal(tan_prev, offset);
+    const kvg__stroke_ends end = {
+        kvg__transform_apply(transform, koi_f32_2_add(cubic.p3, n_prev)),
+        kvg__transform_apply(transform, koi_f32_2_sub(cubic.p3, n_prev)),
+    };
+
+    if (subpath.is_start && !subpath.is_closed)
+    {
+        const koi_f32_2 tan_start = kvg__tangent_or_x(kvg__segment_start_tangent(points, segment_offset, seg));
+        const koi_f32_2 n_start = kvg__stroke_normal(tan_start, offset);
+        kvg__draw_cap(
+            lines,
+            bump,
+            sink,
+            start_cap,
+            cubic.p0,
+            koi_f32_2_sub(cubic.p0, n_start),
+            koi_f32_2_add(cubic.p0, n_start),
+            start.back,
+            start.front,
+            koi_f32_2_neg(koi_f32_2_scale(koi_f32_2_normalize(tan_start), offset)),
+            transform
+        );
+    }
+
+    kvg__flatten_euler(lines, bump, sink, cubic, transform, offset, start.front, end.front);
+    kvg__flatten_euler(lines, bump, sink, cubic, transform, -offset, start.back, end.back);
+
+    if (!subpath.is_end || subpath.is_closed)
+    {
+        // inside a subpath the next tag is the next segment
+        const unsigned next_tag = subpath.is_end ? subpath.start_tag : tag_i + 1u;
+        const unsigned next_offset = subpath.is_end ? subpath.start_offset : segment_offset + seg;
+        const unsigned next_seg = kvg__tag_byte(path_tag_words, next_tag) & kvg__path_tag_segment_mask;
+        const koi_f32_2 tan_next = kvg__tangent_or_x(kvg__segment_start_tangent(points, next_offset, next_seg));
+        const kvg__segment next_segment = segments[next_tag];
+        const kvg__stroke_ends next = { next_segment.stroke_front, next_segment.stroke_back };
+        kvg__draw_join(
+            lines,
+            bump,
+            sink,
+            style.flags,
+            cubic.p3,
+            tan_prev,
+            tan_next,
+            n_prev,
+            kvg__stroke_normal(tan_next, offset),
+            end,
+            next,
+            transform
+        );
+    }
+    else
+    {
+        kvg__draw_cap(
+            lines,
+            bump,
+            sink,
+            end_cap,
+            cubic.p3,
+            koi_f32_2_add(cubic.p3, n_prev),
+            koi_f32_2_sub(cubic.p3, n_prev),
+            end.front,
+            end.back,
+            koi_f32_2_scale(koi_f32_2_normalize(tan_prev), offset),
+            transform
+        );
+    }
+}
+
+__compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
+void kvg__flatten(
+    const unsigned * const path_tag_words,
+    const kvg__path_monoid * const path_monoids,
+    const kvg_point * const points,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const kvg_transform * const transforms,
+    const kvg__style * const styles,
+    const kvg__segment * const segments,
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    const unsigned path_tags_n,
+    const unsigned coverage_tags_n,
+    const unsigned stroke_base,
+    const unsigned lines_capacity
+)
+{
+    const unsigned tag_i = koi_global_id.x;
+    if (tag_i >= path_tags_n) return;
+
+    const unsigned tag = kvg__tag_byte(path_tag_words, tag_i);
+    const unsigned seg = tag & kvg__path_tag_segment_mask;
+    if (seg == 0u) return;
+
+    const kvg__segment this_segment = segments[tag_i];
+    const kvg__segment_entries entries = kvg__segment_entries_of(
+        coverage_tag_words,
+        coverage_tags_n,
+        this_segment.coverage_index
+    );
+    if (entries.fill == KVG__NOT_FOUND && entries.stroke == KVG__NOT_FOUND) return;
+
+    const kvg__path_monoid m = kvg__path_tag_prefix_tag_monoid(path_tag_words, path_monoids, tag_i);
+
+    kvg__subpath subpath;
+    subpath.is_start = (tag & kvg__path_tag_subpath_start) != 0u;
+    subpath.is_end = (tag & kvg__path_tag_subpath_end) != 0u;
+    subpath.start_tag = subpath.is_start ?
+        tag_i :
+        kvg__path_tag_prefix_tag_monoid_inclusive(path_tag_words, path_monoids, tag_i).subpath_start - 1u;
+    subpath.is_closed = (kvg__tag_byte(path_tag_words, subpath.start_tag) & kvg__path_tag_subpath_closed) != 0u;
+    subpath.start_offset = subpath.is_start ?
+        m.segment_offset :
+        kvg__path_tag_prefix_tag_monoid(path_tag_words, path_monoids, subpath.start_tag).segment_offset;
+
+    const kvg__cubic cubic = kvg__segment_cubic(points, m.segment_offset, seg);
+
+    if (entries.fill != KVG__NOT_FOUND)
+    {
+        const kvg_transform transform = kvg__entry_transform(
+            kvg__entry_monoid(coverage_tag_words, coverage_monoids, entries.fill),
+            transforms
+        );
+        const kvg__line_sink sink = { .capacity = lines_capacity, .coverage_index = entries.fill };
+
+        const koi_f32_2 start = this_segment.fill_start;
+        const kvg_bool shares_end = !subpath.is_end || subpath.is_closed;
+        const koi_f32_2 end = shares_end ?
+            segments[subpath.is_end ? subpath.start_tag : tag_i + 1u].fill_start :
+            kvg__transform_apply(transform, cubic.p3);
+
+        if (seg == kvg__path_tag_line_to)
+        {
+            kvg__line_write(lines, sink, kvg__lines_alloc(bump, sink, 1u), start, end);
+        }
+        else
+        {
+            kvg__flatten_euler(lines, bump, sink, cubic, transform, 0.0f, start, end);
+        }
+
+        if (subpath.is_end && !subpath.is_closed)
+        {
+            const koi_f32_2 subpath_start = kvg__point_load(points, subpath.start_offset);
+            if (!kvg__f2_equal(cubic.p3, subpath_start))
+            {
+                kvg__line_write(
+                    lines,
+                    sink,
+                    kvg__lines_alloc(bump, sink, 1u),
+                    end,
+                    segments[subpath.start_tag].fill_start
+                );
+            }
+        }
+    }
+
+    if (entries.stroke != KVG__NOT_FOUND)
+    {
+        const kvg__coverage_monoid cm = kvg__entry_monoid(coverage_tag_words, coverage_monoids, entries.stroke);
+        const kvg__line_sink sink = { .capacity = lines_capacity, .coverage_index = entries.stroke };
+        kvg__stroke_segment(
+            lines,
+            bump,
+            sink,
+            path_tag_words,
+            points,
+            segments,
+            tag_i,
+            seg,
+            m.segment_offset,
+            subpath,
+            cubic,
+            styles[stroke_base + cm.stroke_style_index - 1u],
+            kvg__entry_transform(cm, transforms)
+        );
+    }
+}
+
+static kvg_u32 kvg__flatten_groups_n(const kvg_size path_tags_n)
+{
+    return (kvg_u32)((path_tags_n + KVG__FLATTEN_WG - 1u) / KVG__FLATTEN_WG);
+}
+
+static kvg_result kvg__flatten_launch(
+    koi_dptr(kvg_u32) path_tag_words,
+    koi_dptr(kvg__path_monoid) path_monoids,
+    koi_dptr(kvg_point) points,
+    koi_dptr(kvg_u32) coverage_tag_words,
+    koi_dptr(kvg__coverage_monoid) coverage_monoids,
+    koi_dptr(kvg__coverage_monoid) coverage_reduced,
+    koi_dptr(kvg_transform) transforms,
+    koi_dptr(kvg__style) styles,
+    koi_dptr(kvg__segment) segments,
+    koi_dptr(kvg__line) lines,
+    koi_dptr(kvg__bump) bump,
+    const kvg_size path_tags_n,
+    const kvg_size coverage_tags_n,
+    const kvg_size stroke_base,
+    const kvg_size lines_capacity
+)
+{
+    const kvg__bump zero = { 0 };
+    if (koi_memcpy(bump, &zero, sizeof(zero)) != KOI_SUCCESS) return kvg_error;
+    if (path_tags_n == 0) return kvg_ok;
+
+    const kvg_u32 groups_n = kvg__flatten_groups_n(path_tags_n);
+    if (groups_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
+
+    koi_result result = koi_launch(
+        kvg__flatten_segments,
+        koi_dim3_make(groups_n, 1, 1),
+        path_tag_words,
+        path_monoids,
+        points,
+        coverage_tag_words,
+        coverage_monoids,
+        coverage_reduced,
+        transforms,
+        styles,
+        segments,
+        (unsigned)path_tags_n,
+        (unsigned)coverage_tags_n,
+        (unsigned)stroke_base
+    );
+    if (result != KOI_SUCCESS) return kvg_error;
+
+    result = koi_launch(
+        kvg__flatten,
+        koi_dim3_make(groups_n, 1, 1),
+        path_tag_words,
+        path_monoids,
+        points,
+        coverage_tag_words,
+        coverage_monoids,
+        transforms,
+        styles,
+        segments,
+        lines,
+        (koi_dptr(void))bump,
+        (unsigned)path_tags_n,
+        (unsigned)coverage_tags_n,
+        (unsigned)stroke_base,
+        (unsigned)(lines_capacity < 0xffffffffu ? lines_capacity : 0xffffffffu)
+    );
+    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
 /************** GPU: FRAME BUFFERS ****************/
 
 #define KVG__GPU_BUFFER_MIN_CAPACITY 256u
+#define KVG__LINES_PER_PATH_TAG 8u
 
 static kvg_size kvg__gpu_buffer_capacity_for(const kvg_size size)
 {
@@ -5719,6 +7016,10 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_monoids, info.layers_n * sizeof(kvg__layer_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_reduced, kvg__layer_scan_groups_n(info.layers_n) * sizeof(kvg__layer_monoid), KVG_NULL));
 
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->bump, sizeof(kvg__bump), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segments, info.path_tags_n * sizeof(kvg__segment), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->lines, (kvg_size)info.path_tags_n * KVG__LINES_PER_PATH_TAG * sizeof(kvg__line), KVG_NULL));
+
     KVG_TRY(kvg__gpu_buffer_write(b->info_buffer, 0, &info, sizeof(info)));
     b->info = info;
 
@@ -5748,6 +7049,50 @@ static kvg_result kvg__device_write_frame(
     return kvg_ok;
 }
 
+// lines the line soup holds
+static kvg_result kvg__device_lines_capacity(const kvg__device * const device, kvg_size * const capacity)
+{
+    size_t bytes = 0;
+    if (koi_get_size(device->buffers.lines, &bytes) != KOI_SUCCESS) return kvg_error;
+    *capacity = bytes / sizeof(kvg__line);
+    return kvg_ok;
+}
+
+// Flattens the written frame into the line soup, after the path and coverage
+// scans. kvg__device_read_bump then says whether the soup overflowed
+// (kvg__bump_stage_flatten) and how many lines it needs.
+static kvg_result kvg__device_flatten(kvg__device * const device)
+{
+    const kvg__frame_buffers * const b = &device->buffers;
+    kvg_size lines_capacity;
+    KVG_TRY(kvg__device_lines_capacity(device, &lines_capacity));
+
+    return kvg__flatten_launch(
+        b->path_tags,
+        b->path_monoids,
+        b->points,
+        b->coverage_tags,
+        b->coverage_monoids,
+        b->coverage_reduced,
+        b->transforms,
+        b->styles,
+        b->segments,
+        b->lines,
+        b->bump,
+        b->info.path_tags_n,
+        b->info.draws_n,
+        b->info.stroke_base,
+        lines_capacity
+    );
+}
+
+// Reads the bump allocators back. This waits for the GPU to finish the work
+// queued before it.
+static kvg_result kvg__device_read_bump(const kvg__device * const device, kvg__bump * const bump)
+{
+    return koi_memcpy(bump, device->buffers.bump, sizeof(*bump)) == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
 static void kvg__device_release(kvg__device * const device)
 {
     kvg__frame_buffers * const b = &device->buffers;
@@ -5772,6 +7117,9 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->layer_events,
         (koi_dptr(void) *)&b->layer_monoids,
         (koi_dptr(void) *)&b->layer_reduced,
+        (koi_dptr(void) *)&b->bump,
+        (koi_dptr(void) *)&b->segments,
+        (koi_dptr(void) *)&b->lines,
     };
     for (kvg_size i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
     {
