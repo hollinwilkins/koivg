@@ -197,6 +197,56 @@ void expand_tags(
     }
 }
 
+// the radix sort's histogram scan: unsigned sums
+__host__ __device__ static unsigned u32_zero(void)
+{
+    return 0u;
+}
+
+__host__ __device__ static unsigned u32_add(const unsigned a, const unsigned b)
+{
+    return a + b;
+}
+
+__host__ __device__ static unsigned u32_from_input(const unsigned input, const unsigned index)
+{
+    (void)index;
+    return input;
+}
+
+#define KOI_ALGO_PREFIX_SUM_DECLARATION
+#define KOI_ALGO_PREFIX_SUM_IMPLEMENTATION
+#define KOI_ALGO_STATIC
+#define KOI_ALGO_NAME u32_sum
+#define KOI_ALGO_INPUT unsigned
+#define KOI_ALGO_MONOID unsigned
+#define KOI_ALGO_IDENTITY u32_zero
+#define KOI_ALGO_COMBINE u32_add
+#define KOI_ALGO_FROM_INPUT u32_from_input
+#include "koi_algo.h"
+
+// items sorted by key ^ param (so param reaches the digit function); index
+// is the item's original position, to check stability
+typedef struct pair
+{
+    unsigned key;
+    unsigned index;
+} pair;
+
+__host__ __device__ static unsigned pair_digit(const pair item, const unsigned shift, const unsigned param)
+{
+    return (item.key ^ param) >> shift;
+}
+
+#define KOI_ALGO_RADIX_SORT_DECLARATION
+#define KOI_ALGO_RADIX_SORT_IMPLEMENTATION
+#define KOI_ALGO_STATIC
+#define KOI_ALGO_NAME pairs
+#define KOI_ALGO_ITEM pair
+#define KOI_ALGO_RADIX_DIGIT pair_digit
+#define KOI_ALGO_RADIX_SCAN u32_sum
+#include "koi_algo.h"
+
 /************** running a scan ****************/
 
 // Runs NAME's GPU scan over host inputs and returns the exclusive monoids
@@ -401,6 +451,102 @@ static void check_tags(const unsigned tags_n, const unsigned seed)
     free(words);
 }
 
+/************** radix sort ****************/
+
+static unsigned sort_bits;
+static unsigned sort_param;
+
+static unsigned sort_key(const pair p)
+{
+    const unsigned k = p.key ^ sort_param;
+    return sort_bits >= 32u ? k : k & ((1u << sort_bits) - 1u);
+}
+
+// by key bits, then original position: what a stable sort gives
+static int compare_pairs(const void * const a, const void * const b)
+{
+    const pair * const pa = a;
+    const pair * const pb = b;
+    const unsigned ka = sort_key(*pa);
+    const unsigned kb = sort_key(*pb);
+    if (ka != kb) return ka < kb ? -1 : 1;
+    if (pa->index != pb->index) return pa->index < pb->index ? -1 : 1;
+    return 0;
+}
+
+// Sorts n items held in a buffer `extra` items longer (the count is read on
+// the device) by key_bits, and checks the first n against a stable host
+// sort and the sequential version. Keys are random in key_spread bits, so
+// many repeat.
+static void check_radix(const unsigned n, const unsigned extra, const unsigned key_bits, const unsigned key_spread, const unsigned param, const unsigned seed)
+{
+    const unsigned capacity = n + extra;
+    const unsigned alloc_n = capacity > 0 ? capacity : 1;
+    pair * const items = malloc(alloc_n * sizeof(pair));
+    TEST_ASSERT_NOT_NULL(items);
+    unsigned state = seed;
+    for (unsigned i = 0; i < capacity; i++)
+    {
+        const unsigned r = lcg(&state) ^ (lcg(&state) >> 16);
+        items[i].key = key_spread >= 32u ? r : r & ((1u << key_spread) - 1u);
+        items[i].index = i < n ? i : 0xdeadbeefu;
+    }
+
+    const unsigned histograms_n = pairs_radix_histograms_n(capacity);
+    const unsigned reduced_n = u32_sum_prefix_groups_n(histograms_n);
+    koi_dptr(pair) d_items;
+    koi_dptr(pair) d_scratch;
+    koi_dptr(unsigned) d_histograms;
+    koi_dptr(unsigned) d_offsets;
+    koi_dptr(unsigned) d_reduced;
+    koi_dptr(unsigned) d_count;
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_items, alloc_n * sizeof(pair)));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_scratch, alloc_n * sizeof(pair)));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_histograms, (histograms_n > 0 ? histograms_n : 1) * sizeof(unsigned)));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_offsets, (histograms_n > 0 ? histograms_n : 1) * sizeof(unsigned)));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_reduced, (reduced_n > 0 ? reduced_n : 1) * sizeof(unsigned)));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_count, sizeof(unsigned)));
+    if (capacity > 0) TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(d_items, items, capacity * sizeof(pair)));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(d_count, &n, sizeof(n)));
+
+    koi_dptr(pair) d_sorted;
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, pairs_radix_sort(
+        d_items, d_scratch, d_histograms, d_offsets, d_reduced, capacity, d_count, key_bits, param, &d_sorted
+    ));
+    const unsigned passes = (key_bits + 3u) / 4u;
+    TEST_ASSERT_TRUE(d_sorted == ((capacity > 0 && passes % 2u == 1u) ? d_scratch : d_items));
+
+    pair * const actual = malloc(alloc_n * sizeof(pair));
+    TEST_ASSERT_NOT_NULL(actual);
+    if (n > 0) TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(actual, d_sorted, n * sizeof(pair)));
+
+    sort_bits = passes * 4u;
+    sort_param = param;
+    pair * const expected = malloc(alloc_n * sizeof(pair));
+    memcpy(expected, items, n * sizeof(pair));
+    qsort(expected, n, sizeof(pair), compare_pairs);
+
+    char message[128];
+    snprintf(message, sizeof(message), "%s: radix n %u extra %u bits %u", backend_name, n, extra, key_bits);
+    if (n > 0) TEST_ASSERT_EQUAL_MEMORY_MESSAGE(expected, actual, n * sizeof(pair), message);
+
+    // the host version agrees
+    pair * const scratch = malloc(alloc_n * sizeof(pair));
+    pairs_radix_sort_sequential(items, scratch, n, key_bits, param);
+    if (n > 0) TEST_ASSERT_EQUAL_MEMORY_MESSAGE(expected, items, n * sizeof(pair), message);
+
+    free(scratch);
+    free(expected);
+    free(actual);
+    free(items);
+    koi_free(d_items);
+    koi_free(d_scratch);
+    koi_free(d_histograms);
+    koi_free(d_offsets);
+    koi_free(d_reduced);
+    koi_free(d_count);
+}
+
 /************** tests ****************/
 
 // sizes around the workgroup (256) and past one scan_reduced chunk (256
@@ -457,6 +603,50 @@ void test_too_many_workgroups_is_refused(void)
     koi_free(d_monoids);
 }
 
+void test_radix_sizes(void)
+{
+    for (unsigned k = 0; k < SIZES_N; k++) check_radix(sizes[k], 0u, 32u, 32u, 0u, 600u + k);
+}
+
+// few distinct keys: long runs of equal keys must keep their order
+void test_radix_is_stable(void)
+{
+    check_radix(WG * 41u + 7u, 0u, 8u, 3u, 0u, 700u);
+}
+
+// only the low key_bits sort; the bits above are ignored, an odd number of
+// passes ends in the scratch buffer, and param reaches the digit function
+void test_radix_key_bits(void)
+{
+    const unsigned bits[] = { 0u, 1u, 4u, 5u, 13u, 21u, 31u };
+    for (unsigned k = 0; k < sizeof(bits) / sizeof(bits[0]); k++)
+    {
+        check_radix(WG * 9u + 3u, 0u, bits[k], 32u, 0x5a5a5a5au, 800u + k);
+    }
+}
+
+// the count, read on the device, is less than the buffer: items past it are
+// neither sorted nor written over the first count
+void test_radix_count_below_capacity(void)
+{
+    check_radix(0u, WG * 2u, 16u, 32u, 0u, 900u);
+    check_radix(WG * 5u + 1u, WG * 3u + 9u, 16u, 32u, 0u, 901u);
+}
+
+void test_radix_too_many_workgroups_is_refused(void)
+{
+    koi_dptr(pair) d_items;
+    koi_dptr(unsigned) d_small;
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_items, sizeof(pair)));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_small, sizeof(unsigned)));
+    koi_dptr(pair) d_sorted;
+    TEST_ASSERT_EQUAL(KOI_ERROR_LIMIT_EXCEEDED, pairs_radix_sort(
+        d_items, d_items, d_small, d_small, d_small, KOI_ALGO_MAX_GROUPS * WG + 1u, d_small, 8u, 0u, &d_sorted
+    ));
+    koi_free(d_items);
+    koi_free(d_small);
+}
+
 void test_sequential_total(void)
 {
     const affine inputs[] = { { 3u, 1u }, { 5u, 2u }, { 7u, 3u } };
@@ -476,6 +666,11 @@ static void run_all(void)
     RUN_TEST(test_index_argument);
     RUN_TEST(test_u8_tags);
     RUN_TEST(test_too_many_workgroups_is_refused);
+    RUN_TEST(test_radix_sizes);
+    RUN_TEST(test_radix_is_stable);
+    RUN_TEST(test_radix_key_bits);
+    RUN_TEST(test_radix_count_below_capacity);
+    RUN_TEST(test_radix_too_many_workgroups_is_refused);
 }
 
 int main(void)

@@ -24,6 +24,11 @@ FEATURE OVERVIEW
         asked to commute, so non-commutative monoids (bicyclic, function
         composition, ...) work. Includes a sequential host version of the
         same scan, for contexts where launching kernels is slower than a loop.
+    - radix sort - a stable LSD sort of opaque items by a key the instance
+        reads 4 bits at a time, over only the key bits in use. Its histograms
+        are scanned with a prefix sum instance. The item count is read on the
+        device, so a kernel before it can choose it without the host
+        waiting. Includes a sequential host version.
 
 PREFIX SUM
     Configuration:
@@ -94,6 +99,48 @@ PREFIX SUM
     inclusive Hillis-Steele scan per workgroup and prepends its prefix.
     Every combine takes the earlier range as its left operand.
 
+RADIX SORT
+    Configuration:
+        KOI_ALGO_NAME           prefix for the generated names (required)
+        KOI_ALGO_ITEM           item type (required)
+        KOI_ALGO_RADIX_DIGIT    unsigned f(KOI_ALGO_ITEM item, unsigned shift,
+                                unsigned param): the item's key bits from
+                                shift up (only the low 4 are used); param is
+                                passed through from the sort, for keys laid
+                                out per call (required, __host__ __device__)
+        KOI_ALGO_RADIX_SCAN     the KOI_ALGO_NAME of a prefix sum instance
+                                summing unsigned inputs to unsigned (required
+                                for the implementation)
+        KOI_ALGO_WORKGROUP_SIZE invocations per workgroup, a power of two of
+                                at least 16 (default 256)
+
+    Generated:
+        unsigned NAME_radix_groups_n(unsigned capacity)
+            workgroups for capacity items
+        unsigned NAME_radix_histograms_n(unsigned capacity)
+            the length of the histograms and offsets buffers (16 per
+            workgroup); the scan's reduced buffer holds
+            SCAN_prefix_groups_n(NAME_radix_histograms_n(capacity))
+        koi_result NAME_radix_sort(items, scratch, histograms, offsets,
+                                   reduced, capacity, count, key_bits, param,
+                                   sorted)
+            sorts the first min(*count, capacity) items by key bits
+            [0, key_bits), stably, ping-ponging between items and scratch
+            (both capacity long); *sorted is the one that ends up sorted.
+            count points to device memory, read when the kernels run; the
+            launches are sized by capacity. Returns KOI_ERROR_LIMIT_EXCEEDED,
+            launching nothing, past KOI_ALGO_MAX_GROUPS workgroups.
+        void NAME_radix_sort_sequential(items, scratch, n, key_bits, param)
+            the same sort as a host loop over host memory, into items
+        kernels NAME_radix_histogram, NAME_radix_scatter
+
+    Algorithm: 4 bits per pass, three launches each. histogram counts each
+    workgroup's digits, written digit-major (digit * groups + workgroup) so
+    one exclusive scan gives every (digit, workgroup) its first output slot.
+    scatter sorts each workgroup's items by digit in workgroup memory (four
+    stable 1-bit splits, each a workgroup scan) and writes each to its slot
+    plus its rank among its digit.
+
 COMPILING & LINKING
     Requires koi.h and a koi compiler (koicc) for the kernels. Define
     KOI_ALGO_STATIC to declare the generated host functions static.
@@ -101,6 +148,7 @@ COMPILING & LINKING
 */
 
 #include "koi.h"
+#include <stdatomic.h>
 
 #ifndef KOI_ALGO_EXPORT
 #   ifdef KOI_ALGO_STATIC
@@ -131,6 +179,9 @@ COMPILING & LINKING
 // stop a generated name like KOI_ALGO_NAME_(x) from expanding: go through a
 // macro that expands it first
 #define KOI_ALGO_LAUNCH(kernel, ...) koi_launch(kernel, __VA_ARGS__)
+
+#define KOI_ALGO_RADIX_BITS 4u
+#define KOI_ALGO_RADIX_BINS 16u
 
 #endif // KOI_ALGO_H
 
@@ -375,6 +426,274 @@ KOI_ALGO_EXPORT KOI_ALGO_MONOID KOI_ALGO_NAME_(prefix_sum_sequential)(
 
 #endif // KOI_ALGO_PREFIX_SUM_IMPLEMENTATION
 
+/************** RADIX SORT ****************/
+
+#if defined(KOI_ALGO_RADIX_SORT_DECLARATION) || defined(KOI_ALGO_RADIX_SORT_IMPLEMENTATION)
+
+#ifndef KOI_ALGO_WORKGROUP_SIZE
+#   define KOI_ALGO_WORKGROUP_SIZE 256u
+#endif
+
+#endif
+
+#ifdef KOI_ALGO_RADIX_SORT_DECLARATION
+
+KOI_ALGO_EXPORT unsigned KOI_ALGO_NAME_(radix_groups_n)(unsigned capacity);
+KOI_ALGO_EXPORT unsigned KOI_ALGO_NAME_(radix_histograms_n)(unsigned capacity);
+
+KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(radix_sort)(
+    koi_dptr(KOI_ALGO_ITEM) items,
+    koi_dptr(KOI_ALGO_ITEM) scratch,
+    koi_dptr(unsigned) histograms,
+    koi_dptr(unsigned) offsets,
+    koi_dptr(unsigned) reduced,
+    unsigned capacity,
+    koi_dptr(unsigned) count,
+    unsigned key_bits,
+    unsigned param,
+    koi_dptr(KOI_ALGO_ITEM) * sorted
+);
+
+KOI_ALGO_EXPORT void KOI_ALGO_NAME_(radix_sort_sequential)(
+    KOI_ALGO_ITEM * items,
+    KOI_ALGO_ITEM * scratch,
+    unsigned n,
+    unsigned key_bits,
+    unsigned param
+);
+
+#endif // KOI_ALGO_RADIX_SORT_DECLARATION
+
+#ifdef KOI_ALGO_RADIX_SORT_IMPLEMENTATION
+
+typedef char KOI_ALGO_NAME_(radix_workgroup_size_check)[
+    (KOI_ALGO_WORKGROUP_SIZE & (KOI_ALGO_WORKGROUP_SIZE - 1u)) == 0u &&
+    KOI_ALGO_WORKGROUP_SIZE >= KOI_ALGO_RADIX_BINS ? 1 : -1
+];
+
+#define KOI_ALGO_RADIX_SCAN_(b) KOI_ALGO_CONCAT(KOI_ALGO_RADIX_SCAN, b)
+
+__device__ static unsigned KOI_ALGO_NAME_(radix_count)(const unsigned * const count, const unsigned capacity)
+{
+    const unsigned n = count[0];
+    return n < capacity ? n : capacity;
+}
+
+// Inclusive Hillis-Steele scan of one unsigned per invocation; sh[l] holds the
+// inclusive value afterwards, visible to the whole workgroup.
+__device__ static unsigned KOI_ALGO_NAME_(radix_workgroup_scan)(unsigned * const sh, unsigned value)
+{
+    const unsigned l = koi_local_index;
+    sh[l] = value;
+    for (unsigned offset = 1u; offset < KOI_ALGO_WORKGROUP_SIZE; offset <<= 1u)
+    {
+        koi_workgroup_barrier();
+        if (l >= offset) value += sh[l - offset];
+        koi_workgroup_barrier();
+        sh[l] = value;
+    }
+    koi_workgroup_barrier();
+    return value;
+}
+
+// histograms[digit * groups_n + workgroup] = the workgroup's items with digit
+__compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
+void KOI_ALGO_NAME_(radix_histogram)(
+    const KOI_ALGO_ITEM * const items,
+    const unsigned * const count,
+    unsigned * const histograms,
+    const unsigned capacity,
+    const unsigned shift,
+    const unsigned param,
+    const unsigned groups_n
+)
+{
+    __workgroup__ _Atomic unsigned bins[KOI_ALGO_RADIX_BINS];
+
+    const unsigned l = koi_local_index;
+    const unsigned i = koi_global_id.x;
+    const unsigned n = KOI_ALGO_NAME_(radix_count)(count, capacity);
+
+    if (l < KOI_ALGO_RADIX_BINS) atomic_store_explicit(&bins[l], 0u, memory_order_relaxed);
+    koi_workgroup_barrier();
+    if (i < n)
+    {
+        const unsigned digit = KOI_ALGO_RADIX_DIGIT(items[i], shift, param) & (KOI_ALGO_RADIX_BINS - 1u);
+        atomic_fetch_add_explicit(&bins[digit], 1u, memory_order_relaxed);
+    }
+    koi_workgroup_barrier();
+    if (l < KOI_ALGO_RADIX_BINS)
+    {
+        histograms[l * groups_n + koi_workgroup_id.x] = atomic_load_explicit(&bins[l], memory_order_relaxed);
+    }
+}
+
+// Sorts the workgroup's items by digit in workgroup memory, then writes each
+// to its (digit, workgroup) offset plus its rank among its digit (its
+// position less its digit's first). Invocations past the count are sorted
+// along (as the last digit) but never written; they come after every real
+// item of that digit, so they don't change any rank.
+__compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
+void KOI_ALGO_NAME_(radix_scatter)(
+    const KOI_ALGO_ITEM * const in,
+    KOI_ALGO_ITEM * const out,
+    const unsigned * const count,
+    const unsigned * const offsets,
+    const unsigned capacity,
+    const unsigned shift,
+    const unsigned param,
+    const unsigned groups_n
+)
+{
+    __workgroup__ KOI_ALGO_ITEM sh_item[KOI_ALGO_WORKGROUP_SIZE];
+    __workgroup__ unsigned sh_digit[KOI_ALGO_WORKGROUP_SIZE];
+    __workgroup__ unsigned sh_src[KOI_ALGO_WORKGROUP_SIZE];
+    __workgroup__ unsigned sh_scan[KOI_ALGO_WORKGROUP_SIZE];
+    __workgroup__ unsigned sh_start[KOI_ALGO_RADIX_BINS];
+
+    const unsigned l = koi_local_index;
+    const unsigned base = koi_workgroup_id.x * KOI_ALGO_WORKGROUP_SIZE;
+    const unsigned n = KOI_ALGO_NAME_(radix_count)(count, capacity);
+
+    unsigned digit = KOI_ALGO_RADIX_BINS - 1u;
+    if (base + l < n)
+    {
+        const KOI_ALGO_ITEM item = in[base + l];
+        sh_item[l] = item;
+        digit = KOI_ALGO_RADIX_DIGIT(item, shift, param) & (KOI_ALGO_RADIX_BINS - 1u);
+    }
+    sh_digit[l] = digit;
+    sh_src[l] = l;
+    koi_workgroup_barrier();
+
+    // stable splits on the digit's bits, low to high: invocation l holds the
+    // item at position l
+    for (unsigned bit = 0u; bit < KOI_ALGO_RADIX_BITS; bit++)
+    {
+        const unsigned d = sh_digit[l];
+        const unsigned src = sh_src[l];
+        const unsigned zero = ((d >> bit) & 1u) == 0u ? 1u : 0u;
+        const unsigned zeros_through = KOI_ALGO_NAME_(radix_workgroup_scan)(sh_scan, zero);
+        const unsigned zeros = sh_scan[KOI_ALGO_WORKGROUP_SIZE - 1u];
+        const unsigned zeros_before = zeros_through - zero;
+        const unsigned to = zero != 0u ? zeros_before : zeros + (l - zeros_before);
+        koi_workgroup_barrier();
+        sh_digit[to] = d;
+        sh_src[to] = src;
+        koi_workgroup_barrier();
+    }
+
+    const unsigned d = sh_digit[l];
+    const unsigned src = sh_src[l];
+    if (l == 0u || sh_digit[l - 1u] != d) sh_start[d] = l;
+    koi_workgroup_barrier();
+
+    if (base + src < n)
+    {
+        out[offsets[d * groups_n + koi_workgroup_id.x] + (l - sh_start[d])] = sh_item[src];
+    }
+}
+
+KOI_ALGO_EXPORT unsigned KOI_ALGO_NAME_(radix_groups_n)(const unsigned capacity)
+{
+    return (unsigned)(((unsigned long long)capacity + KOI_ALGO_WORKGROUP_SIZE - 1u) / KOI_ALGO_WORKGROUP_SIZE);
+}
+
+KOI_ALGO_EXPORT unsigned KOI_ALGO_NAME_(radix_histograms_n)(const unsigned capacity)
+{
+    return KOI_ALGO_NAME_(radix_groups_n)(capacity) * KOI_ALGO_RADIX_BINS;
+}
+
+KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(radix_sort)(
+    koi_dptr(KOI_ALGO_ITEM) items,
+    koi_dptr(KOI_ALGO_ITEM) scratch,
+    koi_dptr(unsigned) histograms,
+    koi_dptr(unsigned) offsets,
+    koi_dptr(unsigned) reduced,
+    const unsigned capacity,
+    koi_dptr(unsigned) count,
+    const unsigned key_bits,
+    const unsigned param,
+    koi_dptr(KOI_ALGO_ITEM) * const sorted
+)
+{
+    *sorted = items;
+    if (capacity == 0u || key_bits == 0u) return KOI_SUCCESS;
+
+    const unsigned groups_n = KOI_ALGO_NAME_(radix_groups_n)(capacity);
+    if (groups_n > KOI_ALGO_MAX_GROUPS) return KOI_ERROR_LIMIT_EXCEEDED;
+    const koi_dim3 groups = koi_dim3_make(groups_n, 1, 1);
+
+    koi_dptr(KOI_ALGO_ITEM) src = items;
+    koi_dptr(KOI_ALGO_ITEM) dst = scratch;
+    for (unsigned shift = 0u; shift < key_bits; shift += KOI_ALGO_RADIX_BITS)
+    {
+        koi_result result = KOI_ALGO_LAUNCH(
+            KOI_ALGO_NAME_(radix_histogram), groups,
+            src, count, histograms, capacity, shift, param, groups_n
+        );
+        if (result != KOI_SUCCESS) return result;
+
+        result = KOI_ALGO_RADIX_SCAN_(prefix_sum)(histograms, reduced, offsets, groups_n * KOI_ALGO_RADIX_BINS);
+        if (result != KOI_SUCCESS) return result;
+
+        result = KOI_ALGO_LAUNCH(
+            KOI_ALGO_NAME_(radix_scatter), groups,
+            src, dst, count, offsets, capacity, shift, param, groups_n
+        );
+        if (result != KOI_SUCCESS) return result;
+
+        koi_dptr(KOI_ALGO_ITEM) const t = src;
+        src = dst;
+        dst = t;
+    }
+
+    *sorted = src;
+    return KOI_SUCCESS;
+}
+
+KOI_ALGO_EXPORT void KOI_ALGO_NAME_(radix_sort_sequential)(
+    KOI_ALGO_ITEM * const items,
+    KOI_ALGO_ITEM * const scratch,
+    const unsigned n,
+    const unsigned key_bits,
+    const unsigned param
+)
+{
+    KOI_ALGO_ITEM * src = items;
+    KOI_ALGO_ITEM * dst = scratch;
+    for (unsigned shift = 0u; shift < key_bits; shift += KOI_ALGO_RADIX_BITS)
+    {
+        unsigned starts[KOI_ALGO_RADIX_BINS] = { 0u };
+        for (unsigned i = 0u; i < n; i++)
+        {
+            starts[KOI_ALGO_RADIX_DIGIT(src[i], shift, param) & (KOI_ALGO_RADIX_BINS - 1u)]++;
+        }
+        unsigned sum = 0u;
+        for (unsigned d = 0u; d < KOI_ALGO_RADIX_BINS; d++)
+        {
+            const unsigned c = starts[d];
+            starts[d] = sum;
+            sum += c;
+        }
+        for (unsigned i = 0u; i < n; i++)
+        {
+            dst[starts[KOI_ALGO_RADIX_DIGIT(src[i], shift, param) & (KOI_ALGO_RADIX_BINS - 1u)]++] = src[i];
+        }
+        KOI_ALGO_ITEM * const t = src;
+        src = dst;
+        dst = t;
+    }
+    if (src != items)
+    {
+        for (unsigned i = 0u; i < n; i++) items[i] = src[i];
+    }
+}
+
+#undef KOI_ALGO_RADIX_SCAN_
+
+#endif // KOI_ALGO_RADIX_SORT_IMPLEMENTATION
+
 #undef KOI_ALGO_PREFIX_SUM_DECLARATION
 #undef KOI_ALGO_PREFIX_SUM_IMPLEMENTATION
 
@@ -386,6 +705,11 @@ KOI_ALGO_EXPORT KOI_ALGO_MONOID KOI_ALGO_NAME_(prefix_sum_sequential)(
 #undef KOI_ALGO_FROM_INPUT
 #undef KOI_ALGO_WORKGROUP_SIZE
 #undef KOI_ALGO_PREFIX_SUM_U8_TAG
+#undef KOI_ALGO_RADIX_SORT_DECLARATION
+#undef KOI_ALGO_RADIX_SORT_IMPLEMENTATION
+#undef KOI_ALGO_ITEM
+#undef KOI_ALGO_RADIX_DIGIT
+#undef KOI_ALGO_RADIX_SCAN
 
 #ifndef KOI_ALGO_LICENSE
 #define KOI_ALGO_LICENSE

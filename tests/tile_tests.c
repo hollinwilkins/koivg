@@ -349,10 +349,62 @@ static void check_invariants(const tiled_frame * const f)
     free(t.cells);
 }
 
+static kvg__tile_sort_key sort_key;
+
+// a tile and its position in the unsorted soup
+typedef struct indexed_tile
+{
+    kvg__tile tile;
+    kvg_u32 index;
+} indexed_tile;
+
+// a tile's sort key as 64 bits: coverage | y | x
+static unsigned long long tile_key(const kvg__tile t)
+{
+    const kvg_u32 x_bits = sort_key.param & 0xffu;
+    const kvg_u32 y_bits = (sort_key.param >> 8u) & 0xffu;
+    return ((unsigned long long)t.coverage_index << (x_bits + y_bits)) |
+        ((unsigned long long)kvg__tile_y(t.xy) << x_bits) |
+        kvg__tile_x(t.xy);
+}
+
+// by key, then position in the unsorted soup: a stable sort
+static int compare_sorted(const void * const a, const void * const b)
+{
+    const indexed_tile * const ta = a;
+    const indexed_tile * const tb = b;
+    const unsigned long long ka = tile_key(ta->tile);
+    const unsigned long long kb = tile_key(tb->tile);
+    if (ka != kb) return ka < kb ? -1 : 1;
+    return ta->index < tb->index ? -1 : (ta->index > tb->index ? 1 : 0);
+}
+
+// sorts the soup on the device and checks it against a stable host sort of
+// the unsorted tiles by (coverage, y, x)
+static void check_sorted(const tiled_frame * const f)
+{
+    kvg__device * const device = &api->device;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_sort_tiles(device));
+    kvg__tile * const actual = read_back(device->buffers.sorted_tiles, f->tiles_n * sizeof(kvg__tile));
+
+    sort_key = kvg__tile_sort_key_for(device->buffers.info);
+    indexed_tile * const indexed = malloc((f->tiles_n > 0 ? f->tiles_n : 1) * sizeof(indexed_tile));
+    for (kvg_u32 i = 0; i < f->tiles_n; i++) indexed[i] = (indexed_tile){ f->tiles[i], i };
+    qsort(indexed, f->tiles_n, sizeof(indexed_tile), compare_sorted);
+    kvg__tile * const expected = malloc((f->tiles_n > 0 ? f->tiles_n : 1) * sizeof(kvg__tile));
+    for (kvg_u32 i = 0; i < f->tiles_n; i++) expected[i] = indexed[i].tile;
+    free(indexed);
+
+    if (f->tiles_n > 0) TEST_ASSERT_EQUAL_MEMORY_MESSAGE(expected, actual, f->tiles_n * sizeof(kvg__tile), backend_name);
+    free(expected);
+    free(actual);
+}
+
 static void check_frame(const tiled_frame * const f)
 {
     check_matches_host_walk(f);
     check_invariants(f);
+    check_sorted(f);
 }
 
 /************** scenes ****************/
@@ -449,6 +501,49 @@ void test_tile_bounds_from_pixels(void)
     const kvg__tile_bounds e = kvg__tile_bounds_from_pixels(8, 8, 8, 20);
     TEST_ASSERT_EQUAL_UINT32(e.x0, e.x1);
     TEST_ASSERT_EQUAL_UINT32(e.y0, e.y1);
+}
+
+// keys wider than 32 bits: every 4-bit digit matches the 64-bit key's
+void test_sort_digits_span_the_key(void)
+{
+    const kvg_u32 x_bits = 15, y_bits = 14, coverage_bits = 30;
+    const kvg_u32 param = x_bits | (y_bits << 8);
+    unsigned state = 7;
+    for (int k = 0; k < 2000; k++)
+    {
+        state = state * 1664525u + 1013904223u;
+        const kvg_u32 x = state >> (32 - x_bits);
+        state = state * 1664525u + 1013904223u;
+        const kvg_u32 y = state >> (32 - y_bits);
+        state = state * 1664525u + 1013904223u;
+        const kvg_u32 coverage = state >> (32 - coverage_bits);
+        const kvg__tile t = { .coverage_index = coverage, .xy = kvg__tile_xy(x, y), .line = 0 };
+        const unsigned long long key = ((unsigned long long)coverage << (x_bits + y_bits)) | ((unsigned long long)y << x_bits) | x;
+        for (kvg_u32 shift = 0; shift < x_bits + y_bits + coverage_bits; shift += 4)
+        {
+            TEST_ASSERT_EQUAL_UINT32((kvg_u32)(key >> shift) & 15u, kvg__tile_sort_digit(t, shift, param) & 15u);
+        }
+    }
+
+    // the layout for a frame: 512 x 384 viewport (129 tile columns: 8 bits,
+    // 96 rows: 7 bits), 13 draws (4 bits)
+    kvg__frame_info info = { 0 };
+    info.viewport_width = 512;
+    info.viewport_height = 384;
+    info.draws_n = 13;
+    const kvg__tile_sort_key key = kvg__tile_sort_key_for(info);
+    TEST_ASSERT_EQUAL_UINT32(19, key.bits);
+    TEST_ASSERT_EQUAL_UINT32(8u | (7u << 8), key.param);
+    info.draws_n = 16;
+    TEST_ASSERT_EQUAL_UINT32(19, kvg__tile_sort_key_for(info).bits);
+    info.draws_n = 17;
+    TEST_ASSERT_EQUAL_UINT32(20, kvg__tile_sort_key_for(info).bits);
+
+    TEST_ASSERT_EQUAL_UINT32(0, kvg__bits_below(0));
+    TEST_ASSERT_EQUAL_UINT32(0, kvg__bits_below(1));
+    TEST_ASSERT_EQUAL_UINT32(1, kvg__bits_below(2));
+    TEST_ASSERT_EQUAL_UINT32(7, kvg__bits_below(128));
+    TEST_ASSERT_EQUAL_UINT32(8, kvg__bits_below(129));
 }
 
 void test_empty_frame(void)
@@ -715,6 +810,7 @@ static void run_all(void)
 {
     RUN_TEST(test_viewport_must_fit_the_backing_texture);
     RUN_TEST(test_tile_bounds_from_pixels);
+    RUN_TEST(test_sort_digits_span_the_key);
     RUN_TEST(test_empty_frame);
     RUN_TEST(test_rectangle_on_tile_edges);
     RUN_TEST(test_horizontal_and_diagonal_lines);
