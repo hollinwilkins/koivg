@@ -863,6 +863,8 @@ KVG_EXPORT kvg_result kvg_api_init_alloc(
     const mems_allocator * allocator
 );
 
+KVG_EXPORT void kvg_api_release_device(kvg_api * api);
+
 KVG_EXPORT void kvg_api_deinit_alloc(
     kvg_api * api,
     const mems_allocator * allocator
@@ -1316,7 +1318,10 @@ typedef struct kvg__gradient_cache
     kvg__gradient_ramp * ramps;
     kvg__color_stops stops;
     kvg__u8_list colors;
+    kvg_size colors_dirty_from;
 } kvg__gradient_cache;
+
+#define KVG__CLEAN ((kvg_size)0 - 1)
 
 /************** IMAGE ATLAS ****************/
 
@@ -1361,11 +1366,6 @@ typedef struct kvg__brush_record
     void * texture;
 } kvg__brush_record;
 
-typedef struct kvg__brush_word
-{
-    kvg_u32 v[4];
-} kvg__brush_word;
-
 #define HWDS_SEGMENT_LIST_DECLARATION
 #define HWDS_SEGMENT_LIST_IMPLEMENTATION
 #define HWDS_NAME kvg__brush_records
@@ -1375,7 +1375,7 @@ typedef struct kvg__brush_word
 #define HWDS_SEGMENT_LIST_DECLARATION
 #define HWDS_SEGMENT_LIST_IMPLEMENTATION
 #define HWDS_NAME kvg__brush_data
-#define HWDS_ITEM kvg__brush_word
+#define HWDS_ITEM koi_u32_4
 #include "hw_ds.h"
 
 #define KVG__MAX_BRUSH_WORDS (1u << 24u)
@@ -1424,10 +1424,10 @@ typedef struct kvg__gpu_image
     kvg_u32 transparent_padding;
 } kvg__gpu_image;
 
-typedef char kvg__gpu_linear_gradient_size_check[sizeof(kvg__gpu_linear_gradient) % sizeof(kvg__brush_word) == 0 ? 1 : -1];
-typedef char kvg__gpu_radial_gradient_size_check[sizeof(kvg__gpu_radial_gradient) % sizeof(kvg__brush_word) == 0 ? 1 : -1];
-typedef char kvg__gpu_sweep_gradient_size_check[sizeof(kvg__gpu_sweep_gradient) % sizeof(kvg__brush_word) == 0 ? 1 : -1];
-typedef char kvg__gpu_image_size_check[sizeof(kvg__gpu_image) % sizeof(kvg__brush_word) == 0 ? 1 : -1];
+typedef char kvg__gpu_linear_gradient_size_check[sizeof(kvg__gpu_linear_gradient) % sizeof(koi_u32_4) == 0 ? 1 : -1];
+typedef char kvg__gpu_radial_gradient_size_check[sizeof(kvg__gpu_radial_gradient) % sizeof(koi_u32_4) == 0 ? 1 : -1];
+typedef char kvg__gpu_sweep_gradient_size_check[sizeof(kvg__gpu_sweep_gradient) % sizeof(koi_u32_4) == 0 ? 1 : -1];
+typedef char kvg__gpu_image_size_check[sizeof(kvg__gpu_image) % sizeof(koi_u32_4) == 0 ? 1 : -1];
 
 typedef kvg_u32 kvg__radial_kind;
 typedef enum kvg__radial_kind_enum
@@ -1510,11 +1510,58 @@ typedef struct kvg__scope
 #define HWDS_ITEM kvg__scope
 #include "hw_ds.h"
 
+typedef struct kvg__frame_info
+{
+    kvg_u32 path_tags_n;
+    kvg_u32 points_n;
+    kvg_u32 paths_n;
+    kvg_u32 draws_n;
+    kvg_u32 transforms_n;
+    kvg_u32 styles_n;
+    kvg_u32 stroke_base;
+    kvg_u32 draw_paints_n;
+    kvg_u32 brush_transforms_n;
+    kvg_u32 brush_data_n;
+    kvg_u32 layers_n;
+    kvg_u32 gradient_texels_n;
+} kvg__frame_info;
+
+typedef char kvg__frame_info_size_check[sizeof(kvg__frame_info) % 16 == 0 ? 1 : -1];
+
+typedef struct kvg__frame_buffers
+{
+    kvg__frame_info info;
+
+    koi_dptr(kvg__frame_info) info_buffer;
+    koi_dptr(kvg_u32) path_tags;
+    koi_dptr(kvg_point) points;
+    koi_dptr(kvg_transform) transforms;
+    koi_dptr(kvg__style) styles;
+    koi_dptr(kvg_u32) coverage_tags;
+    koi_dptr(kvg__draw_tag) draw_tags;
+    koi_dptr(kvg_u32) draw_paints;
+    koi_dptr(kvg_transform) brush_transforms;
+    koi_dptr(koi_u32_4) brush_data;
+
+    koi_dptr(kvg_u8) gradient_colors;
+
+    koi_dptr(kvg__path_monoid) path_monoids;
+    koi_dptr(kvg__path_monoid) path_reduced;
+    koi_dptr(kvg__coverage_monoid) coverage_monoids;
+    koi_dptr(kvg__coverage_monoid) coverage_reduced;
+    koi_dptr(kvg__draw_monoid) draw_monoids;
+    koi_dptr(kvg__draw_monoid) draw_reduced;
+    koi_dptr(kvg_u32) layer_events;
+    koi_dptr(kvg__layer_monoid) layer_monoids;
+    koi_dptr(kvg__layer_monoid) layer_reduced;
+} kvg__frame_buffers;
+
 typedef struct kvg__device
 {
     koi_texture2d target;
     koi_texture2d swap;
     koi_texture2d_array atlas;
+    kvg__frame_buffers buffers;
 } kvg__device;
 
 typedef enum kvg__api_state_enum
@@ -1970,11 +2017,19 @@ KVG_EXPORT kvg_result kvg_api_init_alloc(
     );
 }
 
+static void kvg__device_release(kvg__device * device);
+
+KVG_EXPORT void kvg_api_release_device(kvg_api * const api)
+{
+    kvg__device_release(&api->device);
+}
+
 KVG_EXPORT void kvg_api_deinit_alloc(
     kvg_api * const api,
     const mems_allocator * const allocator
 )
 {
+    kvg_api_release_device(api);
     mems_allocator_free(allocator, api->buffer);
 }
 
@@ -4242,6 +4297,10 @@ static kvg_bool kvg__gradient_cache_maintain(
 
         if (ramp_epoch <= epoch_cutoff)
         {
+            if (removed_count == 0 && colors_offset < cache->colors_dirty_from)
+            {
+                cache->colors_dirty_from = colors_offset;
+            }
             kvg__gradient_cache_map_remove(
                 &cache->map,
                 *ramp->stops,
@@ -4300,6 +4359,8 @@ static kvg_result kvg__gradient_cache_expand(
         }
         KVG_MEMCPY(copy_stops, stops.stops, stops.len * sizeof(kvg_color_stop));
         gop.key->stops = copy_stops;
+
+        if (cache->colors.len < cache->colors_dirty_from) cache->colors_dirty_from = cache->colors.len;
 
         kvg__gradient_ramp expansion_ramp;
         const kvg_result result = kvg__gradient_expand(
@@ -4652,8 +4713,8 @@ static kvg_result kvg__encoder_push_brush(
     kvg__brush_record ** const out_record
 )
 {
-    KVG_ASSERT(size % sizeof(kvg__brush_word) == 0);
-    const kvg_size words_n = size / sizeof(kvg__brush_word);
+    KVG_ASSERT(size % sizeof(koi_u32_4) == 0);
+    const kvg_size words_n = size / sizeof(koi_u32_4);
     const kvg_size data_offset = encoder->brush_data.len;
     if (data_offset + words_n > KVG__MAX_BRUSH_WORDS) return kvg_alloc;
 
@@ -4679,9 +4740,9 @@ static kvg_result kvg__encoder_push_brush(
     const kvg_u8 * const bytes = (const kvg_u8 *)data;
     for (kvg_size i = 0; i < words_n; i++)
     {
-        kvg__brush_word * word;
+        koi_u32_4 * word;
         KVG_ENSURE(kvg__brush_data_iter_next(&iter, &word));
-        KVG_MEMCPY(word, bytes + i * sizeof(kvg__brush_word), sizeof(kvg__brush_word));
+        KVG_MEMCPY(word, bytes + i * sizeof(koi_u32_4), sizeof(koi_u32_4));
     }
 
     *index = (kvg_u32)(encoder->brush_records.len - 1);
@@ -5503,6 +5564,225 @@ static kvg_result kvg__layer_scan_launch(
 
     result = kvg__layer_event_prefix_sum(events, reduced, monoids, (unsigned)layers_n);
     return result == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+/************** GPU: FRAME BUFFERS ****************/
+
+#define KVG__GPU_BUFFER_MIN_CAPACITY 256u
+
+static kvg_size kvg__gpu_buffer_capacity_for(const kvg_size size)
+{
+    kvg_size capacity = KVG__GPU_BUFFER_MIN_CAPACITY;
+    while (capacity < size) capacity <<= 1u;
+    return capacity;
+}
+
+static kvg_result kvg__gpu_buffer_reserve(
+    koi_dptr(void) * const buffer,
+    const kvg_size size,
+    kvg_bool * const grown
+)
+{
+    if (grown != KVG_NULL) *grown = kvg_false;
+
+    size_t capacity = 0;
+    if (koi_get_size(*buffer, &capacity) != KOI_SUCCESS) return kvg_error;
+    if (*buffer != KVG_NULL && capacity >= size) return kvg_ok;
+
+    if (koi_free(*buffer) != KOI_SUCCESS) return kvg_error;
+    *buffer = KVG_NULL;
+
+    if (koi_malloc(buffer, kvg__gpu_buffer_capacity_for(size)) != KOI_SUCCESS) return kvg_error;
+    if (grown != KVG_NULL) *grown = kvg_true;
+
+    return kvg_ok;
+}
+
+#define KVG__GPU_BUFFER_RESERVE(buffer, size, grown) \
+    kvg__gpu_buffer_reserve((koi_dptr(void) *)&(buffer), (size), (grown))
+
+static void kvg__gpu_buffer_free(koi_dptr(void) * const buffer)
+{
+    koi_free(*buffer);
+    *buffer = KVG_NULL;
+}
+
+static kvg_result kvg__gpu_buffer_write(
+    koi_dptr(void) const buffer,
+    const kvg_size offset,
+    const void * const src,
+    const kvg_size n
+)
+{
+    KVG_ASSERT(offset % 4u == 0);
+    koi_dptr(kvg_u8) const bytes = (koi_dptr(kvg_u8))buffer;
+
+    const kvg_size whole = n & ~(kvg_size)3u;
+    if (whole > 0 && koi_memcpy(bytes + offset, src, whole) != KOI_SUCCESS) return kvg_error;
+
+    if (whole < n)
+    {
+        kvg_u32 tail = 0;
+        KVG_MEMCPY(&tail, (const kvg_u8 *)src + whole, n - whole);
+        if (koi_memcpy(bytes + offset + whole, &tail, sizeof(tail)) != KOI_SUCCESS) return kvg_error;
+    }
+
+    return kvg_ok;
+}
+
+#define KVG__DEFINE_SEGMENTS_WRITE(LIST, ITEM) \
+static kvg_result LIST##_write_gpu( \
+    const LIST * const list, \
+    koi_dptr(void) const buffer, \
+    kvg_size offset \
+) \
+{ \
+    LIST##_segment_iter iter; \
+    LIST##_segment_iter_init(&iter, list); \
+    hwds_size len; \
+    ITEM * items; \
+    while (LIST##_segment_iter_next(&iter, &len, &items)) \
+    { \
+        const kvg_size bytes = len * sizeof(ITEM); \
+        if (kvg__gpu_buffer_write(buffer, offset, items, bytes) != kvg_ok) return kvg_error; \
+        offset += bytes; \
+    } \
+    return kvg_ok; \
+}
+
+KVG__DEFINE_SEGMENTS_WRITE(kvg__path_tags, kvg__path_tag)
+KVG__DEFINE_SEGMENTS_WRITE(kvg__coverage_tags, kvg__coverage_tag)
+KVG__DEFINE_SEGMENTS_WRITE(kvg__draw_tags, kvg__draw_tag)
+KVG__DEFINE_SEGMENTS_WRITE(kvg__draw_paints, kvg_u32)
+KVG__DEFINE_SEGMENTS_WRITE(kvg__points, kvg_point)
+KVG__DEFINE_SEGMENTS_WRITE(kvg__transforms, kvg_transform)
+KVG__DEFINE_SEGMENTS_WRITE(kvg__styles, kvg__style)
+KVG__DEFINE_SEGMENTS_WRITE(kvg__brush_data, koi_u32_4)
+
+static kvg__frame_info kvg__frame_info_from(
+    const kvg__encoder * const encoder,
+    const kvg__gradient_cache * const gradients
+)
+{
+    return (kvg__frame_info){
+        .path_tags_n = (kvg_u32)encoder->path_tags.len,
+        .points_n = (kvg_u32)encoder->points.len,
+        .paths_n = (kvg_u32)encoder->paths_n,
+        .draws_n = (kvg_u32)encoder->draw_tags.len,
+        .transforms_n = (kvg_u32)encoder->transforms.len,
+        .styles_n = (kvg_u32)(encoder->fill_styles.len + encoder->stroke_styles.len),
+        .stroke_base = (kvg_u32)encoder->fill_styles.len,
+        .draw_paints_n = (kvg_u32)encoder->draw_paints.len,
+        .brush_transforms_n = (kvg_u32)encoder->brush_transforms.len,
+        .brush_data_n = (kvg_u32)encoder->brush_data.len,
+        .layers_n = (kvg_u32)encoder->layers_n,
+        .gradient_texels_n = (kvg_u32)(gradients->colors.len / 8u),
+    };
+}
+
+static kvg_result kvg__device_write_frame(
+    kvg__device * const device,
+    const kvg__encoder * const encoder,
+    kvg__gradient_cache * const gradients
+)
+{
+    KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len);
+
+    kvg__frame_buffers * const b = &device->buffers;
+    const kvg__frame_info info = kvg__frame_info_from(encoder, gradients);
+
+    const kvg_size path_words_n = kvg__path_tag_prefix_tag_words_n(info.path_tags_n);
+    const kvg_size coverage_words_n = kvg__coverage_tag_prefix_tag_words_n(info.draws_n);
+    const kvg_size fill_styles_bytes = encoder->fill_styles.len * sizeof(kvg__style);
+    const kvg_size colors_bytes = gradients->colors.len;
+
+    kvg_bool gradients_grown;
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->info_buffer, sizeof(kvg__frame_info), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->path_tags, path_words_n * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->points, info.points_n * sizeof(kvg_point), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->transforms, info.transforms_n * sizeof(kvg_transform), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->styles, info.styles_n * sizeof(kvg__style), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_tags, coverage_words_n * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_tags, info.draws_n * sizeof(kvg__draw_tag), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_paints, info.draw_paints_n * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->brush_transforms, info.brush_transforms_n * sizeof(kvg_transform), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->brush_data, info.brush_data_n * sizeof(koi_u32_4), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->gradient_colors, colors_bytes, &gradients_grown));
+
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->path_monoids, path_words_n * sizeof(kvg__path_monoid), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->path_reduced, kvg__path_tag_scan_groups_n(info.path_tags_n) * sizeof(kvg__path_monoid), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_monoids, coverage_words_n * sizeof(kvg__coverage_monoid), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_reduced, kvg__coverage_tag_scan_groups_n(info.draws_n) * sizeof(kvg__coverage_monoid), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_monoids, info.draws_n * sizeof(kvg__draw_monoid), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_reduced, kvg__draw_tag_scan_groups_n(info.draws_n) * sizeof(kvg__draw_monoid), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_events, info.layers_n * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_monoids, info.layers_n * sizeof(kvg__layer_monoid), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_reduced, kvg__layer_scan_groups_n(info.layers_n) * sizeof(kvg__layer_monoid), KVG_NULL));
+
+    KVG_TRY(kvg__gpu_buffer_write(b->info_buffer, 0, &info, sizeof(info)));
+    b->info = info;
+
+    KVG_TRY(kvg__path_tags_write_gpu(&encoder->path_tags, b->path_tags, 0));
+    KVG_TRY(kvg__points_write_gpu(&encoder->points, b->points, 0));
+    KVG_TRY(kvg__transforms_write_gpu(&encoder->transforms, b->transforms, 0));
+    KVG_TRY(kvg__styles_write_gpu(&encoder->fill_styles, b->styles, 0));
+    KVG_TRY(kvg__styles_write_gpu(&encoder->stroke_styles, b->styles, fill_styles_bytes));
+    KVG_TRY(kvg__coverage_tags_write_gpu(&encoder->coverage_tags, b->coverage_tags, 0));
+    KVG_TRY(kvg__draw_tags_write_gpu(&encoder->draw_tags, b->draw_tags, 0));
+    KVG_TRY(kvg__draw_paints_write_gpu(&encoder->draw_paints, b->draw_paints, 0));
+    KVG_TRY(kvg__transforms_write_gpu(&encoder->brush_transforms, b->brush_transforms, 0));
+    KVG_TRY(kvg__brush_data_write_gpu(&encoder->brush_data, b->brush_data, 0));
+
+    const kvg_size dirty_from = gradients_grown ? 0 : gradients->colors_dirty_from;
+    if (dirty_from < colors_bytes)
+    {
+        KVG_TRY(kvg__gpu_buffer_write(
+            b->gradient_colors,
+            dirty_from,
+            gradients->colors.items + dirty_from,
+            colors_bytes - dirty_from
+        ));
+    }
+    gradients->colors_dirty_from = KVG__CLEAN;
+
+    return kvg_ok;
+}
+
+static void kvg__device_release(kvg__device * const device)
+{
+    kvg__frame_buffers * const b = &device->buffers;
+    koi_dptr(void) * const buffers[] = {
+        (koi_dptr(void) *)&b->info_buffer,
+        (koi_dptr(void) *)&b->path_tags,
+        (koi_dptr(void) *)&b->points,
+        (koi_dptr(void) *)&b->transforms,
+        (koi_dptr(void) *)&b->styles,
+        (koi_dptr(void) *)&b->coverage_tags,
+        (koi_dptr(void) *)&b->draw_tags,
+        (koi_dptr(void) *)&b->draw_paints,
+        (koi_dptr(void) *)&b->brush_transforms,
+        (koi_dptr(void) *)&b->brush_data,
+        (koi_dptr(void) *)&b->gradient_colors,
+        (koi_dptr(void) *)&b->path_monoids,
+        (koi_dptr(void) *)&b->path_reduced,
+        (koi_dptr(void) *)&b->coverage_monoids,
+        (koi_dptr(void) *)&b->coverage_reduced,
+        (koi_dptr(void) *)&b->draw_monoids,
+        (koi_dptr(void) *)&b->draw_reduced,
+        (koi_dptr(void) *)&b->layer_events,
+        (koi_dptr(void) *)&b->layer_monoids,
+        (koi_dptr(void) *)&b->layer_reduced,
+    };
+    for (kvg_size i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
+    {
+        kvg__gpu_buffer_free(buffers[i]);
+    }
+    *b = (kvg__frame_buffers){0};
+}
+
+static kvg_result kvg__api_write_frame(kvg_api * const api)
+{
+    return kvg__device_write_frame(&api->device, &api->encoder, &api->gradients);
 }
 
 #endif

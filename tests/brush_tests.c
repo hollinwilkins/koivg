@@ -115,12 +115,12 @@ static const kvg__brush_record * record_of(const kvg_brush brush)
 static void brush_data(const kvg_brush brush, void * const out, const kvg_size size)
 {
     const kvg__brush_record * const record = record_of(brush);
-    TEST_ASSERT_EQUAL(0, size % sizeof(kvg__brush_word));
-    for (kvg_size i = 0; i < size / sizeof(kvg__brush_word); i++)
+    TEST_ASSERT_EQUAL(0, size % sizeof(koi_u32_4));
+    for (kvg_size i = 0; i < size / sizeof(koi_u32_4); i++)
     {
-        const kvg__brush_word * const word = kvg__brush_data_get(&api->encoder.brush_data, record->data_offset + i);
+        const koi_u32_4 * const word = kvg__brush_data_get(&api->encoder.brush_data, record->data_offset + i);
         TEST_ASSERT_NOT_NULL(word);
-        memcpy((kvg_u8 *)out + i * sizeof(kvg__brush_word), word, sizeof(kvg__brush_word));
+        memcpy((kvg_u8 *)out + i * sizeof(koi_u32_4), word, sizeof(koi_u32_4));
     }
 }
 
