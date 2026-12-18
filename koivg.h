@@ -840,6 +840,9 @@ KVG_EXPORT kvg_result kvg_end_frame();
 KVG_EXPORT kvg_result kvg_push_scope();
 KVG_EXPORT kvg_result kvg_pop_scope();
 
+KVG_EXPORT kvg_result kvg_set_object_opacity(float opacity);
+KVG_EXPORT kvg_result kvg_set_object_mix(kvg_mix mix);
+
 KVG_EXPORT kvg_result kvg_set_name(const char * name);
 KVG_EXPORT kvg_result kvg_set_transform(const kvg_transform * transform);
 KVG_EXPORT kvg_result kvg_mul_transform(const kvg_transform * transform);
@@ -852,10 +855,10 @@ KVG_EXPORT kvg_result kvg_rotate(float rot);
 
 KVG_EXPORT kvg_result kvg_push_layer();
 KVG_EXPORT kvg_result kvg_pop_layer();
-KVG_EXPORT kvg_result kvg_set_opacity(float opacity);
-KVG_EXPORT kvg_result kvg_set_blend(kvg_mix mix, kvg_compose compose);
-KVG_EXPORT kvg_result kvg_set_mix(kvg_mix mix);
-KVG_EXPORT kvg_result kvg_set_compose(kvg_compose compose);
+KVG_EXPORT kvg_result kvg_set_layer_opacity(float opacity);
+KVG_EXPORT kvg_result kvg_set_layer_blend(kvg_mix mix, kvg_compose compose);
+KVG_EXPORT kvg_result kvg_set_layer_mix(kvg_mix mix);
+KVG_EXPORT kvg_result kvg_set_layer_compose(kvg_compose compose);
 
 KVG_EXPORT kvg_result kvg_begin_path();
 KVG_EXPORT kvg_result kvg_end_path();
@@ -893,6 +896,13 @@ KVG_EXPORT kvg_result kvg_set_stroke_radial_gradient(const kvg_radial_gradient *
 KVG_EXPORT kvg_result kvg_set_stroke_sweep_gradient(const kvg_sweep_gradient * gradient);
 KVG_EXPORT kvg_result kvg_set_stroke_image(const kvg_image * image);
 KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * texture);
+
+KVG_EXPORT kvg_bool kvg_color_is_hdr(kvg_color color);
+KVG_EXPORT kvg_rgba8 kvg_color_to_rgba8(kvg_color color);
+KVG_EXPORT kvg_u32 kvg_color_pack_sdr(kvg_color color);
+KVG_EXPORT kvg_color kvg_rgba8_to_color(kvg_rgba8 color);
+KVG_EXPORT kvg_u32 kvg_rgba8_pack(kvg_rgba8 color);
+KVG_EXPORT kvg_rgba8 kvg_rgba8_unpack(kvg_u32 color);
 
 KVG_EXPORT kvg_point kvg_point_create(float x, float y);
 KVG_EXPORT kvg_bool kvg_point_equal(kvg_point a, kvg_point b);
@@ -1041,29 +1051,63 @@ typedef enum kvg__draw_tag_enum
 
     // bits 4-7 - flags
     kvg__draw_tag_coarse = 1u << 4u,  // 0 = fast path, 1 = coarse path
+    kvg__draw_tag_brush_transform = 1u << 5u,
+    kvg__draw_tag_hdr = 1u << 6u,
+    // opacity < 1: one more f32 paint word (solid colors fold it into alpha)
+    kvg__draw_tag_opacity = 1u << 7u,
 
-    // bits 8-15 - draw data size in vec4<u32>
-    kvg__draw_tag_data_size_shift = 8u,
-    kvg__draw_tag_data_size_mask = 0xffu << 8u,
+    // bits 8-23 - reserved
 
-    // bits 16-23 - draw info size in vec4<u32>
-    kvg__draw_tag_info_size_shift = 16u,
-    kvg__draw_tag_info_size_mask = 0xffu << 16u,
-
-    // bits 24-31 - blend mode (reserved, 0 = src-over)
-    kvg__draw_tag_blend_shift = 24u,
+    // bits 24-31 - blend: mix in 24-27, compose in 28-31. 0 = normal +
+    // src-over, the only blend the fast path supports.
+    kvg__draw_tag_mix_shift = 24u,
+    kvg__draw_tag_mix_mask = 0xfu << 24u,
+    kvg__draw_tag_compose_shift = 28u,
+    kvg__draw_tag_compose_mask = 0xfu << 28u,
     kvg__draw_tag_blend_mask = 0xffu << 24u,
 } kvg__draw_tag_enum;
 typedef kvg_u32 kvg__draw_tag;
 
+static kvg_u32 kvg__draw_tag_paint_size(const kvg__draw_tag tag)
+{
+    const kvg_u32 kind = tag & kvg__draw_tag_kind_mask;
+    const kvg_u32 opacity = (tag & kvg__draw_tag_opacity) ? 1 : 0;
+
+    switch (kind)
+    {
+        case kvg__draw_tag_none:
+        case kvg__draw_tag_begin_layer:
+        case kvg__draw_tag_end_layer: return opacity;
+        case kvg__draw_tag_solid: return ((tag & kvg__draw_tag_hdr) ? 2 : 1) + opacity;
+        default: return 1 + opacity;
+    }
+}
+
 typedef struct kvg__draw_monoid
 {
-    kvg_u32 data_offset;   // Σ data_size  (vec4<u32>)
-    kvg_u32 info_offset;   // Σ info_size  (vec4<u32>) — drop if resolved on CPU
-    kvg_u32 layer_index;   // Σ kind ∈ {begin_layer, end_layer}  — compaction lane for pairing
+    kvg_u32 paint_offset;           // Σ kvg__draw_tag_paint_size  (u32 words)
+    kvg_u32 brush_transform_index;  // Σ BRUSH_TRANSFORM  (−1 at use)
+    kvg_u32 layer_index;            // Σ kind ∈ {begin_layer, end_layer}  — compaction lane for pairing
 } kvg__draw_monoid;
 
-typedef struct kvg__layer_monoid    // bicyclic: unmatched (pops, pushes)
+typedef struct kvg__draw_desc
+{
+    kvg__coverage_tag kind;
+    const kvg_transform * transform;
+
+    kvg_fill_kind fill;
+    kvg_brush fill_brush;
+    const kvg_transform * fill_brush_transform;
+
+    const kvg_stroke * stroke;
+    kvg_brush stroke_brush;
+    const kvg_transform * stroke_brush_transform;
+
+    kvg_mix mix;
+    float opacity;
+} kvg__draw_desc;
+
+typedef struct kvg__layer_monoid
 {
     kvg_u32 pops;
     kvg_u32 pushes;
@@ -1147,6 +1191,12 @@ typedef struct kvg__style
 
 #define HWDS_SEGMENT_LIST_DECLARATION
 #define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__draw_paints
+#define HWDS_ITEM kvg_u32
+#include "hw_ds.h"
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
 #define HWDS_NAME kvg__points
 #define HWDS_ITEM kvg_point
 #include "hw_ds.h"
@@ -1164,9 +1214,11 @@ typedef struct kvg__encoder
     kvg__path_tags path_tags;
     kvg__coverage_tags coverage_tags;
     kvg__draw_tags draw_tags;
+    kvg__draw_paints draw_paints;
     kvg__points points;
 
     kvg__transforms transforms;
+    kvg__transforms brush_transforms;
 
     kvg__styles fill_styles;
     kvg__styles stroke_styles;
@@ -1200,6 +1252,8 @@ typedef struct kvg__scope
     kvg_fill_kind fill;
     kvg_stroke stroke;
     kvg_brush brushes[2];
+    kvg_mix object_mix;
+    float object_opacity;
 } kvg__scope;
 
 #define HWDS_LIST_DECLARATION
@@ -1438,12 +1492,31 @@ static kvg_result kvg__encoder_push_path(
     const kvg__points * points
 );
 
-static kvg_result kvg__encoder_push_coverage(
+static kvg_result kvg__encoder_push_brush_transform(
     kvg__encoder * encoder,
-    kvg__coverage_tag kind,
-    kvg_fill_kind fill,
-    const kvg_stroke * stroke,
-    const kvg_transform * transform
+    const kvg_transform * transform,
+    kvg_bool * pushed
+);
+
+static kvg_result kvg__encoder_push_draw(
+    kvg__encoder * encoder,
+    kvg_brush brush,
+    const kvg_transform * brush_transform,
+    kvg_mix mix,
+    float opacity
+);
+
+static kvg_result kvg__encoder_push_layer(
+    kvg__encoder * encoder,
+    kvg__draw_tag kind,
+    kvg_mix mix,
+    kvg_compose compose,
+    float opacity
+);
+
+static kvg_result kvg__encoder_draw(
+    kvg__encoder * encoder,
+    const kvg__draw_desc * desc
 );
 
 
@@ -1575,6 +1648,62 @@ KVG_EXPORT void kvg_api_deinit_alloc(
 )
 {
     mems_allocator_free(allocator, api->buffer);
+}
+
+KVG_EXPORT kvg_bool kvg_color_is_hdr(const kvg_color color)
+{
+    return color.c[0] > 1.0 || color.c[1] > 1.0 || color.c[2] > 1.0 || color.c[3] > 1.0;
+}
+
+KVG_INLINE kvg_u8 kvg__color_quantize8_component(float component)
+{
+    return (kvg_u8)(KVG_CLAMP(component, 0.0, 1.0) * 255.0);
+}
+
+KVG_EXPORT kvg_rgba8 kvg_color_to_rgba8(kvg_color color)
+{
+    return (kvg_rgba8){
+        .r = kvg__color_quantize8_component(color.s.r),
+        .g = kvg__color_quantize8_component(color.s.g),
+        .b = kvg__color_quantize8_component(color.s.b),
+        .a = kvg__color_quantize8_component(color.s.a),
+    };
+}
+
+KVG_EXPORT kvg_u32 kvg_color_pack_sdr(const kvg_color color)
+{
+    return (kvg_u32)kvg__color_quantize8_component(color.s.r) |
+        ((kvg_u32)kvg__color_quantize8_component(color.s.g) << 8u) |
+        ((kvg_u32)kvg__color_quantize8_component(color.s.b) << 16u) |
+        ((kvg_u32)kvg__color_quantize8_component(color.s.a) << 24u);
+}
+
+KVG_EXPORT kvg_color kvg_rgba8_to_color(kvg_rgba8 color)
+{
+    return (kvg_color){
+        .s.r = (float)color.r / 255.0f,
+        .s.g = (float)color.g / 255.0f,
+        .s.b = (float)color.b / 255.0f,
+        .s.a = (float)color.a / 255.0f,
+    };
+}
+
+KVG_EXPORT kvg_u32 kvg_rgba8_pack(kvg_rgba8 color)
+{
+    return (kvg_u32)color.r |
+        (kvg_u32)color.g << 8u |
+        (kvg_u32)color.b << 16u |
+        (kvg_u32)color.a << 24u;
+}
+
+KVG_EXPORT kvg_rgba8 kvg_rgba8_unpack(kvg_u32 color)
+{
+    return (kvg_rgba8){
+        .r = color << 24u >> 24u,
+        .g = color << 16u >> 24u,
+        .b = color << 8u >> 24u,
+        .a = color >> 24u,
+    };
 }
 
 KVG_EXPORT kvg_point kvg_point_create(const float x, const float y)
@@ -2075,6 +2204,7 @@ KVG_EXPORT kvg_result kvg_begin_frame()
 
     *scope = (kvg__scope){
         .transform = (kvg_transform)KVG_IDENTITY,
+        .object_opacity = 1.0f,
     };
 
     kvg__api_set_state(kvg__api_state_frame);
@@ -2114,6 +2244,28 @@ KVG_EXPORT kvg_result kvg_pop_scope()
     KVG_ASSERT(api->scopes.len > 1);
 
     api->scopes.len--;
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_set_object_opacity(const float opacity)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__api_get_current_scope()->object_opacity = opacity;
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_set_object_mix(const kvg_mix mix)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__api_get_current_scope()->object_mix = mix;
 
     return kvg_ok;
 }
@@ -2236,13 +2388,13 @@ KVG_EXPORT kvg_result kvg_push_layer();
 
 KVG_EXPORT kvg_result kvg_pop_layer();
 
-KVG_EXPORT kvg_result kvg_set_opacity(float opacity);
+KVG_EXPORT kvg_result kvg_set_layer_opacity(float opacity);
 
-KVG_EXPORT kvg_result kvg_set_blend(kvg_mix mix, kvg_compose compose);
+KVG_EXPORT kvg_result kvg_set_layer_blend(kvg_mix mix, kvg_compose compose);
 
-KVG_EXPORT kvg_result kvg_set_mix(kvg_mix mix);
+KVG_EXPORT kvg_result kvg_set_layer_mix(kvg_mix mix);
 
-KVG_EXPORT kvg_result kvg_set_compose(kvg_compose compose);
+KVG_EXPORT kvg_result kvg_set_layer_compose(kvg_compose compose);
 
 KVG_EXPORT kvg_result kvg_begin_path()
 {
@@ -2280,13 +2432,20 @@ KVG_EXPORT kvg_result kvg_end_path()
     }
 
     if (!kvg__scope_has_fill(scope) && !kvg__scope_has_stroke(scope)) return kvg_ok;
+    if (!(scope->object_opacity > 0.0f)) return kvg_ok;
 
-    KVG_TRY_GUARD(api, kvg__encoder_push_coverage(
+    KVG_TRY_GUARD(api, kvg__encoder_draw(
         &api->encoder,
-        kvg__coverage_tag_path,
-        scope->fill,
-        &scope->stroke,
-        &scope->transform
+        &(kvg__draw_desc){
+            .kind = kvg__coverage_tag_path,
+            .transform = &scope->transform,
+            .fill = scope->fill,
+            .fill_brush = scope->brushes[0],
+            .stroke = &scope->stroke,
+            .stroke_brush = scope->brushes[1],
+            .mix = scope->object_mix,
+            .opacity = scope->object_opacity,
+        }
     ));
 
     KVG_TRY_GUARD(api, kvg__path_builder_finish(&api->path_builder));
@@ -2422,7 +2581,20 @@ KVG_EXPORT kvg_result kvg_set_fill(const kvg_fill_kind kind)
     return kvg_ok;
 }
 
-KVG_EXPORT kvg_result kvg_set_fill_color(kvg_color color);
+KVG_EXPORT kvg_result kvg_set_fill_color(const kvg_color color)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    scope->brushes[0] = (kvg_brush){
+        .kind = kvg_brush_kind_color,
+        .data.color = color,
+    };
+
+    return kvg_ok;
+}
 
 KVG_EXPORT kvg_result kvg_set_fill_linear_gradient(const kvg_linear_gradient * gradient);
 
@@ -2461,7 +2633,20 @@ KVG_EXPORT kvg_result kvg_set_stroke(const kvg_stroke * const stroke)
     return kvg_ok;
 }
 
-KVG_EXPORT kvg_result kvg_set_stroke_color(kvg_color color);
+KVG_EXPORT kvg_result kvg_set_stroke_color(const kvg_color color)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    scope->brushes[1] = (kvg_brush){
+        .kind = kvg_brush_kind_color,
+        .data.color = color,
+    };
+
+    return kvg_ok;
+}
 
 KVG_EXPORT kvg_result kvg_set_stroke_linear_gradient(const kvg_linear_gradient * gradient);
 
@@ -2979,32 +3164,236 @@ static kvg_result kvg__encoder_push_path(
     return kvg_ok;
 }
 
-static kvg_result kvg__encoder_push_coverage(
+static kvg_result kvg__encoder_push_brush_transform(
     kvg__encoder * const encoder,
-    const kvg__coverage_tag kind,
-    const kvg_fill_kind fill,
-    const kvg_stroke * const stroke,
-    const kvg_transform * const transform
+    const kvg_transform * transform,
+    kvg_bool * const pushed
 )
 {
-    kvg_bool pushed_fill_style = kvg_false,
-        pushed_stroke_style = kvg_false,
-        pushed_transform = kvg_false;
+    if (transform == KVG_NULL) transform = &(kvg_transform)KVG_IDENTITY;
 
-    const kvg_bool is_fill = fill != kvg_fill_none;
+    const kvg_transform * const last_transform = kvg__transforms_get_last(&encoder->brush_transforms);
+    if (
+        last_transform != KVG_NULL &&
+        kvg_transform_equal(last_transform, transform)
+    )
+    {
+        *pushed = kvg_false;
+        return kvg_ok;
+    }
 
-    KVG_TRY(kvg__encoder_push_transform(
+    kvg_transform * const add_transform = kvg__transforms_append_alloc(&encoder->brush_transforms, &encoder->allocator);
+    if (add_transform == KVG_NULL) return kvg_alloc;
+
+    *add_transform = *transform;
+    *pushed = kvg_true;
+
+    return kvg_ok;
+}
+
+static kvg_u32 kvg__encode_color_paint(const kvg_color color, kvg_u32 * const words)
+{
+    if (kvg_color_is_hdr(color))
+    {
+        const hwsimd_f32x4 clamped = hwsimd_f32x4_safeclamp(
+            hwsimd_f32x4_load(color.c),
+            hwsimd_f32x4_splat(0.0f),
+            hwsimd_f32x4_set(65504.0f, 65504.0f, 65504.0f, 1.0f)
+        );
+        hwsimd_u16 halves[4];
+        hwsimd_f16x4_store(halves, hwsimd_f32x4_to_f16x4(clamped));
+
+        words[0] = (kvg_u32)halves[0] | (kvg_u32)halves[1] << 16u;
+        words[1] = (kvg_u32)halves[2] | (kvg_u32)halves[3] << 16u;
+        return 2;
+    }
+
+    words[0] = kvg_color_pack_sdr(color);
+    return 1;
+}
+
+static kvg_result kvg__encoder_push_paint_words(
+    kvg__encoder * const encoder,
+    const kvg_u32 words_n,
+    const kvg_u32 * const words
+)
+{
+    for (kvg_u32 i = 0; i < words_n; i++)
+    {
+        kvg_u32 * const word = kvg__draw_paints_append_alloc(
+            &encoder->draw_paints,
+            &encoder->allocator
+        );
+        if (word == KVG_NULL) return kvg_alloc;
+
+        *word = words[i];
+    }
+
+    return kvg_ok;
+}
+
+static kvg_u32 kvg__opacity_word(const float opacity)
+{
+    kvg_u32 word;
+    KVG_MEMCPY(&word, &opacity, sizeof(word));
+    return word;
+}
+
+static kvg_result kvg__encoder_push_draw(
+    kvg__encoder * const encoder,
+    const kvg_brush brush,
+    const kvg_transform * const brush_transform,
+    const kvg_mix mix,
+    const float opacity
+)
+{
+    KVG_ASSERT(mix <= (kvg__draw_tag_mix_mask >> kvg__draw_tag_mix_shift));
+    KVG_ASSERT(opacity > 0.0f && opacity <= 1.0f);
+
+    kvg__draw_tag kind;
+    kvg_u32 paint[3];
+    kvg_u32 paint_n;
+
+    switch (brush.kind)
+    {
+        case kvg_brush_kind_color:
+        {
+            kvg_color color = brush.data.color;
+            color.s.a *= opacity;
+
+            kind = kvg__draw_tag_solid |
+                (kvg_color_is_hdr(color) ? kvg__draw_tag_hdr : 0);
+            paint_n = kvg__encode_color_paint(color, paint);
+        } break;
+        case kvg_brush_kind_index:
+        {
+            KVG_PANIC("brush tables not yet supported");
+        } break;
+        default: KVG_ABORT();
+    }
+
+    if (opacity < 1.0f && (kind & kvg__draw_tag_kind_mask) != kvg__draw_tag_solid)
+    {
+        kind |= kvg__draw_tag_opacity;
+        paint[paint_n++] = kvg__opacity_word(opacity);
+    }
+
+    kvg_bool pushed_brush_transform;
+    KVG_TRY(kvg__encoder_push_brush_transform(
         encoder,
-        transform,
-        &pushed_transform
+        brush_transform,
+        &pushed_brush_transform
     ));
+
+    kvg__draw_tag * const draw_tag = kvg__draw_tags_append_alloc(
+        &encoder->draw_tags,
+        &encoder->allocator
+    );
+    if (draw_tag == KVG_NULL) return kvg_alloc;
+
+    *draw_tag = kind |
+        (kvg__draw_tag)mix << kvg__draw_tag_mix_shift |
+        // a mix reads the backdrop, which needs the coarse path
+        (mix != kvg_mix_normal ? kvg__draw_tag_coarse : 0) |
+        (pushed_brush_transform ? kvg__draw_tag_brush_transform : 0);
+
+    KVG_ASSERT(paint_n == kvg__draw_tag_paint_size(*draw_tag));
+    return kvg__encoder_push_paint_words(encoder, paint_n, paint);
+}
+
+static kvg_result kvg__encoder_push_layer(
+    kvg__encoder * const encoder,
+    const kvg__draw_tag kind,
+    const kvg_mix mix,
+    const kvg_compose compose,
+    const float opacity
+)
+{
+    KVG_ASSERT(kind == kvg__draw_tag_begin_layer || kind == kvg__draw_tag_end_layer);
+    KVG_ASSERT(
+        kind == kvg__draw_tag_begin_layer ||
+        (mix == kvg_mix_normal && compose == kvg_compose_src_over && opacity == 1.0f)
+    );
+    KVG_ASSERT(mix <= (kvg__draw_tag_mix_mask >> kvg__draw_tag_mix_shift));
+    KVG_ASSERT(compose <= (kvg__draw_tag_compose_mask >> kvg__draw_tag_compose_shift));
+
+    // layers have no coverage: a placeholder keeps draw i at coverage i
+    kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(
+        &encoder->coverage_tags,
+        &encoder->allocator
+    );
+    if (coverage_tag == KVG_NULL) return kvg_alloc;
+
+    *coverage_tag = kvg__coverage_tag_none;
+
+    const kvg_bool has_opacity = opacity < 1.0f;
+
+    kvg__draw_tag * const draw_tag = kvg__draw_tags_append_alloc(
+        &encoder->draw_tags,
+        &encoder->allocator
+    );
+    if (draw_tag == KVG_NULL) return kvg_alloc;
+
+    *draw_tag = kind |
+        kvg__draw_tag_coarse |
+        (has_opacity ? kvg__draw_tag_opacity : 0) |
+        (kvg__draw_tag)mix << kvg__draw_tag_mix_shift |
+        (kvg__draw_tag)compose << kvg__draw_tag_compose_shift;
+
+    if (!has_opacity) return kvg_ok;
+
+    const kvg_u32 word = kvg__opacity_word(opacity);
+    return kvg__encoder_push_paint_words(encoder, 1, &word);
+}
+
+static kvg_result kvg__encoder_draw(
+    kvg__encoder * const encoder,
+    const kvg__draw_desc * const desc
+)
+{
+    KVG_ASSERT((desc->kind & ~kvg__coverage_tag_kind_mask) == 0);
+    KVG_ASSERT(desc->kind != kvg__coverage_tag_none);
+    KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len);
+
+    if (!(desc->opacity > 0.0f)) return kvg_ok;
+    const float opacity = desc->opacity < 1.0f ? desc->opacity : 1.0f;
+
+    const kvg_bool is_fill = desc->fill != kvg_fill_none;
+    const kvg_bool is_stroke = desc->stroke != KVG_NULL && kvg__stroke_has_width(desc->stroke);
+
+    const kvg_bool needs_layer = is_fill && is_stroke &&
+        (desc->mix != kvg_mix_normal || opacity < 1.0f);
+    const kvg_mix mix = needs_layer ? kvg_mix_normal : desc->mix;
+    const float draw_opacity = needs_layer ? 1.0f : opacity;
+
+    if (needs_layer)
+    {
+        KVG_TRY(kvg__encoder_push_layer(
+            encoder,
+            kvg__draw_tag_begin_layer,
+            desc->mix,
+            kvg_compose_src_over,
+            opacity
+        ));
+    }
+
+    kvg_bool pushed_transform = kvg_false;
+    if (is_fill || is_stroke)
+    {
+        KVG_TRY(kvg__encoder_push_transform(
+            encoder,
+            desc->transform,
+            &pushed_transform
+        ));
+    }
 
     if (is_fill)
     {
+        kvg_bool pushed_style;
         KVG_TRY(kvg__encoder_push_fill_style(
             encoder,
-            fill,
-            &pushed_fill_style
+            desc->fill,
+            &pushed_style
         ));
 
         kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(
@@ -3013,20 +3402,30 @@ static kvg_result kvg__encoder_push_coverage(
         );
         if (coverage_tag == KVG_NULL) return kvg_alloc;
 
-        *coverage_tag = kind |
+        *coverage_tag = desc->kind |
             kvg__coverage_tag_fill |
-            (kvg__coverage_tag)pushed_fill_style * kvg__coverage_tag_style |
-            (kvg__coverage_tag)pushed_transform * kvg__coverage_tag_transform;
+            (pushed_style ? kvg__coverage_tag_style : 0) |
+            (pushed_transform ? kvg__coverage_tag_transform : 0);
 
+        KVG_TRY(kvg__encoder_push_draw(
+            encoder,
+            desc->fill_brush,
+            desc->fill_brush_transform,
+            mix,
+            draw_opacity
+        ));
+
+        // the stroke shares this entry's transform
         pushed_transform = kvg_false;
     }
 
-    if (kvg__stroke_has_width(stroke))
+    if (is_stroke)
     {
+        kvg_bool pushed_style;
         KVG_TRY(kvg__encoder_push_stroke_style(
             encoder,
-            stroke,
-            &pushed_stroke_style
+            desc->stroke,
+            &pushed_style
         ));
 
         kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(
@@ -3035,13 +3434,30 @@ static kvg_result kvg__encoder_push_coverage(
         );
         if (coverage_tag == KVG_NULL) return kvg_alloc;
 
-        *coverage_tag = kind |
+        *coverage_tag = desc->kind |
             kvg__coverage_tag_stroke |
-            (kvg__coverage_tag)pushed_stroke_style * kvg__coverage_tag_style |
-            (kvg__coverage_tag)pushed_transform * kvg__coverage_tag_transform |
+            (pushed_style ? kvg__coverage_tag_style : 0) |
+            (pushed_transform ? kvg__coverage_tag_transform : 0) |
             (is_fill ? kvg__coverage_tag_previous : 0);
 
-        pushed_transform = kvg_false;
+        KVG_TRY(kvg__encoder_push_draw(
+            encoder,
+            desc->stroke_brush,
+            desc->stroke_brush_transform,
+            mix,
+            draw_opacity
+        ));
+    }
+
+    if (needs_layer)
+    {
+        KVG_TRY(kvg__encoder_push_layer(
+            encoder,
+            kvg__draw_tag_end_layer,
+            kvg_mix_normal,
+            kvg_compose_src_over,
+            1.0f
+        ));
     }
 
     return kvg_ok;
