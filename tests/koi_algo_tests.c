@@ -251,25 +251,47 @@ __host__ __device__ static unsigned pair_digit(const pair item, const unsigned s
 
 // Runs NAME's GPU scan over host inputs and returns the exclusive monoids
 // (n of them, caller frees), checking them against the sequential version.
+// The indirect scan runs too, its count on the device and its capacity
+// past it, and must give the same monoids.
 #define DEFINE_GPU_SCAN(NAME, INPUT, MONOID) \
 static MONOID * NAME##_gpu_scan(const INPUT * const inputs, const unsigned n) \
 { \
-    const unsigned groups_n = NAME##_prefix_groups_n(n); \
-    const size_t alloc_n = n > 0 ? n : 1; \
+    const unsigned capacity = n + 300u; \
+    const unsigned groups_n = NAME##_prefix_groups_n(capacity); \
+    const size_t alloc_n = capacity; \
     koi_dptr(INPUT) d_inputs; \
     koi_dptr(MONOID) d_reduced; \
     koi_dptr(MONOID) d_monoids; \
+    koi_dptr(unsigned) d_count; \
+    koi_dptr(koi_dispatch_indirect_args) d_indirect; \
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_inputs, alloc_n * sizeof(INPUT))); \
-    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_reduced, (groups_n > 0 ? groups_n : 1) * sizeof(MONOID))); \
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_reduced, groups_n * sizeof(MONOID))); \
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_monoids, alloc_n * sizeof(MONOID))); \
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_count, sizeof(unsigned))); \
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_indirect, sizeof(koi_dispatch_indirect_args))); \
     if (n > 0) TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(d_inputs, inputs, n * sizeof(INPUT))); \
     TEST_ASSERT_EQUAL(KOI_SUCCESS, NAME##_prefix_sum(d_inputs, d_reduced, d_monoids, n)); \
     MONOID * const monoids = malloc(alloc_n * sizeof(MONOID)); \
     TEST_ASSERT_NOT_NULL(monoids); \
     if (n > 0) TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(monoids, d_monoids, n * sizeof(MONOID))); \
+    \
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(d_count, &n, sizeof(n))); \
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memset(d_monoids, 0, alloc_n * sizeof(MONOID))); \
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, NAME##_prefix_sum_indirect(d_inputs, d_reduced, d_monoids, capacity, d_count, d_indirect)); \
+    MONOID * const indirect = malloc(alloc_n * sizeof(MONOID)); \
+    TEST_ASSERT_NOT_NULL(indirect); \
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(indirect, d_monoids, alloc_n * sizeof(MONOID))); \
+    if (n > 0) TEST_ASSERT_EQUAL_MEMORY_MESSAGE(monoids, indirect, n * sizeof(MONOID), backend_name); \
+    /* nothing past the count is written */ \
+    MONOID zero; \
+    memset(&zero, 0, sizeof(zero)); \
+    for (unsigned i = n; i < capacity; i++) TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&zero, &indirect[i], sizeof(MONOID), backend_name); \
+    free(indirect); \
     koi_free(d_inputs); \
     koi_free(d_reduced); \
     koi_free(d_monoids); \
+    koi_free(d_count); \
+    koi_free(d_indirect); \
     \
     MONOID * const sequential = malloc(alloc_n * sizeof(MONOID)); \
     TEST_ASSERT_NOT_NULL(sequential); \
@@ -500,6 +522,8 @@ static void check_radix(const unsigned n, const unsigned extra, const unsigned k
     koi_dptr(unsigned) d_offsets;
     koi_dptr(unsigned) d_reduced;
     koi_dptr(unsigned) d_count;
+    koi_dptr(koi_dispatch_indirect_args) d_indirect;
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_indirect, sizeof(koi_dispatch_indirect_args)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_items, alloc_n * sizeof(pair)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_scratch, alloc_n * sizeof(pair)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_histograms, (histograms_n > 0 ? histograms_n : 1) * sizeof(unsigned)));
@@ -511,7 +535,7 @@ static void check_radix(const unsigned n, const unsigned extra, const unsigned k
 
     koi_dptr(pair) d_sorted;
     TEST_ASSERT_EQUAL(KOI_SUCCESS, pairs_radix_sort(
-        d_items, d_scratch, d_histograms, d_offsets, d_reduced, capacity, d_count, key_bits, param, &d_sorted
+        d_items, d_scratch, d_histograms, d_offsets, d_reduced, capacity, d_count, d_indirect, key_bits, param, &d_sorted
     ));
     const unsigned passes = (key_bits + 3u) / 4u;
     TEST_ASSERT_TRUE(d_sorted == ((capacity > 0 && passes % 2u == 1u) ? d_scratch : d_items));
@@ -545,6 +569,7 @@ static void check_radix(const unsigned n, const unsigned extra, const unsigned k
     koi_free(d_offsets);
     koi_free(d_reduced);
     koi_free(d_count);
+    koi_free(d_indirect);
 }
 
 /************** tests ****************/
@@ -597,6 +622,7 @@ void test_too_many_workgroups_is_refused(void)
     const unsigned n = KOI_ALGO_MAX_GROUPS * WG + 1u;
     TEST_ASSERT_EQUAL_UINT32(KOI_ALGO_MAX_GROUPS + 1u, last_prefix_groups_n(n));
     TEST_ASSERT_EQUAL(KOI_ERROR_LIMIT_EXCEEDED, last_prefix_sum(d_inputs, d_reduced, d_monoids, n));
+    TEST_ASSERT_EQUAL(KOI_ERROR_LIMIT_EXCEEDED, last_prefix_sum_indirect(d_inputs, d_reduced, d_monoids, n, d_inputs, KOI_ALGO_NULL));
 
     koi_free(d_inputs);
     koi_free(d_reduced);
@@ -641,7 +667,7 @@ void test_radix_too_many_workgroups_is_refused(void)
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_small, sizeof(unsigned)));
     koi_dptr(pair) d_sorted;
     TEST_ASSERT_EQUAL(KOI_ERROR_LIMIT_EXCEEDED, pairs_radix_sort(
-        d_items, d_items, d_small, d_small, d_small, KOI_ALGO_MAX_GROUPS * WG + 1u, d_small, 8u, 0u, &d_sorted
+        d_items, d_items, d_small, d_small, d_small, KOI_ALGO_MAX_GROUPS * WG + 1u, d_small, KOI_ALGO_NULL, 8u, 0u, &d_sorted
     ));
     koi_free(d_items);
     koi_free(d_small);

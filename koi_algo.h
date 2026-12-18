@@ -63,10 +63,20 @@ PREFIX SUM
             monoids of scratch. Returns KOI_ERROR_LIMIT_EXCEEDED, launching
             nothing, if groups_n exceeds KOI_ALGO_MAX_GROUPS, and otherwise
             the first failing koi_launch's result.
+        koi_result NAME_prefix_sum_indirect(inputs, reduced, monoids,
+                                            capacity, count, dispatch)
+            the same scan over the first min(*count, capacity) inputs, with
+            count in device memory, read when the kernels run, so a kernel
+            before it can choose n without the host waiting. The launches
+            are sized by n, through dispatch (one koi_dispatch_indirect_args
+            of scratch, in a buffer none of the other arguments are in:
+            WebGPU forbids binding a dispatch's indirect buffer to it);
+            reduced holds NAME_prefix_groups_n(capacity) monoids.
         KOI_ALGO_MONOID NAME_prefix_sum_sequential(inputs, monoids, n)
             the same exclusive scan as a host loop over host memory; returns
             the total. monoids may be NULL to only compute the total.
-        kernels NAME_prefix_reduce, NAME_prefix_scan_reduced, NAME_prefix_scan
+        kernels NAME_prefix_reduce, NAME_prefix_scan_reduced, NAME_prefix_scan,
+            NAME_prefix_setup and the _indirect versions of the first three
 
         with KOI_ALGO_PREFIX_SUM_U8_TAG, in the declaration (__host__ __device__):
         unsigned NAME_prefix_tag_words_n(unsigned tags_n)
@@ -122,17 +132,20 @@ RADIX SORT
             workgroup); the scan's reduced buffer holds
             SCAN_prefix_groups_n(NAME_radix_histograms_n(capacity))
         koi_result NAME_radix_sort(items, scratch, histograms, offsets,
-                                   reduced, capacity, count, key_bits, param,
-                                   sorted)
+                                   reduced, capacity, count, dispatch,
+                                   key_bits, param, sorted)
             sorts the first min(*count, capacity) items by key bits
             [0, key_bits), stably, ping-ponging between items and scratch
             (both capacity long); *sorted is the one that ends up sorted.
-            count points to device memory, read when the kernels run; the
-            launches are sized by capacity. Returns KOI_ERROR_LIMIT_EXCEEDED,
-            launching nothing, past KOI_ALGO_MAX_GROUPS workgroups.
+            count points to device memory, read when the kernels run, and
+            the item launches are sized by it through dispatch (one
+            koi_dispatch_indirect_args of scratch, in a buffer none of the
+            other arguments are in). Returns KOI_ERROR_LIMIT_EXCEEDED,
+            launching nothing, when capacity needs more than
+            KOI_ALGO_MAX_GROUPS workgroups.
         void NAME_radix_sort_sequential(items, scratch, n, key_bits, param)
             the same sort as a host loop over host memory, into items
-        kernels NAME_radix_histogram, NAME_radix_scatter
+        kernels NAME_radix_setup, NAME_radix_histogram, NAME_radix_scatter
 
     Algorithm: 4 bits per pass, three launches each. histogram counts each
     workgroup's digits, written digit-major (digit * groups + workgroup) so
@@ -183,6 +196,13 @@ COMPILING & LINKING
 #define KOI_ALGO_RADIX_BITS 4u
 #define KOI_ALGO_RADIX_BINS 16u
 
+#define KOI_ALGO_LAUNCH_INDIRECT(kernel, ...) koi_launch_indirect(kernel, __VA_ARGS__)
+
+__host__ __device__ static unsigned koi_algo_groups_for(const unsigned n, const unsigned workgroup_size)
+{
+    return n / workgroup_size + (n % workgroup_size != 0u ? 1u : 0u);
+}
+
 #endif // KOI_ALGO_H
 
 /************** PREFIX SUM ****************/
@@ -204,6 +224,15 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum)(
     koi_dptr(KOI_ALGO_MONOID) reduced,
     koi_dptr(KOI_ALGO_MONOID) monoids,
     unsigned n
+);
+
+KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum_indirect)(
+    koi_dptr(KOI_ALGO_INPUT) inputs,
+    koi_dptr(KOI_ALGO_MONOID) reduced,
+    koi_dptr(KOI_ALGO_MONOID) monoids,
+    unsigned capacity,
+    koi_dptr(unsigned) count,
+    koi_dptr(koi_dispatch_indirect_args) dispatch
 );
 
 KOI_ALGO_EXPORT KOI_ALGO_MONOID KOI_ALGO_NAME_(prefix_sum_sequential)(
@@ -293,15 +322,13 @@ __device__ static KOI_ALGO_MONOID KOI_ALGO_NAME_(prefix_workgroup_scan)(
 }
 
 // reduced[wg] = combine of the workgroup's inputs, in order
-__compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
-void KOI_ALGO_NAME_(prefix_reduce)(
+__device__ static void KOI_ALGO_NAME_(prefix_reduce_body)(
+    KOI_ALGO_MONOID * const sh,
     const KOI_ALGO_INPUT * const inputs,
     KOI_ALGO_MONOID * const reduced,
     const unsigned n
 )
 {
-    __workgroup__ KOI_ALGO_MONOID sh[KOI_ALGO_WORKGROUP_SIZE];
-
     const unsigned l = koi_local_index;
     const unsigned i = koi_global_id.x;
 
@@ -325,16 +352,25 @@ void KOI_ALGO_NAME_(prefix_reduce)(
     if (l == 0u) reduced[koi_workgroup_id.x] = sh[0];
 }
 
+__compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
+void KOI_ALGO_NAME_(prefix_reduce)(
+    const KOI_ALGO_INPUT * const inputs,
+    KOI_ALGO_MONOID * const reduced,
+    const unsigned n
+)
+{
+    __workgroup__ KOI_ALGO_MONOID sh[KOI_ALGO_WORKGROUP_SIZE];
+    KOI_ALGO_NAME_(prefix_reduce_body)(sh, inputs, reduced, n);
+}
+
 // Turns the workgroup totals into exclusive workgroup prefixes, in place.
 // Launched as a single workgroup; loops over chunks with a carry.
-__compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
-void KOI_ALGO_NAME_(prefix_scan_reduced)(
+__device__ static void KOI_ALGO_NAME_(prefix_scan_reduced_body)(
+    KOI_ALGO_MONOID * const sh,
     KOI_ALGO_MONOID * const reduced,
     const unsigned groups_n
 )
 {
-    __workgroup__ KOI_ALGO_MONOID sh[KOI_ALGO_WORKGROUP_SIZE];
-
     const unsigned l = koi_local_index;
     KOI_ALGO_MONOID carry = KOI_ALGO_IDENTITY();
 
@@ -355,17 +391,25 @@ void KOI_ALGO_NAME_(prefix_scan_reduced)(
     }
 }
 
-// monoids[i] = reduced[wg] then the workgroup's inputs before i
 __compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
-void KOI_ALGO_NAME_(prefix_scan)(
+void KOI_ALGO_NAME_(prefix_scan_reduced)(
+    KOI_ALGO_MONOID * const reduced,
+    const unsigned groups_n
+)
+{
+    __workgroup__ KOI_ALGO_MONOID sh[KOI_ALGO_WORKGROUP_SIZE];
+    KOI_ALGO_NAME_(prefix_scan_reduced_body)(sh, reduced, groups_n);
+}
+
+// monoids[i] = reduced[wg] then the workgroup's inputs before i
+__device__ static void KOI_ALGO_NAME_(prefix_scan_body)(
+    KOI_ALGO_MONOID * const sh,
     const KOI_ALGO_INPUT * const inputs,
     const KOI_ALGO_MONOID * const reduced,
     KOI_ALGO_MONOID * const monoids,
     const unsigned n
 )
 {
-    __workgroup__ KOI_ALGO_MONOID sh[KOI_ALGO_WORKGROUP_SIZE];
-
     const unsigned l = koi_local_index;
     const unsigned i = koi_global_id.x;
 
@@ -378,6 +422,77 @@ void KOI_ALGO_NAME_(prefix_scan)(
     if (l > 0u) prefix = KOI_ALGO_COMBINE(prefix, sh[l - 1u]);
 
     if (i < n) monoids[i] = prefix;
+}
+
+__compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
+void KOI_ALGO_NAME_(prefix_scan)(
+    const KOI_ALGO_INPUT * const inputs,
+    const KOI_ALGO_MONOID * const reduced,
+    KOI_ALGO_MONOID * const monoids,
+    const unsigned n
+)
+{
+    __workgroup__ KOI_ALGO_MONOID sh[KOI_ALGO_WORKGROUP_SIZE];
+    KOI_ALGO_NAME_(prefix_scan_body)(sh, inputs, reduced, monoids, n);
+}
+
+// the indirect scan's kernels read n from count, capped at capacity
+__device__ static unsigned KOI_ALGO_NAME_(prefix_count)(const unsigned * const count, const unsigned capacity)
+{
+    const unsigned n = count[0];
+    return n < capacity ? n : capacity;
+}
+
+__compute__ koi_workgroup_size(1, 1, 1)
+void KOI_ALGO_NAME_(prefix_setup)(
+    const unsigned * const count,
+    unsigned * const dispatch,
+    const unsigned capacity
+)
+{
+    dispatch[0] = koi_algo_groups_for(KOI_ALGO_NAME_(prefix_count)(count, capacity), KOI_ALGO_WORKGROUP_SIZE);
+    dispatch[1] = 1u;
+    dispatch[2] = 1u;
+}
+
+__compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
+void KOI_ALGO_NAME_(prefix_reduce_indirect)(
+    const KOI_ALGO_INPUT * const inputs,
+    KOI_ALGO_MONOID * const reduced,
+    const unsigned * const count,
+    const unsigned capacity
+)
+{
+    __workgroup__ KOI_ALGO_MONOID sh[KOI_ALGO_WORKGROUP_SIZE];
+    KOI_ALGO_NAME_(prefix_reduce_body)(sh, inputs, reduced, KOI_ALGO_NAME_(prefix_count)(count, capacity));
+}
+
+__compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
+void KOI_ALGO_NAME_(prefix_scan_reduced_indirect)(
+    KOI_ALGO_MONOID * const reduced,
+    const unsigned * const count,
+    const unsigned capacity
+)
+{
+    __workgroup__ KOI_ALGO_MONOID sh[KOI_ALGO_WORKGROUP_SIZE];
+    KOI_ALGO_NAME_(prefix_scan_reduced_body)(
+        sh,
+        reduced,
+        koi_algo_groups_for(KOI_ALGO_NAME_(prefix_count)(count, capacity), KOI_ALGO_WORKGROUP_SIZE)
+    );
+}
+
+__compute__ koi_workgroup_size(KOI_ALGO_WORKGROUP_SIZE, 1, 1)
+void KOI_ALGO_NAME_(prefix_scan_indirect)(
+    const KOI_ALGO_INPUT * const inputs,
+    const KOI_ALGO_MONOID * const reduced,
+    KOI_ALGO_MONOID * const monoids,
+    const unsigned * const count,
+    const unsigned capacity
+)
+{
+    __workgroup__ KOI_ALGO_MONOID sh[KOI_ALGO_WORKGROUP_SIZE];
+    KOI_ALGO_NAME_(prefix_scan_body)(sh, inputs, reduced, monoids, KOI_ALGO_NAME_(prefix_count)(count, capacity));
 }
 
 KOI_ALGO_EXPORT unsigned KOI_ALGO_NAME_(prefix_groups_n)(const unsigned n)
@@ -407,6 +522,42 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum)(
     if (result != KOI_SUCCESS) return result;
 
     return KOI_ALGO_LAUNCH(KOI_ALGO_NAME_(prefix_scan), groups, inputs, reduced, monoids, n);
+}
+
+KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(prefix_sum_indirect)(
+    koi_dptr(KOI_ALGO_INPUT) inputs,
+    koi_dptr(KOI_ALGO_MONOID) reduced,
+    koi_dptr(KOI_ALGO_MONOID) monoids,
+    const unsigned capacity,
+    koi_dptr(unsigned) count,
+    koi_dptr(koi_dispatch_indirect_args) dispatch
+)
+{
+    if (capacity == 0u) return KOI_SUCCESS;
+    if (KOI_ALGO_NAME_(prefix_groups_n)(capacity) > KOI_ALGO_MAX_GROUPS) return KOI_ERROR_LIMIT_EXCEEDED;
+
+    koi_result result = KOI_ALGO_LAUNCH(
+        KOI_ALGO_NAME_(prefix_setup), koi_dim3_make(1, 1, 1),
+        count, (koi_dptr(unsigned))dispatch, capacity
+    );
+    if (result != KOI_SUCCESS) return result;
+
+    result = KOI_ALGO_LAUNCH_INDIRECT(
+        KOI_ALGO_NAME_(prefix_reduce_indirect), dispatch,
+        inputs, reduced, count, capacity
+    );
+    if (result != KOI_SUCCESS) return result;
+
+    result = KOI_ALGO_LAUNCH(
+        KOI_ALGO_NAME_(prefix_scan_reduced_indirect), koi_dim3_make(1, 1, 1),
+        reduced, count, capacity
+    );
+    if (result != KOI_SUCCESS) return result;
+
+    return KOI_ALGO_LAUNCH_INDIRECT(
+        KOI_ALGO_NAME_(prefix_scan_indirect), dispatch,
+        inputs, reduced, monoids, count, capacity
+    );
 }
 
 KOI_ALGO_EXPORT KOI_ALGO_MONOID KOI_ALGO_NAME_(prefix_sum_sequential)(
@@ -449,6 +600,7 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(radix_sort)(
     koi_dptr(unsigned) reduced,
     unsigned capacity,
     koi_dptr(unsigned) count,
+    koi_dptr(koi_dispatch_indirect_args) dispatch,
     unsigned key_bits,
     unsigned param,
     koi_dptr(KOI_ALGO_ITEM) * sorted
@@ -504,8 +656,7 @@ void KOI_ALGO_NAME_(radix_histogram)(
     unsigned * const histograms,
     const unsigned capacity,
     const unsigned shift,
-    const unsigned param,
-    const unsigned groups_n
+    const unsigned param
 )
 {
     __workgroup__ _Atomic unsigned bins[KOI_ALGO_RADIX_BINS];
@@ -513,6 +664,7 @@ void KOI_ALGO_NAME_(radix_histogram)(
     const unsigned l = koi_local_index;
     const unsigned i = koi_global_id.x;
     const unsigned n = KOI_ALGO_NAME_(radix_count)(count, capacity);
+    const unsigned groups_n = koi_algo_groups_for(n, KOI_ALGO_WORKGROUP_SIZE);
 
     if (l < KOI_ALGO_RADIX_BINS) atomic_store_explicit(&bins[l], 0u, memory_order_relaxed);
     koi_workgroup_barrier();
@@ -541,8 +693,7 @@ void KOI_ALGO_NAME_(radix_scatter)(
     const unsigned * const offsets,
     const unsigned capacity,
     const unsigned shift,
-    const unsigned param,
-    const unsigned groups_n
+    const unsigned param
 )
 {
     __workgroup__ KOI_ALGO_ITEM sh_item[KOI_ALGO_WORKGROUP_SIZE];
@@ -554,6 +705,7 @@ void KOI_ALGO_NAME_(radix_scatter)(
     const unsigned l = koi_local_index;
     const unsigned base = koi_workgroup_id.x * KOI_ALGO_WORKGROUP_SIZE;
     const unsigned n = KOI_ALGO_NAME_(radix_count)(count, capacity);
+    const unsigned groups_n = koi_algo_groups_for(n, KOI_ALGO_WORKGROUP_SIZE);
 
     unsigned digit = KOI_ALGO_RADIX_BINS - 1u;
     if (base + l < n)
@@ -594,6 +746,19 @@ void KOI_ALGO_NAME_(radix_scatter)(
     }
 }
 
+// the workgroups for the items
+__compute__ koi_workgroup_size(1, 1, 1)
+void KOI_ALGO_NAME_(radix_setup)(
+    const unsigned * const count,
+    unsigned * const dispatch,
+    const unsigned capacity
+)
+{
+    dispatch[0] = koi_algo_groups_for(KOI_ALGO_NAME_(radix_count)(count, capacity), KOI_ALGO_WORKGROUP_SIZE);
+    dispatch[1] = 1u;
+    dispatch[2] = 1u;
+}
+
 KOI_ALGO_EXPORT unsigned KOI_ALGO_NAME_(radix_groups_n)(const unsigned capacity)
 {
     return (unsigned)(((unsigned long long)capacity + KOI_ALGO_WORKGROUP_SIZE - 1u) / KOI_ALGO_WORKGROUP_SIZE);
@@ -612,6 +777,7 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(radix_sort)(
     koi_dptr(unsigned) reduced,
     const unsigned capacity,
     koi_dptr(unsigned) count,
+    koi_dptr(koi_dispatch_indirect_args) dispatch,
     const unsigned key_bits,
     const unsigned param,
     koi_dptr(KOI_ALGO_ITEM) * const sorted
@@ -622,24 +788,32 @@ KOI_ALGO_EXPORT koi_result KOI_ALGO_NAME_(radix_sort)(
 
     const unsigned groups_n = KOI_ALGO_NAME_(radix_groups_n)(capacity);
     if (groups_n > KOI_ALGO_MAX_GROUPS) return KOI_ERROR_LIMIT_EXCEEDED;
-    const koi_dim3 groups = koi_dim3_make(groups_n, 1, 1);
+    const unsigned histograms_n = KOI_ALGO_NAME_(radix_histograms_n)(capacity);
+
+    koi_result result = KOI_ALGO_LAUNCH(
+        KOI_ALGO_NAME_(radix_setup), koi_dim3_make(1, 1, 1),
+        count, (koi_dptr(unsigned))dispatch, capacity
+    );
+    if (result != KOI_SUCCESS) return result;
 
     koi_dptr(KOI_ALGO_ITEM) src = items;
     koi_dptr(KOI_ALGO_ITEM) dst = scratch;
     for (unsigned shift = 0u; shift < key_bits; shift += KOI_ALGO_RADIX_BITS)
     {
-        koi_result result = KOI_ALGO_LAUNCH(
-            KOI_ALGO_NAME_(radix_histogram), groups,
-            src, count, histograms, capacity, shift, param, groups_n
+        result = KOI_ALGO_LAUNCH_INDIRECT(
+            KOI_ALGO_NAME_(radix_histogram), dispatch,
+            src, count, histograms, capacity, shift, param
         );
         if (result != KOI_SUCCESS) return result;
 
-        result = KOI_ALGO_RADIX_SCAN_(prefix_sum)(histograms, reduced, offsets, groups_n * KOI_ALGO_RADIX_BINS);
+        // the workgroups past the count write no histograms: the entries
+        // after the real ones are stale, which changes no real prefix
+        result = KOI_ALGO_RADIX_SCAN_(prefix_sum)(histograms, reduced, offsets, histograms_n);
         if (result != KOI_SUCCESS) return result;
 
-        result = KOI_ALGO_LAUNCH(
-            KOI_ALGO_NAME_(radix_scatter), groups,
-            src, dst, count, offsets, capacity, shift, param, groups_n
+        result = KOI_ALGO_LAUNCH_INDIRECT(
+            KOI_ALGO_NAME_(radix_scatter), dispatch,
+            src, dst, count, offsets, capacity, shift, param
         );
         if (result != KOI_SUCCESS) return result;
 
