@@ -19,11 +19,17 @@
 // backing texture, read back, must match the same records composited on the
 // host (src-over, premultiplied, in record order), and a few pixels must
 // have the colors drawn there. The CPU runtime has no draws, so these run
-// on the GPU backend only.
+// on the GPU backend only. On OpenGL ES 2.0 (KOI_BACKEND=gles20) the
+// records are packed on the host and drawn from the alpha atlas, as
+// instances and again as 6 vertices each; its targets are RGBA8, the only
+// format it reads back.
 
 static const char * backend_name = "";
 static void * api_buffer;
 static kvg_api * api;
+static kvg_target_format default_format = kvg_target_format_default;
+static kvg_bool gles_expanded;
+static kvg_point_u16 alpha_atlas_dimensions;
 
 #define KAPPA 0.5522847498f
 #define WIDTH 320
@@ -34,11 +40,12 @@ static kvg_api * api;
 static float colors[MAX_DRAWS][4];
 static kvg_u32 colors_n;
 
-static void init_api(const kvg_target_format format)
+static kvg_options options_for(const kvg_target_format format)
 {
-    const kvg_options options = {
+    return (kvg_options){
         .max_dimensions = { .x = WIDTH, .y = HEIGHT },
         .target_format = format,
+        .alpha_atlas_dimensions = alpha_atlas_dimensions,
         .path_capacity = 64 * 1024,
         .frame_capacity = 16 * 1024 * 1024,
         .max_scopes = 16,
@@ -48,6 +55,11 @@ static void init_api(const kvg_target_format format)
         .max_images = 8,
         .atlas_dimensions = { .x = 256, .y = 256 },
     };
+}
+
+static void init_api(const kvg_target_format format)
+{
+    const kvg_options options = options_for(format);
     kvg_size required_size = 0;
     TEST_ASSERT_EQUAL(kvg_alloc, kvg_api_init(&api, &options, 0, KVG_NULL, &required_size));
     api_buffer = malloc(required_size);
@@ -56,6 +68,7 @@ static void init_api(const kvg_target_format format)
     kvg_set_api(api);
     TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
     colors_n = 0;
+    if (gles_expanded) api->device.gles_instanced = kvg_false;
 }
 
 static void release_api(void)
@@ -68,7 +81,7 @@ static void release_api(void)
 
 void setUp(void)
 {
-    init_api(kvg_target_format_default);
+    init_api(default_format);
 }
 
 void tearDown(void)
@@ -187,6 +200,8 @@ static float * composite(const kvg__bump bump)
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_get_size(b->alphas, &alphas_size));
     kvg_u32 * const alphas = read_back(b->alphas, alphas_size);
 
+    // unorm targets clamp what the shader writes, and what blending makes
+    const kvg_bool unorm = api->options.target_format == kvg_target_format_rgba8;
     float * const pixels = calloc((size_t)WIDTH * HEIGHT * 4, sizeof(float));
     for (kvg_u32 s = 0; s < bump.strips; s++)
     {
@@ -205,7 +220,12 @@ static float * composite(const kvg__bump bump)
                 const float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
                 float * const p = &pixels[((size_t)(y + r) * WIDTH + x + i) * 4];
                 const float sa = color[3] * a;
-                for (int k = 0; k < 4; k++) p[k] = color[k] * a + p[k] * (1.0f - sa);
+                for (int k = 0; k < 4; k++)
+                {
+                    const float src = unorm ? fminf(color[k] * a, 1.0f) : color[k] * a;
+                    p[k] = src + p[k] * (1.0f - sa);
+                    if (unorm) p[k] = fminf(p[k], 1.0f);
+                }
             }
         }
     }
@@ -366,8 +386,9 @@ void test_scene(void)
     free(pixels);
 }
 
-// HDR colors keep values above 1 in the half-float target; they take two
-// paint words, so the draws after them find theirs by the scanned offset
+// HDR colors keep values above 1 in the half-float target (an RGBA8 one
+// clamps them); they take two paint words, so the draws after them find
+// theirs by the scanned offset
 void test_hdr_color(void)
 {
     fill_with(rgba(2.0f, 0.5f, 0.25f, 1.0f));
@@ -380,7 +401,7 @@ void test_hdr_color(void)
     record_color(rgba(1.0f, 0.0f, 1.0f, 1.0f));
     rect_path(160.0f, 40.0f, 200.0f, 80.0f);
     float * const pixels = draw_and_check();
-    check_pixel(pixels, 60, 60, 2.0f, 0.5f, 0.25f, 1.0f);
+    check_pixel(pixels, 60, 60, api->options.target_format == kvg_target_format_rgba8 ? 1.0f : 2.0f, 0.5f, 0.25f, 1.0f);
     check_pixel(pixels, 120, 60, 0.0f, 191.0f / 255.0f, 1.0f, 1.0f);
     check_pixel(pixels, 180, 60, 1.0f, 0.0f, 1.0f, 1.0f);
     free(pixels);
@@ -446,6 +467,102 @@ void test_rgba8_target(void)
     free(pixels);
 }
 
+/************** OpenGL ES 2.0 ****************/
+
+static void scene_circles(void)
+{
+    for (int i = 0; i < 40; i++)
+    {
+        const kvg_color fill = rgba((float)(i % 5) / 4.0f, (float)(i % 3) / 2.0f, 0.5f, 0.7f);
+        fill_with(fill);
+        record_color(fill);
+        circle(20.0f + (float)(i % 8) * 40.0f, 20.0f + (float)(i / 8) * 40.0f, 10.0f + (float)(i % 5) * 3.0f);
+    }
+}
+
+#ifdef KOI_GLES20
+
+// a narrow atlas: the columns fill row after row, a record moving to the
+// next row when it doesn't fit the rest of one
+void test_gles_atlas_rows(void)
+{
+    release_api();
+    alpha_atlas_dimensions = (kvg_point_u16){ .x = 256, .y = 64 };
+    init_api(default_format);
+    scene_circles();
+    float * const pixels = draw_and_check();
+    free(pixels);
+    alpha_atlas_dimensions = (kvg_point_u16){0};
+}
+
+// a frame whose columns don't fit the atlas fails, and draws nothing
+void test_gles_atlas_overflow(void)
+{
+    release_api();
+    alpha_atlas_dimensions = (kvg_point_u16){ .x = 256, .y = 1 };
+    init_api(default_format);
+    scene_circles();
+    run_until_it_fits();
+    clear_target();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_draw(&api->device, &api->options));
+    TEST_ASSERT_EQUAL_UINT32(kvg__bump_stage_atlas, read_bump().failed);
+    float * const pixels = read_target();
+    for (size_t i = 0; i < (size_t)WIDTH * HEIGHT * 4; i++) TEST_ASSERT_EQUAL_FLOAT(0.0f, pixels[i]);
+    free(pixels);
+    alpha_atlas_dimensions = (kvg_point_u16){0};
+}
+
+static kvg_result try_init(const kvg_target_format format, const kvg_u16 atlas_width, const kvg_u16 atlas_height)
+{
+    kvg_options options = options_for(format);
+    options.alpha_atlas_dimensions = (kvg_point_u16){ .x = atlas_width, .y = atlas_height };
+    kvg_size required_size = 0;
+    TEST_ASSERT_EQUAL(kvg_alloc, kvg_api_init(&api, &options, 0, KVG_NULL, &required_size));
+    void * const buffer = malloc(required_size);
+    kvg_api * other = KVG_NULL;
+    const kvg_result result = kvg_api_init(&other, &options, required_size, buffer, &required_size);
+    if (result == kvg_ok) kvg_api_release_device(other);
+    free(buffer);
+    return result;
+}
+
+// kvg_api_init checks the options against the context: an atlas narrower
+// than a wide tile, or larger than its textures, and a half-float target it
+// can't render to, are errors
+void test_gles_init_checks(void)
+{
+    koi_limits limits;
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_context_get_limits(KVG_NULL, &limits));
+    TEST_ASSERT_EQUAL(kvg_ok, try_init(kvg_target_format_rgba8, 256, 1));
+    TEST_ASSERT_EQUAL(kvg_error, try_init(kvg_target_format_rgba8, 255, 64));
+    if (limits.max_texture_2d < 0xffffu)
+    {
+        TEST_ASSERT_EQUAL(kvg_error, try_init(kvg_target_format_rgba8, (kvg_u16)(limits.max_texture_2d + 1u), 64));
+        TEST_ASSERT_EQUAL(kvg_error, try_init(kvg_target_format_rgba8, 256, (kvg_u16)(limits.max_texture_2d + 1u)));
+    }
+    const kvg_bool renders_half =
+        koigles20_has_extension("GL_EXT_color_buffer_half_float") ||
+        koigles20_has_extension("GL_EXT_color_buffer_float");
+    TEST_ASSERT_EQUAL(renders_half ? kvg_ok : kvg_error, try_init(kvg_target_format_rgba16f, 1024, 1024));
+}
+
+// The probe reads the atlas's last columns back. It passes on both draw
+// paths, and fails when the atlas isn't the size the shaders address.
+void test_gles_probe(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__gles_probe(&api->device, &api->options));
+    const kvg_bool instanced = api->device.gles_instanced;
+    api->device.gles_instanced = !instanced;
+    if (!instanced || !gles_expanded) TEST_ASSERT_EQUAL(kvg_ok, kvg__gles_probe(&api->device, &api->options));
+    api->device.gles_instanced = instanced;
+
+    kvg_options half = api->options;
+    half.alpha_atlas_dimensions.x /= 2u;
+    TEST_ASSERT_EQUAL(kvg_error, kvg__gles_probe(&api->device, &half));
+}
+
+#endif
+
 /************** main ****************/
 
 int main(void)
@@ -477,9 +594,37 @@ int main(void)
         RUN_TEST(test_rgba8_target);
         koi_context_destroy(gpu);
     }
+#ifdef KOI_GLES20
+    else if (gpu != KVG_NULL && koi_context_get_backend(gpu) == KOI_BACKEND_GLES20)
+    {
+        koi_set_context(gpu);
+        default_format = kvg_target_format_rgba8;
+        const kvg_bool instancing =
+            koigles20_has_extension("GL_ANGLE_instanced_arrays") ||
+            koigles20_has_extension("GL_EXT_instanced_arrays");
+        for (int pass = instancing ? 0 : 1; pass < 2; pass++)
+        {
+            gles_expanded = pass == 1;
+            backend_name = gles_expanded ? "gles20 (vertices)" : "gles20 (instances)";
+            printf("GPU backend: %s\n", backend_name);
+            RUN_TEST(test_empty_frame_draws_nothing);
+            RUN_TEST(test_draw_order_and_blending);
+            RUN_TEST(test_scene);
+            RUN_TEST(test_hdr_color);
+            RUN_TEST(test_viewport);
+            RUN_TEST(test_failed_frame_draws_nothing);
+            RUN_TEST(test_rgba8_target);
+            RUN_TEST(test_gles_atlas_rows);
+            RUN_TEST(test_gles_atlas_overflow);
+            RUN_TEST(test_gles_probe);
+        }
+        RUN_TEST(test_gles_init_checks);
+        koi_context_destroy(gpu);
+    }
+#endif
     else
     {
-        printf("no GPU context with draws (OpenGL ES 2.0 has its own path, not yet written): draw tests skipped\n");
+        printf("no GPU context with draws: draw tests skipped\n");
     }
 
     return UNITY_END();
