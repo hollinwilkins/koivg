@@ -1127,7 +1127,7 @@ typedef enum kvg__draw_tag_enum
 } kvg__draw_tag_enum;
 typedef kvg_u32 kvg__draw_tag;
 
-static kvg_u32 kvg__draw_tag_paint_size(const kvg__draw_tag tag)
+__host__ __device__ static kvg_u32 kvg__draw_tag_paint_size(const kvg__draw_tag tag)
 {
     const kvg_u32 kind = tag & kvg__draw_tag_kind_mask;
     const kvg_u32 opacity = (tag & kvg__draw_tag_opacity) ? 1 : 0;
@@ -1471,6 +1471,7 @@ typedef struct kvg__encoder
     kvg__styles stroke_styles;
 
     kvg_size paths_n;
+    kvg_size layers_n;
 } kvg__encoder;
 
 typedef enum kvg__path_builder_state_enum
@@ -3824,6 +3825,7 @@ static kvg_result kvg__encoder_push_layer(
         (has_opacity ? kvg__draw_tag_opacity : 0) |
         (kvg__draw_tag)mix << kvg__draw_tag_mix_shift |
         (kvg__draw_tag)compose << kvg__draw_tag_compose_shift;
+    encoder->layers_n++;
 
     if (!has_opacity) return kvg_ok;
 
@@ -5195,6 +5197,311 @@ static kvg_result kvg__path_tag_scan_launch(
         monoids,
         kvg__path_tag_prefix_tag_words_n((unsigned)tags_n)
     );
+    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+/************** GPU: COVERAGE TAG SCAN ****************/
+
+#define KVG__COVERAGE_TAG_SCAN_WG 256u
+#define KVG__COVERAGE_TAG_SCAN_TAGS_PER_WG (KVG__COVERAGE_TAG_SCAN_WG * 4u)
+
+#define KVG__COVERAGE_DATA_SIZES ( \
+    (0u << (4u * kvg__coverage_tag_none)) | \
+    (0u << (4u * kvg__coverage_tag_path)) | \
+    (2u << (4u * kvg__coverage_tag_blur)) | \
+    (1u << (4u * kvg__coverage_tag_mask)) | \
+    (1u << (4u * kvg__coverage_tag_slug)) | \
+    (1u << (4u * kvg__coverage_tag_rectangle)))
+
+__host__ __device__ static kvg_u32 kvg__coverage_tag_data_size(const kvg__coverage_tag tag)
+{
+    return (KVG__COVERAGE_DATA_SIZES >> (4u * (tag & kvg__coverage_tag_kind_mask))) & 0xfu;
+}
+
+__host__ __device__ static kvg__coverage_monoid kvg__coverage_monoid_identity(void)
+{
+    return (kvg__coverage_monoid){};
+}
+
+__host__ __device__ static kvg__coverage_monoid kvg__coverage_monoid_combine(
+    const kvg__coverage_monoid a,
+    const kvg__coverage_monoid b
+)
+{
+    return (kvg__coverage_monoid){
+        .transform_index = a.transform_index + b.transform_index,
+        .fill_style_index = a.fill_style_index + b.fill_style_index,
+        .stroke_style_index = a.stroke_style_index + b.stroke_style_index,
+        .path_index = a.path_index + b.path_index,
+        .data_offset = a.data_offset + b.data_offset,
+    };
+}
+
+__host__ __device__ static kvg__coverage_monoid kvg__coverage_monoid_from_word(
+    const unsigned word,
+    const unsigned word_i
+)
+{
+    (void)word_i;
+    const unsigned ones = 0x01010101u;
+    const unsigned k0 = word & ones;
+    const unsigned k1 = (word >> 1u) & ones;
+    const unsigned k2 = (word >> 2u) & ones;
+    const unsigned style = (word >> 3u) & ones;
+    const unsigned fill = (word >> 4u) & ones;
+    const unsigned stroke = (word >> 5u) & ones;
+    const unsigned previous = (word >> 6u) & ones;
+    const unsigned transform = (word >> 7u) & ones;
+
+    // kind == path (1) on an entry with its own geometry
+    const unsigned is_path = k0 & ~k1 & ~k2 & ~previous;
+
+    unsigned data_offset = 0u;
+    for (unsigned b = 0u; b < 4u; b++)
+    {
+        const unsigned tag = (word >> (8u * b)) & 0xffu;
+        if ((tag & kvg__coverage_tag_previous) == 0u) data_offset += kvg__coverage_tag_data_size(tag);
+    }
+
+    kvg__coverage_monoid m;
+    m.transform_index = kvg__byte_sum(transform);
+    m.fill_style_index = kvg__byte_sum(style & fill);
+    m.stroke_style_index = kvg__byte_sum(style & stroke);
+    m.path_index = kvg__byte_sum(is_path);
+    m.data_offset = data_offset;
+    return m;
+}
+
+#define KOI_ALGO_PREFIX_SUM_DECLARATION
+#define KOI_ALGO_PREFIX_SUM_U8_TAG
+#define KOI_ALGO_PREFIX_SUM_IMPLEMENTATION
+#define KOI_ALGO_STATIC
+#define KOI_ALGO_NAME kvg__coverage_tag
+#define KOI_ALGO_INPUT unsigned
+#define KOI_ALGO_MONOID kvg__coverage_monoid
+#define KOI_ALGO_IDENTITY kvg__coverage_monoid_identity
+#define KOI_ALGO_COMBINE kvg__coverage_monoid_combine
+#define KOI_ALGO_FROM_INPUT kvg__coverage_monoid_from_word
+#define KOI_ALGO_WORKGROUP_SIZE KVG__COVERAGE_TAG_SCAN_WG
+#include "koi_algo.h"
+
+static kvg_u32 kvg__coverage_tag_scan_groups_n(const kvg_size tags_n)
+{
+    return kvg__coverage_tag_prefix_groups_n(kvg__coverage_tag_prefix_tag_words_n((unsigned)tags_n));
+}
+
+static void kvg__encoder_pack_coverage_tags(
+    const kvg__encoder * const encoder,
+    kvg_u32 * const words
+)
+{
+    const kvg_size tags_n = encoder->coverage_tags.len;
+    const kvg_u32 words_n = kvg__coverage_tag_prefix_tag_words_n((unsigned)tags_n);
+    if (words_n > 0) words[words_n - 1] = 0;
+
+    kvg_u8 * const bytes = (kvg_u8 *)words;
+    for (kvg_size i = 0; i < tags_n; i++)
+    {
+        bytes[i] = *kvg__coverage_tags_get(&encoder->coverage_tags, i);
+    }
+}
+
+static kvg_result kvg__coverage_tag_scan_launch(
+    koi_dptr(kvg_u32) tag_words,
+    koi_dptr(kvg__coverage_monoid) reduced,
+    koi_dptr(kvg__coverage_monoid) monoids,
+    const kvg_size tags_n
+)
+{
+    const koi_result result = kvg__coverage_tag_prefix_sum(
+        tag_words,
+        reduced,
+        monoids,
+        kvg__coverage_tag_prefix_tag_words_n((unsigned)tags_n)
+    );
+    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+/************** GPU: DRAW TAG SCAN ****************/
+
+#define KVG__DRAW_TAG_SCAN_WG 256u
+
+__host__ __device__ static kvg__draw_monoid kvg__draw_monoid_identity(void)
+{
+    return (kvg__draw_monoid){};
+}
+
+__host__ __device__ static kvg__draw_monoid kvg__draw_monoid_combine(
+    const kvg__draw_monoid a,
+    const kvg__draw_monoid b
+)
+{
+    return (kvg__draw_monoid){
+        .paint_offset = a.paint_offset + b.paint_offset,
+        .brush_transform_index = a.brush_transform_index + b.brush_transform_index,
+        .layer_index = a.layer_index + b.layer_index,
+    };
+}
+
+__host__ __device__ static kvg_bool kvg__draw_tag_is_layer(const kvg__draw_tag tag)
+{
+    const kvg_u32 kind = tag & kvg__draw_tag_kind_mask;
+    return kind == kvg__draw_tag_begin_layer || kind == kvg__draw_tag_end_layer;
+}
+
+__host__ __device__ static kvg__draw_monoid kvg__draw_monoid_from_tag(
+    const unsigned tag,
+    const unsigned draw_i
+)
+{
+    (void)draw_i;
+    kvg__draw_monoid m;
+    m.paint_offset = kvg__draw_tag_paint_size(tag);
+    m.brush_transform_index = (tag & kvg__draw_tag_brush_transform) != 0u ? 1u : 0u;
+    m.layer_index = kvg__draw_tag_is_layer(tag) ? 1u : 0u;
+    return m;
+}
+
+#define KOI_ALGO_PREFIX_SUM_DECLARATION
+#define KOI_ALGO_PREFIX_SUM_IMPLEMENTATION
+#define KOI_ALGO_STATIC
+#define KOI_ALGO_NAME kvg__draw_tag
+#define KOI_ALGO_INPUT unsigned
+#define KOI_ALGO_MONOID kvg__draw_monoid
+#define KOI_ALGO_IDENTITY kvg__draw_monoid_identity
+#define KOI_ALGO_COMBINE kvg__draw_monoid_combine
+#define KOI_ALGO_FROM_INPUT kvg__draw_monoid_from_tag
+#define KOI_ALGO_WORKGROUP_SIZE KVG__DRAW_TAG_SCAN_WG
+#include "koi_algo.h"
+
+static kvg_u32 kvg__draw_tag_scan_groups_n(const kvg_size draws_n)
+{
+    return kvg__draw_tag_prefix_groups_n((unsigned)draws_n);
+}
+
+static void kvg__encoder_pack_draw_tags(
+    const kvg__encoder * const encoder,
+    kvg_u32 * const tags
+)
+{
+    for (kvg_size i = 0; i < encoder->draw_tags.len; i++)
+    {
+        tags[i] = *kvg__draw_tags_get(&encoder->draw_tags, i);
+    }
+}
+
+static kvg_result kvg__draw_tag_scan_launch(
+    koi_dptr(kvg_u32) draw_tags,
+    koi_dptr(kvg__draw_monoid) reduced,
+    koi_dptr(kvg__draw_monoid) monoids,
+    const kvg_size draws_n
+)
+{
+    const koi_result result = kvg__draw_tag_prefix_sum(draw_tags, reduced, monoids, (unsigned)draws_n);
+    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+/************** GPU: LAYER SCAN ****************/
+
+#define KVG__LAYER_SCAN_WG 256u
+
+#define KVG__LAYER_EVENT_BEGIN 1u
+
+__host__ __device__ static kvg__layer_monoid kvg__layer_monoid_identity(void)
+{
+    return (kvg__layer_monoid){};
+}
+
+__host__ __device__ static kvg__layer_monoid kvg__layer_monoid_combine(
+    const kvg__layer_monoid a,
+    const kvg__layer_monoid b
+)
+{
+    const kvg_u32 matched = a.pushes < b.pops ? a.pushes : b.pops;
+    return (kvg__layer_monoid){
+        .pops = a.pops + b.pops - matched,
+        .pushes = a.pushes + b.pushes - matched,
+    };
+}
+
+__host__ __device__ static kvg__layer_monoid kvg__layer_monoid_from_event(
+    const unsigned event,
+    const unsigned event_i
+)
+{
+    (void)event_i;
+    const unsigned is_begin = event & KVG__LAYER_EVENT_BEGIN;
+    kvg__layer_monoid m;
+    m.pops = 1u - is_begin;
+    m.pushes = is_begin;
+    return m;
+}
+
+__host__ __device__ static kvg_u32 kvg__layer_event_draw_index(const kvg_u32 event)
+{
+    return event >> 1u;
+}
+
+#define KOI_ALGO_PREFIX_SUM_DECLARATION
+#define KOI_ALGO_PREFIX_SUM_IMPLEMENTATION
+#define KOI_ALGO_STATIC
+#define KOI_ALGO_NAME kvg__layer_event
+#define KOI_ALGO_INPUT unsigned
+#define KOI_ALGO_MONOID kvg__layer_monoid
+#define KOI_ALGO_IDENTITY kvg__layer_monoid_identity
+#define KOI_ALGO_COMBINE kvg__layer_monoid_combine
+#define KOI_ALGO_FROM_INPUT kvg__layer_monoid_from_event
+#define KOI_ALGO_WORKGROUP_SIZE KVG__LAYER_SCAN_WG
+#include "koi_algo.h"
+
+__compute__ koi_workgroup_size(KVG__LAYER_SCAN_WG, 1, 1)
+void kvg__layer_events_compact(
+    const unsigned * const draw_tags,
+    const kvg__draw_monoid * const draw_monoids,
+    unsigned * const events,
+    const unsigned draws_n
+)
+{
+    const unsigned i = koi_global_id.x;
+    if (i < draws_n && kvg__draw_tag_is_layer(draw_tags[i]))
+    {
+        const unsigned is_begin =
+            (draw_tags[i] & kvg__draw_tag_kind_mask) == kvg__draw_tag_begin_layer ? 1u : 0u;
+        events[draw_monoids[i].layer_index] = (i << 1u) | is_begin;
+    }
+}
+
+static kvg_u32 kvg__layer_scan_groups_n(const kvg_size layers_n)
+{
+    return kvg__layer_event_prefix_groups_n((unsigned)layers_n);
+}
+
+static kvg_result kvg__layer_scan_launch(
+    koi_dptr(kvg_u32) draw_tags,
+    koi_dptr(kvg__draw_monoid) draw_monoids,
+    koi_dptr(kvg_u32) events,
+    koi_dptr(kvg__layer_monoid) reduced,
+    koi_dptr(kvg__layer_monoid) monoids,
+    const kvg_size draws_n,
+    const kvg_size layers_n
+)
+{
+    if (layers_n == 0) return kvg_ok;
+
+    const kvg_size groups_n = (draws_n + KVG__LAYER_SCAN_WG - 1u) / KVG__LAYER_SCAN_WG;
+    if (groups_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
+
+    koi_result result = koi_launch(
+        kvg__layer_events_compact,
+        koi_dim3_make((unsigned)groups_n, 1, 1),
+        draw_tags,
+        draw_monoids,
+        events,
+        (unsigned)draws_n
+    );
+    if (result != KOI_SUCCESS) return kvg_error;
+
+    result = kvg__layer_event_prefix_sum(events, reduced, monoids, (unsigned)layers_n);
     return result == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
