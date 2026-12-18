@@ -71,6 +71,7 @@ typedef struct scan_result
     kvg__draw_monoid * draws;
     kvg_u32 * events;
     kvg__layer_monoid * layers;
+    kvg_u32 * links;
     kvg_size layers_n;
 } scan_result;
 
@@ -79,6 +80,7 @@ static void free_result(scan_result * const r)
     free(r->draws);
     free(r->events);
     free(r->layers);
+    free(r->links);
 }
 
 // Runs the draw scan, then the layer scan, on the current context. The
@@ -99,6 +101,11 @@ static scan_result gpu_scan(const kvg_u32 * const tags, const kvg_size draws_n)
     koi_dptr(kvg_u32) d_events;
     koi_dptr(kvg__layer_monoid) d_layer_reduced;
     koi_dptr(kvg__layer_monoid) d_layers;
+    koi_dptr(kvg_u32) d_block_min;
+    koi_dptr(kvg_u32) d_links;
+    const kvg_u32 blocks_n = kvg__layer_link_blocks_n(r.layers_n);
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_block_min, (blocks_n > 0 ? blocks_n : 1) * sizeof(kvg_u32)));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_links, layers_alloc * sizeof(kvg_u32)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_tags, draws_alloc * sizeof(kvg_u32)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_draw_reduced, (draw_groups_n > 0 ? draw_groups_n : 1) * sizeof(kvg__draw_monoid)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_draws, draws_alloc * sizeof(kvg__draw_monoid)));
@@ -109,12 +116,14 @@ static scan_result gpu_scan(const kvg_u32 * const tags, const kvg_size draws_n)
 
     TEST_ASSERT_EQUAL(kvg_ok, kvg__draw_tag_scan_launch(d_tags, d_draw_reduced, d_draws, draws_n));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__layer_scan_launch(
-        d_tags, d_draws, d_events, d_layer_reduced, d_layers, draws_n, r.layers_n
+        d_tags, d_draws, d_events, d_layer_reduced, d_layers, d_block_min, d_links, draws_n, r.layers_n
     ));
 
     r.draws = malloc(draws_alloc * sizeof(kvg__draw_monoid));
     r.events = malloc(layers_alloc * sizeof(kvg_u32));
     r.layers = malloc(layers_alloc * sizeof(kvg__layer_monoid));
+    r.links = malloc(layers_alloc * sizeof(kvg_u32));
+    TEST_ASSERT_NOT_NULL(r.links);
     TEST_ASSERT_NOT_NULL(r.draws);
     TEST_ASSERT_NOT_NULL(r.events);
     TEST_ASSERT_NOT_NULL(r.layers);
@@ -123,6 +132,7 @@ static scan_result gpu_scan(const kvg_u32 * const tags, const kvg_size draws_n)
     {
         TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(r.events, d_events, r.layers_n * sizeof(kvg_u32)));
         TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(r.layers, d_layers, r.layers_n * sizeof(kvg__layer_monoid)));
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(r.links, d_links, r.layers_n * sizeof(kvg_u32)));
     }
 
     // the sequential host versions (the CPU / GLES20 fallback) agree
@@ -143,16 +153,35 @@ static scan_result gpu_scan(const kvg_u32 * const tags, const kvg_size draws_n)
     koi_free(d_events);
     koi_free(d_layer_reduced);
     koi_free(d_layers);
+    koi_free(d_block_min);
+    koi_free(d_links);
     return r;
 }
 
 // Scans the tags and checks every draw's exclusive monoid, every layer
-// event, and every event's exclusive layer monoid, against references that
-// walk the draws in order. The layer reference keeps a stack depth and a
-// count of ends with nothing open.
+// event, every event's exclusive layer monoid, and every event's link,
+// against references that walk the draws in order. The layer reference
+// keeps a stack depth and a count of ends with nothing open; the links
+// reference a stack of open begins (a begin links to the top, its parent; an
+// end to the top, its begin, which it pops).
 static scan_result check_scan(const kvg_u32 * const tags, const kvg_size draws_n)
 {
     scan_result r = gpu_scan(tags, draws_n);
+
+    kvg_u32 * const stack = malloc((r.layers_n > 0 ? r.layers_n : 1) * sizeof(kvg_u32));
+    TEST_ASSERT_NOT_NULL(stack);
+    kvg_size top = 0;
+    char link_message[128];
+    for (kvg_size e = 0; e < r.layers_n; e++)
+    {
+        const kvg_bool is_begin = (r.events[e] & KVG__LAYER_EVENT_BEGIN) != 0;
+        const kvg_u32 expected_link = top > 0 ? stack[top - 1] : KVG__NOT_FOUND;
+        snprintf(link_message, sizeof(link_message), "%s: layer event %zu link", backend_name, (size_t)e);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(expected_link, r.links[e], link_message);
+        if (is_begin) stack[top++] = (kvg_u32)e;
+        else if (top > 0) top--;
+    }
+    free(stack);
 
     kvg__draw_monoid expected = { 0 };
     kvg_u32 open = 0;
@@ -371,6 +400,33 @@ void test_nested_layers_more_events_than_one_reduced_chunk(void)
     check_nested_layers(KVG__LAYER_SCAN_WG * KVG__LAYER_SCAN_WG * 3, 13);
 }
 
+// one layer around thousands of siblings: its end, and every sibling's
+// begin, link back across many blocks of events to its begin
+void test_links_span_many_blocks(void)
+{
+    const kvg_size siblings = KVG__LAYER_LINK_BLOCK * 9 + 17;
+    const kvg_size draws_n = siblings * 3 + 2;
+    kvg_u32 * const tags = malloc(draws_n * sizeof(kvg_u32));
+    TEST_ASSERT_NOT_NULL(tags);
+    kvg_size i = 0;
+    tags[i++] = kvg__draw_tag_begin_layer;
+    for (kvg_size k = 0; k < siblings; k++)
+    {
+        tags[i++] = kvg__draw_tag_begin_layer;
+        tags[i++] = kvg__draw_tag_solid;
+        tags[i++] = kvg__draw_tag_end_layer;
+    }
+    tags[i++] = kvg__draw_tag_end_layer;
+    TEST_ASSERT_EQUAL(draws_n, i);
+
+    scan_result r = check_scan(tags, draws_n);
+    TEST_ASSERT_EQUAL_UINT32(KVG__NOT_FOUND, r.links[0]);
+    TEST_ASSERT_EQUAL_UINT32(0, r.links[r.layers_n - 1]);
+    TEST_ASSERT_EQUAL_UINT32(0, r.links[r.layers_n - 3]);
+    free_result(&r);
+    free(tags);
+}
+
 /************** encoder streams ****************/
 
 #define SCENE_DRAWS 700
@@ -586,6 +642,7 @@ static void run_all(void)
     RUN_TEST(test_one_layer);
     RUN_TEST(test_deep_nesting_crosses_workgroups);
     RUN_TEST(test_unbalanced_layers);
+    RUN_TEST(test_links_span_many_blocks);
     RUN_TEST(test_nested_layers_small);
     RUN_TEST(test_nested_layers_many_workgroups);
     RUN_TEST(test_nested_layers_more_events_than_one_reduced_chunk);

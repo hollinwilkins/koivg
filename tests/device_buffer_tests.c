@@ -475,6 +475,8 @@ void test_scans_run_on_the_written_buffers(void)
         b->layer_events,
         b->layer_reduced,
         b->layer_monoids,
+        b->layer_block_min,
+        b->layer_links,
         info.draws_n,
         info.layers_n
     ));

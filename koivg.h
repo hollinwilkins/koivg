@@ -1619,6 +1619,10 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg_u32) layer_events;
     koi_dptr(kvg__layer_monoid) layer_monoids;
     koi_dptr(kvg__layer_monoid) layer_reduced;
+    koi_dptr(kvg_u32) layer_block_min;
+    koi_dptr(kvg_u32) layer_links;
+    koi_dptr(kvg__bbox) layer_clips;
+    koi_dptr(kvg__bbox) draw_clips;
 
     koi_dptr(kvg__bump) bump;
     koi_dptr(kvg__segment) segments;
@@ -5256,6 +5260,8 @@ KVG_EXPORT kvg_result kvg_get_stroke_brush(kvg_brush * const brush)
 
 /************** GPU: PATH TAG SCAN ****************/
 
+#define KVG__NOT_FOUND 0xffffffffu
+
 #define KVG__PATH_TAG_SCAN_WG 256u
 #define KVG__PATH_TAG_SCAN_TAGS_PER_WG (KVG__PATH_TAG_SCAN_WG * 4u)
 
@@ -5635,12 +5641,80 @@ static kvg_u32 kvg__layer_scan_groups_n(const kvg_size layers_n)
     return kvg__layer_event_prefix_groups_n((unsigned)layers_n);
 }
 
+#define KVG__LAYER_LINK_BLOCK 256u
+
+__compute__ koi_workgroup_size(KVG__LAYER_LINK_BLOCK, 1, 1)
+void kvg__layer_block_min(
+    const kvg__layer_monoid * const monoids,
+    unsigned * const block_min,
+    const unsigned events_n
+)
+{
+    __workgroup__ unsigned sh[KVG__LAYER_LINK_BLOCK];
+    const unsigned l = koi_local_index;
+    const unsigned e = koi_global_id.x;
+    sh[l] = e < events_n ? monoids[e].pushes : 0xffffffffu;
+    koi_workgroup_barrier();
+    for (unsigned s = KVG__LAYER_LINK_BLOCK / 2u; s > 0u; s >>= 1u)
+    {
+        if (l < s && sh[l + s] < sh[l]) sh[l] = sh[l + s];
+        koi_workgroup_barrier();
+    }
+    if (l == 0u) block_min[koi_workgroup_id.x] = sh[0];
+}
+
+__compute__ koi_workgroup_size(KVG__LAYER_LINK_BLOCK, 1, 1)
+void kvg__layer_link(
+    const kvg__layer_monoid * const monoids,
+    const unsigned * const block_min,
+    unsigned * const links,
+    const unsigned events_n
+)
+{
+    const unsigned e = koi_global_id.x;
+    if (e >= events_n) return;
+
+    const unsigned depth = monoids[e].pushes;
+    unsigned link = KVG__NOT_FOUND;
+    if (depth > 0u)
+    {
+        const unsigned target = depth - 1u;
+        const unsigned block = e / KVG__LAYER_LINK_BLOCK;
+        for (unsigned j = e; j > block * KVG__LAYER_LINK_BLOCK && link == KVG__NOT_FOUND; )
+        {
+            j--;
+            if (monoids[j].pushes <= target) link = j;
+        }
+        for (unsigned b = block; b > 0u && link == KVG__NOT_FOUND; )
+        {
+            b--;
+            if (block_min[b] <= target)
+            {
+                for (unsigned j = (b + 1u) * KVG__LAYER_LINK_BLOCK; link == KVG__NOT_FOUND; )
+                {
+                    j--;
+                    if (monoids[j].pushes <= target) link = j;
+                }
+            }
+        }
+    }
+    links[e] = link;
+}
+
+static kvg_u32 kvg__layer_link_blocks_n(const kvg_size layers_n)
+{
+    return (kvg_u32)((layers_n + KVG__LAYER_LINK_BLOCK - 1u) / KVG__LAYER_LINK_BLOCK);
+}
+
+// Compacts the layer events, scans them, and links them (kvg__layer_link).
 static kvg_result kvg__layer_scan_launch(
     koi_dptr(kvg_u32) draw_tags,
     koi_dptr(kvg__draw_monoid) draw_monoids,
     koi_dptr(kvg_u32) events,
     koi_dptr(kvg__layer_monoid) reduced,
     koi_dptr(kvg__layer_monoid) monoids,
+    koi_dptr(kvg_u32) block_min,
+    koi_dptr(kvg_u32) links,
     const kvg_size draws_n,
     const kvg_size layers_n
 )
@@ -5661,12 +5735,32 @@ static kvg_result kvg__layer_scan_launch(
     if (result != KOI_SUCCESS) return kvg_error;
 
     result = kvg__layer_event_prefix_sum(events, reduced, monoids, (unsigned)layers_n);
+    if (result != KOI_SUCCESS) return kvg_error;
+
+    const kvg_u32 blocks_n = kvg__layer_link_blocks_n(layers_n);
+    if (blocks_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
+    result = koi_launch(
+        kvg__layer_block_min,
+        koi_dim3_make(blocks_n, 1, 1),
+        monoids,
+        block_min,
+        (unsigned)layers_n
+    );
+    if (result != KOI_SUCCESS) return kvg_error;
+
+    result = koi_launch(
+        kvg__layer_link,
+        koi_dim3_make(blocks_n, 1, 1),
+        monoids,
+        block_min,
+        links,
+        (unsigned)layers_n
+    );
     return result == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
 /************** GPU: TAG SEARCH ****************/
 
-#define KVG__NOT_FOUND 0xffffffffu
 
 #define KVG__DEFINE_TAG_SEARCH(NAME, MONOID, FROM_WORD, LANE, WG) \
 __host__ __device__ static unsigned NAME( \
@@ -6992,16 +7086,161 @@ static kvg_result kvg__flatten_launch(
     return result == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
-/************** GPU: TILE ****************/
+/************** GPU: CLIP BOUNDS ****************/
 
-// Lines to the tile soup (scriblz's scriblz__tiles_tile, after Vello's
-// sparse strips). One invocation per line emits a kvg__tile for every 4x4
-// pixel tile the line touches within its bounds, row by row: in each tile
-// row the line spans, the tiles from its leftmost to its rightmost x there.
-// A line left of the bounds still changes the winding of the rows it spans,
-// so it's clamped to the bounds' first column. The winding bit marks the
-// tile where the line crosses the row's top edge; strip generation takes its
-// sign from the line's direction.
+#define KVG__CLIP_WG 256u
+
+__device__ static kvg__bbox kvg__viewport_bbox(const kvg__frame_info info)
+{
+    kvg__bbox b;
+    b.x0 = (int)info.viewport_x;
+    b.y0 = (int)info.viewport_y;
+    b.x1 = (int)(info.viewport_x + info.viewport_width);
+    b.y1 = (int)(info.viewport_y + info.viewport_height);
+    return b;
+}
+
+__host__ __device__ static kvg__bbox kvg__bbox_intersect(const kvg__bbox a, const kvg__bbox b)
+{
+    kvg__bbox r;
+    r.x0 = a.x0 > b.x0 ? a.x0 : b.x0;
+    r.y0 = a.y0 > b.y0 ? a.y0 : b.y0;
+    r.x1 = a.x1 < b.x1 ? a.x1 : b.x1;
+    r.y1 = a.y1 < b.y1 ? a.y1 : b.y1;
+    return r;
+}
+
+__compute__ koi_workgroup_size(KVG__CLIP_WG, 1, 1)
+void kvg__layer_clip(
+    const kvg__frame_info * const info,
+    const unsigned * const coverage_tag_words,
+    const kvg__bbox * const bboxes,
+    const unsigned * const events,
+    const unsigned * const links,
+    kvg__bbox * const layer_clips,
+    const unsigned layers_n
+)
+{
+    const unsigned e = koi_global_id.x;
+    if (e >= layers_n) return;
+
+    kvg__bbox clip = kvg__viewport_bbox(info[0]);
+    unsigned j = (events[e] & KVG__LAYER_EVENT_BEGIN) != 0u ? e : links[e];
+    while (j != KVG__NOT_FOUND)
+    {
+        const unsigned draw = kvg__layer_event_draw_index(events[j]);
+        if ((kvg__tag_byte(coverage_tag_words, draw) & kvg__coverage_tag_kind_mask) != kvg__coverage_tag_none)
+        {
+            clip = kvg__bbox_intersect(clip, bboxes[draw]);
+        }
+        j = links[j];
+    }
+    layer_clips[e] = clip;
+}
+
+// draw_clips[i]: draw i's bounds, from the last layer event before it (its
+// layer_index lane) or the event it is
+__compute__ koi_workgroup_size(KVG__CLIP_WG, 1, 1)
+void kvg__draw_clip(
+    const kvg__frame_info * const info,
+    const unsigned * const draw_tags,
+    const kvg__draw_monoid * const draw_monoids,
+    const unsigned * const events,
+    const unsigned * const links,
+    const kvg__bbox * const layer_clips,
+    kvg__bbox * const draw_clips,
+    const unsigned draws_n
+)
+{
+    const unsigned i = koi_global_id.x;
+    if (i >= draws_n) return;
+
+    const unsigned e = draw_monoids[i].layer_index;
+    const unsigned kind = draw_tags[i] & kvg__draw_tag_kind_mask;
+
+    unsigned layer = KVG__NOT_FOUND;
+    if (kind == kvg__draw_tag_end_layer)
+    {
+        layer = e;
+    }
+    else if (kind == kvg__draw_tag_begin_layer)
+    {
+        layer = links[e];
+    }
+    else if (e > 0u)
+    {
+        const unsigned last = e - 1u;
+        if ((events[last] & KVG__LAYER_EVENT_BEGIN) != 0u)
+        {
+            layer = last;
+        }
+        else
+        {
+            const unsigned begin = links[last];
+            layer = begin == KVG__NOT_FOUND ? KVG__NOT_FOUND : links[begin];
+        }
+    }
+
+    draw_clips[i] = layer == KVG__NOT_FOUND ? kvg__viewport_bbox(info[0]) : layer_clips[layer];
+}
+
+static kvg_u32 kvg__clip_groups_n(const kvg_size n)
+{
+    return (kvg_u32)((n + KVG__CLIP_WG - 1u) / KVG__CLIP_WG);
+}
+
+static kvg_result kvg__clip_launch(
+    koi_dptr(kvg__frame_info) info,
+    koi_dptr(kvg_u32) coverage_tag_words,
+    koi_dptr(kvg__bbox) bboxes,
+    koi_dptr(kvg_u32) draw_tags,
+    koi_dptr(kvg__draw_monoid) draw_monoids,
+    koi_dptr(kvg_u32) events,
+    koi_dptr(kvg_u32) links,
+    koi_dptr(kvg__bbox) layer_clips,
+    koi_dptr(kvg__bbox) draw_clips,
+    const kvg_size draws_n,
+    const kvg_size layers_n
+)
+{
+    koi_result result;
+    if (layers_n > 0)
+    {
+        const kvg_u32 groups_n = kvg__clip_groups_n(layers_n);
+        if (groups_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
+        result = koi_launch(
+            kvg__layer_clip,
+            koi_dim3_make(groups_n, 1, 1),
+            info,
+            coverage_tag_words,
+            bboxes,
+            events,
+            links,
+            layer_clips,
+            (unsigned)layers_n
+        );
+        if (result != KOI_SUCCESS) return kvg_error;
+    }
+    if (draws_n == 0) return kvg_ok;
+
+    const kvg_u32 groups_n = kvg__clip_groups_n(draws_n);
+    if (groups_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
+    result = koi_launch(
+        kvg__draw_clip,
+        koi_dim3_make(groups_n, 1, 1),
+        info,
+        draw_tags,
+        draw_monoids,
+        events,
+        links,
+        layer_clips,
+        draw_clips,
+        (unsigned)draws_n
+    );
+    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+/************** GPU: TILE ****************/
 
 #define KVG__TILE_WIDTH 4u
 #define KVG__TILE_HEIGHT 4u
@@ -7065,7 +7304,6 @@ __host__ __device__ static kvg__tile_bounds kvg__tile_bounds_from_pixels(
     return tb;
 }
 
-// the bounds a coverage entry tiles within: the viewport, for now
 __device__ static kvg__tile_bounds kvg__coverage_tile_bounds(
     const kvg__frame_info info,
     const unsigned coverage_index
@@ -7445,6 +7683,10 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_events, info.layers_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_monoids, info.layers_n * sizeof(kvg__layer_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_reduced, kvg__layer_scan_groups_n(info.layers_n) * sizeof(kvg__layer_monoid), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_block_min, kvg__layer_link_blocks_n(info.layers_n) * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_links, info.layers_n * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_clips, info.layers_n * sizeof(kvg__bbox), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_clips, info.draws_n * sizeof(kvg__bbox), KVG_NULL));
 
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->bump, sizeof(kvg__bump), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segments, info.path_tags_n * sizeof(kvg__segment), KVG_NULL));
@@ -7482,7 +7724,6 @@ static kvg_result kvg__device_write_frame(
     return kvg_ok;
 }
 
-// lines the line soup holds
 static kvg_result kvg__device_lines_capacity(const kvg__device * const device, kvg_size * const capacity)
 {
     size_t bytes = 0;
@@ -7491,9 +7732,6 @@ static kvg_result kvg__device_lines_capacity(const kvg__device * const device, k
     return kvg_ok;
 }
 
-// Flattens the written frame into the line soup, after the path and coverage
-// scans. kvg__device_read_bump then says whether the soup overflowed
-// (kvg__bump_stage_flatten) and how many lines it needs.
 static kvg_result kvg__device_flatten(kvg__device * const device)
 {
     const kvg__frame_buffers * const b = &device->buffers;
@@ -7547,6 +7785,24 @@ static kvg_result kvg__device_tile(kvg__device * const device)
     );
 }
 
+static kvg_result kvg__device_clip(kvg__device * const device)
+{
+    const kvg__frame_buffers * const b = &device->buffers;
+    return kvg__clip_launch(
+        b->info_buffer,
+        b->coverage_tags,
+        b->coverage_bboxes,
+        b->draw_tags,
+        b->draw_monoids,
+        b->layer_events,
+        b->layer_links,
+        b->layer_clips,
+        b->draw_clips,
+        b->info.draws_n,
+        b->info.layers_n
+    );
+}
+
 static kvg_result kvg__device_read_bump(const kvg__device * const device, kvg__bump * const bump)
 {
     return koi_memcpy(bump, device->buffers.bump, sizeof(*bump)) == KOI_SUCCESS ? kvg_ok : kvg_error;
@@ -7576,6 +7832,10 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->layer_events,
         (koi_dptr(void) *)&b->layer_monoids,
         (koi_dptr(void) *)&b->layer_reduced,
+        (koi_dptr(void) *)&b->layer_block_min,
+        (koi_dptr(void) *)&b->layer_links,
+        (koi_dptr(void) *)&b->layer_clips,
+        (koi_dptr(void) *)&b->draw_clips,
         (koi_dptr(void) *)&b->bump,
         (koi_dptr(void) *)&b->segments,
         (koi_dptr(void) *)&b->lines,
