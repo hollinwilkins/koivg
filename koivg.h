@@ -876,6 +876,10 @@ KVG_EXPORT kvg_api * kvg_get_api();
 KVG_EXPORT kvg_result kvg_clear(kvg_color color);
 KVG_EXPORT kvg_result kvg_begin_frame();
 KVG_EXPORT kvg_result kvg_end_frame();
+KVG_EXPORT kvg_result kvg_set_viewport(
+    kvg_u32 x, kvg_u32 y,
+    kvg_u32 width, kvg_u32 height
+);
 
 KVG_EXPORT kvg_result kvg_push_scope();
 KVG_EXPORT kvg_result kvg_pop_scope();
@@ -1197,19 +1201,37 @@ typedef struct kvg__bump
 {
     kvg_u32 failed;
     kvg_u32 lines;
+    kvg_u32 tiles;
 } kvg__bump;
 
 typedef enum kvg__bump_stage_enum
 {
     kvg__bump_stage_flatten = 1u << 0u,
+    kvg__bump_stage_tile = 1u << 1u,
 } kvg__bump_stage_enum;
 
 typedef enum kvg__bump_slot_enum
 {
     kvg__bump_slot_failed = 0,
     kvg__bump_slot_lines = 1,
+    kvg__bump_slot_tiles = 2,
     kvg__bump_slot_n,
 } kvg__bump_slot_enum;
+
+typedef struct kvg__tile
+{
+    kvg_u32 coverage_index;
+    kvg_u32 xy;
+    kvg_u32 line;
+} kvg__tile;
+
+typedef struct kvg__bbox
+{
+    kvg_i32 x0;
+    kvg_i32 y0;
+    kvg_i32 x1;
+    kvg_i32 y1;
+} kvg__bbox;
 
 typedef char kvg__bump_size_check[sizeof(kvg__bump) == kvg__bump_slot_n * sizeof(kvg_u32) ? 1 : -1];
 
@@ -1563,6 +1585,10 @@ typedef struct kvg__frame_info
     kvg_u32 brush_data_n;
     kvg_u32 layers_n;
     kvg_u32 gradient_texels_n;
+    kvg_u32 viewport_x;
+    kvg_u32 viewport_y;
+    kvg_u32 viewport_width;
+    kvg_u32 viewport_height;
 } kvg__frame_info;
 
 typedef char kvg__frame_info_size_check[sizeof(kvg__frame_info) % 16 == 0 ? 1 : -1];
@@ -1597,6 +1623,9 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg__bump) bump;
     koi_dptr(kvg__segment) segments;
     koi_dptr(kvg__line) lines;
+    koi_dptr(kvg__bbox) coverage_bboxes;
+    koi_dptr(koi_dispatch_indirect_args) tile_dispatch;
+    koi_dptr(kvg__tile) tiles;
 } kvg__frame_buffers;
 
 typedef struct kvg__device
@@ -1623,9 +1652,18 @@ typedef enum kvg__api_state_enum
 } kvg__api_state_enum;
 typedef kvg_u32 kvg__api_state;
 
+typedef struct kvg__viewport
+{
+    kvg_u32 x;
+    kvg_u32 y;
+    kvg_u32 width;
+    kvg_u32 height;
+} kvg__viewport;
+
 struct kvg_api
 {
     kvg_options options;
+    kvg__viewport viewport;
     kvg_memory memory;
     void * buffer;
 
@@ -1956,6 +1994,7 @@ KVG_EXPORT kvg_result kvg_api_init(
     *api = (kvg_api *)((mems_ptr)buffer + buffer_offset);
     **api = (kvg_api){
         .options = options2,
+        .viewport = { 0, 0, options2.max_dimensions.x, options2.max_dimensions.y },
         .memory = memory,
         .buffer = buffer,
     };
@@ -2695,6 +2734,26 @@ KVG_EXPORT kvg_result kvg_begin_frame()
     return kvg_ok;
 }
 
+KVG_EXPORT kvg_result kvg_set_viewport(
+    const kvg_u32 x,
+    const kvg_u32 y,
+    const kvg_u32 width,
+    const kvg_u32 height
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_init);
+
+    KVG_ENSURE_GUARD(api, kvg_error, x <= api->options.max_dimensions.x);
+    KVG_ENSURE_GUARD(api, kvg_error, y <= api->options.max_dimensions.y);
+    KVG_ENSURE_GUARD(api, kvg_error, width <= api->options.max_dimensions.x - x);
+    KVG_ENSURE_GUARD(api, kvg_error, height <= api->options.max_dimensions.y - y);
+
+    api->viewport = (kvg__viewport){ x, y, width, height };
+    return kvg_ok;
+}
+
 KVG_EXPORT kvg_result kvg_end_frame()
 {
     kvg_api * const api = kvg_get_api();
@@ -2917,11 +2976,14 @@ KVG_EXPORT kvg_result kvg_end_path()
     if (!kvg__scope_has_fill(scope) && !kvg__scope_has_stroke(scope)) return kvg_ok;
     if (!(scope->object_opacity > 0.0f)) return kvg_ok;
 
+    kvg_transform transform = scope->transform;
+    kvg_transform_then_translate(&transform, (float)api->viewport.x, (float)api->viewport.y);
+
     KVG_TRY_GUARD(api, kvg__encoder_draw(
         &api->encoder,
         &(kvg__draw_desc){
             .kind = kvg__coverage_tag_path,
-            .transform = &scope->transform,
+            .transform = &transform,
             .fill = scope->fill,
             .fill_brush = scope->brushes[0],
             .stroke = &scope->stroke,
@@ -5720,6 +5782,10 @@ typedef struct kvg__line_sink
 {
     unsigned capacity;
     unsigned coverage_index;
+    float x0;
+    float y0;
+    float x1;
+    float y1;
 } kvg__line_sink;
 
 __device__ static kvg_transform kvg__transform_identity(void)
@@ -6000,12 +6066,12 @@ __device__ static kvg__point_deriv kvg__eval_cubic_and_deriv(const kvg__cubic c,
 
 __device__ static unsigned kvg__lines_alloc(
     _Atomic unsigned * const bump,
-    const kvg__line_sink sink,
+    kvg__line_sink * const sink,
     const unsigned n
 )
 {
     const unsigned line_i = atomic_fetch_add_explicit(&bump[kvg__bump_slot_lines], n, memory_order_relaxed);
-    if (line_i + n > sink.capacity || line_i + n < line_i)
+    if (line_i + n > sink->capacity || line_i + n < line_i)
     {
         atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_flatten, memory_order_relaxed);
     }
@@ -6014,22 +6080,68 @@ __device__ static unsigned kvg__lines_alloc(
 
 __device__ static void kvg__line_write(
     kvg__line * const lines,
-    const kvg__line_sink sink,
+    kvg__line_sink * const sink,
     const unsigned line_i,
     const koi_f32_2 p0,
     const koi_f32_2 p1
 )
 {
-    if (line_i < sink.capacity)
+    sink->x0 = fminf(sink->x0, fminf(p0.x, p1.x));
+    sink->y0 = fminf(sink->y0, fminf(p0.y, p1.y));
+    sink->x1 = fmaxf(sink->x1, fmaxf(p0.x, p1.x));
+    sink->y1 = fmaxf(sink->y1, fmaxf(p0.y, p1.y));
+    if (line_i < sink->capacity)
     {
-        lines[line_i] = (kvg__line){ .p0 = p0, .p1 = p1, .coverage_index = sink.coverage_index };
+        lines[line_i] = (kvg__line){ .p0 = p0, .p1 = p1, .coverage_index = sink->coverage_index };
     }
+}
+
+#define KVG__BBOX_EMPTY_MIN 0x7fffffff
+#define KVG__BBOX_EMPTY_MAX (-0x7fffffff - 1)
+#define KVG__BBOX_LIMIT 1073741824.0f
+
+__device__ static kvg__line_sink kvg__line_sink_make(const unsigned capacity, const unsigned coverage_index)
+{
+    kvg__line_sink sink;
+    sink.capacity = capacity;
+    sink.coverage_index = coverage_index;
+    sink.x0 = KVG__BBOX_LIMIT;
+    sink.y0 = KVG__BBOX_LIMIT;
+    sink.x1 = -KVG__BBOX_LIMIT;
+    sink.y1 = -KVG__BBOX_LIMIT;
+    return sink;
+}
+
+__device__ static int kvg__bbox_coordinate(const float v)
+{
+    return (int)fminf(fmaxf(v, -KVG__BBOX_LIMIT), KVG__BBOX_LIMIT);
+}
+
+__device__ static void kvg__line_sink_merge(const kvg__line_sink * const sink, _Atomic int * const bboxes)
+{
+    if (!(sink->x0 <= sink->x1) || !(sink->y0 <= sink->y1)) return;
+    _Atomic int * const bbox = &bboxes[sink->coverage_index * 4u];
+    koi_atomic_fetch_min_explicit(&bbox[0], kvg__bbox_coordinate(floorf(sink->x0)), memory_order_relaxed);
+    koi_atomic_fetch_min_explicit(&bbox[1], kvg__bbox_coordinate(floorf(sink->y0)), memory_order_relaxed);
+    koi_atomic_fetch_max_explicit(&bbox[2], kvg__bbox_coordinate(ceilf(sink->x1)), memory_order_relaxed);
+    koi_atomic_fetch_max_explicit(&bbox[3], kvg__bbox_coordinate(ceilf(sink->y1)), memory_order_relaxed);
+}
+
+__compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
+void kvg__bbox_clear(int * const bboxes, const unsigned coverage_n)
+{
+    const unsigned i = koi_global_id.x;
+    if (i >= coverage_n) return;
+    bboxes[i * 4u] = KVG__BBOX_EMPTY_MIN;
+    bboxes[i * 4u + 1u] = KVG__BBOX_EMPTY_MIN;
+    bboxes[i * 4u + 2u] = KVG__BBOX_EMPTY_MAX;
+    bboxes[i * 4u + 3u] = KVG__BBOX_EMPTY_MAX;
 }
 
 __device__ static void kvg__flatten_euler(
     kvg__line * const lines,
     _Atomic unsigned * const bump,
-    const kvg__line_sink sink,
+    kvg__line_sink * const sink,
     const kvg__cubic cubic,
     const kvg_transform local_to_device,
     const float offset,
@@ -6175,7 +6287,6 @@ __device__ static void kvg__flatten_euler(
                     dp1 = transform_lines ? kvg__transform_apply(local_to_device, lp1) : lp1;
                 }
 
-                // the negative side runs backwards, so both sides wind the same way
                 kvg__line_write(
                     lines,
                     sink,
@@ -6293,7 +6404,7 @@ __device__ static koi_f32_2 kvg__cubic_end_tangent(const kvg__cubic c)
 __device__ static void kvg__flatten_arc(
     kvg__line * const lines,
     _Atomic unsigned * const bump,
-    const kvg__line_sink sink,
+    kvg__line_sink * const sink,
     const koi_f32_2 begin,
     const koi_f32_2 center,
     const koi_f32_2 device_begin,
@@ -6329,7 +6440,7 @@ __device__ static void kvg__flatten_arc(
 __device__ static void kvg__draw_cap(
     kvg__line * const lines,
     _Atomic unsigned * const bump,
-    const kvg__line_sink sink,
+    kvg__line_sink * const sink,
     const kvg_u32 cap,
     const koi_f32_2 point,
     const koi_f32_2 cap0,
@@ -6379,7 +6490,7 @@ typedef struct kvg__stroke_ends
 __device__ static void kvg__draw_join(
     kvg__line * const lines,
     _Atomic unsigned * const bump,
-    const kvg__line_sink sink,
+    kvg__line_sink * const sink,
     const kvg_u32 style_flags,
     const koi_f32_2 p0,
     const koi_f32_2 tan_prev,
@@ -6593,7 +6704,7 @@ void kvg__flatten_segments(
 __device__ static void kvg__stroke_segment(
     kvg__line * const lines,
     _Atomic unsigned * const bump,
-    const kvg__line_sink sink,
+    kvg__line_sink * const sink,
     const unsigned * const path_tag_words,
     const kvg_point * const points,
     const kvg__segment * const segments,
@@ -6696,6 +6807,7 @@ void kvg__flatten(
     const kvg__segment * const segments,
     kvg__line * const lines,
     _Atomic unsigned * const bump,
+    _Atomic int * const bboxes,
     const unsigned path_tags_n,
     const unsigned coverage_tags_n,
     const unsigned stroke_base,
@@ -6738,7 +6850,7 @@ void kvg__flatten(
             kvg__entry_monoid(coverage_tag_words, coverage_monoids, entries.fill),
             transforms
         );
-        const kvg__line_sink sink = { .capacity = lines_capacity, .coverage_index = entries.fill };
+        kvg__line_sink sink = kvg__line_sink_make(lines_capacity, entries.fill);
 
         const koi_f32_2 start = this_segment.fill_start;
         const kvg_bool shares_end = !subpath.is_end || subpath.is_closed;
@@ -6748,11 +6860,11 @@ void kvg__flatten(
 
         if (seg == kvg__path_tag_line_to)
         {
-            kvg__line_write(lines, sink, kvg__lines_alloc(bump, sink, 1u), start, end);
+            kvg__line_write(lines, &sink, kvg__lines_alloc(bump, &sink, 1u), start, end);
         }
         else
         {
-            kvg__flatten_euler(lines, bump, sink, cubic, transform, 0.0f, start, end);
+            kvg__flatten_euler(lines, bump, &sink, cubic, transform, 0.0f, start, end);
         }
 
         if (subpath.is_end && !subpath.is_closed)
@@ -6762,23 +6874,24 @@ void kvg__flatten(
             {
                 kvg__line_write(
                     lines,
-                    sink,
-                    kvg__lines_alloc(bump, sink, 1u),
+                    &sink,
+                    kvg__lines_alloc(bump, &sink, 1u),
                     end,
                     segments[subpath.start_tag].fill_start
                 );
             }
         }
+        kvg__line_sink_merge(&sink, bboxes);
     }
 
     if (entries.stroke != KVG__NOT_FOUND)
     {
         const kvg__coverage_monoid cm = kvg__entry_monoid(coverage_tag_words, coverage_monoids, entries.stroke);
-        const kvg__line_sink sink = { .capacity = lines_capacity, .coverage_index = entries.stroke };
+        kvg__line_sink sink = kvg__line_sink_make(lines_capacity, entries.stroke);
         kvg__stroke_segment(
             lines,
             bump,
-            sink,
+            &sink,
             path_tag_words,
             points,
             segments,
@@ -6790,6 +6903,7 @@ void kvg__flatten(
             styles[stroke_base + cm.stroke_style_index - 1u],
             kvg__entry_transform(cm, transforms)
         );
+        kvg__line_sink_merge(&sink, bboxes);
     }
 }
 
@@ -6810,6 +6924,7 @@ static kvg_result kvg__flatten_launch(
     koi_dptr(kvg__segment) segments,
     koi_dptr(kvg__line) lines,
     koi_dptr(kvg__bump) bump,
+    koi_dptr(kvg__bbox) bboxes,
     const kvg_size path_tags_n,
     const kvg_size coverage_tags_n,
     const kvg_size stroke_base,
@@ -6818,12 +6933,26 @@ static kvg_result kvg__flatten_launch(
 {
     const kvg__bump zero = { 0 };
     if (koi_memcpy(bump, &zero, sizeof(zero)) != KOI_SUCCESS) return kvg_error;
+
+    koi_result result;
+    if (coverage_tags_n > 0)
+    {
+        const kvg_u32 bbox_groups_n = kvg__flatten_groups_n(coverage_tags_n);
+        if (bbox_groups_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
+        result = koi_launch(
+            kvg__bbox_clear,
+            koi_dim3_make(bbox_groups_n, 1, 1),
+            (koi_dptr(void))bboxes,
+            (unsigned)coverage_tags_n
+        );
+        if (result != KOI_SUCCESS) return kvg_error;
+    }
     if (path_tags_n == 0) return kvg_ok;
 
     const kvg_u32 groups_n = kvg__flatten_groups_n(path_tags_n);
     if (groups_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
 
-    koi_result result = koi_launch(
+    result = koi_launch(
         kvg__flatten_segments,
         koi_dim3_make(groups_n, 1, 1),
         path_tag_words,
@@ -6854,6 +6983,7 @@ static kvg_result kvg__flatten_launch(
         segments,
         lines,
         (koi_dptr(void))bump,
+        (koi_dptr(void))bboxes,
         (unsigned)path_tags_n,
         (unsigned)coverage_tags_n,
         (unsigned)stroke_base,
@@ -6862,10 +6992,304 @@ static kvg_result kvg__flatten_launch(
     return result == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
+/************** GPU: TILE ****************/
+
+// Lines to the tile soup (scriblz's scriblz__tiles_tile, after Vello's
+// sparse strips). One invocation per line emits a kvg__tile for every 4x4
+// pixel tile the line touches within its bounds, row by row: in each tile
+// row the line spans, the tiles from its leftmost to its rightmost x there.
+// A line left of the bounds still changes the winding of the rows it spans,
+// so it's clamped to the bounds' first column. The winding bit marks the
+// tile where the line crosses the row's top edge; strip generation takes its
+// sign from the line's direction.
+
+#define KVG__TILE_WIDTH 4u
+#define KVG__TILE_HEIGHT 4u
+#define KVG__TILE_WG 256u
+
+__host__ __device__ static kvg_u32 kvg__tile_xy(const kvg_u32 x, const kvg_u32 y)
+{
+    return (y << 16u) | x;
+}
+
+__host__ __device__ static kvg_u32 kvg__tile_x(const kvg_u32 xy)
+{
+    return xy & 0xffffu;
+}
+
+__host__ __device__ static kvg_u32 kvg__tile_y(const kvg_u32 xy)
+{
+    return xy >> 16u;
+}
+
+__host__ __device__ static kvg_u32 kvg__tile_line(const kvg_u32 line_index, const kvg_bool winding)
+{
+    return (line_index << 1u) | (winding ? 1u : 0u);
+}
+
+__host__ __device__ static kvg_u32 kvg__tile_line_index(const kvg_u32 line)
+{
+    return line >> 1u;
+}
+
+__host__ __device__ static kvg_bool kvg__tile_winding(const kvg_u32 line)
+{
+    return (line & 1u) != 0u;
+}
+
+typedef struct kvg__tile_bounds
+{
+    kvg_u32 x0;
+    kvg_u32 y0;
+    kvg_u32 x1;
+    kvg_u32 y1;
+} kvg__tile_bounds;
+
+__host__ __device__ static kvg__tile_bounds kvg__tile_bounds_from_pixels(
+    const kvg_u32 x0,
+    const kvg_u32 y0,
+    const kvg_u32 x1,
+    const kvg_u32 y1
+)
+{
+    kvg__tile_bounds tb;
+    tb.x0 = x0 / KVG__TILE_WIDTH;
+    tb.y0 = y0 / KVG__TILE_HEIGHT;
+    tb.x1 = (x1 + KVG__TILE_WIDTH) / KVG__TILE_WIDTH;
+    tb.y1 = (y1 + KVG__TILE_HEIGHT - 1u) / KVG__TILE_HEIGHT;
+    if (x0 >= x1 || y0 >= y1)
+    {
+        tb.x1 = tb.x0;
+        tb.y1 = tb.y0;
+    }
+    return tb;
+}
+
+// the bounds a coverage entry tiles within: the viewport, for now
+__device__ static kvg__tile_bounds kvg__coverage_tile_bounds(
+    const kvg__frame_info info,
+    const unsigned coverage_index
+)
+{
+    (void)coverage_index;
+    return kvg__tile_bounds_from_pixels(
+        info.viewport_x,
+        info.viewport_y,
+        info.viewport_x + info.viewport_width,
+        info.viewport_y + info.viewport_height
+    );
+}
+
+__host__ __device__ static void kvg__tile_emit(
+    kvg__tile * const tiles,
+    const unsigned capacity,
+    const kvg_bool write,
+    const unsigned tile_i,
+    const unsigned coverage_index,
+    const unsigned x,
+    const unsigned y,
+    const unsigned line_i,
+    const kvg_bool winding
+)
+{
+    if (write && tile_i < capacity)
+    {
+        tiles[tile_i] = (kvg__tile){
+            .coverage_index = coverage_index,
+            .xy = kvg__tile_xy(x, y),
+            .line = kvg__tile_line(line_i, winding),
+        };
+    }
+}
+
+__host__ __device__ static unsigned kvg__tile_walk(
+    const kvg__line line,
+    const unsigned line_i,
+    const kvg__tile_bounds tb,
+    kvg__tile * const tiles,
+    const unsigned base,
+    const unsigned capacity,
+    const kvg_bool write
+)
+{
+    if (tb.x0 >= tb.x1 || tb.y0 >= tb.y1) return 0u;
+    if (!isfinite(line.p0.x) || !isfinite(line.p0.y) || !isfinite(line.p1.x) || !isfinite(line.p1.y)) return 0u;
+
+    const float p0_x = line.p0.x / (float)KVG__TILE_WIDTH;
+    const float p0_y = line.p0.y / (float)KVG__TILE_HEIGHT;
+    const float p1_x = line.p1.x / (float)KVG__TILE_WIDTH;
+    const float p1_y = line.p1.y / (float)KVG__TILE_HEIGHT;
+
+    const float left_x = fminf(p0_x, p1_x);
+    const float right_x = fmaxf(p0_x, p1_x);
+    const kvg_bool p0_is_top = p0_y < p1_y;
+    const float top_y = p0_is_top ? p0_y : p1_y;
+    const float top_x = p0_is_top ? p0_x : p1_x;
+    const float bottom_y = p0_is_top ? p1_y : p0_y;
+    const float bottom_x = p0_is_top ? p1_x : p0_x;
+
+    const float x0f = (float)tb.x0;
+    const float y0f = (float)tb.y0;
+    const float x1f = (float)tb.x1;
+    const float y1f = (float)tb.y1;
+
+    if (left_x >= x1f) return 0u;
+    if (top_y >= y1f || bottom_y < y0f) return 0u;
+
+    const unsigned y_top = (unsigned)fminf(fmaxf(top_y, y0f), y1f);
+    const unsigned y_bottom = (unsigned)fminf(fmaxf(ceilf(bottom_y), y0f), y1f);
+    unsigned n = 0u;
+
+    if (left_x == right_x)
+    {
+        const unsigned x = (unsigned)fmaxf(left_x, x0f);
+        for (unsigned y = y_top; y < y_bottom; y++)
+        {
+            kvg__tile_emit(tiles, capacity, write, base + n, line.coverage_index, x, y, line_i, (float)y >= top_y);
+            n++;
+        }
+        return n;
+    }
+
+    const kvg_bool horizontal = p0_y == p1_y;
+    const float x_slope = horizontal ? 0.0f : (p1_x - p0_x) / (p1_y - p0_y);
+
+    for (unsigned y = y_top; y < y_bottom; y++)
+    {
+        const float yf = (float)y;
+
+        float row_left_x = left_x;
+        float row_right_x = right_x;
+        if (!horizontal)
+        {
+            const float row_top_y = fminf(fmaxf(top_y, yf), yf + 1.0f);
+            const float row_bottom_y = fminf(fmaxf(bottom_y, yf), yf + 1.0f);
+            const float row_top_x = p0_x + (row_top_y - p0_y) * x_slope;
+            const float row_bottom_x = p0_x + (row_bottom_y - p0_y) * x_slope;
+            row_left_x = fmaxf(fminf(row_top_x, row_bottom_x), left_x);
+            row_right_x = fminf(fmaxf(row_top_x, row_bottom_x), right_x);
+        }
+
+        const unsigned x_start = (unsigned)fminf(fmaxf(x0f, row_left_x), x1f);
+        const unsigned x_end = (unsigned)fmaxf(x0f, fminf(x1f, ceilf(row_right_x)));
+        const kvg_bool crosses_top = yf >= top_y;
+
+        if (x_start == x_end)
+        {
+            if (x_start < tb.x1)
+            {
+                kvg__tile_emit(tiles, capacity, write, base + n, line.coverage_index, x_start, y, line_i, crosses_top);
+                n++;
+            }
+        }
+        else
+        {
+            const unsigned winding_x = top_x < bottom_x ? x_start : x_end - 1u;
+            for (unsigned x = x_start; x < x_end; x++)
+            {
+                kvg__tile_emit(
+                    tiles, capacity, write, base + n, line.coverage_index, x, y, line_i,
+                    crosses_top && x == winding_x
+                );
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+__compute__ koi_workgroup_size(1, 1, 1)
+void kvg__tile_setup(
+    _Atomic unsigned * const bump,
+    unsigned * const dispatch,
+    const unsigned lines_capacity
+)
+{
+    const unsigned failed = atomic_load_explicit(&bump[kvg__bump_slot_failed], memory_order_relaxed);
+    const unsigned lines = atomic_load_explicit(&bump[kvg__bump_slot_lines], memory_order_relaxed);
+    const unsigned lines_n = (failed & kvg__bump_stage_flatten) != 0u ? 0u :
+        (lines < lines_capacity ? lines : lines_capacity);
+
+    unsigned groups = lines_n / KVG__TILE_WG + (lines_n % KVG__TILE_WG != 0u ? 1u : 0u);
+    if (groups > KOI_ALGO_MAX_GROUPS)
+    {
+        groups = 0u;
+        atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_tile, memory_order_relaxed);
+    }
+    dispatch[0] = groups;
+    dispatch[1] = 1u;
+    dispatch[2] = 1u;
+}
+
+__compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
+void kvg__tile_lines(
+    const kvg__line * const lines,
+    const kvg__frame_info * const info,
+    kvg__tile * const tiles,
+    _Atomic unsigned * const bump,
+    const unsigned lines_capacity,
+    const unsigned tiles_capacity
+)
+{
+    const unsigned line_i = koi_global_id.x;
+    const unsigned lines_wanted = atomic_load_explicit(&bump[kvg__bump_slot_lines], memory_order_relaxed);
+    const unsigned lines_n = lines_wanted < lines_capacity ? lines_wanted : lines_capacity;
+    if (line_i >= lines_n) return;
+
+    const kvg__line line = lines[line_i];
+    const kvg__tile_bounds tb = kvg__coverage_tile_bounds(info[0], line.coverage_index);
+
+    const unsigned n = kvg__tile_walk(line, line_i, tb, tiles, 0u, 0u, kvg_false);
+    if (n == 0u) return;
+
+    const unsigned base = atomic_fetch_add_explicit(&bump[kvg__bump_slot_tiles], n, memory_order_relaxed);
+    if (base + n > tiles_capacity || base + n < base)
+    {
+        atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_tile, memory_order_relaxed);
+    }
+    kvg__tile_walk(line, line_i, tb, tiles, base, tiles_capacity, kvg_true);
+}
+
+static kvg_result kvg__tile_launch(
+    koi_dptr(kvg__line) lines,
+    koi_dptr(kvg__frame_info) info,
+    koi_dptr(kvg__tile) tiles,
+    koi_dptr(kvg__bump) bump,
+    koi_dptr(koi_dispatch_indirect_args) dispatch,
+    const kvg_size lines_capacity,
+    const kvg_size tiles_capacity
+)
+{
+    const unsigned lines_cap = (unsigned)(lines_capacity < 0xffffffffu ? lines_capacity : 0xffffffffu);
+    const unsigned tiles_cap = (unsigned)(tiles_capacity < 0xffffffffu ? tiles_capacity : 0xffffffffu);
+
+    koi_result result = koi_launch(
+        kvg__tile_setup,
+        koi_dim3_make(1, 1, 1),
+        (koi_dptr(void))bump,
+        (koi_dptr(void))dispatch,
+        lines_cap
+    );
+    if (result != KOI_SUCCESS) return kvg_error;
+
+    result = koi_launch_indirect(
+        kvg__tile_lines,
+        dispatch,
+        lines,
+        info,
+        tiles,
+        (koi_dptr(void))bump,
+        lines_cap,
+        tiles_cap
+    );
+    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
 /************** GPU: FRAME BUFFERS ****************/
 
 #define KVG__GPU_BUFFER_MIN_CAPACITY 256u
 #define KVG__LINES_PER_PATH_TAG 8u
+#define KVG__TILES_PER_LINE 2u
 
 static kvg_size kvg__gpu_buffer_capacity_for(const kvg_size size)
 {
@@ -6958,7 +7382,8 @@ KVG__DEFINE_SEGMENTS_WRITE(kvg__brush_data, koi_u32_4)
 
 static kvg__frame_info kvg__frame_info_from(
     const kvg__encoder * const encoder,
-    const kvg__gradient_cache * const gradients
+    const kvg__gradient_cache * const gradients,
+    const kvg__viewport viewport
 )
 {
     return (kvg__frame_info){
@@ -6974,19 +7399,24 @@ static kvg__frame_info kvg__frame_info_from(
         .brush_data_n = (kvg_u32)encoder->brush_data.len,
         .layers_n = (kvg_u32)encoder->layers_n,
         .gradient_texels_n = (kvg_u32)(gradients->colors.len / 8u),
+        .viewport_x = viewport.x,
+        .viewport_y = viewport.y,
+        .viewport_width = viewport.width,
+        .viewport_height = viewport.height,
     };
 }
 
 static kvg_result kvg__device_write_frame(
     kvg__device * const device,
     const kvg__encoder * const encoder,
-    kvg__gradient_cache * const gradients
+    kvg__gradient_cache * const gradients,
+    const kvg__viewport viewport
 )
 {
     KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len);
 
     kvg__frame_buffers * const b = &device->buffers;
-    const kvg__frame_info info = kvg__frame_info_from(encoder, gradients);
+    const kvg__frame_info info = kvg__frame_info_from(encoder, gradients, viewport);
 
     const kvg_size path_words_n = kvg__path_tag_prefix_tag_words_n(info.path_tags_n);
     const kvg_size coverage_words_n = kvg__coverage_tag_prefix_tag_words_n(info.draws_n);
@@ -7019,6 +7449,9 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->bump, sizeof(kvg__bump), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segments, info.path_tags_n * sizeof(kvg__segment), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->lines, (kvg_size)info.path_tags_n * KVG__LINES_PER_PATH_TAG * sizeof(kvg__line), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_bboxes, info.draws_n * sizeof(kvg__bbox), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tile_dispatch, sizeof(koi_dispatch_indirect_args), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tiles, (kvg_size)info.path_tags_n * KVG__LINES_PER_PATH_TAG * KVG__TILES_PER_LINE * sizeof(kvg__tile), KVG_NULL));
 
     KVG_TRY(kvg__gpu_buffer_write(b->info_buffer, 0, &info, sizeof(info)));
     b->info = info;
@@ -7079,6 +7512,7 @@ static kvg_result kvg__device_flatten(kvg__device * const device)
         b->segments,
         b->lines,
         b->bump,
+        b->coverage_bboxes,
         b->info.path_tags_n,
         b->info.draws_n,
         b->info.stroke_base,
@@ -7086,8 +7520,33 @@ static kvg_result kvg__device_flatten(kvg__device * const device)
     );
 }
 
-// Reads the bump allocators back. This waits for the GPU to finish the work
-// queued before it.
+static kvg_result kvg__device_tiles_capacity(const kvg__device * const device, kvg_size * const capacity)
+{
+    size_t bytes = 0;
+    if (koi_get_size(device->buffers.tiles, &bytes) != KOI_SUCCESS) return kvg_error;
+    *capacity = bytes / sizeof(kvg__tile);
+    return kvg_ok;
+}
+
+static kvg_result kvg__device_tile(kvg__device * const device)
+{
+    const kvg__frame_buffers * const b = &device->buffers;
+    kvg_size lines_capacity;
+    kvg_size tiles_capacity;
+    KVG_TRY(kvg__device_lines_capacity(device, &lines_capacity));
+    KVG_TRY(kvg__device_tiles_capacity(device, &tiles_capacity));
+
+    return kvg__tile_launch(
+        b->lines,
+        b->info_buffer,
+        b->tiles,
+        b->bump,
+        b->tile_dispatch,
+        lines_capacity,
+        tiles_capacity
+    );
+}
+
 static kvg_result kvg__device_read_bump(const kvg__device * const device, kvg__bump * const bump)
 {
     return koi_memcpy(bump, device->buffers.bump, sizeof(*bump)) == KOI_SUCCESS ? kvg_ok : kvg_error;
@@ -7120,6 +7579,9 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->bump,
         (koi_dptr(void) *)&b->segments,
         (koi_dptr(void) *)&b->lines,
+        (koi_dptr(void) *)&b->coverage_bboxes,
+        (koi_dptr(void) *)&b->tile_dispatch,
+        (koi_dptr(void) *)&b->tiles,
     };
     for (kvg_size i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
     {
@@ -7130,7 +7592,7 @@ static void kvg__device_release(kvg__device * const device)
 
 static kvg_result kvg__api_write_frame(kvg_api * const api)
 {
-    return kvg__device_write_frame(&api->device, &api->encoder, &api->gradients);
+    return kvg__device_write_frame(&api->device, &api->encoder, &api->gradients, api->viewport);
 }
 
 #endif

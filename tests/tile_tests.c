@@ -1,0 +1,669 @@
+#include "unity.h"
+#include "unity_internals.h"
+
+#ifndef KOIVG_IMPLEMENTATION
+#   define KOIVG_IMPLEMENTATION
+#endif
+#define MEMS_IMPLEMENTATION
+#define HWDS_IMPLEMENTATION
+#define HWRP_IMPLEMENTATION
+
+#include "koivg.h"
+
+#include <math.h>
+#include <stdlib.h>
+
+// Tiling (kvg__tile_setup, kvg__tile_lines): frames are encoded through the
+// public API, written, scanned, flattened and tiled on the device, and the
+// tile soup is read back. It must match the same walk run on the host
+// (kvg__tile_walk is __host__ __device__), and, independently of the walk:
+// every tile lies in the viewport's tiles; each row a line crosses the top
+// edge of has exactly one winding tile, at the column of the crossing; and
+// every point along a line lies in one of its tiles. Every test runs on
+// Koi's CPU runtime, then again on the default GPU backend when one starts.
+
+static const char * backend_name = "";
+static void * api_buffer;
+static kvg_api * api;
+
+#define KAPPA 0.5522847498f
+
+void setUp(void)
+{
+    const kvg_options options = {
+        .max_dimensions = { .x = 512, .y = 384 },
+        .path_capacity = 64 * 1024,
+        .frame_capacity = 16 * 1024 * 1024,
+        .max_scopes = 16,
+        .gradients_capacity = 8,
+        .gradient_color_stops_capacity = 256,
+        .gradient_colors_capacity = 64 * 1024,
+        .max_images = 8,
+        .atlas_dimensions = { .x = 256, .y = 256 },
+    };
+    kvg_size required_size = 0;
+    TEST_ASSERT_EQUAL(kvg_alloc, kvg_api_init(&api, &options, 0, KVG_NULL, &required_size));
+    api_buffer = malloc(required_size);
+    TEST_ASSERT_NOT_NULL(api_buffer);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_api_init(&api, &options, required_size, api_buffer, &required_size));
+    kvg_set_api(api);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+void tearDown(void)
+{
+    kvg_api_release_device(api);
+    kvg_set_api(KVG_NULL);
+    free(api_buffer);
+    api_buffer = KVG_NULL;
+}
+
+static void * read_back(koi_dptr(const void) const buffer, const kvg_size n)
+{
+    void * const host = malloc(n > 0 ? n : 1);
+    TEST_ASSERT_NOT_NULL(host);
+    if (n > 0) TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(host, buffer, n));
+    return host;
+}
+
+static kvg__bump read_bump(void)
+{
+    kvg__bump bump;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_read_bump(&api->device, &bump));
+    return bump;
+}
+
+// restarts the frame with a viewport
+static void use_viewport(const kvg_u32 x, const kvg_u32 y, const kvg_u32 width, const kvg_u32 height)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_viewport(x, y, width, height));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+/************** running the pipeline ****************/
+
+typedef struct tiled_frame
+{
+    kvg__line * lines;
+    kvg_u32 lines_n;
+    kvg__tile * tiles;
+    kvg_u32 tiles_n;
+} tiled_frame;
+
+static void free_frame(tiled_frame * const f)
+{
+    free(f->lines);
+    free(f->tiles);
+}
+
+static void scan_and_flatten(void)
+{
+    kvg__device * const device = &api->device;
+    const kvg__frame_buffers * const b = &device->buffers;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__path_tag_scan_launch(b->path_tags, b->path_reduced, b->path_monoids, b->info.path_tags_n));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__coverage_tag_scan_launch(b->coverage_tags, b->coverage_reduced, b->coverage_monoids, b->info.draws_n));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_flatten(device));
+}
+
+// writes, scans, flattens and tiles the frame, growing the soups until they
+// fit
+static tiled_frame tile_frame(void)
+{
+    kvg__device * const device = &api->device;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__api_write_frame(api));
+
+    scan_and_flatten();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_tile(device));
+    kvg__bump bump = read_bump();
+
+    if (bump.failed & kvg__bump_stage_flatten)
+    {
+        // a failed flatten tiles nothing
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, bump.tiles, backend_name);
+        TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(device->buffers.lines, bump.lines * sizeof(kvg__line), KVG_NULL));
+        scan_and_flatten();
+        TEST_ASSERT_EQUAL(kvg_ok, kvg__device_tile(device));
+        bump = read_bump();
+    }
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, bump.failed & kvg__bump_stage_flatten, backend_name);
+
+    kvg_size capacity;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_tiles_capacity(device, &capacity));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(bump.tiles > capacity ? kvg__bump_stage_tile : 0u, bump.failed, backend_name);
+    if (bump.failed & kvg__bump_stage_tile)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(device->buffers.tiles, bump.tiles * sizeof(kvg__tile), KVG_NULL));
+        scan_and_flatten();
+        TEST_ASSERT_EQUAL(kvg_ok, kvg__device_tile(device));
+        const kvg__bump again = read_bump();
+        TEST_ASSERT_EQUAL_UINT32(bump.tiles, again.tiles);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, again.failed, backend_name);
+    }
+
+    tiled_frame f;
+    f.lines_n = bump.lines;
+    f.tiles_n = bump.tiles;
+    f.lines = read_back(device->buffers.lines, f.lines_n * sizeof(kvg__line));
+    f.tiles = read_back(device->buffers.tiles, f.tiles_n * sizeof(kvg__tile));
+    return f;
+}
+
+/************** checks ****************/
+
+static int compare_tiles(const void * const a, const void * const b)
+{
+    const kvg__tile * const ta = a;
+    const kvg__tile * const tb = b;
+    if (ta->coverage_index != tb->coverage_index) return ta->coverage_index < tb->coverage_index ? -1 : 1;
+    if (ta->xy != tb->xy) return ta->xy < tb->xy ? -1 : 1;
+    if (ta->line != tb->line) return ta->line < tb->line ? -1 : 1;
+    return 0;
+}
+
+static kvg__tile_bounds viewport_tiles(void)
+{
+    const kvg__frame_info info = api->device.buffers.info;
+    return kvg__tile_bounds_from_pixels(
+        info.viewport_x,
+        info.viewport_y,
+        info.viewport_x + info.viewport_width,
+        info.viewport_y + info.viewport_height
+    );
+}
+
+// the device's tiles are the host walk's, as a multiset
+static void check_matches_host_walk(const tiled_frame * const f)
+{
+    const kvg__tile_bounds tb = viewport_tiles();
+
+    kvg_u32 expected_n = 0;
+    for (kvg_u32 i = 0; i < f->lines_n; i++)
+    {
+        expected_n += kvg__tile_walk(f->lines[i], i, tb, KVG_NULL, 0, 0, kvg_false);
+    }
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(expected_n, f->tiles_n, backend_name);
+
+    kvg__tile * const expected = malloc((expected_n > 0 ? expected_n : 1) * sizeof(kvg__tile));
+    kvg_u32 at = 0;
+    for (kvg_u32 i = 0; i < f->lines_n; i++)
+    {
+        at += kvg__tile_walk(f->lines[i], i, tb, expected, at, expected_n, kvg_true);
+    }
+
+    kvg__tile * const actual = malloc((expected_n > 0 ? expected_n : 1) * sizeof(kvg__tile));
+    memcpy(actual, f->tiles, expected_n * sizeof(kvg__tile));
+    qsort(expected, expected_n, sizeof(kvg__tile), compare_tiles);
+    qsort(actual, expected_n, sizeof(kvg__tile), compare_tiles);
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(expected, actual, expected_n * sizeof(kvg__tile), backend_name);
+
+    free(expected);
+    free(actual);
+}
+
+// tiles of one line, by row and column: bit 0 present, bit 1 winding
+typedef struct line_tiles
+{
+    kvg_u32 x0, y0, width, height;
+    kvg_u8 * cells;
+} line_tiles;
+
+static kvg_u8 * line_cell(const line_tiles * const t, const kvg_u32 x, const kvg_u32 y)
+{
+    return &t->cells[(y - t->y0) * t->width + (x - t->x0)];
+}
+
+// The walk's invariants, checked against the lines themselves: tiles stay in
+// the viewport; each tile row whose top edge a line crosses (inside the
+// viewport's columns) has exactly one winding tile for it, at the crossing's
+// column (clamped to the viewport's first); and points along the line fall in
+// its tiles.
+static void check_invariants(const tiled_frame * const f)
+{
+    const kvg__tile_bounds tb = viewport_tiles();
+    char message[200];
+
+    line_tiles t = { tb.x0, tb.y0, tb.x1 - tb.x0, tb.y1 - tb.y0, KVG_NULL };
+    const kvg_size cells_n = (kvg_size)t.width * t.height;
+    t.cells = malloc(cells_n > 0 ? cells_n : 1);
+
+    // tiles grouped by line
+    kvg_u32 * const counts = calloc(f->lines_n + 1, sizeof(kvg_u32));
+    for (kvg_u32 i = 0; i < f->tiles_n; i++)
+    {
+        const kvg__tile tile = f->tiles[i];
+        const kvg_u32 x = kvg__tile_x(tile.xy);
+        const kvg_u32 y = kvg__tile_y(tile.xy);
+        const kvg_u32 line_i = kvg__tile_line_index(tile.line);
+        snprintf(message, sizeof(message), "%s: tile %u at %u, %u, line %u", backend_name, i, x, y, line_i);
+        TEST_ASSERT_TRUE_MESSAGE(x >= tb.x0 && x < tb.x1 && y >= tb.y0 && y < tb.y1, message);
+        TEST_ASSERT_TRUE_MESSAGE(line_i < f->lines_n, message);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(f->lines[line_i].coverage_index, tile.coverage_index, message);
+        counts[line_i + 1]++;
+    }
+    for (kvg_u32 i = 0; i < f->lines_n; i++) counts[i + 1] += counts[i];
+    kvg__tile * const by_line = malloc((f->tiles_n > 0 ? f->tiles_n : 1) * sizeof(kvg__tile));
+    kvg_u32 * const fill = calloc(f->lines_n + 1, sizeof(kvg_u32));
+    for (kvg_u32 i = 0; i < f->tiles_n; i++)
+    {
+        const kvg_u32 line_i = kvg__tile_line_index(f->tiles[i].line);
+        by_line[counts[line_i] + fill[line_i]++] = f->tiles[i];
+    }
+
+    for (kvg_u32 line_i = 0; line_i < f->lines_n; line_i++)
+    {
+        const kvg__line line = f->lines[line_i];
+        memset(t.cells, 0, cells_n);
+        for (kvg_u32 k = counts[line_i]; k < counts[line_i + 1]; k++)
+        {
+            const kvg__tile tile = by_line[k];
+            kvg_u8 * const cell = line_cell(&t, kvg__tile_x(tile.xy), kvg__tile_y(tile.xy));
+            snprintf(message, sizeof(message), "%s: line %u repeats tile %u, %u", backend_name, line_i, kvg__tile_x(tile.xy), kvg__tile_y(tile.xy));
+            TEST_ASSERT_EQUAL_UINT8_MESSAGE(0, *cell, message);
+            *cell = 1 | (kvg__tile_winding(tile.line) ? 2 : 0);
+        }
+
+        // in tile units
+        const double x0 = line.p0.x / 4.0, y0 = line.p0.y / 4.0;
+        const double x1 = line.p1.x / 4.0, y1 = line.p1.y / 4.0;
+        const double top = fmin(y0, y1), bottom = fmax(y0, y1);
+
+        // winding: one per crossed row top edge, at the crossing
+        for (kvg_u32 y = tb.y0; y < tb.y1; y++)
+        {
+            kvg_u32 windings = 0, winding_x = 0;
+            for (kvg_u32 x = tb.x0; x < tb.x1; x++)
+            {
+                if (*line_cell(&t, x, y) & 2)
+                {
+                    windings++;
+                    winding_x = x;
+                }
+            }
+            const kvg_bool crosses = top <= y && y < bottom;
+            const double xc = y0 == y1 ? x0 : x0 + (y - y0) * (x1 - x0) / (y1 - y0);
+            // right of the bounds the crossing doesn't matter
+            if (crosses && xc >= tb.x1) continue;
+            snprintf(message, sizeof(message), "%s: line %u (%g, %g)-(%g, %g) row %u: %u windings, at %u, crossing %g",
+                backend_name, line_i, x0, y0, x1, y1, y, windings, winding_x, xc);
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(crosses ? 1 : 0, windings, message);
+            if (crosses)
+            {
+                const double expected_x = fmax(xc, (double)tb.x0);
+                TEST_ASSERT_TRUE_MESSAGE(expected_x >= winding_x - 1e-4 && expected_x <= winding_x + 1.0 + 1e-4, message);
+            }
+        }
+
+        // coverage: points along the line
+        const int samples = 64;
+        for (int k = 1; k < samples; k++)
+        {
+            const double u = (k + 0.37) / (samples + 1);
+            const double px = x0 + (x1 - x0) * u;
+            const double py = y0 + (y1 - y0) * u;
+            if (py < tb.y0 || py >= tb.y1 || px >= tb.x1) continue;
+            // skip points on grid lines, where either side is fair
+            if (fabs(px - round(px)) < 1e-3 || fabs(py - round(py)) < 1e-3) continue;
+            const kvg_u32 cx = px < tb.x0 ? tb.x0 : (kvg_u32)floor(px);
+            const kvg_u32 cy = (kvg_u32)floor(py);
+            snprintf(message, sizeof(message), "%s: line %u point (%g, %g) not in its tiles", backend_name, line_i, px, py);
+            TEST_ASSERT_TRUE_MESSAGE(*line_cell(&t, cx, cy) & 1, message);
+        }
+    }
+
+    free(by_line);
+    free(fill);
+    free(counts);
+    free(t.cells);
+}
+
+static void check_frame(const tiled_frame * const f)
+{
+    check_matches_host_walk(f);
+    check_invariants(f);
+}
+
+/************** scenes ****************/
+
+static void fill_only(void)
+{
+    const kvg_stroke no_stroke = { .width = 0.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&no_stroke));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_non_zero));
+}
+
+static void rect_path(const float x0, const float y0, const float x1, const float y1)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(x0, y0));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(x1, y0));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(x1, y1));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(x0, y1));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+}
+
+static void circle(const float cx, const float cy, const float r)
+{
+    const float k = KAPPA * r;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(cx + r, cy));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(cx - r, cy - k, cx - k, cy - r, cx, cy - r));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(cx + k, cy - r, cx + r, cy - k, cx + r, cy));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+}
+
+static kvg_bool has_tile(const tiled_frame * const f, const kvg_u32 line_i, const kvg_u32 x, const kvg_u32 y, const int winding)
+{
+    for (kvg_u32 i = 0; i < f->tiles_n; i++)
+    {
+        const kvg__tile tile = f->tiles[i];
+        if (kvg__tile_line_index(tile.line) != line_i || tile.xy != kvg__tile_xy(x, y)) continue;
+        if (winding < 0 || kvg__tile_winding(tile.line) == (winding != 0)) return kvg_true;
+    }
+    return kvg_false;
+}
+
+// the line soup's index of the line from (x0, y0) to (x1, y1)
+static kvg_u32 find_line(const tiled_frame * const f, const float x0, const float y0, const float x1, const float y1)
+{
+    for (kvg_u32 i = 0; i < f->lines_n; i++)
+    {
+        const kvg__line l = f->lines[i];
+        if (l.p0.x == x0 && l.p0.y == y0 && l.p1.x == x1 && l.p1.y == y1) return i;
+    }
+    TEST_FAIL_MESSAGE("line not found");
+    return 0;
+}
+
+static kvg_u32 tiles_of_line(const tiled_frame * const f, const kvg_u32 line_i)
+{
+    kvg_u32 n = 0;
+    for (kvg_u32 i = 0; i < f->tiles_n; i++) n += kvg__tile_line_index(f->tiles[i].line) == line_i;
+    return n;
+}
+
+/************** tests ****************/
+
+void test_viewport_must_fit_the_backing_texture(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_viewport(0, 0, 512, 384));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_viewport(100, 50, 412, 334));
+    TEST_ASSERT_EQUAL(kvg_error, kvg_set_viewport(100, 50, 413, 10));
+    kvg_get_api()->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_error, kvg_set_viewport(0, 385, 10, 0));
+    kvg_get_api()->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+// tiles covering pixel bounds; like scriblz, columns run one past the last
+// pixel (for lines on the right edge), rows don't; empty bounds give none
+void test_tile_bounds_from_pixels(void)
+{
+    const kvg__tile_bounds a = kvg__tile_bounds_from_pixels(6, 10, 56, 40);
+    TEST_ASSERT_EQUAL_UINT32(1, a.x0);
+    TEST_ASSERT_EQUAL_UINT32(2, a.y0);
+    TEST_ASSERT_EQUAL_UINT32(15, a.x1);
+    TEST_ASSERT_EQUAL_UINT32(10, a.y1);
+
+    const kvg__tile_bounds b = kvg__tile_bounds_from_pixels(0, 0, 57, 41);
+    TEST_ASSERT_EQUAL_UINT32(15, b.x1);
+    TEST_ASSERT_EQUAL_UINT32(11, b.y1);
+
+    const kvg__tile_bounds e = kvg__tile_bounds_from_pixels(8, 8, 8, 20);
+    TEST_ASSERT_EQUAL_UINT32(e.x0, e.x1);
+    TEST_ASSERT_EQUAL_UINT32(e.y0, e.y1);
+}
+
+void test_empty_frame(void)
+{
+    tiled_frame f = tile_frame();
+    TEST_ASSERT_EQUAL_UINT32(0, f.tiles_n);
+    free_frame(&f);
+}
+
+// a rectangle on tile boundaries: exact tiles and windings
+void test_rectangle_on_tile_edges(void)
+{
+    fill_only();
+    rect_path(8.0f, 8.0f, 24.0f, 20.0f);
+    tiled_frame f = tile_frame();
+    check_frame(&f);
+    TEST_ASSERT_EQUAL_UINT32(4, f.lines_n);
+
+    // the right edge, x = 24 (column 6), going down rows 2-4: windings on each
+    const kvg_u32 right = find_line(&f, 24.0f, 8.0f, 24.0f, 20.0f);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(3, tiles_of_line(&f, right), backend_name);
+    for (kvg_u32 y = 2; y < 5; y++) TEST_ASSERT_TRUE_MESSAGE(has_tile(&f, right, 6, y, 1), backend_name);
+
+    // the left edge, x = 8 (column 2), going up
+    const kvg_u32 left = find_line(&f, 8.0f, 20.0f, 8.0f, 8.0f);
+    for (kvg_u32 y = 2; y < 5; y++) TEST_ASSERT_TRUE_MESSAGE(has_tile(&f, left, 2, y, 1), backend_name);
+
+    // the top edge lies on the row boundary y = 8: no rows, no tiles
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tiles_of_line(&f, find_line(&f, 8.0f, 8.0f, 24.0f, 8.0f)), backend_name);
+
+    // the bottom edge, y = 20, is inside row 5... (20 / 4 = 5 exactly): none either
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tiles_of_line(&f, find_line(&f, 24.0f, 20.0f, 8.0f, 20.0f)), backend_name);
+    free_frame(&f);
+}
+
+// a horizontal line inside a row spans its tiles, with no winding
+void test_horizontal_and_diagonal_lines(void)
+{
+    fill_only();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(2.0f, 6.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(30.0f, 6.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(2.0f, 34.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+    tiled_frame f = tile_frame();
+    check_frame(&f);
+
+    const kvg_u32 h = find_line(&f, 2.0f, 6.0f, 30.0f, 6.0f);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(8, tiles_of_line(&f, h), backend_name);
+    for (kvg_u32 x = 0; x < 8; x++) TEST_ASSERT_TRUE_MESSAGE(has_tile(&f, h, x, 1, 0), backend_name);
+    free_frame(&f);
+}
+
+// curves, strokes and many paths: more lines and tiles than one workgroup
+void test_scene(void)
+{
+    const kvg_stroke stroke = { .width = 3.0f, .join = kvg_join_round, .start_cap = kvg_cap_round, .end_cap = kvg_cap_round, .miter_limit = 4.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&stroke));
+    for (int i = 0; i < 60; i++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(i % 3 == 0 ? kvg_fill_none : kvg_fill_non_zero));
+        circle(20.0f + (float)(i % 10) * 49.3f, 20.0f + (float)(i / 10) * 61.7f, 6.0f + (float)(i % 7) * 3.1f);
+    }
+    tiled_frame f = tile_frame();
+    TEST_ASSERT_TRUE(f.lines_n > 2 * KVG__TILE_WG);
+    check_frame(&f);
+    free_frame(&f);
+}
+
+// a viewport offsets drawing and bounds the tiles: geometry off each side,
+// and left of it (clamped to its first column)
+void test_viewport(void)
+{
+    use_viewport(6, 10, 50, 30);
+    fill_only();
+
+    // drawing coordinates are relative to the viewport
+    rect_path(1.0f, 1.0f, 9.0f, 5.0f);
+    // off every side
+    rect_path(-30.0f, -20.0f, 80.0f, 60.0f);
+    // left of the viewport entirely, spanning rows inside
+    rect_path(-40.0f, 3.0f, -20.0f, 21.0f);
+    // a diagonal entering from the left
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(-25.0f, 2.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(20.0f, 25.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(-25.0f, 25.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+    // below and right of it entirely
+    rect_path(70.0f, 50.0f, 90.0f, 70.0f);
+
+    tiled_frame f = tile_frame();
+    check_frame(&f);
+
+    // offset by the viewport
+    find_line(&f, 7.0f, 11.0f, 15.0f, 11.0f);
+
+    // the off-screen-left rectangle's right edge (x = -14) clamps to column 1
+    // (pixel 6), one winding per row it crosses: y 13..31 is rows 3..7
+    const kvg_u32 left = find_line(&f, -14.0f, 13.0f, -14.0f, 31.0f);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(5, tiles_of_line(&f, left), backend_name);
+    for (kvg_u32 y = 4; y < 8; y++) TEST_ASSERT_TRUE_MESSAGE(has_tile(&f, left, 1, y, 1), backend_name);
+    TEST_ASSERT_TRUE_MESSAGE(has_tile(&f, left, 1, 3, 0), backend_name);
+
+    // nothing from the rectangle below and right
+    for (kvg_u32 i = 0; i < f.tiles_n; i++)
+    {
+        const kvg__line l = f.lines[kvg__tile_line_index(f.tiles[i].line)];
+        TEST_ASSERT_TRUE(fminf(l.p0.x, l.p1.x) < 76.0f || fminf(l.p0.y, l.p1.y) < 60.0f);
+    }
+    free_frame(&f);
+}
+
+// a viewport that isn't tile aligned, at the far corner of the texture
+void test_viewport_at_the_texture_corner(void)
+{
+    use_viewport(501, 377, 11, 7);
+    fill_only();
+    circle(5.0f, 3.0f, 9.0f);
+    rect_path(-3.0f, -3.0f, 14.0f, 10.0f);
+    tiled_frame f = tile_frame();
+    TEST_ASSERT_TRUE(f.tiles_n > 0);
+    check_frame(&f);
+    free_frame(&f);
+}
+
+// past the capacity, tiles are counted but not written; exactly enough room
+// is no failure
+void test_overflow(void)
+{
+    fill_only();
+    for (int i = 0; i < 12; i++) circle(30.0f + 40.0f * (float)(i % 6), 40.0f + 80.0f * (float)(i / 6), 18.0f);
+    tiled_frame f = tile_frame();
+    TEST_ASSERT_TRUE(f.tiles_n > 100);
+
+    kvg__device * const device = &api->device;
+    const kvg__frame_buffers * const b = &device->buffers;
+    kvg_size lines_capacity;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_lines_capacity(device, &lines_capacity));
+
+    kvg__tile * const sentinel = malloc(f.tiles_n * sizeof(kvg__tile));
+    memset(sentinel, 0xab, f.tiles_n * sizeof(kvg__tile));
+    const kvg_u32 capacities[] = { f.tiles_n / 3, f.tiles_n - 1, f.tiles_n };
+    for (int c = 0; c < 3; c++)
+    {
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(b->tiles, sentinel, f.tiles_n * sizeof(kvg__tile)));
+        scan_and_flatten();
+        TEST_ASSERT_EQUAL(kvg_ok, kvg__tile_launch(b->lines, b->info_buffer, b->tiles, b->bump, b->tile_dispatch, lines_capacity, capacities[c]));
+        const kvg__bump bump = read_bump();
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(f.tiles_n, bump.tiles, backend_name);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(capacities[c] < f.tiles_n ? kvg__bump_stage_tile : 0u, bump.failed, backend_name);
+
+        kvg__tile * const after = read_back(b->tiles, f.tiles_n * sizeof(kvg__tile));
+        if (capacities[c] < f.tiles_n)
+        {
+            TEST_ASSERT_EQUAL_MEMORY_MESSAGE(
+                sentinel + capacities[c],
+                after + capacities[c],
+                (f.tiles_n - capacities[c]) * sizeof(kvg__tile),
+                backend_name
+            );
+        }
+        for (kvg_u32 i = 0; i < capacities[c]; i++) TEST_ASSERT_TRUE(after[i].coverage_index < 12);
+        free(after);
+    }
+
+    free(sentinel);
+    free_frame(&f);
+}
+
+// when flatten fails, tiling does nothing
+void test_failed_flatten_tiles_nothing(void)
+{
+    fill_only();
+    for (int i = 0; i < 4; i++) circle(30.0f + 60.0f * (float)i, 40.0f, 25.0f);
+    tiled_frame f = tile_frame();
+
+    const kvg__frame_buffers * const b = &api->device.buffers;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__flatten_launch(
+        b->path_tags, b->path_monoids, b->points,
+        b->coverage_tags, b->coverage_monoids, b->coverage_reduced,
+        b->transforms, b->styles, b->segments, b->lines, b->bump, b->coverage_bboxes,
+        b->info.path_tags_n, b->info.draws_n, b->info.stroke_base, f.lines_n / 2
+    ));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__tile_launch(b->lines, b->info_buffer, b->tiles, b->bump, b->tile_dispatch, f.lines_n / 2, f.tiles_n));
+    const kvg__bump bump = read_bump();
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kvg__bump_stage_flatten, bump.failed, backend_name);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, bump.tiles, backend_name);
+    free_frame(&f);
+}
+
+/************** main ****************/
+
+static void run_all(void)
+{
+    RUN_TEST(test_viewport_must_fit_the_backing_texture);
+    RUN_TEST(test_tile_bounds_from_pixels);
+    RUN_TEST(test_empty_frame);
+    RUN_TEST(test_rectangle_on_tile_edges);
+    RUN_TEST(test_horizontal_and_diagonal_lines);
+    RUN_TEST(test_scene);
+    RUN_TEST(test_viewport);
+    RUN_TEST(test_viewport_at_the_texture_corner);
+    RUN_TEST(test_overflow);
+    RUN_TEST(test_failed_flatten_tiles_nothing);
+}
+
+int main(void)
+{
+    UNITY_BEGIN();
+
+    koi_context * cpu = KVG_NULL;
+    if (koi_init_host(&cpu) == KOI_SUCCESS)
+    {
+        koi_set_context(cpu);
+        backend_name = "cpu";
+        run_all();
+        koi_context_destroy(cpu);
+    }
+    else
+    {
+        printf("koi_init_host failed: %s\n", koi_get_error_string());
+    }
+
+    // the first GPU backend that starts (KOI_BACKEND picks one)
+    const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
+    koi_context * gpu = KVG_NULL;
+    if (koi_init(getenv("KOI_BACKEND") ? KVG_NULL : gpu_order, &gpu) == KOI_SUCCESS)
+    {
+        koi_set_context(gpu);
+        switch (koi_context_get_backend(gpu))
+        {
+            case KOI_BACKEND_METAL: backend_name = "metal"; break;
+            case KOI_BACKEND_VULKAN: backend_name = "vulkan"; break;
+            case KOI_BACKEND_WEBGPU: backend_name = "webgpu"; break;
+            default: backend_name = "other"; break;
+        }
+        printf("GPU backend: %s\n", backend_name);
+        run_all();
+        koi_context_destroy(gpu);
+    }
+    else
+    {
+        printf("no GPU context, GPU runs skipped: %s\n", koi_get_error_string());
+    }
+
+    return UNITY_END();
+}

@@ -453,6 +453,55 @@ static kvg_u32 * check_lines(const kvg__line * const lines, const kvg_u32 lines_
         TEST_ASSERT_TRUE_MESSAGE(fabs(areas[c] - entries[c].area) <= allowed, message);
     }
 
+    // each entry's bbox is its lines' box rounded out to whole pixels, and
+    // stays empty without lines
+    kvg__bbox * const expected = malloc((coverage_n > 0 ? coverage_n : 1) * sizeof(kvg__bbox));
+    for (kvg_size c = 0; c < coverage_n; c++)
+    {
+        expected[c] = (kvg__bbox){ KVG__BBOX_EMPTY_MIN, KVG__BBOX_EMPTY_MIN, KVG__BBOX_EMPTY_MAX, KVG__BBOX_EMPTY_MAX };
+    }
+    float * const box = malloc((coverage_n > 0 ? coverage_n : 1) * 4 * sizeof(float));
+    for (kvg_size c = 0; c < coverage_n; c++)
+    {
+        box[c * 4] = INFINITY;
+        box[c * 4 + 1] = INFINITY;
+        box[c * 4 + 2] = -INFINITY;
+        box[c * 4 + 3] = -INFINITY;
+    }
+    for (kvg_u32 i = 0; i < lines_n; i++)
+    {
+        float * const b = box + lines[i].coverage_index * 4;
+        b[0] = fminf(b[0], fminf(lines[i].p0.x, lines[i].p1.x));
+        b[1] = fminf(b[1], fminf(lines[i].p0.y, lines[i].p1.y));
+        b[2] = fmaxf(b[2], fmaxf(lines[i].p0.x, lines[i].p1.x));
+        b[3] = fmaxf(b[3], fmaxf(lines[i].p0.y, lines[i].p1.y));
+    }
+    for (kvg_size c = 0; c < coverage_n; c++)
+    {
+        if (counts[c] == 0) continue;
+        expected[c] = (kvg__bbox){
+            (kvg_i32)floorf(box[c * 4]),
+            (kvg_i32)floorf(box[c * 4 + 1]),
+            (kvg_i32)ceilf(box[c * 4 + 2]),
+            (kvg_i32)ceilf(box[c * 4 + 3]),
+        };
+    }
+    if (coverage_n > 0)
+    {
+        kvg__bbox * const actual = malloc(coverage_n * sizeof(kvg__bbox));
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(actual, api->device.buffers.coverage_bboxes, coverage_n * sizeof(kvg__bbox)));
+        for (kvg_size c = 0; c < coverage_n; c++)
+        {
+            snprintf(message, sizeof(message), "%s: entry %zu bbox (%d %d %d %d), expected (%d %d %d %d)", backend_name, (size_t)c,
+                actual[c].x0, actual[c].y0, actual[c].x1, actual[c].y1,
+                expected[c].x0, expected[c].y0, expected[c].x1, expected[c].y1);
+            TEST_ASSERT_EQUAL_MEMORY_MESSAGE(&expected[c], &actual[c], sizeof(kvg__bbox), message);
+        }
+        free(actual);
+    }
+    free(box);
+    free(expected);
+
     free(offsets);
     free(starts);
     free(ends);
@@ -739,7 +788,7 @@ void test_overflow_counts_without_writing(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg__flatten_launch(
         b->path_tags, b->path_monoids, b->points,
         b->coverage_tags, b->coverage_monoids, b->coverage_reduced,
-        b->transforms, b->styles, b->segments, b->lines, b->bump,
+        b->transforms, b->styles, b->segments, b->lines, b->bump, b->coverage_bboxes,
         b->info.path_tags_n, b->info.draws_n, b->info.stroke_base, capacity
     ));
     const kvg__bump bump = read_bump();
@@ -760,7 +809,7 @@ void test_overflow_counts_without_writing(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg__flatten_launch(
         b->path_tags, b->path_monoids, b->points,
         b->coverage_tags, b->coverage_monoids, b->coverage_reduced,
-        b->transforms, b->styles, b->segments, b->lines, b->bump,
+        b->transforms, b->styles, b->segments, b->lines, b->bump, b->coverage_bboxes,
         b->info.path_tags_n, b->info.draws_n, b->info.stroke_base, lines_n
     ));
     const kvg__bump exact = read_bump();
@@ -771,7 +820,7 @@ void test_overflow_counts_without_writing(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg__flatten_launch(
         b->path_tags, b->path_monoids, b->points,
         b->coverage_tags, b->coverage_monoids, b->coverage_reduced,
-        b->transforms, b->styles, b->segments, b->lines, b->bump,
+        b->transforms, b->styles, b->segments, b->lines, b->bump, b->coverage_bboxes,
         b->info.path_tags_n, b->info.draws_n, b->info.stroke_base, lines_n - 1
     ));
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(kvg__bump_stage_flatten, read_bump().failed, backend_name);
@@ -1168,11 +1217,11 @@ void flatten_offset(
     const kvg_transform t = transform[0];
     const koi_f32_2 n0 = koi_f32_2_scale(koi_f32_2_normalize(koi_f32_2_sub(c.p1, c.p0)), offset);
     const koi_f32_2 n3 = koi_f32_2_scale(koi_f32_2_normalize(koi_f32_2_sub(c.p3, c.p2)), offset);
-    const kvg__line_sink sink = { .capacity = capacity, .coverage_index = 7u };
+    kvg__line_sink sink = kvg__line_sink_make(capacity, 7u);
     kvg__flatten_euler(
         lines,
         bump,
-        sink,
+        &sink,
         c,
         t,
         offset,
