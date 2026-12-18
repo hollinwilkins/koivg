@@ -119,13 +119,19 @@ static kvg__bbox * reference_clips(const stream * const s, const kvg__frame_info
 
 /************** running the kernels ****************/
 
-// Uploads the stream, scans it, computes the clip bounds and checks them
-// against the reference. Returns the device's draw clips (caller frees).
+// Uploads the stream, scans it, computes the clip bounds and checks every
+// draw's (its layer_clips entry by its index, or the viewport) against the
+// reference. Returns the device's draw clips, resolved (caller frees).
 static kvg__bbox * check_clips(const stream * const s, const kvg__frame_info info)
 {
     const kvg_size n = s->n;
     kvg_size layers_n = 0;
-    for (kvg_size i = 0; i < n; i++) layers_n += kvg__draw_tag_is_layer(s->draw_tags[i]);
+    kvg_size begins_n = 0;
+    for (kvg_size i = 0; i < n; i++)
+    {
+        layers_n += kvg__draw_tag_is_layer(s->draw_tags[i]);
+        begins_n += (s->draw_tags[i] & kvg__draw_tag_kind_mask) == kvg__draw_tag_begin_layer;
+    }
 
     const kvg_size alloc_n = n > 0 ? n : 1;
     const kvg_size layers_alloc = layers_n > 0 ? layers_n : 1;
@@ -146,7 +152,7 @@ static kvg__bbox * check_clips(const stream * const s, const kvg__frame_info inf
     koi_dptr(kvg_u32) d_block_min;
     koi_dptr(kvg_u32) d_links;
     koi_dptr(kvg__bbox) d_layer_clips;
-    koi_dptr(kvg__bbox) d_draw_clips;
+    koi_dptr(kvg_u32) d_indices;
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_info, sizeof(kvg__frame_info)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_tags, alloc_n * sizeof(kvg_u32)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_coverage, (coverage_words_n > 0 ? coverage_words_n : 1) * sizeof(kvg_u32)));
@@ -158,8 +164,9 @@ static kvg__bbox * check_clips(const stream * const s, const kvg__frame_info inf
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_layers, layers_alloc * sizeof(kvg__layer_monoid)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_block_min, (blocks_n > 0 ? blocks_n : 1) * sizeof(kvg_u32)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_links, layers_alloc * sizeof(kvg_u32)));
-    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_layer_clips, layers_alloc * sizeof(kvg__bbox)));
-    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_draw_clips, alloc_n * sizeof(kvg__bbox)));
+    // one clip per begin
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_layer_clips, (begins_n > 0 ? begins_n : 1) * sizeof(kvg__bbox)));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_indices, alloc_n * sizeof(kvg_u32)));
 
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(d_info, &info, sizeof(info)));
     if (n > 0)
@@ -174,12 +181,30 @@ static kvg__bbox * check_clips(const stream * const s, const kvg__frame_info inf
         d_tags, d_draws, d_events, d_layer_reduced, d_layers, d_block_min, d_links, n, layers_n
     ));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__clip_launch(
-        d_info, d_coverage, d_bboxes, d_tags, d_draws, d_events, d_links, d_layer_clips, d_draw_clips, n, layers_n
+        d_info, d_coverage, d_bboxes, d_tags, d_draws, d_events, d_links, d_layers, d_layer_clips, d_indices, n, layers_n
     ));
 
     kvg__bbox * const actual = malloc(alloc_n * sizeof(kvg__bbox));
     TEST_ASSERT_NOT_NULL(actual);
-    if (n > 0) TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(actual, d_draw_clips, n * sizeof(kvg__bbox)));
+    kvg_u32 * const indices = malloc(alloc_n * sizeof(kvg_u32));
+    kvg__bbox * const layer_clips = malloc((begins_n > 0 ? begins_n : 1) * sizeof(kvg__bbox));
+    TEST_ASSERT_NOT_NULL(indices);
+    TEST_ASSERT_NOT_NULL(layer_clips);
+    if (n > 0) TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(indices, d_indices, n * sizeof(kvg_u32)));
+    if (begins_n > 0) TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(layer_clips, d_layer_clips, begins_n * sizeof(kvg__bbox)));
+    const kvg__bbox viewport = {
+        (kvg_i32)info.viewport_x,
+        (kvg_i32)info.viewport_y,
+        (kvg_i32)(info.viewport_x + info.viewport_width),
+        (kvg_i32)(info.viewport_y + info.viewport_height),
+    };
+    for (kvg_size i = 0; i < n; i++)
+    {
+        TEST_ASSERT_TRUE_MESSAGE(indices[i] == KVG__NOT_FOUND || indices[i] < begins_n, backend_name);
+        actual[i] = indices[i] == KVG__NOT_FOUND ? viewport : layer_clips[indices[i]];
+    }
+    free(indices);
+    free(layer_clips);
 
     kvg__bbox * const expected = reference_clips(s, info);
     char message[200];
@@ -205,7 +230,7 @@ static kvg__bbox * check_clips(const stream * const s, const kvg__frame_info inf
     koi_free(d_block_min);
     koi_free(d_links);
     koi_free(d_layer_clips);
-    koi_free(d_draw_clips);
+    koi_free(d_indices);
     return actual;
 }
 
