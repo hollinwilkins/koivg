@@ -1,0 +1,486 @@
+#include "unity.h"
+#include "unity_internals.h"
+
+#ifndef KOIVG_IMPLEMENTATION
+#   define KOIVG_IMPLEMENTATION
+#endif
+#define MEMS_IMPLEMENTATION
+#define HWDS_IMPLEMENTATION
+#define HWRP_IMPLEMENTATION
+
+#include "koivg.h"
+
+#include <math.h>
+#include <stdlib.h>
+
+// The fast path's draw (kvg__strip_vs, kvg__strip_fs, kvg__device_draw):
+// frames run on the device from the scans to the strips, then draw one
+// instanced quad per strip record, the count coming from the device. The
+// backing texture, read back, must match the same records composited on the
+// host (src-over, premultiplied, in record order), and a few pixels must
+// have the colors drawn there. The CPU runtime has no draws, so these run
+// on the GPU backend only.
+
+static const char * backend_name = "";
+static void * api_buffer;
+static kvg_api * api;
+
+#define KAPPA 0.5522847498f
+#define WIDTH 320
+#define HEIGHT 200
+#define MAX_DRAWS 256
+
+// each draw's color, premultiplied, as the encoder quantizes it
+static float colors[MAX_DRAWS][4];
+static kvg_u32 colors_n;
+
+static void init_api(const kvg_target_format format)
+{
+    const kvg_options options = {
+        .max_dimensions = { .x = WIDTH, .y = HEIGHT },
+        .target_format = format,
+        .path_capacity = 64 * 1024,
+        .frame_capacity = 16 * 1024 * 1024,
+        .max_scopes = 16,
+        .gradients_capacity = 8,
+        .gradient_color_stops_capacity = 256,
+        .gradient_colors_capacity = 64 * 1024,
+        .max_images = 8,
+        .atlas_dimensions = { .x = 256, .y = 256 },
+    };
+    kvg_size required_size = 0;
+    TEST_ASSERT_EQUAL(kvg_alloc, kvg_api_init(&api, &options, 0, KVG_NULL, &required_size));
+    api_buffer = malloc(required_size);
+    TEST_ASSERT_NOT_NULL(api_buffer);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_api_init(&api, &options, required_size, api_buffer, &required_size));
+    kvg_set_api(api);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    colors_n = 0;
+}
+
+static void release_api(void)
+{
+    kvg_api_release_device(api);
+    kvg_set_api(KVG_NULL);
+    free(api_buffer);
+    api_buffer = KVG_NULL;
+}
+
+void setUp(void)
+{
+    init_api(kvg_target_format_default);
+}
+
+void tearDown(void)
+{
+    release_api();
+}
+
+static void * read_back(koi_dptr(const void) const buffer, const kvg_size n)
+{
+    void * const host = malloc(n > 0 ? n : 1);
+    TEST_ASSERT_NOT_NULL(host);
+    if (n > 0) TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(host, buffer, n));
+    return host;
+}
+
+static kvg__bump read_bump(void)
+{
+    kvg__bump bump;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_read_bump(&api->device, &bump));
+    return bump;
+}
+
+static void use_viewport(const kvg_u32 x, const kvg_u32 y, const kvg_u32 width, const kvg_u32 height)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_viewport(x, y, width, height));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+/************** running the pipeline ****************/
+
+static void run_pipeline(void)
+{
+    kvg__device * const device = &api->device;
+    const kvg__frame_buffers * const b = &device->buffers;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__path_tag_scan_launch(b->path_tags, b->path_reduced, b->path_monoids, b->info.path_tags_n));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__coverage_tag_scan_launch(b->coverage_tags, b->coverage_reduced, b->coverage_monoids, b->info.draws_n));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__draw_tag_scan_launch(b->draw_tags, b->draw_reduced, b->draw_monoids, b->info.draws_n));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__layer_scan_launch(
+        b->draw_tags, b->draw_monoids, b->layer_events, b->layer_reduced, b->layer_monoids,
+        b->layer_block_min, b->layer_links, b->info.draws_n, b->info.layers_n
+    ));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_flatten(device));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_clip(device));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_tile(device));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_sort_tiles(device));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_strips(device));
+}
+
+// writes and runs the frame, growing what overflowed until it fits
+static kvg__bump run_until_it_fits(void)
+{
+    kvg__frame_buffers * const b = &api->device.buffers;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__api_write_frame(api));
+    run_pipeline();
+    kvg__bump bump = read_bump();
+    for (int attempt = 0; attempt < 4 && bump.failed != 0u; attempt++)
+    {
+        kvg_size locations_capacity;
+        TEST_ASSERT_EQUAL(kvg_ok, kvg__device_locations_capacity(&api->device, &locations_capacity));
+        if (bump.failed & kvg__bump_stage_flatten) TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->lines, bump.lines * sizeof(kvg__line), KVG_NULL));
+        else if (bump.failed & kvg__bump_stage_tile) TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->tiles, bump.tiles * sizeof(kvg__tile), KVG_NULL));
+        else if (bump.locations > locations_capacity) TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->alphas, bump.locations * 4u * sizeof(kvg_u32), KVG_NULL));
+        else TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->strips, bump.strips * sizeof(kvg__strip), KVG_NULL));
+        run_pipeline();
+        bump = read_bump();
+    }
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, bump.failed, backend_name);
+    return bump;
+}
+
+static void clear_target(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_target_reserve(&api->device, &api->options));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_clear(api->device.target, &(koi_clear_value){ .color = { 0, 0, 0, 0 } }));
+}
+
+static float half_to_float(const kvg_u16 h)
+{
+    const int e = (h >> 10) & 0x1f;
+    const int m = h & 0x3ff;
+    float v;
+    if (e == 0) v = ldexpf((float)m, -24);
+    else if (e == 31) v = m ? NAN : INFINITY;
+    else v = ldexpf((float)(m | 0x400), e - 25);
+    return (h & 0x8000) ? -v : v;
+}
+
+// the backing texture as floats, 4 per pixel
+static float * read_target(void)
+{
+    float * const pixels = malloc((size_t)WIDTH * HEIGHT * 4 * sizeof(float));
+    if (api->options.target_format == kvg_target_format_rgba8)
+    {
+        kvg_u8 * const raw = malloc((size_t)WIDTH * HEIGHT * 4);
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.target, 0, 0, raw, 0));
+        for (size_t i = 0; i < (size_t)WIDTH * HEIGHT * 4; i++) pixels[i] = raw[i] / 255.0f;
+        free(raw);
+    }
+    else
+    {
+        kvg_u16 * const raw = malloc((size_t)WIDTH * HEIGHT * 4 * sizeof(kvg_u16));
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.target, 0, 0, raw, 0));
+        for (size_t i = 0; i < (size_t)WIDTH * HEIGHT * 4; i++) pixels[i] = half_to_float(raw[i]);
+        free(raw);
+    }
+    return pixels;
+}
+
+// the records composited on the host
+static float * composite(const kvg__bump bump)
+{
+    const kvg__frame_buffers * const b = &api->device.buffers;
+    kvg__strip * const strips = read_back(b->strips, bump.strips * sizeof(kvg__strip));
+    kvg_size alphas_size = 0;
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_get_size(b->alphas, &alphas_size));
+    kvg_u32 * const alphas = read_back(b->alphas, alphas_size);
+
+    float * const pixels = calloc((size_t)WIDTH * HEIGHT * 4, sizeof(float));
+    for (kvg_u32 s = 0; s < bump.strips; s++)
+    {
+        const kvg__strip strip = strips[s];
+        TEST_ASSERT_TRUE(strip.coverage_index < colors_n);
+        const float * const color = colors[strip.coverage_index];
+        const kvg_u32 x = strip.xy & 0xffffu;
+        const kvg_u32 y = strip.xy >> 16u;
+        const kvg_u32 dense = kvg__strip_dense(strip);
+        const kvg_u32 width = dense + kvg__strip_solid(strip);
+        for (kvg_u32 r = 0; r < 4; r++)
+        {
+            if (!(kvg__strip_rows(strip) & (1u << r))) continue;
+            for (kvg_u32 i = 0; i < width; i++)
+            {
+                const float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
+                float * const p = &pixels[((size_t)(y + r) * WIDTH + x + i) * 4];
+                const float sa = color[3] * a;
+                for (int k = 0; k < 4; k++) p[k] = color[k] * a + p[k] * (1.0f - sa);
+            }
+        }
+    }
+    free(strips);
+    free(alphas);
+    return pixels;
+}
+
+// draws the frame and checks the texture against the composite
+static float * draw_and_check(void)
+{
+    const kvg__bump bump = run_until_it_fits();
+    clear_target();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_draw(&api->device, &api->options));
+    float * const actual = read_target();
+    float * const expected = composite(bump);
+
+    // rgba8 rounds each blend; half floats keep 11 bits
+    const float tolerance = api->options.target_format == kvg_target_format_rgba8 ? 2.5f / 255.0f : 1.5f / 255.0f;
+    kvg_u32 wrong = 0;
+    for (size_t i = 0; i < (size_t)WIDTH * HEIGHT * 4; i++)
+    {
+        if (fabsf(actual[i] - expected[i]) <= tolerance) continue;
+        if (wrong < 8)
+        {
+            printf("%s: pixel %zu, %zu channel %zu: %f, expected %f\n",
+                backend_name, (i / 4) % WIDTH, (i / 4) / WIDTH, i % 4, actual[i], expected[i]);
+        }
+        wrong++;
+    }
+    char message[96];
+    snprintf(message, sizeof(message), "%s: %u channels off the composite", backend_name, wrong);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, wrong, message);
+    free(expected);
+    return actual;
+}
+
+static void check_pixel(const float * const pixels, const int x, const int y, const float r, const float g, const float b, const float a)
+{
+    const float * const p = &pixels[((size_t)y * WIDTH + x) * 4];
+    char message[160];
+    snprintf(message, sizeof(message), "%s: pixel %d, %d is %f %f %f %f", backend_name, x, y, p[0], p[1], p[2], p[3]);
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2.5f / 255.0f, r, p[0], message);
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2.5f / 255.0f, g, p[1], message);
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2.5f / 255.0f, b, p[2], message);
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2.5f / 255.0f, a, p[3], message);
+}
+
+/************** scenes ****************/
+
+// records the draw's color as the encoder stores it: 8 bits per channel,
+// straight alpha, then premultiplied
+static void record_color(const kvg_color color)
+{
+    TEST_ASSERT_TRUE(colors_n < MAX_DRAWS);
+    const float a = kvg_color_is_hdr(color) ? color.c[3] : (float)(kvg_u8)(fminf(fmaxf(color.c[3], 0.0f), 1.0f) * 255.0f) / 255.0f;
+    for (int k = 0; k < 3; k++)
+    {
+        const float c = kvg_color_is_hdr(color) ? color.c[k] : (float)(kvg_u8)(fminf(fmaxf(color.c[k], 0.0f), 1.0f) * 255.0f) / 255.0f;
+        colors[colors_n][k] = c * a;
+    }
+    colors[colors_n][3] = a;
+    colors_n++;
+}
+
+static void fill_with(const kvg_color color)
+{
+    const kvg_stroke no_stroke = { .width = 0.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&no_stroke));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_non_zero));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_color(color));
+}
+
+static void rect_path(const float x0, const float y0, const float x1, const float y1)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(x0, y0));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(x1, y0));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(x1, y1));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(x0, y1));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+}
+
+static void circle(const float cx, const float cy, const float r)
+{
+    const float k = KAPPA * r;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(cx + r, cy));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(cx - r, cy - k, cx - k, cy - r, cx, cy - r));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(cx + k, cy - r, cx + r, cy - k, cx + r, cy));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+}
+
+static kvg_color rgba(const float r, const float g, const float b, const float a)
+{
+    return (kvg_color){ .c = { r, g, b, a } };
+}
+
+/************** tests ****************/
+
+void test_empty_frame_draws_nothing(void)
+{
+    float * const pixels = draw_and_check();
+    check_pixel(pixels, 10, 10, 0, 0, 0, 0);
+    free(pixels);
+}
+
+// later draws blend over earlier ones, in order
+void test_draw_order_and_blending(void)
+{
+    fill_with(rgba(1, 0, 0, 1));
+    record_color(rgba(1, 0, 0, 1));
+    rect_path(20.0f, 20.0f, 120.0f, 100.0f);
+    fill_with(rgba(0, 0, 1, 0.5f));
+    record_color(rgba(0, 0, 1, 0.5f));
+    rect_path(70.0f, 50.0f, 170.0f, 150.0f);
+    fill_with(rgba(0, 1, 0, 1));
+    record_color(rgba(0, 1, 0, 1));
+    rect_path(10.5f, 120.25f, 40.75f, 190.5f);
+    float * const pixels = draw_and_check();
+
+    check_pixel(pixels, 30, 30, 1, 0, 0, 1);
+    // blue at half (127 / 255) over red
+    const float a = 127.0f / 255.0f;
+    check_pixel(pixels, 100, 80, 1.0f - a, 0, a, 1);
+    check_pixel(pixels, 150, 140, 0, 0, a, a);
+    check_pixel(pixels, 25, 150, 0, 1, 0, 1);
+    check_pixel(pixels, 200, 30, 0, 0, 0, 0);
+    // a quarter-covered edge pixel: the green rectangle's left edge at 10.5
+    check_pixel(pixels, 10, 150, 0, 0.5f, 0, 0.5f);
+    free(pixels);
+}
+
+// fills, strokes over them, even-odd, and wide shapes with solid-only records
+void test_scene(void)
+{
+    const kvg_stroke stroke = { .width = 3.0f, .join = kvg_join_round, .start_cap = kvg_cap_round, .end_cap = kvg_cap_round, .miter_limit = 4.0f };
+    for (int i = 0; i < 40; i++)
+    {
+        const kvg_color fill = rgba((float)(i % 5) / 4.0f, (float)(i % 3) / 2.0f, 0.5f, 0.6f + 0.01f * (float)i);
+        const kvg_color edge = rgba(0.1f, 0.2f, (float)(i % 4) / 3.0f, 1.0f);
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&stroke));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(i % 2 ? kvg_fill_non_zero : kvg_fill_even_odd));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_color(fill));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(edge));
+        record_color(fill);
+        record_color(edge);
+        circle(20.0f + (float)(i % 8) * 40.0f, 20.0f + (float)(i / 8) * 40.0f, 8.0f + (float)(i % 5) * 3.0f);
+    }
+    fill_with(rgba(0.9f, 0.9f, 0.2f, 0.4f));
+    record_color(rgba(0.9f, 0.9f, 0.2f, 0.4f));
+    rect_path(2.5f, 90.0f, 317.5f, 110.0f);
+    float * const pixels = draw_and_check();
+    free(pixels);
+}
+
+// HDR colors keep values above 1 in the half-float target; they take two
+// paint words, so the draws after them find theirs by the scanned offset
+void test_hdr_color(void)
+{
+    fill_with(rgba(2.0f, 0.5f, 0.25f, 1.0f));
+    record_color(rgba(2.0f, 0.5f, 0.25f, 1.0f));
+    rect_path(40.0f, 40.0f, 80.0f, 80.0f);
+    fill_with(rgba(0.0f, 0.75f, 1.0f, 1.0f));
+    record_color(rgba(0.0f, 0.75f, 1.0f, 1.0f));
+    rect_path(100.0f, 40.0f, 140.0f, 80.0f);
+    fill_with(rgba(1.0f, 0.0f, 1.0f, 1.0f));
+    record_color(rgba(1.0f, 0.0f, 1.0f, 1.0f));
+    rect_path(160.0f, 40.0f, 200.0f, 80.0f);
+    float * const pixels = draw_and_check();
+    check_pixel(pixels, 60, 60, 2.0f, 0.5f, 0.25f, 1.0f);
+    check_pixel(pixels, 120, 60, 0.0f, 191.0f / 255.0f, 1.0f, 1.0f);
+    check_pixel(pixels, 180, 60, 1.0f, 0.0f, 1.0f, 1.0f);
+    free(pixels);
+}
+
+// a viewport offsets the drawing and bounds it
+void test_viewport(void)
+{
+    use_viewport(50, 30, 100, 60);
+    fill_with(rgba(0, 1, 1, 1));
+    record_color(rgba(0, 1, 1, 1));
+    rect_path(-20.0f, -20.0f, 200.0f, 200.0f);
+    float * const pixels = draw_and_check();
+    check_pixel(pixels, 50, 30, 0, 1, 1, 1);
+    check_pixel(pixels, 149, 89, 0, 1, 1, 1);
+    check_pixel(pixels, 49, 30, 0, 0, 0, 0);
+    check_pixel(pixels, 150, 89, 0, 0, 0, 0);
+    check_pixel(pixels, 100, 90, 0, 0, 0, 0);
+    free(pixels);
+}
+
+// A failed stage draws nothing: the instance count is zero. Too few strip
+// records fails last, with records written up to the capacity.
+void test_failed_frame_draws_nothing(void)
+{
+    fill_with(rgba(1, 1, 1, 1));
+    record_color(rgba(1, 1, 1, 1));
+    for (int i = 0; i < 10; i++) circle(30.0f + 25.0f * (float)i, 100.0f, 20.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__api_write_frame(api));
+    kvg__frame_buffers * const b = &api->device.buffers;
+    kvg__gpu_buffer_free((koi_dptr(void) *)&b->strips);
+    TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->strips, 16 * sizeof(kvg__strip), KVG_NULL));
+    run_pipeline();
+    const kvg__bump bump = read_bump();
+    TEST_ASSERT_EQUAL_UINT32(kvg__bump_stage_strip, bump.failed);
+    TEST_ASSERT_TRUE(bump.strips > 16);
+
+    kvg_u32 args[4];
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(args, b->draw_args, sizeof(args)));
+    TEST_ASSERT_EQUAL_UINT32(6, args[0]);
+    TEST_ASSERT_EQUAL_UINT32(0, args[1]);
+
+    clear_target();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_draw(&api->device, &api->options));
+    float * const pixels = read_target();
+    for (size_t i = 0; i < (size_t)WIDTH * HEIGHT * 4; i++) TEST_ASSERT_EQUAL_FLOAT(0.0f, pixels[i]);
+    free(pixels);
+}
+
+// the 8-bit target, by option
+void test_rgba8_target(void)
+{
+    release_api();
+    init_api(kvg_target_format_rgba8);
+    fill_with(rgba(1, 0.5f, 0, 1));
+    record_color(rgba(1, 0.5f, 0, 1));
+    circle(160.0f, 100.0f, 60.0f);
+    fill_with(rgba(0, 0, 1, 0.5f));
+    record_color(rgba(0, 0, 1, 0.5f));
+    rect_path(100.0f, 80.0f, 300.0f, 120.0f);
+    float * const pixels = draw_and_check();
+    check_pixel(pixels, 160, 60, 1, 127.0f / 255.0f, 0, 1);
+    free(pixels);
+}
+
+/************** main ****************/
+
+int main(void)
+{
+    UNITY_BEGIN();
+
+    // the first GPU backend that starts (KOI_BACKEND picks one)
+    const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
+    koi_context * gpu = KVG_NULL;
+    if (koi_init(getenv("KOI_BACKEND") ? KVG_NULL : gpu_order, &gpu) == KOI_SUCCESS &&
+        koi_context_get_backend(gpu) != KOI_BACKEND_CPU &&
+        koi_context_get_backend(gpu) != KOI_BACKEND_GLES20)
+    {
+        koi_set_context(gpu);
+        switch (koi_context_get_backend(gpu))
+        {
+            case KOI_BACKEND_METAL: backend_name = "metal"; break;
+            case KOI_BACKEND_VULKAN: backend_name = "vulkan"; break;
+            case KOI_BACKEND_WEBGPU: backend_name = "webgpu"; break;
+            default: backend_name = "other"; break;
+        }
+        printf("GPU backend: %s\n", backend_name);
+        RUN_TEST(test_empty_frame_draws_nothing);
+        RUN_TEST(test_draw_order_and_blending);
+        RUN_TEST(test_scene);
+        RUN_TEST(test_hdr_color);
+        RUN_TEST(test_viewport);
+        RUN_TEST(test_failed_frame_draws_nothing);
+        RUN_TEST(test_rgba8_target);
+        koi_context_destroy(gpu);
+    }
+    else
+    {
+        printf("no GPU context with draws (OpenGL ES 2.0 has its own path, not yet written): draw tests skipped\n");
+    }
+
+    return UNITY_END();
+}
