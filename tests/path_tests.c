@@ -6,6 +6,7 @@
 #endif
 #define MEMS_IMPLEMENTATION
 #define HWDS_IMPLEMENTATION
+#define HWRP_IMPLEMENTATION
 
 #include "koivg.h"
 

@@ -9,6 +9,7 @@ CompileFlags:
   Add:
     # analyze koivg.h's implementation section too
     - -DKOIVG_IMPLEMENTATION
+    - -DHWDS_IMPLEMENTATION
 
 Diagnostics:
   Suppress: [unused-function]

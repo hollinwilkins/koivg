@@ -284,36 +284,63 @@
 #   endif
 #else
 #   ifndef KVG_MEMCPY
-#       define KVG_MEMCPY(dst, src, size) do { \
-    for (kvg_size kvg__memcpy_i = 0; kvg__memcpy_i < size; kvg__memcpy_i++) \
-        { ((kvg_u8 *)dst)[kvg__memcpy_i] = ((kvg_u8 *)src)[kvg__memcpy_i]; } \
-} while (0)
+KVG_INLINE void kvg__memcpy(void * const dst, const void * const src, const kvg_size size)
+{
+    kvg_u8 * const d = (kvg_u8 *)dst;
+    const kvg_u8 * const s = (const kvg_u8 *)src;
+    for (kvg_size i = 0; i < size; i++) d[i] = s[i];
+}
+
+#       define KVG_MEMCPY(dst, src, size) kvg__memcpy(dst, src, size)
 #   endif
 #   ifndef KVG_MEMCMP
-KVG_INLINE int kvg__memcmp(void * const a, void * const b, const int n)
+KVG_INLINE int kvg__memcmp(const void * const a, const void * const b, const kvg_size size)
 {
-    for (int i = 0; i < n; i++)
+    const kvg_u8 * const x = (const kvg_u8 *)a;
+    const kvg_u8 * const y = (const kvg_u8 *)b;
+    for (kvg_size i = 0; i < size; i++)
     {
-        if (((kvg_u8 *)a)[i] < ((kvg_u8 *)b)[i]) return -1;
-        else if (((kvg_u8 *)a)[i] > ((kvg_u8 *)b)[i]) return 1;
+        if (x[i] < y[i]) return -1;
+        else if (x[i] > y[i]) return 1;
     }
 
     return 0;
 }
 
-#       define KVG_MEMCMP(a, b, size) kvg__memcmp(a, b, n)
+#       define KVG_MEMCMP(a, b, size) kvg__memcmp(a, b, size)
+#   endif
+#   ifndef KVG_MEMMOVE
+KVG_INLINE void kvg__memmove(void * const dst, const void * const src, const kvg_size size)
+{
+    kvg_u8 * const d = (kvg_u8 *)dst;
+    const kvg_u8 * const s = (const kvg_u8 *)src;
+    if (d == s || size == 0) return;
+    if (d < s || d >= s + size)
+    {
+        for (kvg_size i = 0; i < size; i++) d[i] = s[i];
+    }
+    else
+    {
+        for (kvg_size i = size; i > 0; i--) d[i - 1] = s[i - 1];
+    }
+}
+
+#       define KVG_MEMMOVE(dst, src, size) kvg__memmove(dst, src, size)
 #   endif
 #   ifndef KVG_MEMSET
-#       define KVG_MEMSET(ptr, value, size) do { \
-    for (kvg_size kvg__memset_i = 0; kvg__memset_i < size; kvg__memset_i++) \
-        { ((int *)ptr)[kvg__memset_i] = value; } \
-} while (0)
+KVG_INLINE void kvg__memset(void * const ptr, const int value, const kvg_size size)
+{
+    kvg_u8 * const d = (kvg_u8 *)ptr;
+    for (kvg_size i = 0; i < size; i++) d[i] = (kvg_u8)value;
+}
+
+#       define KVG_MEMSET(ptr, value, size) kvg__memset(ptr, value, size)
 #   endif
 #   ifndef KVG_STRLEN
-KVG_INLINE kvg_size kvg__strlen(const char * str)
+KVG_INLINE kvg_size kvg__strlen(const char * const str)
 {
     kvg_size size = 0;
-    char * cur = str;
+    const char * cur = str;
     while (*cur != 0)
     {
         cur++;
@@ -473,6 +500,7 @@ KVG_INLINE kvg_size kvg__strlen(const char * str)
 #include "hw_mems.h"
 #include "hw_ds.h"
 #include "hw_simd.h"
+#include "hw_rectpack.h"
 
 typedef enum kvg_result_enum
 {
@@ -800,6 +828,14 @@ typedef struct kvg_options
     kvg_size path_capacity;
     kvg_size frame_capacity;
     kvg_size max_scopes;
+
+    kvg_size gradients_capacity;
+    kvg_size gradient_color_stops_capacity;
+    kvg_size gradient_colors_capacity;
+
+    kvg_size max_images;
+    kvg_size atlas_layers;
+    kvg_point_u16 atlas_dimensions;
 } kvg_options;
 
 typedef struct kvg_memory
@@ -807,6 +843,8 @@ typedef struct kvg_memory
     kvg_size path_bytes;
     kvg_size frame_bytes;
     kvg_size scopes_bytes;
+    kvg_size gradients_bytes;
+    kvg_size atlas_bytes;
 } kvg_memory;
 
 KVG_EXPORT void kvg_options_init(kvg_options * options);
@@ -897,7 +935,28 @@ KVG_EXPORT kvg_result kvg_set_stroke_sweep_gradient(const kvg_sweep_gradient * g
 KVG_EXPORT kvg_result kvg_set_stroke_image(const kvg_image * image);
 KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * texture);
 
+KVG_EXPORT kvg_result kvg_create_linear_gradient_brush(const kvg_linear_gradient * gradient, kvg_brush * brush);
+KVG_EXPORT kvg_result kvg_create_radial_gradient_brush(const kvg_radial_gradient * gradient, kvg_brush * brush);
+KVG_EXPORT kvg_result kvg_create_sweep_gradient_brush(const kvg_sweep_gradient * gradient, kvg_brush * brush);
+KVG_EXPORT kvg_result kvg_create_image_brush(const kvg_image * image, kvg_brush * brush);
+KVG_EXPORT kvg_result kvg_create_texture_brush(const kvg_texture * texture, kvg_brush * brush);
+
+KVG_EXPORT kvg_result kvg_set_fill_brush(kvg_brush brush);
+KVG_EXPORT kvg_result kvg_set_stroke_brush(kvg_brush brush);
+KVG_EXPORT kvg_result kvg_get_fill_brush(kvg_brush * brush);
+KVG_EXPORT kvg_result kvg_get_stroke_brush(kvg_brush * brush);
+
+KVG_EXPORT kvg_result kvg_create_image(kvg_u32 width, kvg_u32 height, kvg_u32 * out_id);
+KVG_EXPORT kvg_result kvg_delete_images(kvg_size images_len, const kvg_u32 * images);
+KVG_EXPORT kvg_result kvg_reset_images();
+
+KVG_EXPORT kvg_u32 kvg_color_equal(kvg_color a, kvg_color b);
 KVG_EXPORT kvg_bool kvg_color_is_hdr(kvg_color color);
+KVG_EXPORT kvg_bool kvg_color_is_opaque(kvg_color color);
+KVG_EXPORT kvg_color kvg_color_premultiply(kvg_color color);
+KVG_EXPORT kvg_color kvg_color_lerp(kvg_color a, kvg_color b, float t);
+KVG_EXPORT kvg_u32 kvg_color_stop_equal(kvg_color_stop a, kvg_color_stop b);
+KVG_EXPORT kvg_bool kvg_color_stop_is_hdr(kvg_color_stop stop);
 KVG_EXPORT kvg_rgba8 kvg_color_to_rgba8(kvg_color color);
 KVG_EXPORT kvg_u32 kvg_color_pack_sdr(kvg_color color);
 KVG_EXPORT kvg_color kvg_rgba8_to_color(kvg_rgba8 color);
@@ -1159,6 +1218,18 @@ typedef struct kvg__style
     float line_width;
 } kvg__style;
 
+#define HWDS_LIST_DECLARATION
+#define HWDS_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__u32_list
+#define HWDS_ITEM kvg_u32
+#include "hw_ds.h"
+
+#define HWDS_LIST_DECLARATION
+#define HWDS_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__u8_list
+#define HWDS_ITEM kvg_u8
+#include "hw_ds.h"
+
 #define HWDS_SEGMENT_LIST_DECLARATION
 #define HWDS_SEGMENT_LIST_IMPLEMENTATION
 #define HWDS_NAME kvg__styles
@@ -1201,6 +1272,179 @@ typedef struct kvg__style
 #define HWDS_ITEM kvg_point
 #include "hw_ds.h"
 
+#define HWDS_LIST_DECLARATION
+#define HWDS_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__color_stops
+#define HWDS_ITEM kvg_color_stop
+#include "hw_ds.h"
+
+/************** GRADIENT CACHE ****************/
+
+typedef struct kvg__gradient_ramp
+{
+    kvg_u32 byte_index;
+    kvg_u32 byte_len;
+    kvg_u32 * data;
+    kvg_u16 steps;
+    kvg_bool is_hdr;
+    kvg_bool is_opaque;
+    kvg_stops * stops;
+} kvg__gradient_ramp;
+
+static kvg_u32 kvg__color_stops_hash(kvg_stops stops);
+static kvg_bool kvg__color_stops_equal(kvg_stops a, kvg_stops b);
+static kvg_bool kvg__color_stops_is_hdr(const kvg_stops * stops);
+static kvg_bool kvg__color_stops_is_opaque(const kvg_stops * stops);
+
+#define HWDS_HM_DECLARATION
+#define HWDS_HM_IMPLEMENTATION
+#define HWDS_NAME kvg__gradient_cache_map
+#define HWDS_KEY kvg_stops
+#define HWDS_VALUE kvg_u32
+#define HWDS_HASH kvg__color_stops_hash
+#define HWDS_EQUAL kvg__color_stops_equal
+#include "hw_ds.h"
+
+typedef struct kvg__gradient_cache
+{
+    kvg_size epoch;
+    kvg_size epoch_maintained;
+    kvg_size capacity;
+    kvg_size len;
+    kvg__gradient_cache_map map;
+    kvg_size * ramp_epochs;
+    kvg__gradient_ramp * ramps;
+    kvg__color_stops stops;
+    kvg__u8_list colors;
+} kvg__gradient_cache;
+
+/************** IMAGE ATLAS ****************/
+
+typedef struct kvg__atlas_allocation
+{
+    hwrp_size layer;
+    hwrp_rect rect;
+    kvg_bool is_opaque;
+} kvg__atlas_allocation;
+
+#define HWDS_LIST_DECLARATION
+#define HWDS_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__atlas_allocations
+#define HWDS_ITEM kvg__atlas_allocation
+#include "hw_ds.h"
+
+typedef struct kvg__atlas
+{
+    hwrp_multi_atlas multi_atlas;
+    kvg__atlas_allocations allocations;
+    kvg__u32_list free_list;
+} kvg__atlas;
+
+/************** BRUSHES ****************/
+
+typedef kvg_u32 kvg__brush_record_kind;
+typedef enum kvg__brush_record_kind_enum
+{
+    kvg__brush_record_kind_linear_gradient = 1,
+    kvg__brush_record_kind_radial_gradient = 2,
+    kvg__brush_record_kind_sweep_gradient = 3,
+    kvg__brush_record_kind_image = 4,
+    kvg__brush_record_kind_texture = 5,
+} kvg__brush_record_kind_enum;
+
+typedef struct kvg__brush_record
+{
+    kvg__brush_record_kind kind;
+    kvg_u32 data_offset;
+    kvg_bool is_hdr;
+    kvg_bool is_opaque;
+    void * texture;
+} kvg__brush_record;
+
+typedef struct kvg__brush_word
+{
+    kvg_u32 v[4];
+} kvg__brush_word;
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__brush_records
+#define HWDS_ITEM kvg__brush_record
+#include "hw_ds.h"
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__brush_data
+#define HWDS_ITEM kvg__brush_word
+#include "hw_ds.h"
+
+#define KVG__MAX_BRUSH_WORDS (1u << 24u)
+#define KVG__EXTERNAL_IMAGE_SOURCE_FLAG (1u << 14u)
+
+typedef struct kvg__gpu_linear_gradient
+{
+    kvg_u32 width_extend;
+    kvg_u32 gradient_start;
+    kvg_transform transform;
+} kvg__gpu_linear_gradient;
+
+typedef struct kvg__gpu_radial_gradient
+{
+    kvg_u32 width_extend;
+    kvg_u32 gradient_start;
+    kvg_transform transform;
+    kvg_u32 kind_swapped;
+    float bias;
+    float scale;
+    float fp0;
+    float fp1;
+    float fr1;
+    float focal_x;
+    float scaled_r0_draw_squared;
+} kvg__gpu_radial_gradient;
+
+typedef struct kvg__gpu_sweep_gradient
+{
+    kvg_u32 width_extend;
+    kvg_u32 gradient_start;
+    kvg_transform transform;
+    float start_angle;
+    float inv_angle_delta;
+    kvg_u32 _reserved[2];
+} kvg__gpu_sweep_gradient;
+
+typedef struct kvg__gpu_image
+{
+    kvg_u32 atlas_index;
+    kvg_u32 size;
+    kvg_u32 offset;
+    kvg_transform transform;
+    kvg_u32 tint_color;
+    kvg_u32 tint_mode;
+    kvg_u32 transparent_padding;
+} kvg__gpu_image;
+
+typedef char kvg__gpu_linear_gradient_size_check[sizeof(kvg__gpu_linear_gradient) % sizeof(kvg__brush_word) == 0 ? 1 : -1];
+typedef char kvg__gpu_radial_gradient_size_check[sizeof(kvg__gpu_radial_gradient) % sizeof(kvg__brush_word) == 0 ? 1 : -1];
+typedef char kvg__gpu_sweep_gradient_size_check[sizeof(kvg__gpu_sweep_gradient) % sizeof(kvg__brush_word) == 0 ? 1 : -1];
+typedef char kvg__gpu_image_size_check[sizeof(kvg__gpu_image) % sizeof(kvg__brush_word) == 0 ? 1 : -1];
+
+typedef kvg_u32 kvg__radial_kind;
+typedef enum kvg__radial_kind_enum
+{
+    kvg__radial_kind_radial = 0,
+    kvg__radial_kind_strip = 1,
+    kvg__radial_kind_focal = 2,
+} kvg__radial_kind_enum;
+
+typedef struct kvg__focal_data
+{
+    float r;
+    float x;
+    kvg_bool swapped;
+    kvg_transform transform;
+} kvg__focal_data;
+
 typedef enum kvg__encoder_bits_enum
 {
     kvg__encoder_bits_style_pending = 1u << 0u,
@@ -1219,6 +1463,9 @@ typedef struct kvg__encoder
 
     kvg__transforms transforms;
     kvg__transforms brush_transforms;
+
+    kvg__brush_records brush_records;
+    kvg__brush_data brush_data;
 
     kvg__styles fill_styles;
     kvg__styles stroke_styles;
@@ -1301,6 +1548,10 @@ struct kvg_api
     mems_allocator frame_allocator;
     kvg__encoder encoder;
     kvg__scopes scopes;
+
+    kvg_size epoch;
+    kvg__gradient_cache gradients;
+    kvg__atlas atlas;
 
     kvg_result last_error;
 };
@@ -1514,6 +1765,31 @@ static kvg_result kvg__encoder_push_layer(
     float opacity
 );
 
+static kvg_result kvg__gradient_cache_init(
+    kvg__gradient_cache * cache,
+    kvg_size capacity,
+    kvg_size stops_capacity,
+    kvg_size colors_capacity,
+    kvg_size buffer_len,
+    void * buffer,
+    kvg_size * required_size
+);
+
+static kvg_bool kvg__gradient_cache_maintain(
+    kvg__gradient_cache * cache,
+    kvg_size keep_epochs
+);
+
+static kvg_result kvg__atlas_init(
+    kvg__atlas * atlas,
+    kvg_size allocations_capacity,
+    kvg_u32 layers,
+    kvg_u32 width, kvg_u32 height,
+    kvg_size buffer_len,
+    void * buffer,
+    kvg_size * required_size
+);
+
 static kvg_result kvg__encoder_draw(
     kvg__encoder * encoder,
     const kvg__draw_desc * desc
@@ -1549,6 +1825,26 @@ KVG_EXPORT kvg_result kvg_api_init(
         &memory.scopes_bytes
     ) == kvg_alloc);
 
+    KVG_ENSURE(kvg__gradient_cache_init(
+        KVG_NULL,
+        options2.gradients_capacity,
+        options2.gradient_color_stops_capacity,
+        options2.gradient_colors_capacity,
+        0,
+        KVG_NULL,
+        &memory.gradients_bytes
+    ) == kvg_alloc);
+
+    KVG_ENSURE(kvg__atlas_init(
+        KVG_NULL,
+        options2.max_images,
+        (kvg_u32)options2.atlas_layers,
+        options2.atlas_dimensions.x, options2.atlas_dimensions.y,
+        0,
+        KVG_NULL,
+        &memory.atlas_bytes
+    ) == kvg_alloc);
+
     *required_size = 0;
     *required_size += sizeof(kvg_api);
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
@@ -1557,6 +1853,10 @@ KVG_EXPORT kvg_result kvg_api_init(
     *required_size += memory.frame_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
     *required_size += memory.scopes_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
+    *required_size += memory.gradients_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
+    *required_size += memory.atlas_bytes;
 
     if (buffer_len < *required_size) return kvg_alloc;
 
@@ -1564,6 +1864,7 @@ KVG_EXPORT kvg_result kvg_api_init(
 
     *api = (kvg_api *)((mems_ptr)buffer + buffer_offset);
     **api = (kvg_api){
+        .options = options2,
         .memory = memory,
         .buffer = buffer,
     };
@@ -1606,6 +1907,32 @@ KVG_EXPORT kvg_result kvg_api_init(
     ) == kvg_ok);
 
     buffer_offset += memory.scopes_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
+
+    KVG_ENSURE(kvg__gradient_cache_init(
+        &(*api)->gradients,
+        options2.gradients_capacity,
+        options2.gradient_color_stops_capacity,
+        options2.gradient_colors_capacity,
+        memory.gradients_bytes,
+        (void *)((mems_ptr)buffer + buffer_offset),
+        &memory.gradients_bytes
+    ) == kvg_ok);
+
+    buffer_offset += memory.gradients_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
+
+    KVG_ENSURE(kvg__atlas_init(
+        &(*api)->atlas,
+        options2.max_images,
+        (kvg_u32)options2.atlas_layers,
+        options2.atlas_dimensions.x, options2.atlas_dimensions.y,
+        memory.atlas_bytes,
+        (void *)((mems_ptr)buffer + buffer_offset),
+        &memory.atlas_bytes
+    ) == kvg_ok);
+
+    buffer_offset += memory.atlas_bytes;
     KVG_ASSERT(buffer_offset == *required_size);
 
     return kvg_ok;
@@ -1648,6 +1975,55 @@ KVG_EXPORT void kvg_api_deinit_alloc(
 )
 {
     mems_allocator_free(allocator, api->buffer);
+}
+
+KVG_EXPORT kvg_u32 kvg_color_equal(const kvg_color a, const kvg_color b)
+{
+    kvg_bool is_equal = kvg_true;
+    for (kvg_u32 i = 0; i < 4; i++)
+    {
+        is_equal &= a.c[i] == b.c[i];
+    }
+
+    return is_equal;
+}
+
+KVG_EXPORT kvg_bool kvg_color_is_opaque(const kvg_color color)
+{
+    return color.c[3] >= 1.0;
+}
+
+KVG_EXPORT kvg_color kvg_color_premultiply(const kvg_color color)
+{
+    kvg_color premul;
+    premul.c[0] = color.c[0] * color.c[3];
+    premul.c[1] = color.c[1] * color.c[3];
+    premul.c[2] = color.c[2] * color.c[3];
+    premul.c[3] = color.c[3];
+
+    return premul;
+}
+
+KVG_EXPORT kvg_color kvg_color_lerp(const kvg_color a, const kvg_color b, const float t)
+{
+    kvg_color color;
+    color.c[0] = a.c[0] + (b.c[0] - a.c[0]) * t;
+    color.c[1] = a.c[1] + (b.c[1] - a.c[1]) * t;
+    color.c[2] = a.c[2] + (b.c[2] - a.c[2]) * t;
+    color.c[3] = a.c[3] + (b.c[3] - a.c[3]) * t;
+
+    return color;
+}
+
+KVG_EXPORT kvg_u32 kvg_color_stop_equal(const kvg_color_stop a, const kvg_color_stop b)
+{
+    if (a.offset != b.offset) return kvg_false;
+    return kvg_color_equal(a.color, b.color);
+}
+
+KVG_EXPORT kvg_bool kvg_color_stop_is_hdr(const kvg_color_stop stop)
+{
+    return kvg_color_is_hdr(stop.color);
 }
 
 KVG_EXPORT kvg_bool kvg_color_is_hdr(const kvg_color color)
@@ -2151,12 +2527,12 @@ KVG_EXPORT void kvg_transform_line_to_line(
     const kvg_line * const to
 )
 {
-    kvg_transform unit_to_line2;
+    kvg_transform line_to_unit;
 
-    kvg_transform_unit_to_line(transform, from);
-    kvg_transform_inverse(transform);
-    kvg_transform_unit_to_line(&unit_to_line2, to);
-    kvg_transform_mul(transform, &unit_to_line2);
+    kvg_transform_unit_to_line(&line_to_unit, from);
+    kvg_transform_inverse(&line_to_unit);
+    kvg_transform_unit_to_line(transform, to);
+    kvg_transform_mul(transform, &line_to_unit);
 }
 
 KVG_EXPORT void kvg_set_api(kvg_api * const api)
@@ -2197,6 +2573,14 @@ KVG_EXPORT kvg_result kvg_begin_frame()
         &api->encoder,
         &api->frame_allocator
     );
+
+    // ramps unused for 60 frames are evicted, checked every 60 frames
+    if (api->epoch % 60 == 0)
+    {
+        kvg__gradient_cache_maintain(&api->gradients, 60);
+    }
+    api->epoch++;
+    api->gradients.epoch = api->epoch;
 
     kvg__scopes_reset(&api->scopes);
     kvg__scope * const scope = kvg__scopes_append(&api->scopes);
@@ -2596,15 +2980,40 @@ KVG_EXPORT kvg_result kvg_set_fill_color(const kvg_color color)
     return kvg_ok;
 }
 
-KVG_EXPORT kvg_result kvg_set_fill_linear_gradient(const kvg_linear_gradient * gradient);
+KVG_EXPORT kvg_result kvg_set_fill_linear_gradient(const kvg_linear_gradient * const gradient)
+{
+    kvg_brush brush;
+    KVG_TRY(kvg_create_linear_gradient_brush(gradient, &brush));
+    return kvg_set_fill_brush(brush);
+}
 
-KVG_EXPORT kvg_result kvg_set_fill_radial_gradient(const kvg_radial_gradient * gradient);
+KVG_EXPORT kvg_result kvg_set_fill_radial_gradient(const kvg_radial_gradient * const gradient)
+{
+    kvg_brush brush;
+    KVG_TRY(kvg_create_radial_gradient_brush(gradient, &brush));
+    return kvg_set_fill_brush(brush);
+}
 
-KVG_EXPORT kvg_result kvg_set_fill_sweep_gradient(const kvg_sweep_gradient * gradient);
+KVG_EXPORT kvg_result kvg_set_fill_sweep_gradient(const kvg_sweep_gradient * const gradient)
+{
+    kvg_brush brush;
+    KVG_TRY(kvg_create_sweep_gradient_brush(gradient, &brush));
+    return kvg_set_fill_brush(brush);
+}
 
-KVG_EXPORT kvg_result kvg_set_fill_image(const kvg_image * image);
+KVG_EXPORT kvg_result kvg_set_fill_image(const kvg_image * const image)
+{
+    kvg_brush brush;
+    KVG_TRY(kvg_create_image_brush(image, &brush));
+    return kvg_set_fill_brush(brush);
+}
 
-KVG_EXPORT kvg_result kvg_set_fill_texture(const kvg_texture * texture);
+KVG_EXPORT kvg_result kvg_set_fill_texture(const kvg_texture * const texture)
+{
+    kvg_brush brush;
+    KVG_TRY(kvg_create_texture_brush(texture, &brush));
+    return kvg_set_fill_brush(brush);
+}
 
 KVG_EXPORT kvg_result kvg_set_stroke(const kvg_stroke * const stroke)
 {
@@ -2648,15 +3057,40 @@ KVG_EXPORT kvg_result kvg_set_stroke_color(const kvg_color color)
     return kvg_ok;
 }
 
-KVG_EXPORT kvg_result kvg_set_stroke_linear_gradient(const kvg_linear_gradient * gradient);
+KVG_EXPORT kvg_result kvg_set_stroke_linear_gradient(const kvg_linear_gradient * const gradient)
+{
+    kvg_brush brush;
+    KVG_TRY(kvg_create_linear_gradient_brush(gradient, &brush));
+    return kvg_set_stroke_brush(brush);
+}
 
-KVG_EXPORT kvg_result kvg_set_stroke_radial_gradient(const kvg_radial_gradient * gradient);
+KVG_EXPORT kvg_result kvg_set_stroke_radial_gradient(const kvg_radial_gradient * const gradient)
+{
+    kvg_brush brush;
+    KVG_TRY(kvg_create_radial_gradient_brush(gradient, &brush));
+    return kvg_set_stroke_brush(brush);
+}
 
-KVG_EXPORT kvg_result kvg_set_stroke_sweep_gradient(const kvg_sweep_gradient * gradient);
+KVG_EXPORT kvg_result kvg_set_stroke_sweep_gradient(const kvg_sweep_gradient * const gradient)
+{
+    kvg_brush brush;
+    KVG_TRY(kvg_create_sweep_gradient_brush(gradient, &brush));
+    return kvg_set_stroke_brush(brush);
+}
 
-KVG_EXPORT kvg_result kvg_set_stroke_image(const kvg_image * image);
+KVG_EXPORT kvg_result kvg_set_stroke_image(const kvg_image * const image)
+{
+    kvg_brush brush;
+    KVG_TRY(kvg_create_image_brush(image, &brush));
+    return kvg_set_stroke_brush(brush);
+}
 
-KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * texture);
+KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * const texture)
+{
+    kvg_brush brush;
+    KVG_TRY(kvg_create_texture_brush(texture, &brush));
+    return kvg_set_stroke_brush(brush);
+}
 
 #ifndef KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_X
 #   define KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_X 2048
@@ -2673,6 +3107,27 @@ KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * texture);
 #ifndef KVG_OPTIONS_DEFAULT_MAX_SCOPES
 #   define KVG_OPTIONS_DEFAULT_MAX_SCOPES 512
 #endif
+#ifndef KVG_OPTIONS_DEFAULT_GRADIENTS_CAPACITY
+#   define KVG_OPTIONS_DEFAULT_GRADIENTS_CAPACITY 32
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_GRADIENT_COLOR_STOPS_CAPACITY
+#   define KVG_OPTIONS_DEFAULT_GRADIENT_COLOR_STOPS_CAPACITY (1024 * 4)
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_GRADIENT_COLORS_CAPACITY
+#   define KVG_OPTIONS_DEFAULT_GRADIENT_COLORS_CAPACITY (1024 * 1024)
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_MAX_IMAGES
+#   define KVG_OPTIONS_DEFAULT_MAX_IMAGES 1024
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_ATLAS_LAYERS
+#   define KVG_OPTIONS_DEFAULT_ATLAS_LAYERS 1
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_ATLAS_WIDTH
+#   define KVG_OPTIONS_DEFAULT_ATLAS_WIDTH 2048
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_ATLAS_HEIGHT
+#   define KVG_OPTIONS_DEFAULT_ATLAS_HEIGHT 2048
+#endif
 
 KVG_EXPORT void kvg_options_init(kvg_options * options)
 {
@@ -2683,6 +3138,13 @@ KVG_EXPORT void kvg_options_init(kvg_options * options)
     options->path_capacity = options->path_capacity == 0 ? KVG_OPTIONS_DEFAULT_PATH_CAPACITY : options->path_capacity;
     options->frame_capacity = options->frame_capacity == 0 ? KVG_OPTIONS_DEFAULT_FRAME_CAPACITY : options->frame_capacity;
     options->max_scopes = options->max_scopes == 0 ? KVG_OPTIONS_DEFAULT_MAX_SCOPES : options->max_scopes;
+    options->gradients_capacity = options->gradients_capacity == 0 ? KVG_OPTIONS_DEFAULT_GRADIENTS_CAPACITY : options->gradients_capacity;
+    options->gradient_color_stops_capacity = options->gradient_color_stops_capacity == 0 ? KVG_OPTIONS_DEFAULT_GRADIENT_COLOR_STOPS_CAPACITY : options->gradient_color_stops_capacity;
+    options->gradient_colors_capacity = options->gradient_colors_capacity == 0 ? KVG_OPTIONS_DEFAULT_GRADIENT_COLORS_CAPACITY : options->gradient_colors_capacity;
+    options->max_images = options->max_images == 0 ? KVG_OPTIONS_DEFAULT_MAX_IMAGES : options->max_images;
+    options->atlas_layers = options->atlas_layers == 0 ? KVG_OPTIONS_DEFAULT_ATLAS_LAYERS : options->atlas_layers;
+    options->atlas_dimensions.x = options->atlas_dimensions.x == 0 ? KVG_OPTIONS_DEFAULT_ATLAS_WIDTH : options->atlas_dimensions.x;
+    options->atlas_dimensions.y = options->atlas_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_ATLAS_HEIGHT : options->atlas_dimensions.y;
 
     options->is_initialized = kvg_true;
 }
@@ -3239,6 +3701,20 @@ static kvg_u32 kvg__opacity_word(const float opacity)
     return word;
 }
 
+static kvg__draw_tag kvg__draw_tag_from_brush_record(const kvg__brush_record_kind kind)
+{
+    switch (kind)
+    {
+        case kvg__brush_record_kind_linear_gradient: return kvg__draw_tag_linear_gradient;
+        case kvg__brush_record_kind_radial_gradient: return kvg__draw_tag_radial_gradient;
+        case kvg__brush_record_kind_sweep_gradient: return kvg__draw_tag_sweep_gradient;
+        case kvg__brush_record_kind_image: return kvg__draw_tag_image;
+        case kvg__brush_record_kind_texture: return kvg__draw_tag_external_texture;
+        default: KVG_ABORT();
+    }
+    return kvg__draw_tag_none;
+}
+
 static kvg_result kvg__encoder_push_draw(
     kvg__encoder * const encoder,
     const kvg_brush brush,
@@ -3267,7 +3743,16 @@ static kvg_result kvg__encoder_push_draw(
         } break;
         case kvg_brush_kind_index:
         {
-            KVG_PANIC("brush tables not yet supported");
+            const kvg__brush_record * const record = kvg__brush_records_get(
+                &encoder->brush_records,
+                brush.data.index
+            );
+            if (record == KVG_NULL) return kvg_error;
+
+            kind = kvg__draw_tag_from_brush_record(record->kind) |
+                (record->is_hdr ? kvg__draw_tag_hdr : 0);
+            paint[0] = record->data_offset;
+            paint_n = 1;
         } break;
         default: KVG_ABORT();
     }
@@ -3463,6 +3948,1148 @@ static kvg_result kvg__encoder_draw(
     return kvg_ok;
 }
 
+/************** GRADIENT CACHE ****************/
+
+static kvg_u32 kvg__color_stops_hash(const kvg_stops stops)
+{
+    return hwds_jenkins32(stops.stops, stops.len * sizeof(kvg_color_stop));
+}
+
+static kvg_bool kvg__color_stops_equal(const kvg_stops a, const kvg_stops b)
+{
+    if (a.len != b.len) return kvg_false;
+
+    for (kvg_u32 i = 0; i < a.len; i++)
+    {
+        if (!kvg_color_stop_equal(a.stops[i], b.stops[i])) return kvg_false;
+    }
+
+    return kvg_true;
+}
+
+static kvg_bool kvg__color_stops_is_hdr(const kvg_stops * const stops)
+{
+    for (kvg_u32 i = 0; i < stops->len; i++)
+    {
+        if (kvg_color_stop_is_hdr(stops->stops[i])) return kvg_true;
+    }
+
+    return kvg_false;
+}
+
+static kvg_bool kvg__color_stops_is_opaque(const kvg_stops * const stops)
+{
+    for (kvg_u32 i = 0; i < stops->len; i++)
+    {
+        if (!kvg_color_is_opaque(stops->stops[i].color)) return kvg_false;
+    }
+
+    return kvg_true;
+}
+
+static kvg_result kvg__gradient_cache_init(
+    kvg__gradient_cache * const cache,
+    const kvg_size capacity,
+    const kvg_size stops_capacity,
+    const kvg_size colors_capacity,
+    const kvg_size buffer_len,
+    void * const buffer,
+    kvg_size * const required_size
+)
+{
+    KVG_ASSERT(stops_capacity > 64);
+    KVG_ASSERT(colors_capacity > 1024);
+    KVG_ASSERT(colors_capacity % 2 == 0);
+
+    kvg_size required_cache_map_size;
+    const kvg_size required_ramp_epochs_size = capacity * sizeof(kvg_size);
+    const kvg_size required_ramps_size = capacity * sizeof(kvg__gradient_ramp);
+    kvg_size required_stops_size;
+    kvg_size required_colors_size;
+
+    KVG_ENSURE(kvg__gradient_cache_map_init(
+        KVG_NULL,
+        capacity * 2,
+        capacity,
+        0,
+        KVG_NULL,
+        &required_cache_map_size
+    ) == hwds_alloc);
+
+    KVG_ENSURE(kvg__color_stops_init(
+        KVG_NULL,
+        stops_capacity,
+        0,
+        KVG_NULL,
+        &required_stops_size
+    ) == hwds_alloc);
+
+    KVG_ENSURE(kvg__u8_list_init(
+        KVG_NULL,
+        colors_capacity * sizeof(kvg_u32),
+        0,
+        KVG_NULL,
+        &required_colors_size
+    ) == hwds_alloc);
+
+    *required_size = 0;
+    *required_size += required_cache_map_size;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGNOF(kvg_size));
+    *required_size += required_ramp_epochs_size;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGNOF(kvg__gradient_ramp));
+    *required_size += required_ramps_size;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGNOF(kvg_color_stop));
+    *required_size += required_stops_size;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGNOF(kvg_u32));
+    *required_size += required_colors_size;
+
+    if (buffer_len < *required_size) return kvg_alloc;
+
+    *cache = (kvg__gradient_cache){0};
+
+    kvg_size buffer_offset = 0;
+    KVG_ENSURE(kvg__gradient_cache_map_init(
+        &(cache->map),
+        capacity * 2,
+        capacity,
+        required_cache_map_size,
+        (void *)((kvg_u8 *)buffer + buffer_offset),
+        &required_cache_map_size
+    ) == hwds_ok);
+
+    buffer_offset += required_cache_map_size;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGNOF(kvg_size));
+
+    kvg_size * const ramp_epochs = (kvg_size *)((kvg_u8 *)buffer + buffer_offset);
+
+    buffer_offset += required_ramp_epochs_size;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGNOF(kvg__gradient_ramp));
+
+    kvg__gradient_ramp * const ramps = (kvg__gradient_ramp *)((kvg_u8 *)buffer + buffer_offset);
+
+    buffer_offset += required_ramps_size;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGNOF(kvg_color_stop));
+
+    KVG_ENSURE(kvg__color_stops_init(
+        &(cache->stops),
+        stops_capacity,
+        required_stops_size,
+        (void *)((kvg_u8 *)buffer + buffer_offset),
+        &required_stops_size
+    ) == hwds_ok);
+
+    buffer_offset += required_stops_size;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGNOF(kvg_u32));
+
+    KVG_ENSURE(kvg__u8_list_init(
+        &(cache->colors),
+        colors_capacity * sizeof(kvg_u32),
+        required_colors_size,
+        (void *)((kvg_u8 *)buffer + buffer_offset),
+        &required_colors_size
+    ) == hwds_ok);
+
+    buffer_offset += required_colors_size;
+    KVG_ASSERT(buffer_offset == *required_size);
+
+    cache->capacity = capacity;
+    cache->ramp_epochs = ramp_epochs;
+    cache->ramps = ramps;
+
+    return kvg_ok;
+}
+
+#define KVG__MAX_GRADIENT_LUT_SIZE 4096
+static kvg_u16 kvg__gradient_determine_expanded_size(
+    const kvg_stops * const stops
+)
+{
+    KVG_ASSERT(stops->len >= 2);
+    KVG_ASSERT(stops->stops[0].offset == 0.0f);
+
+    kvg_u16 stops_len;
+    switch (stops->len)
+    {
+        case 1:
+        {
+            stops_len = 256;
+            break;
+        }
+        case 2:
+        {
+            stops_len = 512;
+            break;
+        }
+        default:
+        {
+            stops_len = 1024;
+            break;
+        }
+    }
+
+    float last_offset = 0.0;
+    kvg_u16 min_size = 0;
+
+    for (kvg_u32 i = 1; i < stops->len; i++)
+    {
+        const kvg_color_stop stop = stops->stops[i];
+        // clamp before narrowing, so a tiny gap can't wrap the u16
+        kvg_u16 res = (kvg_u16)KVG_FMINF(
+            KVG_CEILF(1.0f / (stop.offset - last_offset)),
+            (float)KVG__MAX_GRADIENT_LUT_SIZE
+        );
+        res--;
+        res |= res >> 1;
+        res |= res >> 2;
+        res |= res >> 4;
+        res |= res >> 8;
+        res++;
+
+        min_size = KVG_MAX(min_size, res);
+        last_offset = stop.offset;
+    }
+
+    return KVG_MAX(stops_len, min_size);
+}
+
+static kvg_result kvg__gradient_expand(
+    kvg_stops * const stops,
+    kvg__u8_list * const colors,
+    kvg__gradient_ramp * const ramp
+)
+{
+    KVG_ASSERT(stops->len >= 2);
+    KVG_ASSERT(stops->stops[0].offset == 0.0f);
+    KVG_ASSERT(stops->stops[stops->len - 1].offset == 1.0f);
+
+    const kvg_bool is_hdr = kvg__color_stops_is_hdr(stops);
+    const kvg_bool is_opaque = kvg__color_stops_is_opaque(stops);
+    const kvg_u16 steps = kvg__gradient_determine_expanded_size(stops);
+
+    const kvg_size required_capacity = 8 * steps;
+
+    ramp->is_hdr = is_hdr;
+    ramp->is_opaque = is_opaque;
+    ramp->byte_index = (kvg_u32)colors->len;
+    ramp->byte_len = (kvg_u32)required_capacity;
+    ramp->steps = steps;
+    ramp->data = (kvg_u32 *)colors->items;
+    ramp->stops = stops;
+
+    const kvg_u8 * const add_colors = kvg__u8_list_append_many(colors, required_capacity);
+    if (add_colors == KVG_NULL) return kvg_alloc;
+
+    kvg_color_stop previous_stop = stops->stops[0];
+    kvg_color previous_color = kvg_color_premultiply(previous_stop.color);
+    kvg_color_stop stop = stops->stops[1];
+    KVG_ASSERT(stop.offset != previous_stop.offset);
+    kvg_color stop_color = kvg_color_premultiply(stop.color);
+    kvg_size stop_i = 2;
+
+    kvg_size byte_index = ramp->byte_index;
+    for (kvg_u16 i = 0; i < steps; i++)
+    {
+        const float t = ((float)i) / ((float)(steps - 1));
+
+        if (t > stop.offset)
+        {
+            previous_stop = stop;
+            previous_color = stop_color;
+            KVG_ASSERT(stop_i < stops->len);
+            stop = stops->stops[stop_i];
+            KVG_ASSERT(stop.offset != previous_stop.offset);
+            stop_color = kvg_color_premultiply(stop.color);
+            stop_i += 1;
+        }
+
+        const float lerp_t = (t - previous_stop.offset) / (stop.offset - previous_stop.offset);
+        kvg_color ramp_color = kvg_color_lerp(previous_color, stop_color, lerp_t);
+
+        ramp_color.s.a = KVG_FMINF(ramp_color.s.a, 1.0f);
+        hwsimd_f32x4 color = hwsimd_f32x4_load(ramp_color.c);
+        color = hwsimd_f32x4_safemax(color, hwsimd_f32x4_splat(0.0f));
+        kvg_u16 * const halfs = (kvg_u16 *)(colors->items + byte_index);
+        hwsimd_f16x4_store(halfs, hwsimd_f32x4_to_f16x4(color));
+        byte_index += 8;
+    }
+
+    return kvg_ok;
+}
+
+static kvg_bool kvg__gradient_cache_maintain(
+    kvg__gradient_cache * const cache,
+    const kvg_size keep_epochs
+)
+{
+    const kvg_size epoch_cutoff = keep_epochs <= cache->epoch ? cache->epoch - keep_epochs : 0;
+    if (cache->epoch_maintained >= epoch_cutoff) return kvg_false;
+
+    const kvg_size ramps_len = cache->len;
+    kvg_size * const ramp_epochs = cache->ramp_epochs;
+    kvg__gradient_ramp * const ramps = cache->ramps;
+    kvg_color_stop * const stops = cache->stops.items;
+    kvg_u8 * const colors = cache->colors.items;
+    kvg_size ramp_offset = 0;
+    kvg_size stops_offset = 0;
+    kvg_size colors_offset = 0;
+    kvg_size removed_count = 0;
+    for (kvg_size i = 0; i < ramps_len; i++)
+    {
+        const kvg_size ramp_epoch = *(ramp_epochs + i);
+        kvg__gradient_ramp * const ramp = ramps + i;
+
+        if (ramp_epoch <= epoch_cutoff)
+        {
+            kvg__gradient_cache_map_remove(
+                &cache->map,
+                *ramp->stops,
+                KVG_NULL
+            );
+            removed_count++;
+        }
+        else
+        {
+            kvg_color_stop * const ramp_stops = stops + stops_offset;
+            kvg_u8 * const ramp_colors = colors + colors_offset;
+            kvg_u32 * const ramp_index = kvg__gradient_cache_map_get(&cache->map, *ramp->stops);
+            *ramp_index = (kvg_u32)ramp_offset;
+
+            KVG_MEMMOVE(ramp_stops, ramp->stops->stops, ramp->stops->len * sizeof(kvg_color_stop));
+            KVG_MEMMOVE(ramp_colors, (kvg_u8 *)ramp->data + ramp->byte_index, ramp->byte_len);
+
+            ramp->stops->stops = ramp_stops;
+            ramp->byte_index = (kvg_u32)colors_offset;
+
+            *(ramps + ramp_offset) = *ramp;
+            *(ramp_epochs + ramp_offset) = ramp_epoch;
+
+            ramp_offset += 1;
+            stops_offset += ramp->stops->len;
+            colors_offset += ramp->byte_len;
+        }
+    }
+
+    cache->epoch_maintained = epoch_cutoff;
+    cache->len -= removed_count;
+    cache->stops.len = stops_offset;
+    cache->colors.len = colors_offset;
+
+    return kvg_true;
+}
+
+static kvg_result kvg__gradient_cache_expand(
+    kvg__gradient_cache * const cache,
+    const kvg_stops stops,
+    kvg__gradient_ramp * const ramp
+)
+{
+    kvg__gradient_cache_map_gop_result gop;
+    if (kvg__gradient_cache_map_get_or_put(&(cache->map), stops, &gop) != hwds_ok) return kvg_error;
+
+    if (!gop.found_existing)
+    {
+        KVG_ASSERT(cache->len < cache->capacity);
+
+        kvg_color_stop * const copy_stops = kvg__color_stops_append_many(&(cache->stops), stops.len);
+        if (copy_stops == KVG_NULL)
+        {
+            kvg__gradient_cache_map_remove(&(cache->map), stops, KVG_NULL);
+            return kvg_alloc;
+        }
+        KVG_MEMCPY(copy_stops, stops.stops, stops.len * sizeof(kvg_color_stop));
+        gop.key->stops = copy_stops;
+
+        kvg__gradient_ramp expansion_ramp;
+        const kvg_result result = kvg__gradient_expand(
+            gop.key,
+            &(cache->colors),
+            &expansion_ramp
+        );
+        if (result != kvg_ok)
+        {
+            kvg__gradient_cache_map_remove(&(cache->map), stops, KVG_NULL);
+            cache->stops.len -= stops.len;
+            return result;
+        }
+
+        const kvg_size ramp_index = cache->len;
+        *(gop.value) = (kvg_u32)ramp_index;
+
+        cache->ramp_epochs[ramp_index] = cache->epoch;
+        cache->ramps[ramp_index] = expansion_ramp;
+
+        cache->len += 1;
+    }
+    else
+    {
+        cache->ramp_epochs[*(gop.value)] = cache->epoch;
+    }
+
+    if (ramp != KVG_NULL)
+    {
+        *ramp = cache->ramps[*(gop.value)];
+    }
+
+    return kvg_ok;
+}
+
+/************** IMAGE ATLAS ****************/
+
+static kvg_result kvg__atlas_init(
+    kvg__atlas * const atlas,
+    const kvg_size allocations_capacity,
+    const kvg_u32 layers,
+    const kvg_u32 width, const kvg_u32 height,
+    const kvg_size buffer_len,
+    void * const buffer,
+    kvg_size * const required_size
+)
+{
+    kvg_size required_atlas_size,
+        required_allocations_size,
+        required_free_list_size;
+
+    const hwrp_multi_atlas_options options = (hwrp_multi_atlas_options){
+        .atlas_options = (hwrp_atlas_options){
+            .algorithm = hwrp_algorithm_guillotine,
+            .width = width,
+            .height = height,
+        },
+        .autogrow = kvg_false,
+        .layers = layers,
+    };
+
+    KVG_ENSURE(hwrp_multi_atlas_init(
+        KVG_NULL,
+        &options,
+        0,
+        KVG_NULL,
+        &required_atlas_size
+    ) == hwrp_alloc);
+
+    KVG_ENSURE(kvg__atlas_allocations_init(
+        KVG_NULL,
+        allocations_capacity,
+        0,
+        KVG_NULL,
+        &required_allocations_size
+    ) == hwds_alloc);
+
+    KVG_ENSURE(kvg__u32_list_init(
+        KVG_NULL,
+        allocations_capacity,
+        0,
+        KVG_NULL,
+        &required_free_list_size
+    ) == hwds_alloc);
+
+    *required_size = 0;
+    *required_size += required_atlas_size;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGNOF(kvg__atlas_allocation));
+    *required_size += required_allocations_size;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGNOF(kvg_u32));
+    *required_size += required_free_list_size;
+
+    if (buffer_len < *required_size) return kvg_alloc;
+
+    *atlas = (kvg__atlas){0};
+
+    kvg_size buffer_offset = 0;
+
+    KVG_ENSURE(hwrp_multi_atlas_init(
+        &(atlas->multi_atlas),
+        &options,
+        required_atlas_size,
+        (void *)((kvg_u8 *)buffer + buffer_offset),
+        &required_atlas_size
+    ) == hwrp_ok);
+
+    buffer_offset += required_atlas_size;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGNOF(kvg__atlas_allocation));
+
+    KVG_ENSURE(kvg__atlas_allocations_init(
+        &(atlas->allocations),
+        allocations_capacity,
+        required_allocations_size,
+        (void *)((kvg_u8 *)buffer + buffer_offset),
+        &required_allocations_size
+    ) == hwds_ok);
+
+    buffer_offset += required_allocations_size;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGNOF(kvg_u32));
+
+    KVG_ENSURE(kvg__u32_list_init(
+        &(atlas->free_list),
+        allocations_capacity,
+        required_free_list_size,
+        (void *)((kvg_u8 *)buffer + buffer_offset),
+        &required_free_list_size
+    ) == hwds_ok);
+
+    buffer_offset += required_free_list_size;
+    KVG_ASSERT(buffer_offset == *required_size);
+
+    return kvg_ok;
+}
+
+static kvg_result kvg__atlas_allocate(
+    kvg__atlas * const atlas,
+    const kvg_u32 width, const kvg_u32 height,
+    kvg_u32 * const out_image_id
+)
+{
+    kvg__atlas_allocation * allocation;
+    kvg_u32 * const free_allocation = kvg__u32_list_pop(&(atlas->free_list));
+    if (free_allocation != KVG_NULL)
+    {
+        *out_image_id = *free_allocation;
+        allocation = &(atlas->allocations.items[*out_image_id]);
+    }
+    else
+    {
+        allocation = kvg__atlas_allocations_append(&(atlas->allocations));
+        if (allocation == KVG_NULL) return kvg_alloc;
+        *out_image_id = (kvg_u32)(atlas->allocations.len - 1);
+    }
+
+    allocation->rect = (hwrp_rect){
+        .width = width,
+        .height = height,
+    };
+    allocation->is_opaque = kvg_false;
+
+    const hwrp_result pack_result = hwrp_multi_atlas_pack(
+        &atlas->multi_atlas,
+        hwrp_pick_default,
+        hwrp_strategy_default,
+        &(allocation->layer),
+        &(allocation->rect)
+    );
+    if (pack_result != hwrp_ok)
+    {
+        kvg_u32 * const free_image_id = kvg__u32_list_append(&(atlas->free_list));
+        KVG_ASSERT(free_image_id != KVG_NULL);
+        *free_image_id = *out_image_id;
+        return kvg_alloc;
+    }
+
+    return kvg_ok;
+}
+
+static kvg_result kvg__atlas_free(
+    kvg__atlas * const atlas,
+    const kvg_u32 image_id
+)
+{
+    if (image_id >= atlas->allocations.len) return kvg_error;
+
+    kvg_u32 * const free_image_id = kvg__u32_list_append(&(atlas->free_list));
+    if (free_image_id == KVG_NULL) return kvg_error;
+    *free_image_id = image_id;
+
+    const kvg__atlas_allocation * const allocation = &(atlas->allocations.items[image_id]);
+    const hwrp_result unpack_result = hwrp_multi_atlas_unpack(
+        &(atlas->multi_atlas),
+        allocation->layer,
+        &(allocation->rect)
+    );
+    if (unpack_result != hwrp_ok) return kvg_error;
+
+    return kvg_ok;
+}
+
+static kvg__atlas_allocation * kvg__atlas_get_allocation(
+    const kvg__atlas * const atlas,
+    const kvg_u32 image_id
+)
+{
+    if (image_id >= atlas->allocations.len) return KVG_NULL;
+    return &(atlas->allocations.items[image_id]);
+}
+
+static void kvg__atlas_reset(kvg__atlas * const atlas)
+{
+    for (hwrp_size i = 0; i < atlas->multi_atlas.atlases_len; i++)
+    {
+        hwrp_atlas_reset(&atlas->multi_atlas.atlases[i]);
+    }
+    atlas->multi_atlas.allocation_count = 0;
+    atlas->multi_atlas.last_allocated_atlas = 0;
+    kvg__atlas_allocations_reset(&atlas->allocations);
+    kvg__u32_list_reset(&atlas->free_list);
+}
+
+KVG_EXPORT kvg_result kvg_create_image(
+    const kvg_u32 width, const kvg_u32 height,
+    kvg_u32 * const out_id
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+
+    KVG_TRY_GUARD(api, kvg__atlas_allocate(&api->atlas, width, height, out_id));
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_delete_images(
+    const kvg_size images_len,
+    const kvg_u32 * const images
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_draw);
+
+    for (kvg_size i = 0; i < images_len; i++)
+    {
+        KVG_TRY_GUARD(api, kvg__atlas_free(&api->atlas, images[i]));
+    }
+
+    return kvg_ok;
+}
+
+// Invalidates every image id.
+KVG_EXPORT kvg_result kvg_reset_images()
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_init);
+
+    kvg__atlas_reset(&api->atlas);
+
+    return kvg_ok;
+}
+
+/************** BRUSHES ****************/
+
+static void kvg__focal_data_init(
+    kvg__focal_data * const focal_data,
+    const float r0,
+    const float r1,
+    const kvg_transform * const t
+)
+{
+    float sr0 = r0;
+    float sr1 = r1;
+    kvg_bool swapped = kvg_false;
+    float focal_x = r0 / (r0 - r1);
+    kvg_transform t2 = *t;
+
+    if (KVG_FABSF(focal_x - 1.0f) < KVG__NEAR_ZERO_TOLERANCE)
+    {
+        kvg_transform_then_translate(&t2, -1.0, 0.0);
+        kvg_transform_then_scale(&t2, -1.0, 1.0);
+        const float tmp = sr0;
+        sr0 = sr1;
+        sr1 = tmp;
+        focal_x = 0.0;
+        swapped = kvg_true;
+    }
+
+    kvg_transform focal_transform;
+    kvg_transform_line_to_line(
+        &focal_transform,
+        &(kvg_line){
+            .p0 = (kvg_point){ .x = focal_x, .y = 0.0 },
+            .p1 = (kvg_point){ .x = 1.0, .y = 0.0 },
+        },
+        &(kvg_line){
+            .p0 = (kvg_point){ .x = 0.0, .y = 0.0 },
+            .p1 = (kvg_point){ .x = 1.0, .y = 0.0 },
+        }
+    );
+
+    kvg_transform update_transform = focal_transform;
+    kvg_transform_mul(&update_transform, &t2);
+    t2 = update_transform;
+
+    const float fr1 = sr1 / KVG_FABSF(1.0f - focal_x);
+
+    // is focal on the circle
+    if (KVG_FABSF(1.0f - fr1) < KVG__NEAR_ZERO_TOLERANCE)
+    {
+        kvg_transform_then_scale_uniform(&t2, 0.5);
+    }
+    else
+    {
+        kvg_transform_then_scale(
+            &t2,
+            (fr1 / (fr1 * fr1 - 1.0f)),
+            1.0f / KVG_SQRTF(KVG_FABSF(fr1 * fr1 - 1.0f))
+        );
+    }
+
+    kvg_transform_then_scale_uniform(&t2, KVG_FABSF(1.0f - focal_x));
+
+    *focal_data = (kvg__focal_data){
+        .r = fr1,
+        .x = focal_x,
+        .swapped = swapped,
+        .transform = t2,
+    };
+}
+
+// base = canonicalization; after this it also undoes the brush's own
+// transform. Unlike scriblz, the scope transform is not baked in.
+static void kvg__brush_space(kvg_transform * const base, const kvg_transform * const brush_transform)
+{
+    if (brush_transform == KVG_NULL) return;
+
+    kvg_transform inverse = *brush_transform;
+    kvg_transform_inverse(&inverse);
+    kvg_transform_mul(base, &inverse);
+}
+
+static kvg_result kvg__encoder_push_brush(
+    kvg__encoder * const encoder,
+    const kvg__brush_record_kind kind,
+    const void * const data,
+    const kvg_size size,
+    kvg_u32 * const index,
+    kvg__brush_record ** const out_record
+)
+{
+    KVG_ASSERT(size % sizeof(kvg__brush_word) == 0);
+    const kvg_size words_n = size / sizeof(kvg__brush_word);
+    const kvg_size data_offset = encoder->brush_data.len;
+    if (data_offset + words_n > KVG__MAX_BRUSH_WORDS) return kvg_alloc;
+
+    kvg__brush_record * const record = kvg__brush_records_append_alloc(
+        &encoder->brush_records,
+        &encoder->allocator
+    );
+    if (record == KVG_NULL) return kvg_alloc;
+
+    *record = (kvg__brush_record){
+        .kind = kind,
+        .data_offset = (kvg_u32)data_offset,
+    };
+
+    kvg__brush_data_iter iter;
+    if (!kvg__brush_data_append_many_alloc(
+        &encoder->brush_data,
+        &encoder->allocator,
+        words_n,
+        &iter
+    )) return kvg_alloc;
+
+    const kvg_u8 * const bytes = (const kvg_u8 *)data;
+    for (kvg_size i = 0; i < words_n; i++)
+    {
+        kvg__brush_word * word;
+        KVG_ENSURE(kvg__brush_data_iter_next(&iter, &word));
+        KVG_MEMCPY(word, bytes + i * sizeof(kvg__brush_word), sizeof(kvg__brush_word));
+    }
+
+    *index = (kvg_u32)(encoder->brush_records.len - 1);
+    *out_record = record;
+
+    return kvg_ok;
+}
+
+static kvg_u32 kvg__gradient_width_extend(const kvg__gradient_ramp * const ramp, const kvg_extend extend)
+{
+    return ((kvg_u32)ramp->steps << 2u >> 2u) | ((kvg_u32)extend << 30u);
+}
+
+KVG_EXPORT kvg_result kvg_create_linear_gradient_brush(
+    const kvg_linear_gradient * const gradient,
+    kvg_brush * const brush
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__gradient_ramp ramp;
+    KVG_TRY_GUARD(api, kvg__gradient_cache_expand(&api->gradients, gradient->stops, &ramp));
+
+    kvg_transform base_transform;
+    kvg_transform_line_to_line(
+        &base_transform,
+        &gradient->line,
+        &(kvg_line){
+            .p0 = (kvg_point){ .x = 0.0, .y = 0.0 },
+            .p1 = (kvg_point){ .x = 1.0, .y = 0.0 },
+        }
+    );
+    kvg__brush_space(&base_transform, gradient->transform);
+
+    const kvg__gpu_linear_gradient data = {
+        .width_extend = kvg__gradient_width_extend(&ramp, gradient->extend),
+        .gradient_start = ramp.byte_index / 8u,
+        .transform = base_transform,
+    };
+
+    kvg_u32 index;
+    kvg__brush_record * record;
+    KVG_TRY_GUARD(api, kvg__encoder_push_brush(
+        &api->encoder,
+        kvg__brush_record_kind_linear_gradient,
+        &data, sizeof(data),
+        &index, &record
+    ));
+    record->is_hdr = ramp.is_hdr;
+    record->is_opaque = ramp.is_opaque;
+
+    *brush = (kvg_brush){
+        .kind = kvg_brush_kind_index,
+        .data.index = index,
+    };
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_create_radial_gradient_brush(
+    const kvg_radial_gradient * const gradient,
+    kvg_brush * const brush
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__gradient_ramp ramp;
+    KVG_TRY_GUARD(api, kvg__gradient_cache_expand(&api->gradients, gradient->stops, &ramp));
+
+    const kvg_point c0 = gradient->start_center;
+    const float r0 = gradient->start_radius;
+    const kvg_point c1 = gradient->end_center;
+    const float r1 = gradient->end_radius;
+    const float radius_diff = r1 - r0;
+
+    kvg_transform base_transform;
+    kvg__radial_kind kind;
+    kvg_bool swapped;
+    float bias, scale, fp0, fp1, fr1, focal_x, scaled_r0_draw_squared;
+
+    if (KVG_FABSF(kvg_point_length(kvg_point_sub(c1, c0))) < KVG__NEAR_ZERO_TOLERANCE)
+    {
+        kind = kvg__radial_kind_radial;
+        swapped = kvg_false;
+        base_transform = (kvg_transform)KVG_TRANSLATE(-c1.x, -c1.y);
+        kvg_transform_then_scale_uniform(&base_transform, 1.0f / KVG_FMAXF(r0, r1));
+        scale = KVG_FMAXF(r0, r1) / radius_diff;
+        bias = -r0 / radius_diff;
+        fp0 = 0.0;
+        fp1 = 0.0;
+        fr1 = 0.0;
+        focal_x = 0.0;
+        scaled_r0_draw_squared = 0.0;
+    }
+    else
+    {
+        kvg_transform_line_to_line(
+            &base_transform,
+            &(kvg_line){ .p0 = c0, .p1 = c1 },
+            &(kvg_line){
+                .p0 = (kvg_point){ .x = 0.0, .y = 0.0 },
+                .p1 = (kvg_point){ .x = 1.0, .y = 0.0 },
+            }
+        );
+
+        if (KVG_FABSF(r1 - r0) < KVG__NEAR_ZERO_TOLERANCE)
+        {
+            kind = kvg__radial_kind_strip;
+            swapped = kvg_false;
+            const float scaled_r0 = r1 / kvg_point_length(kvg_point_sub(c1, c0));
+            bias = 0.0;
+            scale = 0.0;
+            fp0 = 0.0;
+            fp1 = 0.0;
+            fr1 = 0.0;
+            focal_x = 0.0;
+            scaled_r0_draw_squared = scaled_r0 * scaled_r0;
+        }
+        else
+        {
+            kind = kvg__radial_kind_focal;
+            const float center_diff = kvg_point_length(kvg_point_sub(c0, c1));
+            kvg__focal_data focal_data;
+            kvg__focal_data_init(
+                &focal_data,
+                r0 / center_diff,
+                r1 / center_diff,
+                &base_transform
+            );
+            swapped = focal_data.swapped;
+            base_transform = focal_data.transform;
+
+            fp0 = 1.0f / focal_data.r;
+            fp1 = focal_data.x;
+            bias = fp0;
+            scale = fp1;
+            fr1 = focal_data.r;
+            focal_x = focal_data.x;
+            scaled_r0_draw_squared = 0.0;
+        }
+    }
+
+    kvg__brush_space(&base_transform, gradient->transform);
+
+    const kvg__gpu_radial_gradient data = {
+        .width_extend = kvg__gradient_width_extend(&ramp, gradient->extend),
+        .gradient_start = ramp.byte_index / 8u,
+        .transform = base_transform,
+        .kind_swapped = (kvg_u32)kind | ((kvg_u32)swapped << 2u),
+        .bias = bias,
+        .scale = scale,
+        .fp0 = fp0,
+        .fp1 = fp1,
+        .fr1 = fr1,
+        .focal_x = focal_x,
+        .scaled_r0_draw_squared = scaled_r0_draw_squared,
+    };
+
+    kvg_u32 index;
+    kvg__brush_record * record;
+    KVG_TRY_GUARD(api, kvg__encoder_push_brush(
+        &api->encoder,
+        kvg__brush_record_kind_radial_gradient,
+        &data, sizeof(data),
+        &index, &record
+    ));
+    record->is_hdr = ramp.is_hdr;
+    record->is_opaque = ramp.is_opaque;
+
+    *brush = (kvg_brush){
+        .kind = kvg_brush_kind_index,
+        .data.index = index,
+    };
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_create_sweep_gradient_brush(
+    const kvg_sweep_gradient * const gradient,
+    kvg_brush * const brush
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+
+    kvg__gradient_ramp ramp;
+    KVG_TRY_GUARD(api, kvg__gradient_cache_expand(&api->gradients, gradient->stops, &ramp));
+
+    kvg_transform base_transform = (kvg_transform)KVG_TRANSLATE(-gradient->center.x, -gradient->center.y);
+    kvg__brush_space(&base_transform, gradient->transform);
+
+    const kvg__gpu_sweep_gradient data = {
+        .width_extend = kvg__gradient_width_extend(&ramp, gradient->extend),
+        .gradient_start = ramp.byte_index / 8u,
+        .transform = base_transform,
+        .start_angle = gradient->start_angle,
+        .inv_angle_delta = 1.0f / (gradient->end_angle - gradient->start_angle),
+    };
+
+    kvg_u32 index;
+    kvg__brush_record * record;
+    KVG_TRY_GUARD(api, kvg__encoder_push_brush(
+        &api->encoder,
+        kvg__brush_record_kind_sweep_gradient,
+        &data, sizeof(data),
+        &index, &record
+    ));
+    record->is_hdr = ramp.is_hdr;
+    record->is_opaque = ramp.is_opaque;
+
+    *brush = (kvg_brush){
+        .kind = kvg_brush_kind_index,
+        .data.index = index,
+    };
+
+    return kvg_ok;
+}
+
+static void kvg__gpu_image_tint(kvg__gpu_image * const data, const kvg_tint * const tint)
+{
+    if (tint != KVG_NULL)
+    {
+        data->tint_color = kvg_color_pack_sdr(kvg_color_premultiply(tint->color));
+        data->tint_mode = tint->mode;
+    }
+    else
+    {
+        data->tint_color = 0;
+        data->tint_mode = 0;
+    }
+    data->transparent_padding = 0;
+}
+
+KVG_EXPORT kvg_result kvg_create_image_brush(
+    const kvg_image * const image,
+    kvg_brush * const brush
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+
+    const kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(
+        &(api->atlas),
+        image->image_id
+    );
+    KVG_ENSURE_GUARD(api, kvg_error, allocation != KVG_NULL);
+
+    kvg_u32 x, y, width, height;
+    if (image->rect == KVG_NULL)
+    {
+        x = allocation->rect.x;
+        y = allocation->rect.y;
+        width = allocation->rect.width;
+        height = allocation->rect.height;
+    }
+    else
+    {
+        // rect is relative to the image
+        KVG_ENSURE_GUARD(api, kvg_error, image->rect->min.x <= image->rect->max.x);
+        KVG_ENSURE_GUARD(api, kvg_error, image->rect->min.y <= image->rect->max.y);
+        x = allocation->rect.x + image->rect->min.x;
+        y = allocation->rect.y + image->rect->min.y;
+        width = (kvg_u32)(image->rect->max.x - image->rect->min.x);
+        height = (kvg_u32)(image->rect->max.y - image->rect->min.y);
+
+        KVG_ENSURE_GUARD(api, kvg_error, x + width <= allocation->rect.x + allocation->rect.width);
+        KVG_ENSURE_GUARD(api, kvg_error, y + height <= allocation->rect.y + allocation->rect.height);
+    }
+
+    kvg_transform transform = (kvg_transform)KVG_IDENTITY;
+    kvg__brush_space(&transform, image->transform);
+
+    kvg__gpu_image data = {
+        .atlas_index = image->quality |
+            (image->extend_x << 2u) |
+            (image->extend_y << 4u) |
+            (kvg_u32)allocation->layer << 6u,
+        .size = height | (width << 16u),
+        .offset = y | (x << 16u),
+        .transform = transform,
+    };
+    kvg__gpu_image_tint(&data, image->tint);
+
+    kvg_u32 index;
+    kvg__brush_record * record;
+    KVG_TRY_GUARD(api, kvg__encoder_push_brush(
+        &api->encoder,
+        kvg__brush_record_kind_image,
+        &data, sizeof(data),
+        &index, &record
+    ));
+    record->is_opaque = allocation->is_opaque;
+
+    *brush = (kvg_brush){
+        .kind = kvg_brush_kind_index,
+        .data.index = index,
+    };
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_create_texture_brush(
+    const kvg_texture * const texture,
+    kvg_brush * const brush
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+
+    kvg_u32 x, y, width, height;
+    if (texture->rect == KVG_NULL)
+    {
+        x = 0;
+        y = 0;
+        width = (kvg_u32)-1;
+        height = (kvg_u32)-1;
+    }
+    else
+    {
+        KVG_ENSURE_GUARD(api, kvg_error, texture->rect->min.x <= texture->rect->max.x);
+        KVG_ENSURE_GUARD(api, kvg_error, texture->rect->min.y <= texture->rect->max.y);
+        x = texture->rect->min.x;
+        y = texture->rect->min.y;
+        width = (kvg_u32)(texture->rect->max.x - texture->rect->min.x);
+        height = (kvg_u32)(texture->rect->max.y - texture->rect->min.y);
+    }
+
+    kvg_transform transform = (kvg_transform)KVG_IDENTITY;
+    kvg__brush_space(&transform, texture->transform);
+
+    kvg__gpu_image data = {
+        .atlas_index = texture->quality |
+            (texture->extend_x << 2u) |
+            (texture->extend_y << 4u) |
+            KVG__EXTERNAL_IMAGE_SOURCE_FLAG,
+        .size = height | (width << 16u),
+        .offset = y | (x << 16u),
+        .transform = transform,
+    };
+    kvg__gpu_image_tint(&data, texture->tint);
+
+    kvg_u32 index;
+    kvg__brush_record * record;
+    KVG_TRY_GUARD(api, kvg__encoder_push_brush(
+        &api->encoder,
+        kvg__brush_record_kind_texture,
+        &data, sizeof(data),
+        &index, &record
+    ));
+    record->is_opaque = texture->is_opaque;
+    record->texture = texture->texture;
+
+    *brush = (kvg_brush){
+        .kind = kvg_brush_kind_index,
+        .data.index = index,
+    };
+
+    return kvg_ok;
+}
+
+static kvg_result kvg__set_brush(const kvg_size brush_index, const kvg_brush brush)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+    KVG_ASSERT(brush.kind != kvg_brush_kind_index || brush.data.index < api->encoder.brush_records.len);
+
+    kvg__api_get_current_scope()->brushes[brush_index] = brush;
+
+    return kvg_ok;
+}
+
+static kvg_result kvg__get_brush(const kvg_size brush_index, kvg_brush * const brush)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+
+    *brush = kvg__api_get_current_scope()->brushes[brush_index];
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_set_fill_brush(const kvg_brush brush)
+{
+    return kvg__set_brush(0, brush);
+}
+
+KVG_EXPORT kvg_result kvg_set_stroke_brush(const kvg_brush brush)
+{
+    return kvg__set_brush(1, brush);
+}
+
+KVG_EXPORT kvg_result kvg_get_fill_brush(kvg_brush * const brush)
+{
+    return kvg__get_brush(0, brush);
+}
+
+KVG_EXPORT kvg_result kvg_get_stroke_brush(kvg_brush * const brush)
+{
+    return kvg__get_brush(1, brush);
+}
+
 /************** GPU: PATH TAG SCAN ****************/
 
 #define KVG__PATH_TAG_SCAN_WG 256u
@@ -3520,11 +5147,6 @@ __host__ __device__ static kvg__path_monoid kvg__path_monoid_from_word(
     return m;
 }
 
-// kernels kvg__path_tag_prefix_reduce / _prefix_scan_reduced / _prefix_scan
-// and host kvg__path_tag_prefix_sum / _prefix_sum_sequential, over packed tag
-// words (4 tags each): one exclusive monoid per word. With U8_TAG it also
-// generates kvg__path_tag_prefix_tag_words_n and
-// kvg__path_tag_prefix_tag_monoid(_inclusive) to read one tag's monoid.
 #define KOI_ALGO_PREFIX_SUM_DECLARATION
 #define KOI_ALGO_PREFIX_SUM_U8_TAG
 #define KOI_ALGO_PREFIX_SUM_IMPLEMENTATION
