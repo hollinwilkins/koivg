@@ -7,6 +7,7 @@
 #define MEMS_IMPLEMENTATION
 #define HWDS_IMPLEMENTATION
 #define HWRP_IMPLEMENTATION
+#define SLUGZ_IMPLEMENTATION
 
 #include "koivg.h"
 
@@ -217,6 +218,9 @@ static float * composite(const kvg__bump bump)
     koi_u32_4 * const brush_data = read_back(b->brush_data, info.brush_data_n * sizeof(koi_u32_4));
     kvg_transform * const brush_transforms = read_back(b->brush_transforms, info.brush_transforms_n * sizeof(kvg_transform));
     kvg_u32 * const gradient_colors = read_back(b->gradient_colors, info.gradient_texels_n * 8u);
+    kvg_size coverage_data_size = 0;
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_get_size(b->coverage_data, &coverage_data_size));
+    koi_u32_4 * const coverage_data = read_back(b->coverage_data, coverage_data_size);
     // OpenGL ES 2.0 reads the ramps from a texture in the target's format
     if (is_gles() && api->options.target_format == kvg_target_format_rgba8)
     {
@@ -247,11 +251,13 @@ static float * composite(const kvg__bump bump)
         kvg__host_atlas = sources[strip.coverage_index].texels != KVG_NULL ? sources[strip.coverage_index] : atlas;
         const kvg_u32 x = strip.xy & 0xffffu;
         const kvg_u32 y = strip.xy >> 16u;
-        const kvg_u32 dense = kvg__strip_dense(strip);
-        const kvg_u32 width = dense + kvg__strip_solid(strip);
-        for (kvg_u32 r = 0; r < 4; r++)
+        const kvg_bool rect = (strip.widths & KVG__STRIP_RECT) != 0u;
+        const kvg_u32 dense = rect ? 0u : kvg__strip_dense(strip);
+        const kvg_u32 width = rect ? strip.widths & 0xffffu : dense + kvg__strip_solid(strip);
+        const kvg_u32 height = rect ? (strip.widths >> 16u) & 0x7fffu : 4u;
+        for (kvg_u32 r = 0; r < height; r++)
         {
-            if (!(kvg__strip_rows(strip) & (1u << r))) continue;
+            if (!rect && !(kvg__strip_rows(strip) & (1u << r))) continue;
             for (kvg_u32 i = 0; i < width; i++)
             {
                 float paint[4];
@@ -265,7 +271,11 @@ static float * composite(const kvg__bump bump)
                     paint[0] = c.x, paint[1] = c.y, paint[2] = c.z, paint[3] = c.w;
                     color = paint;
                 }
-                const float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
+                float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
+                if (rect)
+                {
+                    a = kvg__analytic_coverage(coverage_data, strip.alpha, koi_f32_2_make((float)(x + i) + 0.5f, (float)(y + r) + 0.5f), KVG_NULL, KVG_NULL, KVG_NULL);
+                }
                 float * const p = &pixels[((size_t)(y + r) * WIDTH + x + i) * 4];
                 const float sa = color[3] * a;
                 for (int k = 0; k < 4; k++)
@@ -286,6 +296,7 @@ static float * composite(const kvg__bump bump)
     free(brush_data);
     free(brush_transforms);
     free(gradient_colors);
+    free(coverage_data);
     return pixels;
 }
 
@@ -961,6 +972,399 @@ void test_external_texture_array_layer(void)
     koi_texture_destroy(texture);
 }
 
+/************** analytic coverage ****************/
+
+static kvg_u32 rect_strips(void)
+{
+    const kvg__bump bump = read_bump();
+    kvg__strip * const strips = read_back(api->device.buffers.strips, bump.strips * sizeof(kvg__strip));
+    kvg_u32 n = 0;
+    for (kvg_u32 i = 0; i < bump.strips; i++) n += (strips[i].widths & KVG__STRIP_RECT) != 0u;
+    free(strips);
+    return n;
+}
+
+// Rectangles: pixel-aligned, fractional edges, under a scale and a quarter
+// turn (still axis-aligned: rect strips), with a gradient, interleaved with
+// paths so draw order crosses both kinds; a rotated and a stroked one are
+// paths.
+void test_rects(void)
+{
+    no_stroke();
+    fill_with(rgba(0.2f, 0.3f, 0.4f, 1.0f));
+    record_color(rgba(0.2f, 0.3f, 0.4f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(10.0f, 10.0f, 40.0f, 30.0f));          // 0: aligned
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 0.5f));
+    record_color(rgba(1.0f, 0.0f, 0.0f, 0.5f));
+    circle(40.0f, 30.0f, 20.0f);                                                   // 1: a path over it
+    fill_with(rgba(0.0f, 1.0f, 0.0f, 0.75f));
+    record_color(rgba(0.0f, 1.0f, 0.0f, 0.75f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(30.25f, 20.5f, 30.5f, 0.5f));          // 2: fractional, thin
+    record_color(rgba(0.0f, 1.0f, 0.0f, 0.75f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(70.75f, 5.25f, 20.0f, 40.25f));        // 3
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(150.0f, 20.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_scale(1.5f, 2.25f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_rotate(1.5707963f));
+    kvg_transform at = KVG_IDENTITY;
+    kvg_transform_scale(&at, 20.0f, 20.0f);
+    kvg_color_stop stops[2];
+    const kvg_linear_gradient gradient = {
+        .transform = &at,
+        .stops = two_stops(stops, rgba(1, 0, 1, 1), rgba(0, 1, 1, 1)),
+        .line = { .p0 = { 0.0f, 0.0f }, .p1 = { 1.0f, 0.0f } },
+    };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_linear_gradient(&gradient));
+    record_painted();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(0.0f, -10.0f, 30.0f, 12.3f));         // 4: quarter turn
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(230.0f, 60.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_rotate(0.5f));
+    fill_with(rgba(0.0f, 0.0f, 1.0f, 0.6f));
+    record_color(rgba(0.0f, 0.0f, 1.0f, 0.6f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(-20.0f, -15.0f, 40.0f, 30.0f));        // 5: rotated: a path
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+
+    fill_with(rgba(0.5f, 0.5f, 0.5f, 1.0f));
+    const kvg_stroke stroke = { .width = 3.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&stroke));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(1.0f, 1.0f, 0.0f, 1.0f)));
+    record_color(rgba(0.5f, 0.5f, 0.5f, 1.0f));
+    record_color(rgba(1.0f, 1.0f, 0.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(20.0f, 120.0f, 60.0f, 40.0f));         // 6, 7: stroked: a path
+    no_stroke();
+    fill_with(rgba(1.0f, 0.5f, 0.0f, 0.8f));
+    record_color(rgba(1.0f, 0.5f, 0.0f, 0.8f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(60.0f, 140.0f, 200.0f, 50.0f));        // 8: over the stroke
+
+    TEST_ASSERT_EQUAL_UINT64(5, api->encoder.analytic_n);
+    float * const pixels = draw_and_check();
+    TEST_ASSERT_EQUAL_UINT32(5, rect_strips());
+
+    // inside the first rect, clear of the circle
+    check_pixel(pixels, 12, 12, 0.2f, 0.3f, 0.4f, 1.0f);
+    // the thin rect's row: half a pixel tall
+    const float g = 0.75f * 0.5f;
+    check_pixel(pixels, 59, 20, 0.0f, g, 0.0f, g);
+    // a fractional corner: 1/4 across, 3/4 down
+    const float c = 0.75f * 0.25f * 0.75f;
+    check_pixel(pixels, 70, 5, 0.0f, c, 0.0f, c);
+    free(pixels);
+}
+
+// Blurred rounded rects: plain, with a border (an inner rect and radius),
+// inverted, and under a transform.
+void test_blurs(void)
+{
+    fill_with(rgba(1.0f, 1.0f, 1.0f, 1.0f));
+    record_color(rgba(1.0f, 1.0f, 1.0f, 1.0f));
+    const kvg_blur plain = {
+        .rect = { { 20.0f, 20.0f }, { 100.0f, 80.0f } },
+        .radius = 10.0f,
+        .stddev = 4.0f,
+    };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_blur(&plain));
+
+    fill_with(rgba(0.0f, 0.5f, 1.0f, 1.0f));
+    record_color(rgba(0.0f, 0.5f, 1.0f, 1.0f));
+    const kvg_blur ring = {
+        .rect = { { 130.0f, 20.0f }, { 230.0f, 100.0f } },
+        .radius = 16.0f,
+        .stddev = 3.0f,
+        .border = kvg_true,
+        .inner_rect = { { 145.0f, 35.0f }, { 215.0f, 85.0f } },
+        .inner_radius = 8.0f,
+    };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_blur(&ring));
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(260.0f, 150.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_rotate(0.6f));
+    fill_with(rgba(1.0f, 0.2f, 0.2f, 0.7f));
+    record_color(rgba(1.0f, 0.2f, 0.2f, 0.7f));
+    kvg_transform skew = KVG_IDENTITY;
+    kvg_transform_scale(&skew, 1.5f, 1.0f);
+    const kvg_blur turned = {
+        .transform = &skew,
+        .rect = { { -20.0f, -15.0f }, { 20.0f, 15.0f } },
+        .radius = 6.0f,
+        .stddev = 5.0f,
+    };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_blur(&turned));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+
+    fill_with(rgba(0.0f, 0.0f, 0.0f, 0.5f));
+    record_color(rgba(0.0f, 0.0f, 0.0f, 0.5f));
+    const kvg_blur inverted = {
+        .rect = { { 40.0f, 110.0f }, { 160.0f, 190.0f } },
+        .radius = 20.0f,
+        .stddev = 6.0f,
+        .invert = kvg_true,
+    };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_blur(&inverted));
+
+    float * const pixels = draw_and_check();
+    TEST_ASSERT_EQUAL_UINT32(4, rect_strips());
+
+    const float * const center = &pixels[((size_t)50 * WIDTH + 60) * 4];
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 1.0f, center[3]);
+    // the ring: covered on it, open inside the inner rect (where only the
+    // inverted blur's shade, drawn last, is)
+    check_pixel(pixels, 137, 60, 0.0f, 0.25f, 0.5f, 1.0f);
+    check_pixel(pixels, 180, 60, 0.0f, 0.0f, 0.0f, 0.5f);
+    // inverted: the half-transparent shade outside, none in the middle
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.5f, pixels[((size_t)195 * WIDTH + 10) * 4 + 3]);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, pixels[((size_t)150 * WIDTH + 100) * 4 + 3]);
+    free(pixels);
+}
+
+// the reference samples a float copy of the mask atlas
+static float * read_masks(void)
+{
+    const kvg_size n = (kvg_size)api->options.mask_atlas_dimensions.x * api->options.mask_atlas_dimensions.y;
+    kvg_u8 * const raw = malloc(n);
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.masks, 0, 0, raw, 0));
+    float * const texels = malloc(n * sizeof(float));
+    for (kvg_size i = 0; i < n; i++) texels[i] = raw[i] / 255.0f;
+    free(raw);
+    kvg__host_mask = (kvg__host_mask_copy){
+        .texels = texels,
+        .width = api->options.mask_atlas_dimensions.x,
+        .height = api->options.mask_atlas_dimensions.y,
+    };
+    return texels;
+}
+
+// Masks at each quality, a rect of one, inverted, with a gradient, under a
+// rotation, between paths.
+void test_masks(void)
+{
+    // a first mask, so the one under test isn't at the atlas origin
+    kvg_u32 first, id;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_mask(16, 16, &first));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_mask(8, 6, &id));
+    kvg_u8 coverage[8 * 6];
+    for (int y = 0; y < 6; y++)
+    {
+        for (int x = 0; x < 8; x++) coverage[y * 8 + x] = (kvg_u8)(((x + y) & 1) != 0 ? 255 : x * 30);
+    }
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_upload_mask(id, coverage));
+    no_stroke();
+
+    fill_with(rgba(0.3f, 0.3f, 0.3f, 1.0f));
+    record_color(rgba(0.3f, 0.3f, 0.3f, 1.0f));
+    circle(60.0f, 40.0f, 30.0f);
+
+    const kvg_quality qualities[3] = { kvg_quality_low, kvg_quality_medium, kvg_quality_high };
+    for (int q = 0; q < 3; q++)
+    {
+        kvg_transform place = KVG_IDENTITY;
+        kvg_transform_init_translate(&place, 10.25f + 95.0f * (float)q, 10.0f);
+        kvg_transform_scale(&place, 10.5f, 10.0f);
+        const kvg_mask mask = { .transform = &place, .mask_id = id, .quality = qualities[q] };
+        fill_with(rgba(1.0f, 0.5f * (float)q, 0.0f, 0.9f));
+        record_color(rgba(1.0f, 0.5f * (float)q, 0.0f, 0.9f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_mask(&mask));
+    }
+
+    const kvg_bounds_u16 rect = { .min = { 2, 1 }, .max = { 6, 5 } };
+    kvg_transform turned = KVG_IDENTITY;
+    kvg_transform_init_translate(&turned, 80.0f, 110.0f);
+    kvg_transform_rotate(&turned, 0.4f);
+    kvg_transform_scale(&turned, 12.0f, 12.0f);
+    kvg_transform at = KVG_IDENTITY;
+    kvg_transform_scale(&at, 60.0f, 60.0f);
+    kvg_color_stop stops[2];
+    const kvg_linear_gradient gradient = {
+        .transform = &at,
+        .stops = two_stops(stops, rgba(0, 0, 1, 1), rgba(0, 1, 0, 1)),
+        .line = { .p0 = { 0.0f, 0.0f }, .p1 = { 1.0f, 0.0f } },
+    };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_linear_gradient(&gradient));
+    record_painted();
+    const kvg_mask part = { .transform = &turned, .mask_id = id, .rect = &rect, .quality = kvg_quality_medium };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_mask(&part));
+
+    fill_with(rgba(0.0f, 0.0f, 0.0f, 0.4f));
+    record_color(rgba(0.0f, 0.0f, 0.0f, 0.4f));
+    kvg_transform hole = KVG_IDENTITY;
+    kvg_transform_init_translate(&hole, 200.0f, 110.0f);
+    kvg_transform_scale(&hole, 8.0f, 8.0f);
+    const kvg_mask inverted = { .transform = &hole, .mask_id = id, .invert = kvg_true };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_mask(&inverted));
+
+    fill_with(rgba(0.0f, 1.0f, 1.0f, 0.5f));
+    record_color(rgba(0.0f, 1.0f, 1.0f, 0.5f));
+    circle(120.0f, 40.0f, 25.0f);
+
+    float * const masks = read_masks();
+    float * const pixels = draw_and_check();
+    kvg__host_mask = (kvg__host_mask_copy){0};
+    TEST_ASSERT_EQUAL_UINT32(5, rect_strips());
+
+    // nearest: texel (2, 0) (60) under the low mask, clear of the circle and
+    // the inverted shade (which covers everything outside its mask)
+    const float a = 0.9f * 60.0f / 255.0f;
+    const float shade = 0.6f;
+    check_pixel(pixels, 10 + 21 + 5, 15, a * shade, 0.0f, 0.0f, a + (1.0f - a) * 0.4f);
+    free(pixels);
+    free(masks);
+
+    const kvg_mask unknown = { .mask_id = 77 };
+    TEST_ASSERT_EQUAL(kvg_error, kvg_draw_mask(&unknown));
+}
+
+static void slug_square(slugz_api * const sapi, const float x0, const float y0, const float x1, const float y1)
+{
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_move_to(sapi, x0, y0));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_line_to(sapi, x1, y0));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_line_to(sapi, x1, y1));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_line_to(sapi, x0, y1));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_close(sapi));
+}
+
+// the reference reads the bundle's curves (as floats) and bands
+static float * read_slugs(void)
+{
+    slugz_size curves_len, curves_capacity, bands_len, bands_capacity;
+    const hwsimd_f16x4 * const curves = slugz_bundle_get_curves(kvg_get_slug_bundle(), &curves_len, &curves_capacity);
+    const slugz_u32 * const bands = slugz_bundle_get_bands(kvg_get_slug_bundle(), &bands_len, &bands_capacity);
+    const kvg_u16 * const halves = (const kvg_u16 *)(const void *)curves;
+    float * const points = malloc((size_t)curves_len * 4 * sizeof(float) + 1);
+    for (size_t i = 0; i < (size_t)curves_len * 4; i++) points[i] = half_to_float(halves[i]);
+    kvg__host_slug = (kvg__host_slug_copy){ .points = points, .bands = bands };
+    return points;
+}
+
+// Slug shapes: a lens of quadratics, a circle of cubics, a square with a
+// hole wound the other way (open under nonzero) and one wound the same way
+// under even-odd, transformed and between paths.
+void test_slugs(void)
+{
+    slugz_api * sapi = KVG_NULL;
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_api_init_alloc(&sapi, KVG_NULL, &mems_system_allocator));
+    kvg_u64 lens, circle_id, opposite, same;
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_begin(sapi, kvg_get_slug_bundle()));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_begin_shape(sapi));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_move_to(sapi, -10.0f, 0.0f));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_quad_to(sapi, 0.0f, -10.0f, 10.0f, 0.0f));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_quad_to(sapi, 0.0f, 10.0f, -10.0f, 0.0f));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_close(sapi));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_end_shape(sapi, &lens));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_begin_shape(sapi));
+    const float k = 0.5522847498f * 10.0f;
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_move_to(sapi, 10.0f, 0.0f));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_cubic_to(sapi, 10.0f, k, k, 10.0f, 0.0f, 10.0f));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_cubic_to(sapi, -k, 10.0f, -10.0f, k, -10.0f, 0.0f));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_cubic_to(sapi, -10.0f, -k, -k, -10.0f, 0.0f, -10.0f));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_cubic_to(sapi, k, -10.0f, 10.0f, -k, 10.0f, 0.0f));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_close(sapi));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_end_shape(sapi, &circle_id));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_begin_shape(sapi));
+    slug_square(sapi, 0.0f, 0.0f, 30.0f, 30.0f);
+    slug_square(sapi, 10.0f, 20.0f, 20.0f, 10.0f);
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_end_shape(sapi, &opposite));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_begin_shape(sapi));
+    slug_square(sapi, 0.0f, 0.0f, 30.0f, 30.0f);
+    slug_square(sapi, 10.0f, 10.0f, 20.0f, 20.0f);
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_end_shape(sapi, &same));
+    TEST_ASSERT_EQUAL(slugz_ok, slugz_end(sapi));
+    no_stroke();
+
+    fill_with(rgba(0.2f, 0.2f, 0.2f, 1.0f));
+    record_color(rgba(0.2f, 0.2f, 0.2f, 1.0f));
+    rect_path(0.0f, 0.0f, 300.0f, 20.0f);
+
+    kvg_transform big = KVG_IDENTITY;
+    kvg_transform_scale(&big, 3.0f, 3.0f);
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    record_color(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_slug(&(kvg_slug){ .transform = &big, .x = 15.0f, .y = 10.0f, .id = lens }));
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(120.0f, 40.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_rotate(0.3f));
+    fill_with(rgba(0.0f, 0.8f, 0.2f, 0.75f));
+    record_color(rgba(0.0f, 0.8f, 0.2f, 0.75f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_slug(&(kvg_slug){ .transform = &big, .id = circle_id }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+
+    kvg_transform twice = KVG_IDENTITY;
+    kvg_transform_scale(&twice, 2.0f, 2.0f);
+    fill_with(rgba(0.0f, 0.3f, 1.0f, 1.0f));
+    record_color(rgba(0.0f, 0.3f, 1.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_slug(&(kvg_slug){ .transform = &twice, .x = 85.0f, .y = 40.0f, .id = opposite }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_even_odd));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_color(rgba(1.0f, 0.6f, 0.0f, 1.0f)));
+    record_color(rgba(1.0f, 0.6f, 0.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_slug(&(kvg_slug){ .transform = &twice, .x = 125.0f, .y = 40.0f, .id = same }));
+
+    float * const points = read_slugs();
+    float * const pixels = draw_and_check();
+    kvg__host_slug = (kvg__host_slug_copy){0};
+    TEST_ASSERT_EQUAL_UINT32(4, rect_strips());
+
+    // the lens' middle, the squares' rims, and their holes
+    check_pixel(pixels, 45, 30, 1.0f, 0.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 175, 85, 0.0f, 0.3f, 1.0f, 1.0f);
+    check_pixel(pixels, 200, 110, 0.0f, 0.0f, 0.0f, 0.0f);
+    check_pixel(pixels, 255, 85, 1.0f, 0.6f, 0.0f, 1.0f);
+    check_pixel(pixels, 280, 110, 0.0f, 0.0f, 0.0f, 0.0f);
+    free(pixels);
+    free(points);
+    slugz_api_deinit_alloc(sapi, &mems_system_allocator);
+}
+
+// analytic entries take a location each but no alpha columns: a frame of
+// only rects and blurs needs none
+void test_analytic_takes_no_alphas(void)
+{
+    no_stroke();
+    for (int i = 0; i < 6; i++)
+    {
+        fill_with(rgba(0.1f * (float)i, 0.5f, 1.0f - 0.1f * (float)i, 0.8f));
+        record_color(rgba(0.1f * (float)i, 0.5f, 1.0f - 0.1f * (float)i, 0.8f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(10.5f + 30.0f * (float)i, 10.0f + 20.0f * (float)i, 50.25f, 40.0f));
+    }
+    fill_with(rgba(1.0f, 1.0f, 1.0f, 1.0f));
+    record_color(rgba(1.0f, 1.0f, 1.0f, 1.0f));
+    const kvg_blur blur = { .rect = { { 100.0f, 50.0f }, { 200.0f, 150.0f } }, .radius = 12.0f, .stddev = 5.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_blur(&blur));
+
+    float * const pixels = draw_and_check();
+    const kvg__bump bump = read_bump();
+    TEST_ASSERT_EQUAL_UINT32(0, bump.locations);
+    TEST_ASSERT_EQUAL_UINT32(7, bump.strips);
+    TEST_ASSERT_EQUAL_UINT32(7, rect_strips());
+    free(pixels);
+}
+
+// OpenGL ES 2.0 draws rects as paths and has no blurs yet
+void test_gles_analytic(void)
+{
+    no_stroke();
+    fill_with(rgba(0.2f, 0.6f, 0.2f, 1.0f));
+    record_color(rgba(0.2f, 0.6f, 0.2f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(20.25f, 30.5f, 100.0f, 50.75f));
+    TEST_ASSERT_EQUAL_UINT64(0, api->encoder.analytic_n);
+    float * const pixels = draw_and_check();
+    check_pixel(pixels, 60, 50, 0.2f, 0.6f, 0.2f, 1.0f);
+    free(pixels);
+
+    const kvg_blur blur = { .rect = { { 0.0f, 0.0f }, { 10.0f, 10.0f } }, .stddev = 2.0f };
+    TEST_ASSERT_EQUAL(kvg_error, kvg_draw_blur(&blur));
+    // errors are sticky
+    api->last_error = kvg_ok;
+    kvg_u32 id;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_mask(4, 4, &id));
+    TEST_ASSERT_EQUAL(kvg_error, kvg_draw_mask(&(kvg_mask){ .mask_id = id }));
+    api->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_error, kvg_draw_slug(&(kvg_slug){ .id = 1 }));
+}
+
 /************** the frame driver ****************/
 
 static kvg_frame_stats frame_stats(void)
@@ -1208,6 +1612,11 @@ int main(void)
         RUN_TEST(test_images);
         RUN_TEST(test_external_textures);
         RUN_TEST(test_external_texture_array_layer);
+        RUN_TEST(test_rects);
+        RUN_TEST(test_blurs);
+        RUN_TEST(test_masks);
+        RUN_TEST(test_slugs);
+        RUN_TEST(test_analytic_takes_no_alphas);
         RUN_TEST(test_end_frame_reruns);
         RUN_TEST(test_end_frame_next_frame);
         RUN_TEST(test_end_frame_empty);
@@ -1238,6 +1647,7 @@ int main(void)
             RUN_TEST(test_external_textures);
             RUN_TEST(test_end_frame_reruns);
             RUN_TEST(test_end_frame_empty);
+            RUN_TEST(test_gles_analytic);
             RUN_TEST(test_gles_atlas_rows);
             RUN_TEST(test_gles_atlas_overflow);
             RUN_TEST(test_gles_probe);

@@ -38,6 +38,7 @@
 #define MEMS_IMPLEMENTATION
 #define HWDS_IMPLEMENTATION
 #define HWRP_IMPLEMENTATION
+#define SLUGZ_IMPLEMENTATION
 #include "koivg.h"
 
 #include "scenes.h"

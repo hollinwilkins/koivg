@@ -381,6 +381,119 @@ static void scene_textures(const float t)
     kvg_pop_scope();
 }
 
+static void slug_ring(slugz_api * const sapi, const float r, const kvg_bool clockwise)
+{
+    const float k = 0.5522847498f * r;
+    const float s = clockwise ? 1.0f : -1.0f;
+    slugz_move_to(sapi, r, 0.0f);
+    slugz_cubic_to(sapi, r, s * k, k, s * r, 0.0f, s * r);
+    slugz_cubic_to(sapi, -k, s * r, -r, s * k, -r, 0.0f);
+    slugz_cubic_to(sapi, -r, -s * k, -k, -s * r, 0.0f, -s * r);
+    slugz_cubic_to(sapi, k, -s * r, r, -s * k, r, 0.0f);
+    slugz_close(sapi);
+}
+
+static void scene_coverage(const float t)
+{
+    static kvg_u32 mask = 0xffffffffu;
+    static kvg_u64 ring = 0;
+    static kvg_u64 star = 0;
+    if (mask == 0xffffffffu)
+    {
+        kvg_u8 coverage[32 * 32];
+        for (int y = 0; y < 32; y++)
+        {
+            for (int x = 0; x < 32; x++)
+            {
+                const float d = sqrtf((float)((x - 16) * (x - 16) + (y - 16) * (y - 16)));
+                coverage[y * 32 + x] = (kvg_u8)(((int)(d / 3.0f) & 1) != 0 ? 255 : (int)(d * 6.0f) & 0xff);
+            }
+        }
+        kvg_create_mask(32, 32, &mask);
+        kvg_upload_mask(mask, coverage);
+
+        slugz_api * sapi = NULL;
+        slugz_api_init_alloc(&sapi, NULL, &mems_system_allocator);
+        slugz_begin(sapi, kvg_get_slug_bundle());
+        slugz_begin_shape(sapi);
+        slug_ring(sapi, 50.0f, kvg_true);
+        slug_ring(sapi, 30.0f, kvg_false);
+        slugz_end_shape(sapi, &ring);
+        slugz_begin_shape(sapi);
+        for (int i = 0; i < 5; i++)
+        {
+            const float a = (float)(i * 2) * 2.0f * PI / 5.0f - PI / 2.0f;
+            if (i == 0) slugz_move_to(sapi, 50.0f * cosf(a), 50.0f * sinf(a));
+            else slugz_quad_to(sapi, 0.0f, 0.0f, 50.0f * cosf(a), 50.0f * sinf(a));
+        }
+        slugz_close(sapi);
+        slugz_end_shape(sapi, &star);
+        slugz_end(sapi);
+        slugz_api_deinit_alloc(sapi, &mems_system_allocator);
+    }
+    const kvg_stroke none = { .width = 0.0f };
+    kvg_set_stroke(&none);
+    kvg_set_fill(kvg_fill_non_zero);
+
+    // rects: aligned, fractional, a gradient one, under a quarter turn
+    for (int i = 0; i < 4; i++)
+    {
+        kvg_set_fill_color(rgba(0.2f + 0.2f * (float)i, 0.4f, 1.0f - 0.2f * (float)i, 0.85f));
+        kvg_draw_rect(40.0f + 60.0f * (float)i + 0.3f * (float)i, 40.0f + 0.25f * (float)i, 50.5f, 120.0f);
+    }
+    kvg_push_scope();
+    kvg_translate(400.0f, 40.0f);
+    kvg_rotate(PI / 2.0f);
+    kvg_set_fill_color(rgba(1.0f, 0.8f, 0.1f, 0.9f));
+    kvg_draw_rect(0.0f, -160.0f, 120.0f, 100.0f);
+    kvg_pop_scope();
+
+    // blurs: plain, a ring (inner rect and radius), turning
+    kvg_set_fill_color(rgba(0.1f, 0.1f, 0.1f, 1.0f));
+    const kvg_blur shadow = { .rect = { { 560.0f, 50.0f }, { 760.0f, 170.0f } }, .radius = 24.0f, .stddev = 12.0f };
+    kvg_draw_blur(&shadow);
+    kvg_set_fill_color(rgba(0.2f, 0.7f, 1.0f, 1.0f));
+    const kvg_blur ring_blur = {
+        .rect = { { 790.0f, 40.0f }, { 990.0f, 180.0f } }, .radius = 40.0f, .stddev = 6.0f,
+        .border = kvg_true, .inner_rect = { { 820.0f, 70.0f }, { 960.0f, 150.0f } }, .inner_radius = 20.0f,
+    };
+    kvg_draw_blur(&ring_blur);
+
+    // masks at each quality, one turning
+    const kvg_quality qualities[3] = { kvg_quality_low, kvg_quality_medium, kvg_quality_high };
+    for (int q = 0; q < 3; q++)
+    {
+        kvg_transform place;
+        kvg_transform_init_translate(&place, 40.0f + 200.0f * (float)q, 240.0f);
+        kvg_transform_scale(&place, 5.0f, 5.0f);
+        kvg_set_fill_color(rgba(1.0f, 0.3f + 0.3f * (float)q, 0.2f, 1.0f));
+        kvg_draw_mask(&(kvg_mask){ .transform = &place, .mask_id = mask, .quality = qualities[q] });
+    }
+    kvg_push_scope();
+    kvg_translate(800.0f, 320.0f);
+    kvg_rotate(t * 0.5f);
+    kvg_transform centered;
+    kvg_transform_init_translate(&centered, -80.0f, -80.0f);
+    kvg_transform_scale(&centered, 5.0f, 5.0f);
+    kvg_set_fill_color(rgba(0.6f, 1.0f, 0.4f, 1.0f));
+    kvg_draw_mask(&(kvg_mask){ .transform = &centered, .mask_id = mask, .quality = kvg_quality_high });
+    kvg_pop_scope();
+
+    // slugs: a ring, a star (nonzero, even-odd), small to large
+    for (int i = 0; i < 6; i++)
+    {
+        const float scale = 0.25f + 0.35f * (float)i;
+        kvg_transform s;
+        kvg_transform_init_scale(&s, scale, scale);
+        kvg_set_fill(i % 2 == 0 ? kvg_fill_non_zero : kvg_fill_even_odd);
+        kvg_set_fill_color(rgba(0.1f, 0.15f, 0.3f, 1.0f));
+        float x = 60.0f;
+        for (int j = 0; j < i; j++) x += 20.0f + 100.0f * (0.25f + 0.35f * (float)j);
+        kvg_draw_slug(&(kvg_slug){ .transform = &s, .x = (x + 50.0f * scale) / scale, .y = 640.0f / scale, .id = ring });
+        kvg_draw_slug(&(kvg_slug){ .transform = &s, .x = (x + 50.0f * scale) / scale, .y = 860.0f / scale, .id = star });
+    }
+}
+
 const harness_scene harness_scenes[] = {
     { "blend", "translucent rectangles in draw order", scene_blend },
     { "stars", "nonzero and even-odd stars (spinning)", scene_stars },
@@ -391,6 +504,7 @@ const harness_scene harness_scenes[] = {
     { "images", "an atlas image at each quality and extend mode, tinted and rotated", scene_images },
     { "gradients", "linear, radial and sweep gradients in each extend mode", scene_gradients },
     { "textures", "external textures (8-bit and float) interleaved with an atlas image", scene_textures },
+    { "coverage", "analytic coverage: rects, blurs (a ring, inverted), masks, slugs", scene_coverage },
 };
 
 const int harness_scenes_n = (int)(sizeof(harness_scenes) / sizeof(harness_scenes[0]));

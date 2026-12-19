@@ -501,6 +501,7 @@ KVG_INLINE kvg_size kvg__strlen(const char * const str)
 #include "hw_ds.h"
 #include "hw_simd.h"
 #include "hw_rectpack.h"
+#include "slugz.h"
 
 typedef enum kvg_result_enum
 {
@@ -821,6 +822,27 @@ typedef struct kvg_texture
     const kvg_bounds_u16 * rect;
 } kvg_texture;
 
+// A mask's coverage: the single-channel texels of a mask (kvg_create_mask),
+// or of rect inside it, placed by transform (mask pixels -> user space) and
+// sampled at quality. Outside the mask, coverage is 0 (1 when inverted).
+typedef struct kvg_mask
+{
+    const kvg_transform * transform;
+    kvg_u32 mask_id;
+    const kvg_bounds_u16 * rect;
+    kvg_quality quality;
+    kvg_bool invert;
+} kvg_mask;
+
+// A shape in the slug bundle (kvg_get_slug_bundle), filled by the scope's fill
+// rule: its design space placed by transform, then moved by (x, y).
+typedef struct kvg_slug
+{
+    const kvg_transform * transform;
+    float x, y;
+    kvg_u64 id;
+} kvg_slug;
+
 // The backing texture's format. 0 picks the default, RGBA16F.
 typedef enum kvg_target_format_enum
 {
@@ -882,6 +904,15 @@ typedef struct kvg_options
     kvg_size max_images;
     kvg_size atlas_layers;
     kvg_point_u16 atlas_dimensions;
+
+    // masks: a single-channel atlas
+    kvg_size max_masks;
+    kvg_point_u16 mask_atlas_dimensions;
+
+    // the slug bundle (kvg_get_slug_bundle)
+    kvg_size max_slug_shapes;
+    kvg_size max_slug_points;
+    kvg_size max_slug_bands;
 } kvg_options;
 
 typedef struct kvg_memory
@@ -891,6 +922,8 @@ typedef struct kvg_memory
     kvg_size scopes_bytes;
     kvg_size gradients_bytes;
     kvg_size atlas_bytes;
+    kvg_size masks_bytes;
+    kvg_size slugs_bytes;
 } kvg_memory;
 
 KVG_EXPORT void kvg_options_init(kvg_options * options);
@@ -962,16 +995,16 @@ KVG_EXPORT kvg_result kvg_begin_path();
 KVG_EXPORT kvg_result kvg_end_path();
 KVG_EXPORT kvg_result kvg_draw_rect(float x, float y, float width, float height);
 KVG_EXPORT kvg_result kvg_draw_blur(const kvg_blur * blur);
-KVG_EXPORT kvg_result kvg_draw_slug();
-KVG_EXPORT kvg_result kvg_draw_mask();
+KVG_EXPORT kvg_result kvg_draw_slug(const kvg_slug * slug);
+KVG_EXPORT kvg_result kvg_draw_mask(const kvg_mask * mask);
 
 KVG_EXPORT kvg_result kvg_begin_clip();
 KVG_EXPORT kvg_result kvg_end_clip();
 KVG_EXPORT kvg_result kvg_pop_clip();
 KVG_EXPORT kvg_result kvg_clip_rect(float x, float y, float width, float height);
 KVG_EXPORT kvg_result kvg_clip_blur(const kvg_blur * blur);
-KVG_EXPORT kvg_result kvg_clip_slug();
-KVG_EXPORT kvg_result kvg_clip_mask();
+KVG_EXPORT kvg_result kvg_clip_slug(const kvg_slug * slug);
+KVG_EXPORT kvg_result kvg_clip_mask(const kvg_mask * mask);
 
 KVG_EXPORT kvg_result kvg_move_to(float x0, float y0);
 KVG_EXPORT kvg_result kvg_line_to(float x1, float y1);
@@ -1014,6 +1047,17 @@ KVG_EXPORT kvg_result kvg_create_image(kvg_u32 width, kvg_u32 height, kvg_u32 * 
 KVG_EXPORT kvg_result kvg_upload_image(kvg_u32 image_id, kvg_pixel_format format, const void * pixels);
 KVG_EXPORT kvg_result kvg_delete_images(kvg_size images_len, const kvg_u32 * images);
 KVG_EXPORT kvg_result kvg_reset_images();
+
+KVG_EXPORT kvg_result kvg_create_mask(kvg_u32 width, kvg_u32 height, kvg_u32 * out_id);
+// Copies a mask's coverage (width * height bytes, rows tightly packed) into
+// its place in the mask atlas.
+KVG_EXPORT kvg_result kvg_upload_mask(kvg_u32 mask_id, const kvg_u8 * coverage);
+KVG_EXPORT kvg_result kvg_delete_masks(kvg_size masks_len, const kvg_u32 * masks);
+KVG_EXPORT kvg_result kvg_reset_masks();
+
+// The api's slug bundle: build shapes into it with a slugz_api (slugz.h);
+// kvg_draw_slug draws them. A frame that draws slugs uploads the bundle.
+KVG_EXPORT slugz_bundle * kvg_get_slug_bundle();
 
 KVG_EXPORT kvg_u32 kvg_color_equal(kvg_color a, kvg_color b);
 KVG_EXPORT kvg_bool kvg_color_is_hdr(kvg_color color);
@@ -1290,6 +1334,9 @@ typedef struct kvg__tile
     kvg_u32 line;
 } kvg__tile;
 
+// A strip record covers one 4-pixel row, or with KVG__STRIP_RECT the whole
+// (clipped) bounds of an analytic coverage entry: then widths is
+// width | height << 16 and alpha is the entry's offset in the coverage data.
 typedef struct kvg__strip
 {
     kvg_u32 xy;              // x | y << 16, pixels
@@ -1297,6 +1344,16 @@ typedef struct kvg__strip
     kvg_u32 alpha;           // alpha column of pixel column x
     kvg_u32 coverage_index;
 } kvg__strip;
+
+#define KVG__STRIP_RECT (1u << 31u)
+
+// analytic coverage records (see GPU: ANALYTIC COVERAGE)
+#define KVG__ANALYTIC_HEADER 3u
+#define KVG__ANALYTIC_INVERT (1u << 3u)
+#define KVG__ANALYTIC_BORDER (1u << 4u)
+#define KVG__ANALYTIC_EVEN_ODD (1u << 5u)
+// the tile of an analytic entry's bounds (its line field)
+#define KVG__TILE_ANALYTIC 0xffffffffu
 
 // Paint decoded on the host, in floats (GLSL ES 1.00 has no integer
 // operations). paint.x is the kind:
@@ -1335,6 +1392,7 @@ typedef struct kvg__strip_monoid
     float acc1;
     float acc2;
     float acc3;
+    kvg_u32 alphas;          // Σ locations with alpha columns (not analytic ones)
 } kvg__strip_monoid;
 
 typedef struct kvg__strip_span
@@ -1688,6 +1746,12 @@ typedef struct kvg__encoder
     kvg__brush_records brush_records;
     kvg__brush_data brush_data;
 
+    // analytic coverage records (vec4 units), by the coverage scan's
+    // data_offset
+    kvg__brush_data coverage_data;
+    kvg_size analytic_n;
+    kvg_size slug_n;
+
     kvg__styles fill_styles;
     kvg__styles stroke_styles;
 
@@ -1768,6 +1832,9 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg_u32) draw_paints;
     koi_dptr(kvg_transform) brush_transforms;
     koi_dptr(koi_u32_4) brush_data;
+    koi_dptr(koi_u32_4) coverage_data;
+    // analytic coverage entries this frame: each may add a tile and a location
+    kvg_u32 analytic_n;
 
     koi_dptr(kvg_u8) gradient_colors;
 
@@ -1835,6 +1902,14 @@ typedef struct kvg__device
     // bind atlas_empty, one texel)
     koi_texture2d_array atlas;
     koi_texture2d_array atlas_empty;
+    // the mask atlas (R8), made by the first kvg_upload_mask
+    koi_texture2d masks;
+    koi_texture2d masks_empty;
+    // the slug bundle's curves and bands, uploaded by frames that draw slugs
+    koi_texture2d slug_curves;
+    koi_utexture2d slug_bands;
+    kvg_u32 slug_curves_rows;
+    kvg_u32 slug_bands_rows;
 
     kvg__frame_buffers buffers;
 
@@ -1900,6 +1975,8 @@ struct kvg_api
     kvg_size epoch;
     kvg__gradient_cache gradients;
     kvg__atlas atlas;
+    kvg__atlas masks;
+    slugz_bundle * slugs;
 
     kvg_result last_error;
 };
@@ -2157,6 +2234,8 @@ static kvg_result kvg__device_upload_image(
     kvg_u32 layer, kvg_u32 x, kvg_u32 y, kvg_u32 width, kvg_u32 height,
     kvg_pixel_format format, const void * pixels, kvg_bool * is_opaque
 );
+static kvg_result kvg__device_masks_reserve(kvg__device * device, const kvg_options * options);
+static kvg_result kvg__device_upload_slugs(kvg__device * device, slugz_bundle * bundle);
 static kvg_result kvg__api_render(kvg_api * api);
 
 KVG_EXPORT kvg_result kvg_api_init(
@@ -2203,6 +2282,24 @@ KVG_EXPORT kvg_result kvg_api_init(
         &memory.atlas_bytes
     ) == kvg_alloc);
 
+    KVG_ENSURE(kvg__atlas_init(
+        KVG_NULL,
+        options2.max_masks,
+        1u,
+        options2.mask_atlas_dimensions.x, options2.mask_atlas_dimensions.y,
+        0,
+        KVG_NULL,
+        &memory.masks_bytes
+    ) == kvg_alloc);
+
+    const slugz_bundle_options slug_options = {
+        .max_shapes = options2.max_slug_shapes,
+        .max_points = options2.max_slug_points,
+        .max_bands = options2.max_slug_bands,
+    };
+    slugz_bundle * slugs_dry = KVG_NULL;
+    KVG_ENSURE(slugz_bundle_init(&slugs_dry, &slug_options, 0, KVG_NULL, &memory.slugs_bytes) == slugz_alloc);
+
     *required_size = 0;
     *required_size += sizeof(kvg_api);
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
@@ -2215,6 +2312,10 @@ KVG_EXPORT kvg_result kvg_api_init(
     *required_size += memory.gradients_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
     *required_size += memory.atlas_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
+    *required_size += memory.masks_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
+    *required_size += memory.slugs_bytes;
 
     if (buffer_len < *required_size) return kvg_alloc;
 
@@ -2292,6 +2393,30 @@ KVG_EXPORT kvg_result kvg_api_init(
     ) == kvg_ok);
 
     buffer_offset += memory.atlas_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
+
+    KVG_ENSURE(kvg__atlas_init(
+        &(*api)->masks,
+        options2.max_masks,
+        1u,
+        options2.mask_atlas_dimensions.x, options2.mask_atlas_dimensions.y,
+        memory.masks_bytes,
+        (void *)((mems_ptr)buffer + buffer_offset),
+        &memory.masks_bytes
+    ) == kvg_ok);
+
+    buffer_offset += memory.masks_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
+
+    KVG_ENSURE(slugz_bundle_init(
+        &(*api)->slugs,
+        &slug_options,
+        memory.slugs_bytes,
+        (void *)((mems_ptr)buffer + buffer_offset),
+        &memory.slugs_bytes
+    ) == slugz_ok);
+
+    buffer_offset += memory.slugs_bytes;
     KVG_ASSERT(buffer_offset == *required_size);
 
     if (kvg__device_init(&(*api)->device, &options2) != kvg_ok)
@@ -3269,28 +3394,6 @@ KVG_EXPORT kvg_result kvg_end_path()
     return kvg_ok;
 }
 
-KVG_EXPORT kvg_result kvg_draw_rect(float x, float y, float width, float height);
-
-KVG_EXPORT kvg_result kvg_draw_blur(const kvg_blur * blur);
-
-KVG_EXPORT kvg_result kvg_draw_slug();
-
-KVG_EXPORT kvg_result kvg_draw_mask();
-
-KVG_EXPORT kvg_result kvg_begin_clip();
-
-KVG_EXPORT kvg_result kvg_end_clip();
-
-KVG_EXPORT kvg_result kvg_pop_clip();
-
-KVG_EXPORT kvg_result kvg_clip_rect(float x, float y, float width, float height);
-
-KVG_EXPORT kvg_result kvg_clip_blur(const kvg_blur * blur);
-
-KVG_EXPORT kvg_result kvg_clip_slug();
-
-KVG_EXPORT kvg_result kvg_clip_mask();
-
 KVG_EXPORT kvg_result kvg_move_to(
     const float x0, const float y0
 )
@@ -3566,6 +3669,24 @@ KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * const texture)
 #ifndef KVG_OPTIONS_DEFAULT_ATLAS_HEIGHT
 #   define KVG_OPTIONS_DEFAULT_ATLAS_HEIGHT 2048
 #endif
+#ifndef KVG_OPTIONS_DEFAULT_MAX_MASKS
+#   define KVG_OPTIONS_DEFAULT_MAX_MASKS 256
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_MASK_ATLAS_WIDTH
+#   define KVG_OPTIONS_DEFAULT_MASK_ATLAS_WIDTH 1024
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_MASK_ATLAS_HEIGHT
+#   define KVG_OPTIONS_DEFAULT_MASK_ATLAS_HEIGHT 1024
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_MAX_SLUG_SHAPES
+#   define KVG_OPTIONS_DEFAULT_MAX_SLUG_SHAPES 1024
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_MAX_SLUG_POINTS
+#   define KVG_OPTIONS_DEFAULT_MAX_SLUG_POINTS (256 * 1024)
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_MAX_SLUG_BANDS
+#   define KVG_OPTIONS_DEFAULT_MAX_SLUG_BANDS (256 * 1024)
+#endif
 
 KVG_EXPORT void kvg_options_init(kvg_options * options)
 {
@@ -3587,6 +3708,12 @@ KVG_EXPORT void kvg_options_init(kvg_options * options)
     options->atlas_layers = options->atlas_layers == 0 ? KVG_OPTIONS_DEFAULT_ATLAS_LAYERS : options->atlas_layers;
     options->atlas_dimensions.x = options->atlas_dimensions.x == 0 ? KVG_OPTIONS_DEFAULT_ATLAS_WIDTH : options->atlas_dimensions.x;
     options->atlas_dimensions.y = options->atlas_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_ATLAS_HEIGHT : options->atlas_dimensions.y;
+    options->max_masks = options->max_masks == 0 ? KVG_OPTIONS_DEFAULT_MAX_MASKS : options->max_masks;
+    options->mask_atlas_dimensions.x = options->mask_atlas_dimensions.x == 0 ? KVG_OPTIONS_DEFAULT_MASK_ATLAS_WIDTH : options->mask_atlas_dimensions.x;
+    options->mask_atlas_dimensions.y = options->mask_atlas_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_MASK_ATLAS_HEIGHT : options->mask_atlas_dimensions.y;
+    options->max_slug_shapes = options->max_slug_shapes == 0 ? KVG_OPTIONS_DEFAULT_MAX_SLUG_SHAPES : options->max_slug_shapes;
+    options->max_slug_points = options->max_slug_points == 0 ? KVG_OPTIONS_DEFAULT_MAX_SLUG_POINTS : options->max_slug_points;
+    options->max_slug_bands = options->max_slug_bands == 0 ? KVG_OPTIONS_DEFAULT_MAX_SLUG_BANDS : options->max_slug_bands;
 
     options->is_initialized = kvg_true;
 }
@@ -5068,6 +5195,72 @@ KVG_EXPORT kvg_result kvg_reset_images()
     return kvg_ok;
 }
 
+KVG_EXPORT kvg_result kvg_create_mask(
+    const kvg_u32 width, const kvg_u32 height,
+    kvg_u32 * const out_id
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+
+    KVG_TRY_GUARD(api, kvg__atlas_allocate(&api->masks, width, height, out_id));
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_upload_mask(const kvg_u32 mask_id, const kvg_u8 * const coverage)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, coverage != KVG_NULL);
+
+    const kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->masks, mask_id);
+    KVG_ENSURE_GUARD(api, kvg_error, allocation != KVG_NULL);
+    if (!api->device.active || koi_context_get_backend(KVG_NULL) == KOI_BACKEND_GLES20) return kvg_ok;
+
+    KVG_TRY_GUARD(api, kvg__device_masks_reserve(&api->device, &api->options));
+    const koi_result written = koi_texture_write_extent(
+        api->device.masks, 0, 0,
+        koi_texture_extent(
+            .x = allocation->rect.x, .y = allocation->rect.y,
+            .width = allocation->rect.width, .height = allocation->rect.height
+        ),
+        coverage, 0
+    );
+    KVG_ENSURE_GUARD(api, kvg_error, written == KOI_SUCCESS);
+
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_delete_masks(
+    const kvg_size masks_len,
+    const kvg_u32 * const masks
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_draw);
+
+    for (kvg_size i = 0; i < masks_len; i++)
+    {
+        KVG_TRY_GUARD(api, kvg__atlas_free(&api->masks, masks[i]));
+    }
+
+    return kvg_ok;
+}
+
+// Invalidates every mask id.
+KVG_EXPORT kvg_result kvg_reset_masks()
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_init);
+
+    kvg__atlas_reset(&api->masks);
+
+    return kvg_ok;
+}
+
 /************** BRUSHES ****************/
 
 static void kvg__focal_data_init(
@@ -5713,13 +5906,14 @@ static kvg_result kvg__path_tag_scan_launch(
 #define KVG__COVERAGE_TAG_SCAN_WG 256u
 #define KVG__COVERAGE_TAG_SCAN_TAGS_PER_WG (KVG__COVERAGE_TAG_SCAN_WG * 4u)
 
+// an analytic entry's record: KVG__ANALYTIC_HEADER vec4s, then its kind's
 #define KVG__COVERAGE_DATA_SIZES ( \
     (0u << (4u * kvg__coverage_tag_none)) | \
     (0u << (4u * kvg__coverage_tag_path)) | \
-    (2u << (4u * kvg__coverage_tag_blur)) | \
-    (1u << (4u * kvg__coverage_tag_mask)) | \
-    (1u << (4u * kvg__coverage_tag_slug)) | \
-    (1u << (4u * kvg__coverage_tag_rectangle)))
+    (9u << (4u * kvg__coverage_tag_blur)) | \
+    (4u << (4u * kvg__coverage_tag_mask)) | \
+    (5u << (4u * kvg__coverage_tag_slug)) | \
+    (4u << (4u * kvg__coverage_tag_rectangle)))
 
 __host__ __device__ static kvg_u32 kvg__coverage_tag_data_size(const kvg__coverage_tag tag)
 {
@@ -7593,6 +7787,729 @@ static kvg_result kvg__clip_launch(
     return result == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
+/************** GPU: ANALYTIC COVERAGE ****************/
+
+__host__ __device__ static koi_f32_4 kvg__f32_4_mix(const koi_f32_4 a, const koi_f32_4 b, const float t)
+{
+    return koi_f32_4_make(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
+}
+
+__host__ __device__ static koi_f32_4 kvg__f32_4_madd(const koi_f32_4 acc, const koi_f32_4 v, const float w)
+{
+    return koi_f32_4_make(acc.x + v.x * w, acc.y + v.y * w, acc.z + v.z * w, acc.w + v.w * w);
+}
+
+__host__ __device__ static float kvg__f32_4_at(const koi_f32_4 v, const unsigned i)
+{
+    return i == 0u ? v.x : i == 1u ? v.y : i == 2u ? v.z : v.w;
+}
+
+__host__ __device__ static float kvg__cubic_weight(const float t, const float a, const float b, const float c, const float d)
+{
+    return t * (t * (t * d + c) + b) + a;
+}
+
+__host__ __device__ static koi_f32_4 kvg__cubic_weights(const float t)
+{
+    const float third = 1.0f / 3.0f;
+    const float sixth = 1.0f / 6.0f;
+    return koi_f32_4_make(
+        kvg__cubic_weight(t, sixth * third, -(3.0f * sixth) * third - third, (3.0f * sixth) * third + 2.0f * third, -sixth * third - third),
+        kvg__cubic_weight(t, 1.0f - (2.0f * sixth) * third, 0.0f, -3.0f + (12.0f * sixth) * third + third, 2.0f - (9.0f * sixth) * third - third),
+        kvg__cubic_weight(t, sixth * third, (3.0f * sixth) * third + third, 3.0f - (15.0f * sixth) * third - 2.0f * third, -2.0f + (9.0f * sixth) * third + third),
+        kvg__cubic_weight(t, 0.0f, 0.0f, -third, sixth * third + third)
+    );
+}
+
+__host__ __device__ static kvg_bool kvg__coverage_is_analytic(const unsigned kind)
+{
+    return kind == kvg__coverage_tag_rectangle || kind == kvg__coverage_tag_blur ||
+        kind == kvg__coverage_tag_mask || kind == kvg__coverage_tag_slug;
+}
+
+__host__ __device__ static koi_f32_4 kvg__u32_4_as_f32_4(const koi_u32_4 v)
+{
+    return koi_f32_4_make(koi_u32_as_f32(v.x), koi_u32_as_f32(v.y), koi_u32_as_f32(v.z), koi_u32_as_f32(v.w));
+}
+
+// the record's bounds in whole pixels inside clip (x0 >= x1 when empty)
+__host__ __device__ static kvg__bbox kvg__analytic_pixels(const koi_u32_4 * const data, const unsigned offset, const kvg__bbox clip)
+{
+    const koi_f32_4 b = kvg__u32_4_as_f32_4(data[offset]);
+    kvg__bbox r;
+    r.x0 = 0;
+    r.y0 = 0;
+    r.x1 = 0;
+    r.y1 = 0;
+    const float x0 = fmaxf(b.x, (float)clip.x0);
+    const float y0 = fmaxf(b.y, (float)clip.y0);
+    const float x1 = fminf(b.z, (float)clip.x1);
+    const float y1 = fminf(b.w, (float)clip.y1);
+    if (!(x0 < x1) || !(y0 < y1)) return r;
+    r.x0 = (kvg_i32)floorf(x0);
+    r.y0 = (kvg_i32)floorf(y0);
+    r.x1 = (kvg_i32)ceilf(x1);
+    r.y1 = (kvg_i32)ceilf(y1);
+    return r;
+}
+
+__host__ __device__ static float kvg__erf7(const float x)
+{
+    const float y = fminf(fmaxf(x * 1.1283791671f, -100.0f), 100.0f);
+    const float yy = y * y;
+    const float z = y + (0.24295f + (0.03395f + 0.0104f * yy) * yy) * (y * yy);
+    return z / sqrtf(1.0f + z * z);
+}
+
+__host__ __device__ static float kvg__blur_coverage(
+    const koi_f32_2 local,
+    const float width,
+    const float height,
+    const koi_f32_4 a,
+    const koi_f32_4 b
+)
+{
+    const float y = local.y - 0.5f * height;
+    const float y0 = b.w + fabsf(y) - 0.5f * b.z;
+    const float y1 = fmaxf(y0, 0.0f);
+    const float x = local.x - 0.5f * width;
+    const float x0 = b.w + fabsf(x) - 0.5f * b.y;
+    const float x1 = fmaxf(x0, 0.0f);
+    const float d_pos = powf(powf(x1, a.x) + powf(y1, a.x), a.y);
+    const float d_neg = fminf(fmaxf(x0, y0), 0.0f);
+    const float d = d_pos + d_neg - b.w;
+    return a.z * (kvg__erf7(a.w * (b.x + d)) - kvg__erf7(a.w * d));
+}
+
+typedef struct kvg__host_mask_copy
+{
+    const float * texels;
+    int width;
+    int height;
+} kvg__host_mask_copy;
+static kvg__host_mask_copy kvg__host_mask;
+
+#ifdef __KOI_DEVICE__
+__host__ __device__ static float kvg__mask_fetch(koi_texture2d masks, const int x, const int y)
+{
+    return koi_texture2d_load(masks, koi_i32_2_make(x, y), 0).x;
+}
+#else
+static float kvg__mask_fetch(koi_texture2d masks, const int x, const int y)
+{
+    (void)masks;
+    if (kvg__host_mask.texels == KVG_NULL) return 0.0f;
+    return kvg__host_mask.texels[(size_t)y * (size_t)kvg__host_mask.width + (size_t)x];
+}
+#endif
+
+// texel (x, y) of a mask at r (x, y, width, height in the atlas); 0 outside
+__host__ __device__ static float kvg__mask_texel(koi_texture2d masks, const koi_f32_4 r, const float x, const float y)
+{
+    if (x < 0.0f || y < 0.0f || x >= r.z || y >= r.w) return 0.0f;
+    return kvg__mask_fetch(masks, (int)(r.x + x), (int)(r.y + y));
+}
+
+__host__ __device__ static float kvg__mask_coverage(koi_texture2d masks, const koi_f32_4 r, const unsigned quality, const koi_f32_2 local)
+{
+    if (quality == kvg_quality_low) return kvg__mask_texel(masks, r, floorf(local.x), floorf(local.y));
+    const float bx = local.x - 0.5f;
+    const float by = local.y - 0.5f;
+    const float x0 = floorf(bx);
+    const float y0 = floorf(by);
+    const float fx = bx - x0;
+    const float fy = by - y0;
+    if (quality == kvg_quality_medium)
+    {
+        const float a = kvg__mask_texel(masks, r, x0, y0) + (kvg__mask_texel(masks, r, x0 + 1.0f, y0) - kvg__mask_texel(masks, r, x0, y0)) * fx;
+        const float b = kvg__mask_texel(masks, r, x0, y0 + 1.0f) + (kvg__mask_texel(masks, r, x0 + 1.0f, y0 + 1.0f) - kvg__mask_texel(masks, r, x0, y0 + 1.0f)) * fx;
+        return a + (b - a) * fy;
+    }
+    const koi_f32_4 cx = kvg__cubic_weights(fx);
+    const koi_f32_4 cy = kvg__cubic_weights(fy);
+    float c = 0.0f;
+    for (unsigned j = 0u; j < 4u; j++)
+    {
+        float row = 0.0f;
+        for (unsigned i = 0u; i < 4u; i++)
+        {
+            row += kvg__mask_texel(masks, r, x0 + (float)i - 1.0f, y0 + (float)j - 1.0f) * kvg__f32_4_at(cx, i);
+        }
+        c += row * kvg__f32_4_at(cy, j);
+    }
+    return fminf(fmaxf(c, 0.0f), 1.0f);
+}
+
+// slug curves (RG16F, a point per texel) and bands (RG32Uint, two u32 per
+// texel), KVG__SLUG_TEXTURE_WIDTH texels a row
+#define KVG__SLUG_TEXTURE_WIDTH 1024u
+
+typedef struct kvg__host_slug_copy
+{
+    const float * points;
+    const unsigned * bands;
+} kvg__host_slug_copy;
+static kvg__host_slug_copy kvg__host_slug;
+
+#ifdef __KOI_DEVICE__
+__host__ __device__ static koi_f32_2 kvg__slug_point(koi_texture2d curves, const unsigned index)
+{
+    const koi_f32_4 t = koi_texture2d_load(
+        curves, koi_i32_2_make((int)(index % KVG__SLUG_TEXTURE_WIDTH), (int)(index / KVG__SLUG_TEXTURE_WIDTH)), 0
+    );
+    return koi_f32_2_make(t.x, t.y);
+}
+
+__host__ __device__ static unsigned kvg__slug_band(koi_utexture2d bands, const unsigned index)
+{
+    const unsigned texel = index >> 1u;
+    const koi_u32_4 t = koi_utexture2d_load(
+        bands, koi_i32_2_make((int)(texel % KVG__SLUG_TEXTURE_WIDTH), (int)(texel / KVG__SLUG_TEXTURE_WIDTH)), 0
+    );
+    return (index & 1u) != 0u ? t.y : t.x;
+}
+#else
+static koi_f32_2 kvg__slug_point(koi_texture2d curves, const unsigned index)
+{
+    (void)curves;
+    if (kvg__host_slug.points == KVG_NULL) return koi_f32_2_make(0.0f, 0.0f);
+    return koi_f32_2_make(kvg__host_slug.points[index * 2u], kvg__host_slug.points[index * 2u + 1u]);
+}
+
+static unsigned kvg__slug_band(koi_utexture2d bands, const unsigned index)
+{
+    (void)bands;
+    return kvg__host_slug.bands == KVG_NULL ? 0u : kvg__host_slug.bands[index];
+}
+#endif
+
+// which of a quadratic's two roots cross (bit 0: the first, bit 8: the
+// second), from the signs of its control points' y
+__host__ __device__ static unsigned kvg__slug_root_code(const float y1, const float y2, const float y3)
+{
+    const unsigned i1 = koi_f32_as_u32(y1) >> 31u;
+    const unsigned i2 = koi_f32_as_u32(y2) >> 30u;
+    const unsigned i3 = koi_f32_as_u32(y3) >> 29u;
+    const unsigned shift = i1 | (i2 & 2u) | (i3 & 4u);
+    return (0x2E74u >> shift) & 0x0101u;
+}
+
+// x at the curve's crossings of y = 0
+__host__ __device__ static koi_f32_2 kvg__slug_roots(const koi_f32_2 p1, const koi_f32_2 p2, const koi_f32_2 p3)
+{
+    const koi_f32_2 a = koi_f32_2_make(p1.x - p2.x * 2.0f + p3.x, p1.y - p2.y * 2.0f + p3.y);
+    const koi_f32_2 b = koi_f32_2_make(p1.x - p2.x, p1.y - p2.y);
+    const float d = sqrtf(fmaxf(b.y * b.y - a.y * p1.y, 0.0f));
+    float t1 = (b.y - d) / a.y;
+    float t2 = (b.y + d) / a.y;
+    if (fabsf(a.y) < 1.0f / 65536.0f)
+    {
+        t1 = p1.y * 0.5f / b.y;
+        t2 = t1;
+    }
+    return koi_f32_2_make((a.x * t1 - b.x * 2.0f) * t1 + p1.x, (a.x * t2 - b.x * 2.0f) * t2 + p1.x);
+}
+
+__host__ __device__ static float kvg__slug_coverage(
+    koi_texture2d curves,
+    koi_utexture2d bands,
+    const koi_u32_4 shape,
+    const koi_f32_4 bounds,
+    const koi_f32_2 em,
+    const koi_f32_2 ems_per_pixel,
+    const kvg_bool even_odd
+)
+{
+    const koi_f32_2 ppe = koi_f32_2_make(1.0f / ems_per_pixel.x, 1.0f / ems_per_pixel.y);
+    const unsigned bands_index = shape.x;
+    const unsigned lens_x = shape.y & 0xffffu;
+    const unsigned lens_y = shape.y >> 16u;
+    const float adv_x = (em.x - bounds.x) * ((float)lens_x / (bounds.z - bounds.x));
+    const float adv_y = (em.y - bounds.y) * ((float)lens_y / (bounds.w - bounds.y));
+    const unsigned band_x = (unsigned)fminf(fmaxf(adv_x, 0.0f), (float)lens_x - 1.0f);
+    const unsigned band_y = (unsigned)fminf(fmaxf(adv_y, 0.0f), (float)lens_y - 1.0f);
+    const unsigned header_x = kvg__slug_band(bands, bands_index + band_y);
+    const unsigned header_y = kvg__slug_band(bands, bands_index + lens_x + band_x);
+
+    float xcov = 0.0f;
+    float xwgt = 0.0f;
+    for (unsigned i = 0u; i < (header_x & 0xffffu); i++)
+    {
+        const unsigned c = kvg__slug_band(bands, bands_index + (header_x >> 16u) + i);
+        const koi_f32_2 q1 = kvg__slug_point(curves, c);
+        const koi_f32_2 q2 = kvg__slug_point(curves, c + 1u);
+        const koi_f32_2 q3 = kvg__slug_point(curves, c + 2u);
+        const koi_f32_2 p1 = koi_f32_2_make((q1.x - em.x) * ppe.x, (q1.y - em.y) * ppe.y);
+        const koi_f32_2 p2 = koi_f32_2_make((q2.x - em.x) * ppe.x, (q2.y - em.y) * ppe.y);
+        const koi_f32_2 p3 = koi_f32_2_make((q3.x - em.x) * ppe.x, (q3.y - em.y) * ppe.y);
+        if (fmaxf(fmaxf(p1.x, p2.x), p3.x) < -0.5f) break;
+        const unsigned code = kvg__slug_root_code(p1.y, p2.y, p3.y);
+        if (code != 0u)
+        {
+            const koi_f32_2 r = kvg__slug_roots(p1, p2, p3);
+            if ((code & 1u) != 0u) xcov += fminf(fmaxf(r.x + 0.5f, 0.0f), 1.0f);
+            if ((code >> 1u) != 0u) xcov -= fminf(fmaxf(r.y + 0.5f, 0.0f), 1.0f);
+            xwgt = fmaxf(xwgt, fminf(fmaxf(1.0f - fabsf(r.x) * 2.0f, 0.0f), 1.0f));
+            xwgt = fmaxf(xwgt, fminf(fmaxf(1.0f - fabsf(r.y) * 2.0f, 0.0f), 1.0f));
+        }
+    }
+
+    float ycov = 0.0f;
+    float ywgt = 0.0f;
+    for (unsigned i = 0u; i < (header_y & 0xffffu); i++)
+    {
+        const unsigned c = kvg__slug_band(bands, bands_index + (header_y >> 16u) + i);
+        const koi_f32_2 q1 = kvg__slug_point(curves, c);
+        const koi_f32_2 q2 = kvg__slug_point(curves, c + 1u);
+        const koi_f32_2 q3 = kvg__slug_point(curves, c + 2u);
+        // the vertical band's crossings: x and y swapped
+        const koi_f32_2 p1 = koi_f32_2_make((q1.y - em.y) * ppe.y, (q1.x - em.x) * ppe.x);
+        const koi_f32_2 p2 = koi_f32_2_make((q2.y - em.y) * ppe.y, (q2.x - em.x) * ppe.x);
+        const koi_f32_2 p3 = koi_f32_2_make((q3.y - em.y) * ppe.y, (q3.x - em.x) * ppe.x);
+        if (fmaxf(fmaxf(p1.x, p2.x), p3.x) < -0.5f) break;
+        const unsigned code = kvg__slug_root_code(p1.y, p2.y, p3.y);
+        if (code != 0u)
+        {
+            const koi_f32_2 r = kvg__slug_roots(p1, p2, p3);
+            if ((code & 1u) != 0u) ycov -= fminf(fmaxf(r.x + 0.5f, 0.0f), 1.0f);
+            if ((code >> 1u) != 0u) ycov += fminf(fmaxf(r.y + 0.5f, 0.0f), 1.0f);
+            ywgt = fmaxf(ywgt, fminf(fmaxf(1.0f - fabsf(r.x) * 2.0f, 0.0f), 1.0f));
+            ywgt = fmaxf(ywgt, fminf(fmaxf(1.0f - fabsf(r.y) * 2.0f, 0.0f), 1.0f));
+        }
+    }
+
+    const float coverage = fmaxf(
+        fabsf(xcov * xwgt + ycov * ywgt) / fmaxf(xwgt + ywgt, 1.0f / 65536.0f),
+        fminf(fabsf(xcov), fabsf(ycov))
+    );
+    if (even_odd)
+    {
+        const float h = coverage * 0.5f;
+        return 1.0f - fabsf((h - floorf(h)) * 2.0f - 1.0f);
+    }
+    return fminf(fmaxf(coverage, 0.0f), 1.0f);
+}
+
+__host__ __device__ static float kvg__analytic_coverage(
+    const koi_u32_4 * const data,
+    const unsigned offset,
+    const koi_f32_2 p,
+    koi_texture2d masks,
+    koi_texture2d slug_curves,
+    koi_utexture2d slug_bands
+)
+{
+    const koi_f32_4 m = kvg__u32_4_as_f32_4(data[offset + 1u]);
+    const koi_u32_4 h = data[offset + 2u];
+    const unsigned flags = h.z;
+    const unsigned kind = flags & kvg__coverage_tag_kind_mask;
+    const koi_f32_2 local = koi_f32_2_make(
+        m.x * p.x + m.z * p.y + koi_u32_as_f32(h.x),
+        m.y * p.x + m.w * p.y + koi_u32_as_f32(h.y)
+    );
+    const unsigned params = offset + KVG__ANALYTIC_HEADER;
+    float c = 0.0f;
+    if (kind == kvg__coverage_tag_rectangle)
+    {
+        const koi_f32_4 r = kvg__u32_4_as_f32_4(data[params]);
+        const float ax = fminf(fmaxf(fminf(p.x + 0.5f, r.z) - fmaxf(p.x - 0.5f, r.x), 0.0f), 1.0f);
+        const float ay = fminf(fmaxf(fminf(p.y + 0.5f, r.w) - fmaxf(p.y - 0.5f, r.y), 0.0f), 1.0f);
+        c = ax * ay;
+    }
+    else if (kind == kvg__coverage_tag_blur)
+    {
+        const koi_f32_4 size = kvg__u32_4_as_f32_4(data[params]);
+        c = kvg__blur_coverage(
+            local, size.x, size.y,
+            kvg__u32_4_as_f32_4(data[params + 1u]),
+            kvg__u32_4_as_f32_4(data[params + 2u])
+        );
+        if ((flags & KVG__ANALYTIC_BORDER) != 0u)
+        {
+            const koi_f32_4 inner = kvg__u32_4_as_f32_4(data[params + 3u]);
+            const float ci = kvg__blur_coverage(
+                koi_f32_2_make(local.x - size.z, local.y - size.w), inner.x, inner.y,
+                kvg__u32_4_as_f32_4(data[params + 4u]),
+                kvg__u32_4_as_f32_4(data[params + 5u])
+            );
+            c = fminf(fmaxf(c - ci, 0.0f), 1.0f);
+        }
+    }
+    else if (kind == kvg__coverage_tag_mask)
+    {
+        c = kvg__mask_coverage(masks, kvg__u32_4_as_f32_4(data[params]), (flags >> 8u) & 3u, local);
+    }
+    else if (kind == kvg__coverage_tag_slug)
+    {
+        c = kvg__slug_coverage(
+            slug_curves, slug_bands,
+            data[params], kvg__u32_4_as_f32_4(data[params + 1u]),
+            local, koi_f32_2_make(fabsf(m.x) + fabsf(m.z), fabsf(m.y) + fabsf(m.w)),
+            (flags & KVG__ANALYTIC_EVEN_ODD) != 0u
+        );
+    }
+    if ((flags & KVG__ANALYTIC_INVERT) != 0u) c = 1.0f - c;
+    return c;
+}
+
+
+/************** ANALYTIC DRAWS ****************/
+
+static koi_u32_4 kvg__f32_4_bits(const float x, const float y, const float z, const float w)
+{
+    koi_u32_4 v;
+    KVG_MEMCPY(&v.x, &x, 4);
+    KVG_MEMCPY(&v.y, &y, 4);
+    KVG_MEMCPY(&v.z, &z, 4);
+    KVG_MEMCPY(&v.w, &w, 4);
+    return v;
+}
+
+static void kvg__analytic_header(
+    koi_u32_4 * const record,
+    const kvg_bounds * const bounds,
+    const kvg_transform * const to_local,
+    const kvg_u32 flags
+)
+{
+    record[0] = kvg__f32_4_bits(bounds->min.x, bounds->min.y, bounds->max.x, bounds->max.y);
+    record[1] = kvg__f32_4_bits(to_local->c[0], to_local->c[1], to_local->c[2], to_local->c[3]);
+    record[2] = kvg__f32_4_bits(to_local->c[4], to_local->c[5], 0.0f, 0.0f);
+    record[2].z = flags;
+}
+
+static kvg_result kvg__encoder_push_analytic(
+    kvg__encoder * const encoder,
+    const kvg__coverage_tag kind,
+    const koi_u32_4 * const record,
+    const kvg_u32 record_n,
+    const kvg_brush brush,
+    const kvg_transform * const brush_transform,
+    const kvg_mix mix,
+    const float opacity
+)
+{
+    KVG_ASSERT(kvg__coverage_is_analytic(kind));
+    KVG_ASSERT(record_n == kvg__coverage_tag_data_size(kind));
+    KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len);
+    if (!(opacity > 0.0f)) return kvg_ok;
+
+    kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(&encoder->coverage_tags, &encoder->allocator);
+    if (coverage_tag == KVG_NULL) return kvg_alloc;
+    *coverage_tag = kind | kvg__coverage_tag_fill;
+
+    for (kvg_u32 i = 0; i < record_n; i++)
+    {
+        koi_u32_4 * const word = kvg__brush_data_append_alloc(&encoder->coverage_data, &encoder->allocator);
+        if (word == KVG_NULL) return kvg_alloc;
+        *word = record[i];
+    }
+    encoder->analytic_n++;
+
+    return kvg__encoder_push_draw(encoder, brush, brush_transform, mix, opacity < 1.0f ? opacity : 1.0f);
+}
+
+// the scope's transform onto the target, and its inverse for brushes
+static void kvg__api_draw_transforms(const kvg_api * const api, kvg_transform * const transform, kvg_transform * const brush_transform)
+{
+    *transform = kvg__api_get_current_scope()->transform;
+    kvg_transform_then_translate(transform, (float)api->viewport.x, (float)api->viewport.y);
+    *brush_transform = *transform;
+    kvg_transform_inverse(brush_transform);
+}
+
+static kvg_bool kvg__api_is_gles(void)
+{
+    return koi_context_get_backend(KVG_NULL) == KOI_BACKEND_GLES20;
+}
+
+KVG_EXPORT kvg_result kvg_draw_rect(const float x, const float y, const float width, const float height)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    if (!kvg__scope_has_fill(scope) && !kvg__scope_has_stroke(scope)) return kvg_ok;
+    if (!(scope->object_opacity > 0.0f)) return kvg_ok;
+
+    kvg_transform transform, brush_transform;
+    kvg__api_draw_transforms(api, &transform, &brush_transform);
+    // off-axis terms this small move a corner far less than a pixel
+    const float scale = fmaxf(fmaxf(fabsf(transform.c[0]), fabsf(transform.c[1])), fmaxf(fabsf(transform.c[2]), fabsf(transform.c[3])));
+    const float tiny = 1e-6f * scale;
+    const kvg_bool axis_aligned =
+        (fabsf(transform.c[1]) <= tiny && fabsf(transform.c[2]) <= tiny) ||
+        (fabsf(transform.c[0]) <= tiny && fabsf(transform.c[3]) <= tiny);
+
+    // a path when the rect isn't axis-aligned on the target, has a stroke,
+    // or on OpenGL ES 2.0 (no analytic coverage there)
+    if (!axis_aligned || kvg__scope_has_stroke(scope) || kvg__api_is_gles())
+    {
+        KVG_TRY(kvg_begin_path());
+        KVG_TRY(kvg_move_to(x, y));
+        KVG_TRY(kvg_line_to(x + width, y));
+        KVG_TRY(kvg_line_to(x + width, y + height));
+        KVG_TRY(kvg_line_to(x, y + height));
+        KVG_TRY(kvg_close());
+        return kvg_end_path();
+    }
+
+    kvg_bounds bounds;
+    kvg_bounds_init(&bounds, KVG_MIN(x, x + width), KVG_MIN(y, y + height), KVG_MAX(x, x + width), KVG_MAX(y, y + height));
+    kvg_bounds_transform_in_place(&bounds, &transform);
+    if (!(bounds.min.x < bounds.max.x) || !(bounds.min.y < bounds.max.y)) return kvg_ok;
+
+    koi_u32_4 record[KVG__ANALYTIC_HEADER + 1u];
+    kvg__analytic_header(record, &bounds, &(kvg_transform)KVG_IDENTITY, kvg__coverage_tag_rectangle);
+    record[KVG__ANALYTIC_HEADER] = kvg__f32_4_bits(bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y);
+
+    KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
+        &api->encoder, kvg__coverage_tag_rectangle, record, KVG__ANALYTIC_HEADER + 1u,
+        scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity
+    ));
+    return kvg_ok;
+}
+
+typedef struct kvg__blur_shape
+{
+    kvg_point translate;   // target pixels -> the rect's space: the 2x2 of to_local, then this
+    float width, height;
+    float exponent, recip_exponent, scale, stddev_inv;
+    float min_edge, w, h, r1;
+} kvg__blur_shape;
+
+// as scriblz (after vello_cpu's blurred rounded rectangle)
+static void kvg__blur_shape_init(
+    kvg__blur_shape * const shape,
+    const kvg_transform * const to_local,
+    const kvg_bounds * const rect,
+    float radius,
+    float stddev
+)
+{
+    const float width = rect->max.x - rect->min.x;
+    const float height = rect->max.y - rect->min.y;
+    const float min_edge = fminf(width, height);
+    radius = fminf(fmaxf(radius, 0.0f), 0.5f * min_edge);
+    stddev = fmaxf(stddev, 1e-6f);
+    const float rmax = 0.5f * min_edge;
+    const float r0 = fminf(sqrtf(radius * radius + 1.15f * 1.15f * stddev * stddev), rmax);
+    const float r1 = fminf(sqrtf(radius * radius + 4.0f * stddev * stddev), rmax);
+    const float exponent = 2.0f * r1 / r0;
+    const float stddev_inv = 1.0f / stddev;
+    const float ew = 0.5f * stddev_inv * width;
+    const float eh = 0.5f * stddev_inv * height;
+    const float delta = 1.25f * stddev * (expf(-ew * ew) - expf(-eh * eh));
+    const float w = width + fminf(delta, 0.0f);
+    const float h = height - fmaxf(delta, 0.0f);
+
+    *shape = (kvg__blur_shape){
+        .translate = { to_local->c[4] - rect->min.x, to_local->c[5] - rect->min.y },
+        .width = width,
+        .height = height,
+        .exponent = exponent,
+        .recip_exponent = 1.0f / exponent,
+        .scale = 0.5f * kvg__erf7(stddev_inv * 0.5f * (fmaxf(w, h) - 0.5f * radius)),
+        .stddev_inv = stddev_inv,
+        .min_edge = min_edge,
+        .w = w,
+        .h = h,
+        .r1 = r1,
+    };
+}
+
+KVG_EXPORT kvg_result kvg_draw_blur(const kvg_blur * const blur)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ENSURE_GUARD(api, kvg_error, !kvg__api_is_gles());
+
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    if (!kvg__scope_has_fill(scope)) return kvg_ok;
+    if (!(scope->object_opacity > 0.0f)) return kvg_ok;
+
+    const kvg_bool empty = !(blur->rect.min.x < blur->rect.max.x) || !(blur->rect.min.y < blur->rect.max.y);
+    if (empty && !blur->invert) return kvg_ok;
+    const kvg_bool border = blur->border &&
+        blur->inner_rect.min.x < blur->inner_rect.max.x && blur->inner_rect.min.y < blur->inner_rect.max.y;
+
+    kvg_transform transform, brush_transform;
+    kvg__api_draw_transforms(api, &transform, &brush_transform);
+    kvg_transform to_target = transform;
+    if (blur->transform != KVG_NULL) kvg_transform_mul(&to_target, blur->transform);
+    kvg_transform to_local = to_target;
+    kvg_transform_inverse(&to_local);
+
+    // the blur reaches 2.5 standard deviations past the rect; inverted, everywhere
+    kvg_bounds bounds;
+    if (blur->invert)
+    {
+        kvg_bounds_init(&bounds, -1e30f, -1e30f, 1e30f, 1e30f);
+    }
+    else
+    {
+        const float reach = 2.5f * fmaxf(blur->stddev, 0.0f);
+        bounds = blur->rect;
+        kvg_bounds_inflate_in_place(&bounds, (kvg_point){ reach, reach });
+        kvg_bounds_transform_in_place(&bounds, &to_target);
+    }
+
+    kvg__blur_shape outer = {0};
+    kvg__blur_shape inner = {0};
+    if (!empty) kvg__blur_shape_init(&outer, &to_local, &blur->rect, blur->radius, blur->stddev);
+    if (border) kvg__blur_shape_init(&inner, &to_local, &blur->inner_rect, blur->inner_radius, blur->stddev);
+
+    kvg_transform record_local = to_local;
+    record_local.c[4] = outer.translate.x;
+    record_local.c[5] = outer.translate.y;
+    const kvg_u32 flags = kvg__coverage_tag_blur |
+        (blur->invert ? KVG__ANALYTIC_INVERT : 0u) |
+        (border ? KVG__ANALYTIC_BORDER : 0u);
+
+    koi_u32_4 record[KVG__ANALYTIC_HEADER + 6u];
+    kvg__analytic_header(record, &bounds, &record_local, flags);
+    koi_u32_4 * const params = record + KVG__ANALYTIC_HEADER;
+    params[0] = kvg__f32_4_bits(
+        outer.width, outer.height,
+        border ? outer.translate.x - inner.translate.x : 0.0f,
+        border ? outer.translate.y - inner.translate.y : 0.0f
+    );
+    params[1] = kvg__f32_4_bits(outer.exponent, outer.recip_exponent, outer.scale, outer.stddev_inv);
+    params[2] = kvg__f32_4_bits(outer.min_edge, outer.w, outer.h, outer.r1);
+    params[3] = kvg__f32_4_bits(inner.width, inner.height, 0.0f, 0.0f);
+    params[4] = kvg__f32_4_bits(inner.exponent, inner.recip_exponent, inner.scale, inner.stddev_inv);
+    params[5] = kvg__f32_4_bits(inner.min_edge, inner.w, inner.h, inner.r1);
+    if (empty)
+    {
+        // inverted and empty: covers everything (coverage 0, inverted)
+        params[1] = kvg__f32_4_bits(1.0f, 1.0f, 0.0f, 0.0f);
+    }
+
+    KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
+        &api->encoder, kvg__coverage_tag_blur, record, KVG__ANALYTIC_HEADER + 6u,
+        scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity
+    ));
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_draw_mask(const kvg_mask * const mask)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ENSURE_GUARD(api, kvg_error, !kvg__api_is_gles());
+
+    const kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->masks, mask->mask_id);
+    KVG_ENSURE_GUARD(api, kvg_error, allocation != KVG_NULL);
+    KVG_ENSURE_GUARD(api, kvg_error, mask->quality <= kvg_quality_high);
+
+    kvg_u32 x = allocation->rect.x;
+    kvg_u32 y = allocation->rect.y;
+    kvg_u32 width = allocation->rect.width;
+    kvg_u32 height = allocation->rect.height;
+    if (mask->rect != KVG_NULL)
+    {
+        KVG_ENSURE_GUARD(api, kvg_error, mask->rect->min.x <= mask->rect->max.x && mask->rect->max.x <= width);
+        KVG_ENSURE_GUARD(api, kvg_error, mask->rect->min.y <= mask->rect->max.y && mask->rect->max.y <= height);
+        x += mask->rect->min.x;
+        y += mask->rect->min.y;
+        width = (kvg_u32)(mask->rect->max.x - mask->rect->min.x);
+        height = (kvg_u32)(mask->rect->max.y - mask->rect->min.y);
+    }
+
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    if (!kvg__scope_has_fill(scope)) return kvg_ok;
+    if (!(scope->object_opacity > 0.0f)) return kvg_ok;
+    if ((width == 0 || height == 0) && !mask->invert) return kvg_ok;
+
+    kvg_transform transform, brush_transform;
+    kvg__api_draw_transforms(api, &transform, &brush_transform);
+    kvg_transform to_target = transform;
+    if (mask->transform != KVG_NULL) kvg_transform_mul(&to_target, mask->transform);
+    kvg_transform to_local = to_target;
+    kvg_transform_inverse(&to_local);
+
+    kvg_bounds bounds;
+    if (mask->invert)
+    {
+        kvg_bounds_init(&bounds, -1e30f, -1e30f, 1e30f, 1e30f);
+    }
+    else
+    {
+        kvg_bounds_init(&bounds, 0.0f, 0.0f, (float)width, (float)height);
+        kvg_bounds_transform_in_place(&bounds, &to_target);
+    }
+
+    const kvg_u32 flags = kvg__coverage_tag_mask |
+        (mask->invert ? KVG__ANALYTIC_INVERT : 0u) |
+        ((kvg_u32)mask->quality << 8u);
+    koi_u32_4 record[KVG__ANALYTIC_HEADER + 1u];
+    kvg__analytic_header(record, &bounds, &to_local, flags);
+    record[KVG__ANALYTIC_HEADER] = kvg__f32_4_bits((float)x, (float)y, (float)width, (float)height);
+
+    KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
+        &api->encoder, kvg__coverage_tag_mask, record, KVG__ANALYTIC_HEADER + 1u,
+        scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity
+    ));
+    return kvg_ok;
+}
+
+KVG_EXPORT slugz_bundle * kvg_get_slug_bundle()
+{
+    kvg_api * const api = kvg_get_api();
+    return api == KVG_NULL ? KVG_NULL : api->slugs;
+}
+
+KVG_EXPORT kvg_result kvg_draw_slug(const kvg_slug * const slug)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ENSURE_GUARD(api, kvg_error, !kvg__api_is_gles());
+
+    if (slug->id == SLUGZ_EMPTY_PATH) return kvg_ok;
+    const slugz_shape * const shape = slugz_bundle_get_shape(api->slugs, slug->id);
+    KVG_ENSURE_GUARD(api, kvg_error, shape != KVG_NULL);
+
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    if (!kvg__scope_has_fill(scope)) return kvg_ok;
+    if (!(scope->object_opacity > 0.0f)) return kvg_ok;
+
+    kvg_transform transform, brush_transform;
+    kvg__api_draw_transforms(api, &transform, &brush_transform);
+    kvg_transform to_target = transform;
+    if (slug->transform != KVG_NULL) kvg_transform_mul(&to_target, slug->transform);
+    kvg_transform_mul(&to_target, &(kvg_transform)KVG_TRANSLATE(slug->x, slug->y));
+    kvg_transform to_local = to_target;
+    kvg_transform_inverse(&to_local);
+
+    kvg_bounds bounds;
+    kvg_bounds_init(&bounds, shape->bounds.min.x, shape->bounds.min.y, shape->bounds.max.x, shape->bounds.max.y);
+    kvg_bounds_transform_in_place(&bounds, &to_target);
+
+    const kvg_u32 flags = kvg__coverage_tag_slug |
+        (scope->fill == kvg_fill_even_odd ? KVG__ANALYTIC_EVEN_ODD : 0u);
+    koi_u32_4 record[KVG__ANALYTIC_HEADER + 2u];
+    kvg__analytic_header(record, &bounds, &to_local, flags);
+    record[KVG__ANALYTIC_HEADER] = (koi_u32_4){
+        shape->bands_index,
+        (shape->horizontal_bands_len & 0xffffu) | (shape->vertical_bands_len << 16u),
+        0u,
+        0u,
+    };
+    record[KVG__ANALYTIC_HEADER + 1u] = kvg__f32_4_bits(shape->bounds.min.x, shape->bounds.min.y, shape->bounds.max.x, shape->bounds.max.y);
+
+    const kvg_size analytic_n = api->encoder.analytic_n;
+    KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
+        &api->encoder, kvg__coverage_tag_slug, record, KVG__ANALYTIC_HEADER + 2u,
+        scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity
+    ));
+    if (api->encoder.analytic_n > analytic_n) api->encoder.slug_n++;
+    return kvg_ok;
+}
+
 /************** GPU: TILE ****************/
 
 #define KVG__TILE_WIDTH 4u
@@ -7842,6 +8759,42 @@ void kvg__tile_lines(
     kvg__tile_walk(line, line_i, tb, tiles, base, tiles_capacity, kvg_true);
 }
 
+__compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
+void kvg__tile_analytic(
+    const kvg__frame_info * const info,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const koi_u32_4 * const coverage_data,
+    const unsigned * const draw_clip_indices,
+    const kvg__bbox * const layer_clips,
+    kvg__tile * const tiles,
+    _Atomic unsigned * const bump,
+    const unsigned tiles_capacity
+)
+{
+    const unsigned draw = koi_global_id.x;
+    if (draw >= info[0].draws_n) return;
+    if (!kvg__coverage_is_analytic(kvg__tag_byte(coverage_tag_words, draw) & kvg__coverage_tag_kind_mask)) return;
+
+    const unsigned offset = kvg__coverage_tag_prefix_tag_monoid(coverage_tag_words, coverage_monoids, draw).data_offset;
+    const kvg__bbox px = kvg__analytic_pixels(
+        coverage_data, offset, kvg__draw_clip_bounds(info[0], draw_clip_indices, layer_clips, draw)
+    );
+    if (px.x0 >= px.x1 || px.y0 >= px.y1) return;
+
+    const unsigned i = atomic_fetch_add_explicit(&bump[kvg__bump_slot_tiles], 1u, memory_order_relaxed);
+    if (i >= tiles_capacity)
+    {
+        atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_tile, memory_order_relaxed);
+        return;
+    }
+    kvg__tile tile;
+    tile.coverage_index = draw;
+    tile.xy = (unsigned)px.x0 / KVG__TILE_WIDTH | (((unsigned)px.y0 / KVG__TILE_HEIGHT) << 16u);
+    tile.line = KVG__TILE_ANALYTIC;
+    tiles[i] = tile;
+}
+
 static kvg_result kvg__tile_launch(
     koi_dptr(kvg__line) lines,
     koi_dptr(kvg__frame_info) info,
@@ -7981,6 +8934,7 @@ __host__ __device__ static kvg__strip_monoid kvg__strip_monoid_identity(void)
     m.acc1 = 0.0f;
     m.acc2 = 0.0f;
     m.acc3 = 0.0f;
+    m.alphas = 0u;
     return m;
 }
 
@@ -7994,6 +8948,7 @@ __host__ __device__ static kvg__strip_monoid kvg__strip_monoid_combine(const kvg
     m.acc1 = reset ? b.acc1 : a.acc1 + b.acc1;
     m.acc2 = reset ? b.acc2 : a.acc2 + b.acc2;
     m.acc3 = reset ? b.acc3 : a.acc3 + b.acc3;
+    m.alphas = a.alphas + b.alphas;
     return m;
 }
 
@@ -8244,7 +9199,7 @@ __host__ __device__ static unsigned kvg__strip_solid(const kvg__strip strip)
 
 __host__ __device__ static unsigned kvg__strip_rows(const kvg__strip strip)
 {
-    return strip.widths >> 24u;
+    return (strip.widths >> 24u) & 0xfu;
 }
 
 __device__ static void kvg__dispatch_write(unsigned * const dispatch, const unsigned slot, const unsigned n)
@@ -8312,6 +9267,14 @@ void kvg__strip_locate(
     const unsigned l = location_indices[i];
     location_tiles[l] = i;
 
+    if (tile.line == KVG__TILE_ANALYTIC)
+    {
+        kvg__strip_monoid m = kvg__strip_monoid_identity();
+        m.starts = 3u;
+        inputs[l] = m;
+        return;
+    }
+
     const kvg__bbox clip = kvg__draw_clip_bounds(info[0], draw_clip_indices, layer_clips, tile.coverage_index);
     kvg__strip_cell cell;
     kvg__strip_cell_build(
@@ -8328,6 +9291,7 @@ void kvg__strip_locate(
     m.acc1 = cell.acc[1];
     m.acc2 = cell.acc[2];
     m.acc3 = cell.acc[3];
+    m.alphas = 1u;
     inputs[l] = m;
 }
 
@@ -8371,7 +9335,8 @@ void kvg__strip_alphas(
     const unsigned * const location_tiles,
     const kvg__strip_monoid * const monoids,
     unsigned * const alphas,
-    kvg__strip_span * const spans
+    kvg__strip_span * const spans,
+    const unsigned alphas_capacity
 )
 {
     const unsigned l = koi_global_id.x;
@@ -8381,6 +9346,13 @@ void kvg__strip_alphas(
     const unsigned i = location_tiles[l];
     const unsigned end = location_tiles[l + 1u];
     const kvg__tile tile = tiles[i];
+    const kvg__strip_monoid ex = monoids[l];
+    if (tile.line == KVG__TILE_ANALYTIC)
+    {
+        spans[ex.starts >> 1u].first = l;
+        return;
+    }
+
     const kvg__bbox clip = kvg__draw_clip_bounds(info[0], draw_clip_indices, layer_clips, tile.coverage_index);
     const unsigned x = kvg__tile_x(tile.xy);
     kvg__strip_cell cell;
@@ -8388,7 +9360,6 @@ void kvg__strip_alphas(
 
     const kvg_bool row_start = i == 0u || !kvg__tile_same_row(tiles[i - 1u], tile);
     const kvg_bool strip_start = i == 0u || kvg__strip_starts(tiles[i - 1u], tile);
-    const kvg__strip_monoid ex = monoids[l];
     const int winding = row_start ? 0 : ex.winding;
     float acc[4];
     acc[0] = row_start ? 0.0f : ex.acc0;
@@ -8404,7 +9375,7 @@ void kvg__strip_alphas(
         {
             word |= kvg__strip_alpha(acc[r] + cell.area[c * 4u + r], even_odd) << (8u * r);
         }
-        alphas[l * 4u + c] = word;
+        if (ex.alphas < alphas_capacity) alphas[ex.alphas * 4u + c] = word;
     }
 
     const unsigned strip_i = (ex.starts >> 1u) + (strip_start ? 1u : 0u) - 1u;
@@ -8420,14 +9391,26 @@ void kvg__strip_alphas(
 
 __compute__ koi_workgroup_size(1, 1, 1)
 void kvg__strip_spans(
+    _Atomic unsigned * const bump,
     unsigned * const dispatch,
     unsigned * const sizes,
     const kvg__strip_monoid * const monoids,
-    unsigned * const counts
+    unsigned * const counts,
+    const unsigned alphas_capacity
 )
 {
     const unsigned locations_n = sizes[kvg__strip_size_locations] - 1u;
-    const unsigned spans_n = monoids[locations_n].starts >> 1u;
+    unsigned spans_n = monoids[locations_n].starts >> 1u;
+    if (locations_n > 0u)
+    {
+        const unsigned alphas_n = monoids[locations_n].alphas;
+        atomic_store_explicit(&bump[kvg__bump_slot_locations], alphas_n, memory_order_relaxed);
+        if (alphas_n > alphas_capacity)
+        {
+            atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_strip, memory_order_relaxed);
+            spans_n = 0u;
+        }
+    }
     counts[spans_n] = 0u;
     sizes[kvg__strip_size_spans] = spans_n + 1u;
     kvg__dispatch_write(dispatch, kvg__dispatch_slot_spans, spans_n);
@@ -8451,6 +9434,7 @@ void kvg__strip_count(
     const kvg__bbox * const layer_clips,
     const unsigned * const sizes,
     const unsigned * const location_tiles,
+    const kvg__strip_monoid * const monoids,
     const unsigned * const alphas,
     kvg__strip_span * const spans,
     unsigned * const counts
@@ -8461,6 +9445,11 @@ void kvg__strip_count(
 
     const kvg__strip_span span = spans[s];
     const kvg__tile tile = tiles[location_tiles[span.first]];
+    if (tile.line == KVG__TILE_ANALYTIC)
+    {
+        counts[s] = 1u;
+        return;
+    }
     const kvg__bbox clip = kvg__draw_clip_bounds(info[0], draw_clip_indices, layer_clips, tile.coverage_index);
     const unsigned rows = kvg__strip_rows_in(kvg__tile_y(tile.xy) * KVG__TILE_HEIGHT, clip);
     if (rows == 0u)
@@ -8471,7 +9460,7 @@ void kvg__strip_count(
 
     const unsigned tx0 = kvg__tile_x(tile.xy);
     const unsigned dense_start = tx0 * KVG__TILE_WIDTH;
-    const unsigned column0 = span.first * 4u;
+    const unsigned column0 = monoids[span.first].alphas * 4u;
     const kvg__strip_first f = kvg__strip_first_of(span, tx0, clip);
     unsigned x = f.x;
     unsigned d_end = f.dense_end;
@@ -8494,6 +9483,10 @@ void kvg__strip_emit(
     const kvg__bbox * const layer_clips,
     const unsigned * const sizes,
     const unsigned * const location_tiles,
+    const kvg__strip_monoid * const monoids,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const koi_u32_4 * const coverage_data,
     const kvg__strip_span * const spans,
     const unsigned * const offsets,
     kvg__strip * const strips,
@@ -8509,6 +9502,18 @@ void kvg__strip_emit(
     const kvg__strip_span span = spans[s];
     const kvg__tile tile = tiles[location_tiles[span.first]];
     const kvg__bbox clip = kvg__draw_clip_bounds(info[0], draw_clip_indices, layer_clips, tile.coverage_index);
+    if (tile.line == KVG__TILE_ANALYTIC)
+    {
+        const unsigned offset = kvg__coverage_tag_prefix_tag_monoid(coverage_tag_words, coverage_monoids, tile.coverage_index).data_offset;
+        const kvg__bbox px = kvg__analytic_pixels(coverage_data, offset, clip);
+        kvg__strip rect;
+        rect.xy = (unsigned)px.x0 | ((unsigned)px.y0 << 16u);
+        rect.widths = (unsigned)(px.x1 - px.x0) | ((unsigned)(px.y1 - px.y0) << 16u) | KVG__STRIP_RECT;
+        rect.alpha = offset;
+        rect.coverage_index = tile.coverage_index;
+        if (base < strips_capacity) strips[base] = rect;
+        return;
+    }
     const unsigned tx0 = kvg__tile_x(tile.xy);
     const unsigned y = kvg__tile_y(tile.xy) * KVG__TILE_HEIGHT;
     const unsigned rows = kvg__strip_rows_in(y, clip) << 24u;
@@ -8526,7 +9531,7 @@ void kvg__strip_emit(
     {
         strip.xy = x | (y << 16u);
         strip.widths = (d_end - x) | (solid << 12u) | rows;
-        strip.alpha = span.first * 4u + (x - tx0 * KVG__TILE_WIDTH);
+        strip.alpha = monoids[span.first].alphas * 4u + (x - tx0 * KVG__TILE_WIDTH);
         if (base < strips_capacity) strips[base] = strip;
         k = 1u;
     }
@@ -8620,6 +9625,7 @@ typedef struct kvg__strip_buffers
     koi_dptr(kvg_u32) offsets_reduced;
     koi_dptr(kvg_u32) alphas;
     koi_dptr(kvg__strip) strips;
+    koi_dptr(koi_u32_4) coverage_data;
     koi_dptr(kvg_u32) schedule_draws;
     koi_dptr(kvg_u32) schedule_firsts;
     koi_dptr(kvg_u32) draw_args;
@@ -8632,6 +9638,7 @@ static kvg_result kvg__strip_launch(
     const kvg__strip_buffers b,
     const kvg_u32 tiles_capacity,
     const kvg_u32 locations_capacity,
+    const kvg_u32 alphas_capacity,
     const kvg_u32 strips_capacity
 )
 {
@@ -8664,12 +9671,15 @@ static kvg_result kvg__strip_launch(
         kvg__strip_alphas, b.dispatch + kvg__dispatch_slot_locations,
         b.tiles, b.lines, b.info, b.draw_clip_indices, b.layer_clips,
         b.coverage_tags, b.coverage_monoids, b.styles,
-        sizes, b.location_tiles, b.monoids, b.alphas, b.spans
+        sizes, b.location_tiles, b.monoids, b.alphas, b.spans, alphas_capacity
     ));
-    KVG__STRIP_TRY(koi_launch(kvg__strip_spans, koi_dim3_make(1, 1, 1), (koi_dptr(void))b.dispatch, sizes, b.monoids, b.counts));
+    KVG__STRIP_TRY(koi_launch(
+        kvg__strip_spans, koi_dim3_make(1, 1, 1),
+        bump, (koi_dptr(void))b.dispatch, sizes, b.monoids, b.counts, alphas_capacity
+    ));
     KVG__STRIP_TRY(koi_launch_indirect(
         kvg__strip_count, b.dispatch + kvg__dispatch_slot_spans,
-        b.tiles, b.info, b.draw_clip_indices, b.layer_clips, sizes, b.location_tiles, b.alphas, b.spans, b.counts
+        b.tiles, b.info, b.draw_clip_indices, b.layer_clips, sizes, b.location_tiles, b.monoids, b.alphas, b.spans, b.counts
     ));
     KVG__STRIP_TRY(kvg__u32_sum_prefix_sum_indirect(
         b.counts, b.offsets_reduced, b.offsets, locations_capacity + 1u,
@@ -8677,7 +9687,9 @@ static kvg_result kvg__strip_launch(
     ));
     KVG__STRIP_TRY(koi_launch_indirect(
         kvg__strip_emit, b.dispatch + kvg__dispatch_slot_spans,
-        b.tiles, b.info, b.draw_clip_indices, b.layer_clips, sizes, b.location_tiles, b.spans, b.offsets, b.strips, strips_capacity
+        b.tiles, b.info, b.draw_clip_indices, b.layer_clips, sizes, b.location_tiles, b.monoids,
+        b.coverage_tags, b.coverage_monoids, b.coverage_data,
+        b.spans, b.offsets, b.strips, strips_capacity
     ));
     KVG__STRIP_TRY(koi_launch(kvg__strip_finish, koi_dim3_make(1, 1, 1), bump, sizes, b.offsets, strips_capacity));
     KVG__STRIP_TRY(koi_launch(
@@ -8700,6 +9712,7 @@ typedef struct kvg__strip_varyings
     unsigned alpha;
     koi_f32_2 p;                   // target pixels, for paint
     unsigned paint __flat__;       // 0: color; else the draw + 1, whose paint the fragment evaluates
+    unsigned rect __flat__;        // a KVG__STRIP_RECT strip: alpha is its coverage data offset
 } kvg__strip_varyings;
 
 __host__ __device__ static koi_f32_4 kvg__strip_paint(
@@ -8878,21 +9891,6 @@ static koi_f32_4 kvg__atlas_fetch(koi_texture2d_array atlas, const int x, const 
 }
 #endif
 
-__host__ __device__ static koi_f32_4 kvg__f32_4_mix(const koi_f32_4 a, const koi_f32_4 b, const float t)
-{
-    return koi_f32_4_make(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
-}
-
-__host__ __device__ static koi_f32_4 kvg__f32_4_madd(const koi_f32_4 acc, const koi_f32_4 v, const float w)
-{
-    return koi_f32_4_make(acc.x + v.x * w, acc.y + v.y * w, acc.z + v.z * w, acc.w + v.w * w);
-}
-
-__host__ __device__ static float kvg__f32_4_at(const koi_f32_4 v, const unsigned i)
-{
-    return i == 0u ? v.x : i == 1u ? v.y : i == 2u ? v.z : v.w;
-}
-
 __host__ __device__ static float kvg__extend_pixels(const float t, const unsigned mode, const float size)
 {
     if (mode == KVG__EXTEND_PAD) return fminf(fmaxf(t, 0.0f), size - 1.0f);
@@ -8907,23 +9905,6 @@ __host__ __device__ static koi_f32_4 kvg__atlas_texel(
 )
 {
     return kvg__atlas_fetch(atlas, (int)fminf(fmaxf(x, lo.x), hi.x), (int)fminf(fmaxf(y, lo.y), hi.y), layer);
-}
-
-__host__ __device__ static float kvg__cubic_weight(const float t, const float a, const float b, const float c, const float d)
-{
-    return t * (t * (t * d + c) + b) + a;
-}
-
-__host__ __device__ static koi_f32_4 kvg__cubic_weights(const float t)
-{
-    const float third = 1.0f / 3.0f;
-    const float sixth = 1.0f / 6.0f;
-    return koi_f32_4_make(
-        kvg__cubic_weight(t, sixth * third, -(3.0f * sixth) * third - third, (3.0f * sixth) * third + 2.0f * third, -sixth * third - third),
-        kvg__cubic_weight(t, 1.0f - (2.0f * sixth) * third, 0.0f, -3.0f + (12.0f * sixth) * third + third, 2.0f - (9.0f * sixth) * third - third),
-        kvg__cubic_weight(t, sixth * third, (3.0f * sixth) * third + third, 3.0f - (15.0f * sixth) * third - 2.0f * third, -2.0f + (9.0f * sixth) * third + third),
-        kvg__cubic_weight(t, 0.0f, 0.0f, -third, sixth * third + third)
-    );
 }
 
 __host__ __device__ static koi_f32_4 kvg__image_at(
@@ -9088,9 +10069,10 @@ __vertex__ kvg__strip_varyings kvg__strip_vs(
     const kvg__strip * const strip = &strips[schedule_firsts[schedule] + koi_instance_index];
     const unsigned x = strip->xy & 0xffffu;
     const unsigned y = strip->xy >> 16u;
-    const unsigned dense = strip->widths & 0xfffu;
-    const unsigned width = dense + ((strip->widths >> 12u) & 0xfffu);
-    const unsigned rows = strip->widths >> 24u;
+    const kvg_bool rect = (strip->widths & KVG__STRIP_RECT) != 0u;
+    unsigned dense = strip->widths & 0xfffu;
+    unsigned width = dense + ((strip->widths >> 12u) & 0xfffu);
+    const unsigned rows = (strip->widths >> 24u) & 0xfu;
 
     unsigned first = 4u;
     unsigned last = 0u;
@@ -9102,12 +10084,20 @@ __vertex__ kvg__strip_varyings kvg__strip_vs(
             last = r + 1u;
         }
     }
+    if (rect)
+    {
+        dense = 0u;
+        width = strip->widths & 0xffffu;
+        first = 0u;
+        last = (strip->widths >> 16u) & 0x7fffu;
+    }
 
     kvg__strip_varyings out;
     out.color = kvg__strip_paint(draw_tags, draw_monoids, draw_paints, strip->coverage_index);
     out.dense = dense;
     out.alpha = strip->alpha;
     out.paint = 0u;
+    out.rect = rect ? 1u : 0u;
     const kvg__draw_tag tag = draw_tags[strip->coverage_index];
     const unsigned kind = tag & kvg__draw_tag_kind_mask;
     if ((tag & kvg__draw_tag_coarse) == 0u &&
@@ -9124,7 +10114,7 @@ __vertex__ kvg__strip_varyings kvg__strip_vs(
     const kvg_bool bottom = v == 2u || v == 4u || v == 5u;
     float dx = right ? (float)width : 0.0f;
     float dy = bottom ? (float)last : (float)first;
-    if (out.color.w == 0.0f || first == 4u)
+    if (out.color.w == 0.0f || first >= last)
     {
         dx = 0.0f;
         dy = 0.0f;
@@ -9149,13 +10139,18 @@ __fragment__ koi_f32_4 kvg__strip_fs(
     const koi_u32_4 * const brush_data,
     const kvg_transform * const brush_transforms,
     const unsigned * const gradient_colors,
-    koi_texture2d_array atlas
+    const koi_u32_4 * const coverage_data,
+    koi_texture2d_array atlas,
+    koi_texture2d masks,
+    koi_texture2d slug_curves,
+    koi_utexture2d slug_bands
 )
 {
     const unsigned dx = (unsigned)in.local.x;
     const unsigned row = (unsigned)in.local.y;
     float a = 1.0f;
-    if (dx < in.dense) a = (float)((alphas[in.alpha + dx] >> (8u * row)) & 0xffu) / 255.0f;
+    if (in.rect != 0u) a = kvg__analytic_coverage(coverage_data, in.alpha, in.p, masks, slug_curves, slug_bands);
+    else if (dx < in.dense) a = (float)((alphas[in.alpha + dx] >> (8u * row)) & 0xffu) / 255.0f;
     koi_f32_4 color = in.color;
     if (in.paint != 0u)
     {
@@ -9495,7 +10490,8 @@ static kvg_result kvg__device_write_frame(
     kvg__device * const device,
     const kvg__encoder * const encoder,
     kvg__gradient_cache * const gradients,
-    const kvg__viewport viewport
+    const kvg__viewport viewport,
+    slugz_bundle * const slugs
 )
 {
     KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len);
@@ -9519,6 +10515,7 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_paints, info.draw_paints_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->brush_transforms, info.brush_transforms_n * sizeof(kvg_transform), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->brush_data, info.brush_data_n * sizeof(koi_u32_4), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_data, encoder->coverage_data.len * sizeof(koi_u32_4), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->gradient_colors, colors_bytes, &gradients_grown));
 
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->path_monoids, path_words_n * sizeof(kvg__path_monoid), KVG_NULL));
@@ -9564,6 +10561,9 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(kvg__draw_paints_write_gpu(&encoder->draw_paints, b->draw_paints, 0));
     KVG_TRY(kvg__transforms_write_gpu(&encoder->brush_transforms, b->brush_transforms, 0));
     KVG_TRY(kvg__brush_data_write_gpu(&encoder->brush_data, b->brush_data, 0));
+    KVG_TRY(kvg__brush_data_write_gpu(&encoder->coverage_data, b->coverage_data, 0));
+    b->analytic_n = (kvg_u32)encoder->analytic_n;
+    if (encoder->slug_n > 0u) KVG_TRY(kvg__device_upload_slugs(device, slugs));
     b->schedules_n = (kvg_u32)schedules_n;
     b->schedule_textures = &encoder->scheduler.span_textures;
     if (encoder->scheduler.span_draws.len > 0)
@@ -9642,7 +10642,7 @@ static kvg_result kvg__device_tile(kvg__device * const device)
     KVG_TRY(kvg__device_lines_capacity(device, &lines_capacity));
     KVG_TRY(kvg__device_tiles_capacity(device, &tiles_capacity));
 
-    return kvg__tile_launch(
+    KVG_TRY(kvg__tile_launch(
         b->lines,
         b->info_buffer,
         b->draw_clip_indices,
@@ -9652,7 +10652,25 @@ static kvg_result kvg__device_tile(kvg__device * const device)
         b->tile_dispatch,
         lines_capacity,
         tiles_capacity
+    ));
+    if (b->analytic_n == 0u || b->info.draws_n == 0u) return kvg_ok;
+
+    const kvg_u32 groups = (b->info.draws_n + KVG__TILE_WG - 1u) / KVG__TILE_WG;
+    if (groups > KOI_ALGO_MAX_GROUPS) return kvg_error;
+    const koi_result result = koi_launch(
+        kvg__tile_analytic,
+        koi_dim3_make(groups, 1, 1),
+        b->info_buffer,
+        b->coverage_tags,
+        b->coverage_monoids,
+        b->coverage_data,
+        b->draw_clip_indices,
+        b->layer_clips,
+        b->tiles,
+        (koi_dptr(void))b->bump,
+        (unsigned)(tiles_capacity < 0xffffffffu ? tiles_capacity : 0xffffffffu)
     );
+    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
 static kvg_result kvg__device_clip(kvg__device * const device)
@@ -9729,6 +10747,9 @@ static kvg_result kvg__device_strips(kvg__device * const device)
     KVG_TRY(kvg__device_tiles_capacity(device, &tiles_capacity));
     KVG_TRY(kvg__device_locations_capacity(device, &locations_capacity));
     KVG_TRY(kvg__device_strips_capacity(device, &strips_capacity));
+    // analytic locations have no alpha columns: room for one per entry
+    const kvg_size alphas_capacity = locations_capacity > 0xfffffffeu ? 0xfffffffeu : locations_capacity;
+    locations_capacity += b->analytic_n;
     if (tiles_capacity > 0xfffffffeu) tiles_capacity = 0xfffffffeu;
     if (locations_capacity > 0xfffffffeu) locations_capacity = 0xfffffffeu;
     if (strips_capacity > 0xffffffffu) strips_capacity = 0xffffffffu;
@@ -9773,12 +10794,13 @@ static kvg_result kvg__device_strips(kvg__device * const device)
         .offsets_reduced = b->strip_offsets_reduced,
         .alphas = b->alphas,
         .strips = b->strips,
+        .coverage_data = b->coverage_data,
         .schedule_draws = b->schedule_draws,
         .schedule_firsts = b->schedule_firsts,
         .draw_args = b->draw_args,
         .schedules_n = b->schedules_n,
     };
-    return kvg__strip_launch(sb, (kvg_u32)tiles_capacity, (kvg_u32)locations_capacity, (kvg_u32)strips_capacity);
+    return kvg__strip_launch(sb, (kvg_u32)tiles_capacity, (kvg_u32)locations_capacity, (kvg_u32)alphas_capacity, (kvg_u32)strips_capacity);
 }
 
 static koi_format kvg__target_koi_format(const kvg_target_format format)
@@ -9813,6 +10835,99 @@ static kvg_result kvg__device_atlas_reserve(kvg__device * const device, const kv
             .depth_or_layers = (uint32_t)options->atlas_layers
         ),
         &device->atlas
+    );
+    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+static kvg_result kvg__device_masks_reserve(kvg__device * const device, const kvg_options * const options)
+{
+    if (device->masks != KVG_NULL) return kvg_ok;
+    const koi_result result = koi_texture_create(
+        koi_texture_desc(.format = KOI_FORMAT_R8_UNORM, .width = options->mask_atlas_dimensions.x, .height = options->mask_atlas_dimensions.y),
+        &device->masks
+    );
+    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+// a slug texture with at least rows rows (KVG__SLUG_TEXTURE_WIDTH texels each)
+static kvg_result kvg__device_slug_texture(
+    koi_texture ** const texture,
+    kvg_u32 * const texture_rows,
+    const kvg_u32 rows,
+    const koi_format format
+)
+{
+    if (*texture != KVG_NULL && *texture_rows >= rows) return kvg_ok;
+    const kvg_u32 n = KVG_MAX(rows, KVG_MAX(*texture_rows * 2u, 1u));
+    if (*texture != KVG_NULL) koi_texture_destroy(*texture);
+    *texture = KVG_NULL;
+    *texture_rows = 0;
+    if (koi_texture_create(koi_texture_desc(.format = format, .width = KVG__SLUG_TEXTURE_WIDTH, .height = n), texture) != KOI_SUCCESS)
+    {
+        return kvg_error;
+    }
+    *texture_rows = n;
+    return kvg_ok;
+}
+
+// texels_n texels of texel_bytes each, in rows of KVG__SLUG_TEXTURE_WIDTH
+static kvg_result kvg__device_slug_write(koi_texture * const texture, const void * const data, const kvg_size texels_n, const kvg_size texel_bytes)
+{
+    const kvg_u32 full = (kvg_u32)(texels_n / KVG__SLUG_TEXTURE_WIDTH);
+    const kvg_u32 rest = (kvg_u32)(texels_n % KVG__SLUG_TEXTURE_WIDTH);
+    if (full > 0u && koi_texture_write_extent(
+        texture, 0, 0, koi_texture_extent(.width = KVG__SLUG_TEXTURE_WIDTH, .height = full), data, 0
+    ) != KOI_SUCCESS) return kvg_error;
+    if (rest > 0u && koi_texture_write_extent(
+        texture, 0, 0, koi_texture_extent(.y = full, .width = rest, .height = 1),
+        (const kvg_u8 *)data + (kvg_size)full * KVG__SLUG_TEXTURE_WIDTH * texel_bytes, 0
+    ) != KOI_SUCCESS) return kvg_error;
+    return kvg_ok;
+}
+
+static kvg_result kvg__device_slugs_reserve(kvg__device * const device, const kvg_size points_n, const kvg_size band_texels_n)
+{
+    KVG_TRY(kvg__device_slug_texture(
+        &device->slug_curves, &device->slug_curves_rows,
+        (kvg_u32)((points_n + KVG__SLUG_TEXTURE_WIDTH - 1u) / KVG__SLUG_TEXTURE_WIDTH), KOI_FORMAT_RG16_FLOAT
+    ));
+    return kvg__device_slug_texture(
+        &device->slug_bands, &device->slug_bands_rows,
+        (kvg_u32)((band_texels_n + KVG__SLUG_TEXTURE_WIDTH - 1u) / KVG__SLUG_TEXTURE_WIDTH), KOI_FORMAT_RG32_UINT
+    );
+}
+
+// the whole bundle: curves as one point (f16x2) a texel, bands two u32 a texel
+static kvg_result kvg__device_upload_slugs(kvg__device * const device, slugz_bundle * const bundle)
+{
+    slugz_size curves_len, curves_capacity, bands_len, bands_capacity;
+    const hwsimd_f16x4 * const curves = slugz_bundle_get_curves(bundle, &curves_len, &curves_capacity);
+    const slugz_u32 * const bands = slugz_bundle_get_bands(bundle, &bands_len, &bands_capacity);
+    const kvg_size points_n = (kvg_size)curves_len * 2u;
+    const kvg_size band_texels_n = ((kvg_size)bands_len + 1u) / 2u;
+    KVG_TRY(kvg__device_slugs_reserve(device, points_n, band_texels_n));
+    KVG_TRY(kvg__device_slug_write(device->slug_curves, curves, points_n, 4u));
+    KVG_TRY(kvg__device_slug_write(device->slug_bands, bands, bands_len / 2u, 8u));
+    if ((bands_len & 1u) != 0u)
+    {
+        const kvg_u32 last[2] = { bands[bands_len - 1u], 0u };
+        const kvg_size t = bands_len / 2u;
+        if (koi_texture_write_extent(
+            device->slug_bands, 0, 0,
+            koi_texture_extent(.x = (kvg_u32)(t % KVG__SLUG_TEXTURE_WIDTH), .y = (kvg_u32)(t / KVG__SLUG_TEXTURE_WIDTH), .width = 1, .height = 1),
+            last, 0
+        ) != KOI_SUCCESS) return kvg_error;
+    }
+    return kvg_ok;
+}
+
+// what draws bind for the masks until there are some
+static kvg_result kvg__device_masks_empty_reserve(kvg__device * const device)
+{
+    if (device->masks_empty != KVG_NULL) return kvg_ok;
+    const koi_result result = koi_texture_create(
+        koi_texture_desc(.format = KOI_FORMAT_R8_UNORM, .width = 1, .height = 1),
+        &device->masks_empty
     );
     return result == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
@@ -10096,6 +11211,7 @@ static kvg_bool kvg__gles_pack(
     for (kvg_u32 s = 0; s < f->strips_n; s++)
     {
         const kvg__strip strip = f->strips[s];
+        if ((strip.widths & KVG__STRIP_RECT) != 0u) continue;
         const kvg_u32 rows = kvg__strip_rows(strip);
         if (rows == 0u) continue;
         if (strip.coverage_index != decoded)
@@ -10542,6 +11658,8 @@ static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options
     if (koi_context_get_backend(KVG_NULL) == KOI_BACKEND_GLES20) return kvg__device_draw_gles(device, options);
 #endif
     KVG_TRY(kvg__device_target_reserve(device, options));
+    KVG_TRY(kvg__device_slugs_reserve(device, 1u, 1u));
+    KVG_TRY(kvg__device_masks_empty_reserve(device));
     KVG_TRY(kvg__device_atlas_empty_reserve(device, options));
     const kvg__frame_buffers * const b = &device->buffers;
     koi_texture2d_array const atlas = device->atlas != KVG_NULL ? device->atlas : device->atlas_empty;
@@ -10567,7 +11685,11 @@ static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options
             (
                 b->alphas, b->draw_tags, b->draw_monoids, b->draw_paints, b->brush_data, b->brush_transforms,
                 (koi_dptr(const unsigned))b->gradient_colors,
-                texture
+                (koi_dptr(const koi_u32_4))b->coverage_data,
+                texture,
+                device->masks != KVG_NULL ? device->masks : device->masks_empty,
+                device->slug_curves,
+                device->slug_bands
             )
         );
         if (result != KOI_SUCCESS) return kvg_error;
@@ -10593,6 +11715,7 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->draw_paints,
         (koi_dptr(void) *)&b->brush_transforms,
         (koi_dptr(void) *)&b->brush_data,
+        (koi_dptr(void) *)&b->coverage_data,
         (koi_dptr(void) *)&b->gradient_colors,
         (koi_dptr(void) *)&b->path_monoids,
         (koi_dptr(void) *)&b->path_reduced,
@@ -10651,6 +11774,16 @@ static void kvg__device_release(kvg__device * const device)
     device->atlas = KVG_NULL;
     if (device->atlas_empty != KVG_NULL) koi_texture_destroy(device->atlas_empty);
     device->atlas_empty = KVG_NULL;
+    if (device->masks != KVG_NULL) koi_texture_destroy(device->masks);
+    device->masks = KVG_NULL;
+    if (device->masks_empty != KVG_NULL) koi_texture_destroy(device->masks_empty);
+    device->masks_empty = KVG_NULL;
+    if (device->slug_curves != KVG_NULL) koi_texture_destroy(device->slug_curves);
+    device->slug_curves = KVG_NULL;
+    if (device->slug_bands != KVG_NULL) koi_texture_destroy(device->slug_bands);
+    device->slug_bands = KVG_NULL;
+    device->slug_curves_rows = 0;
+    device->slug_bands_rows = 0;
     if (device->alpha_atlas != KVG_NULL) koi_texture_destroy(device->alpha_atlas);
     device->alpha_atlas = KVG_NULL;
     if (device->alpha_sampler != KVG_NULL) koi_sampler_destroy(device->alpha_sampler);
@@ -10663,7 +11796,7 @@ static void kvg__device_release(kvg__device * const device)
 
 static kvg_result kvg__api_write_frame(kvg_api * const api)
 {
-    return kvg__device_write_frame(&api->device, &api->encoder, &api->gradients, api->viewport);
+    return kvg__device_write_frame(&api->device, &api->encoder, &api->gradients, api->viewport, api->slugs);
 }
 
 /************** FRAME DRIVER ****************/
