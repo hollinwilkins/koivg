@@ -220,6 +220,64 @@ static void scene_gradients(const float t)
     }
 }
 
+// one image at each quality, magnified, then tinted and rotated
+static void scene_images(const float t)
+{
+    static kvg_u32 image = 0xffffffffu;
+    if (image == 0xffffffffu)
+    {
+        kvg_u8 pixels[16 * 16 * 4];
+        for (int y = 0; y < 16; y++)
+        {
+            for (int x = 0; x < 16; x++)
+            {
+                kvg_u8 * const p = &pixels[(y * 16 + x) * 4];
+                const int checker = ((x / 4) + (y / 4)) & 1;
+                p[0] = (kvg_u8)(x * 16);
+                p[1] = (kvg_u8)(checker ? 220 : 40);
+                p[2] = (kvg_u8)(y * 16);
+                p[3] = (kvg_u8)(x == 0 || y == 0 ? 128 : 255);
+            }
+        }
+        kvg_create_image(16, 16, &image);
+        kvg_upload_image(image, kvg_pixel_format_rgba8, pixels);
+    }
+    const kvg_stroke none = { .width = 0.0f };
+    kvg_set_stroke(&none);
+    kvg_set_fill(kvg_fill_non_zero);
+
+    const kvg_quality qualities[3] = { kvg_quality_low, kvg_quality_medium, kvg_quality_high };
+    const kvg_extend extends[3] = { kvg_extend_pad, kvg_extend_repeat, kvg_extend_reflect };
+    for (int q = 0; q < 3; q++)
+    {
+        const float x = 40.0f + 330.0f * (float)q;
+        kvg_transform place;
+        kvg_transform_init_translate(&place, x + 70.0f, 110.0f);
+        kvg_transform_scale(&place, 10.0f, 10.0f);
+        const kvg_image brush = { .transform = &place, .extend_x = extends[q], .extend_y = extends[q], .quality = qualities[q], .image_id = image };
+        kvg_set_fill_image(&brush);
+        rect_path(x, 40, x + 300, 420);
+    }
+
+    const kvg_tint tints[2] = {
+        { .mode = kvg_tint_alpha_mask, .color = rgba(0.1f, 0.4f, 1.0f, 1.0f) },
+        { .mode = kvg_tint_multiply, .color = rgba(1.0f, 0.6f, 0.2f, 1.0f) },
+    };
+    for (int k = 0; k < 3; k++)
+    {
+        kvg_push_scope();
+        kvg_translate(190.0f + 330.0f * (float)k, 720.0f);
+        kvg_rotate(t * 0.4f + (float)k);
+        kvg_transform place;
+        kvg_transform_init_translate(&place, -120.0f, -120.0f);
+        kvg_transform_scale(&place, 15.0f, 15.0f);
+        const kvg_image brush = { .transform = &place, .quality = kvg_quality_high, .image_id = image, .tint = k < 2 ? &tints[k] : NULL };
+        kvg_set_fill_image(&brush);
+        circle_path(0, 0, 140);
+        kvg_pop_scope();
+    }
+}
+
 const harness_scene harness_scenes[] = {
     { "blend", "translucent rectangles in draw order", scene_blend },
     { "stars", "nonzero and even-odd stars (spinning)", scene_stars },
@@ -227,6 +285,7 @@ const harness_scene harness_scenes[] = {
     { "strokes", "stroked curves: joins, caps, widths", scene_strokes },
     { "big", "huge circles that overflow the first buffer sizes", scene_big },
     { "hdr", "colors above 1 (an RGBA8 target clamps them)", scene_hdr },
+    { "images", "an atlas image at each quality and extend mode, tinted and rotated", scene_images },
     { "gradients", "linear, radial and sweep gradients in each extend mode", scene_gradients },
 };
 

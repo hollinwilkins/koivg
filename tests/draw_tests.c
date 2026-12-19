@@ -54,6 +54,7 @@ static kvg_options options_for(const kvg_target_format format)
         .gradient_colors_capacity = 64 * 1024,
         .max_images = 8,
         .atlas_dimensions = { .x = 256, .y = 256 },
+        .atlas_layers = 1,
     };
 }
 
@@ -234,7 +235,7 @@ static float * composite(const kvg__bump bump)
                 if (painted)
                 {
                     const koi_f32_4 c = kvg__paint_at(
-                        tag, draw_monoids[strip.coverage_index], draw_paints, brush_data, brush_transforms, gradient_colors,
+                        tag, draw_monoids[strip.coverage_index], draw_paints, brush_data, brush_transforms, gradient_colors, KVG_NULL,
                         koi_f32_2_make((float)(x + i) + 0.5f, (float)(y + r) + 0.5f)
                     );
                     paint[0] = c.x, paint[1] = c.y, paint[2] = c.z, paint[3] = c.w;
@@ -623,6 +624,148 @@ void test_gradients(void)
     free(pixels);
 }
 
+/************** images ****************/
+
+// the reference samples a float copy of the atlas (layer 0)
+static float * read_atlas(void)
+{
+    const kvg_size n = (kvg_size)api->options.atlas_dimensions.x * api->options.atlas_dimensions.y * 4;
+    float * const texels = malloc(n * sizeof(float));
+    if (api->options.target_format == kvg_target_format_rgba8)
+    {
+        kvg_u8 * const raw = malloc(n);
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.atlas, 0, 0, raw, 0));
+        for (kvg_size i = 0; i < n; i++) texels[i] = raw[i] / 255.0f;
+        free(raw);
+    }
+    else
+    {
+        kvg_u16 * const raw = malloc(n * sizeof(kvg_u16));
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.atlas, 0, 0, raw, 0));
+        for (kvg_size i = 0; i < n; i++) texels[i] = half_to_float(raw[i]);
+        free(raw);
+    }
+    kvg__host_atlas = (kvg__host_atlas_copy){
+        .texels = texels,
+        .width = api->options.atlas_dimensions.x,
+        .height = api->options.atlas_dimensions.y,
+    };
+    return texels;
+}
+
+// 6x5 texels: hues across, alpha falling down the rows
+static kvg_u32 upload_test_image(void)
+{
+    kvg_u32 id;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_image(6, 5, &id));
+    kvg_u8 pixels[6 * 5 * 4];
+    for (int y = 0; y < 5; y++)
+    {
+        for (int x = 0; x < 6; x++)
+        {
+            kvg_u8 * const p = &pixels[(y * 6 + x) * 4];
+            p[0] = (kvg_u8)(x * 50);
+            p[1] = (kvg_u8)(255 - x * 40);
+            p[2] = (kvg_u8)((x * 97 + y * 31) & 0xff);
+            p[3] = (kvg_u8)(255 - y * 40);
+        }
+    }
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_upload_image(id, kvg_pixel_format_rgba8, pixels));
+    return id;
+}
+
+// each quality, extend mode and tint mode, an HDR float image, an image
+// under a rotated scope, at opacity
+void test_images(void)
+{
+    const kvg_u32 id = upload_test_image();
+    kvg_u32 hdr_id;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_image(2, 2, &hdr_id));
+    const float hdr[2 * 2 * 4] = { 3, 0.5f, 0, 1,  0, 2, 0, 1,  0, 0, 4, 0.5f,  1, 1, 1, 1 };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_upload_image(hdr_id, kvg_pixel_format_rgba32f, hdr));
+    TEST_ASSERT_FALSE(api->atlas.allocations.items[hdr_id].is_opaque);
+    no_stroke();
+
+    // qualities, magnified 7x: nearest, bilinear, bicubic; repeat, reflect,
+    // pad across
+    const kvg_quality qualities[3] = { kvg_quality_low, kvg_quality_medium, kvg_quality_high };
+    const kvg_extend extends[3] = { kvg_extend_repeat, kvg_extend_reflect, kvg_extend_pad };
+    for (int q = 0; q < 3; q++)
+    {
+        const float x0 = 4.0f + 104.0f * (float)q;
+        kvg_transform place = KVG_IDENTITY;
+        kvg_transform_init_translate(&place, x0 + 10.0f, 6.0f);
+        kvg_transform_scale(&place, 7.0f, 7.0f);
+        const kvg_image image = {
+            .transform = &place,
+            .extend_x = extends[q],
+            .extend_y = extends[(q + 1) % 3],
+            .quality = qualities[q],
+            .image_id = id,
+        };
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_image(&image));
+        record_painted();
+        rect_path(x0, 2.0f, x0 + 100.0f, 80.0f);
+    }
+
+    // tints: an alpha mask and a multiply
+    const kvg_tint tints[2] = {
+        { .mode = kvg_tint_alpha_mask, .color = rgba(0.2f, 0.4f, 1.0f, 1.0f) },
+        { .mode = kvg_tint_multiply, .color = rgba(1.0f, 0.5f, 0.25f, 0.75f) },
+    };
+    for (int k = 0; k < 2; k++)
+    {
+        const float x0 = 4.0f + 60.0f * (float)k;
+        kvg_transform place = KVG_IDENTITY;
+        kvg_transform_init_translate(&place, x0, 90.0f);
+        kvg_transform_scale(&place, 9.0f, 9.0f);
+        const kvg_image image = {
+            .transform = &place,
+            .quality = kvg_quality_low,
+            .image_id = id,
+            .tint = &tints[k],
+        };
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_image(&image));
+        record_painted();
+        rect_path(x0, 90.0f, x0 + 54.0f, 135.0f);
+    }
+
+    // the HDR image bilinear, and the test image bicubic under a rotated
+    // scope at half opacity
+    kvg_transform big = KVG_IDENTITY;
+    kvg_transform_init_translate(&big, 140.0f, 90.0f);
+    kvg_transform_scale(&big, 20.0f, 20.0f);
+    const kvg_image hdr_image = { .transform = &big, .quality = kvg_quality_medium, .image_id = hdr_id };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_image(&hdr_image));
+    record_painted();
+    rect_path(140.0f, 90.0f, 180.0f, 130.0f);
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(250.0f, 140.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_rotate(0.4f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_opacity(0.5f));
+    kvg_transform centered = KVG_IDENTITY;
+    kvg_transform_init_translate(&centered, -30.0f, -25.0f);
+    kvg_transform_scale(&centered, 10.0f, 10.0f);
+    const kvg_image rotated = { .transform = &centered, .quality = kvg_quality_high, .image_id = id };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_image(&rotated));
+    record_painted();
+    rect_path(-30.0f, -25.0f, 30.0f, 25.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+
+    float * const atlas = read_atlas();
+    float * const pixels = draw_and_check();
+    kvg__host_atlas = (kvg__host_atlas_copy){0};
+
+    // nearest: texel (1, 0) magnified, premultiplied
+    check_pixel(pixels, 14 + 7 + 3, 6 + 3, 50.0f / 255.0f, 215.0f / 255.0f, 97.0f / 255.0f, 1.0f);
+    // the alpha mask: the tint through texel (0, 1)'s alpha (215)
+    const float a = 215.0f / 255.0f;
+    check_pixel(pixels, 4 + 4, 90 + 9 + 4, 0.2f * a, 0.4f * a, 1.0f * a, a);
+    free(pixels);
+    free(atlas);
+}
+
 /************** the frame driver ****************/
 
 static kvg_frame_stats frame_stats(void)
@@ -846,6 +989,7 @@ int main(void)
         RUN_TEST(test_failed_frame_draws_nothing);
         RUN_TEST(test_rgba8_target);
         RUN_TEST(test_gradients);
+        RUN_TEST(test_images);
         RUN_TEST(test_end_frame_reruns);
         RUN_TEST(test_end_frame_next_frame);
         RUN_TEST(test_end_frame_empty);
