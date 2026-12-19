@@ -1,0 +1,24 @@
+#ifndef KOIVG_HARNESS_SCENES_H
+#define KOIVG_HARNESS_SCENES_H
+
+#include "koivg.h"
+
+// A test scene draws one frame's content, between kvg_begin_frame and
+// kvg_end_frame, in the backing texture's pixels (HARNESS_SIZE square).
+// t is the time in seconds since the harness started, for scenes that move.
+
+#define HARNESS_SIZE 1024
+
+typedef struct harness_scene
+{
+    const char * name;
+    const char * description;
+    void (*draw)(float t);
+} harness_scene;
+
+extern const harness_scene harness_scenes[];
+extern const int harness_scenes_n;
+
+const harness_scene * harness_find_scene(const char * name);
+
+#endif

@@ -829,12 +829,46 @@ typedef enum kvg_target_format_enum
 } kvg_target_format_enum;
 typedef kvg_u32 kvg_target_format;
 
+// What kvg_end_frame does when a frame needs more device memory than its
+// buffers have (the GPU counts what each stage needed). 0 picks the
+// default, next frame.
+//
+// - next frame: the counts are read back without waiting, and the buffers
+//   grow at a later kvg_end_frame. The frame that overflowed draws nothing,
+//   but nothing waits on the GPU.
+// - rerun: kvg_end_frame waits for the counts, grows the buffers and runs
+//   the frame again until it fits, then draws. Every frame is complete, but
+//   each one waits on the GPU once (for a screenshot, or tests).
+//
+// OpenGL ES 2.0 always reruns: its device memory is host memory, so the
+// counts cost nothing to read.
+typedef enum kvg_overflow_policy_enum
+{
+    kvg_overflow_policy_default = 0,
+    kvg_overflow_policy_next_frame = 1,
+    kvg_overflow_policy_rerun = 2,
+} kvg_overflow_policy_enum;
+typedef kvg_u32 kvg_overflow_policy;
+
+// What the last kvg_end_frame did, and what overflowed since kvg_api_init.
+typedef struct kvg_frame_stats
+{
+    // times the last frame ran on the device (more than 1 when it reran)
+    kvg_u32 runs;
+    // frames found to have drawn nothing for lack of memory; with the next
+    // frame policy, found one or more frames after they were drawn
+    kvg_size overflowed_frames;
+    // with the next frame policy: a frame's counts are still being read
+    kvg_bool pending;
+} kvg_frame_stats;
+
 typedef struct kvg_options
 {
     kvg_bool is_initialized;
 
     kvg_point_u16 max_dimensions;
     kvg_target_format target_format;
+    kvg_overflow_policy overflow_policy;
     kvg_point_u16 alpha_atlas_dimensions;
     kvg_size path_capacity;
     kvg_size frame_capacity;
@@ -886,7 +920,15 @@ KVG_EXPORT kvg_api * kvg_get_api();
 
 KVG_EXPORT kvg_result kvg_clear(kvg_color color);
 KVG_EXPORT kvg_result kvg_begin_frame();
+// Draws the frame into the backing texture (see kvg_get_target).
 KVG_EXPORT kvg_result kvg_end_frame();
+// The backing texture (options.max_dimensions, options.target_format,
+// premultiplied alpha) that kvg_end_frame draws into, for the program to
+// copy or sample where it needs it; the viewport's region holds the frame.
+// KVG_NULL without a GPU context.
+KVG_EXPORT koi_texture * kvg_get_target();
+KVG_EXPORT kvg_result kvg_set_overflow_policy(kvg_overflow_policy policy);
+KVG_EXPORT kvg_result kvg_get_frame_stats(kvg_frame_stats * stats);
 KVG_EXPORT kvg_result kvg_set_viewport(
     kvg_u32 x, kvg_u32 y,
     kvg_u32 width, kvg_u32 height
@@ -1735,6 +1777,14 @@ typedef struct kvg__device
 
     kvg__frame_buffers buffers;
 
+    // a GPU context with draws (not the CPU runtime): kvg_end_frame renders
+    kvg_bool active;
+    kvg_overflow_policy overflow_policy;
+    kvg_frame_stats stats;
+    // the next frame policy's read of a frame's counts, while in flight
+    koi_event * bump_event;
+    kvg__bump bump_read;
+
     // OpenGL ES 2.0
     koi_texture2d alpha_atlas;
     koi_sampler alpha_sampler;
@@ -2037,6 +2087,8 @@ static kvg_api * kvg__global_api = KVG_NULL;
 
 static kvg_result kvg__device_init(kvg__device * device, const kvg_options * options);
 static void kvg__device_release(kvg__device * device);
+static kvg_result kvg__device_target_reserve(kvg__device * device, const kvg_options * options);
+static kvg_result kvg__api_render(kvg_api * api);
 
 KVG_EXPORT kvg_result kvg_api_init(
     kvg_api ** const api,
@@ -2800,8 +2852,8 @@ KVG_EXPORT kvg_result kvg_clear(const kvg_color color)
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
 
-    koi_clear_value v;
-
+    if (!api->device.active) return kvg_ok;
+    KVG_TRY_GUARD(api, kvg__device_target_reserve(&api->device, &api->options));
     if (koi_texture_clear(api->device.target, &(koi_clear_value) {
         .color = { color.s.r, color.s.g, color.s.b, color.s.a },
     }) != KOI_SUCCESS)
@@ -2873,7 +2925,35 @@ KVG_EXPORT kvg_result kvg_end_frame()
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
 
     kvg__api_set_state(kvg__api_state_init);
+    if (!api->device.active) return kvg_ok;
+    KVG_TRY_GUARD(api, kvg__api_render(api));
 
+    return kvg_ok;
+}
+
+KVG_EXPORT koi_texture * kvg_get_target()
+{
+    kvg_api * const api = kvg_get_api();
+    if (api->last_error != kvg_ok || !api->device.active) return KVG_NULL;
+    if (kvg__device_target_reserve(&api->device, &api->options) != kvg_ok) return KVG_NULL;
+    return api->device.target;
+}
+
+KVG_EXPORT kvg_result kvg_set_overflow_policy(const kvg_overflow_policy policy)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, policy <= kvg_overflow_policy_rerun);
+    api->device.overflow_policy = policy == kvg_overflow_policy_default ? api->options.overflow_policy : policy;
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_get_frame_stats(kvg_frame_stats * const stats)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    *stats = api->device.stats;
+    stats->pending = api->device.bump_event != KVG_NULL;
     return kvg_ok;
 }
 
@@ -3392,6 +3472,9 @@ KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * const texture)
 #ifndef KVG_OPTIONS_DEFAULT_TARGET_FORMAT
 #   define KVG_OPTIONS_DEFAULT_TARGET_FORMAT kvg_target_format_rgba16f
 #endif
+#ifndef KVG_OPTIONS_DEFAULT_OVERFLOW_POLICY
+#   define KVG_OPTIONS_DEFAULT_OVERFLOW_POLICY kvg_overflow_policy_next_frame
+#endif
 #ifndef KVG_OPTIONS_DEFAULT_ALPHA_ATLAS_WIDTH
 #   define KVG_OPTIONS_DEFAULT_ALPHA_ATLAS_WIDTH 1024
 #endif
@@ -3418,6 +3501,7 @@ KVG_EXPORT void kvg_options_init(kvg_options * options)
     options->max_dimensions.x = options->max_dimensions.x == 0 ? KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_X : options->max_dimensions.x;
     options->max_dimensions.y = options->max_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_Y : options->max_dimensions.y;
     options->target_format = options->target_format == kvg_target_format_default ? KVG_OPTIONS_DEFAULT_TARGET_FORMAT : options->target_format;
+    options->overflow_policy = options->overflow_policy == kvg_overflow_policy_default ? KVG_OPTIONS_DEFAULT_OVERFLOW_POLICY : options->overflow_policy;
     options->alpha_atlas_dimensions.x = options->alpha_atlas_dimensions.x == 0 ? KVG_OPTIONS_DEFAULT_ALPHA_ATLAS_WIDTH : options->alpha_atlas_dimensions.x;
     options->alpha_atlas_dimensions.y = options->alpha_atlas_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_ALPHA_ATLAS_HEIGHT : options->alpha_atlas_dimensions.y;
     options->path_capacity = options->path_capacity == 0 ? KVG_OPTIONS_DEFAULT_PATH_CAPACITY : options->path_capacity;
@@ -9347,13 +9431,15 @@ static kvg_result kvg__device_draw_gles(kvg__device * const device, const kvg_op
 
 static kvg_result kvg__device_init(kvg__device * const device, const kvg_options * const options)
 {
+    device->overflow_policy = options->overflow_policy;
     const koi_backend backend = koi_context_get_backend(KVG_NULL);
     if (backend == KOI_BACKEND_NONE || backend == KOI_BACKEND_CPU) return kvg_ok;
+    if (options->overflow_policy > kvg_overflow_policy_rerun) return kvg_error;
     if (koi_format_supported(kvg__target_koi_format(options->target_format)) != KOI_SUCCESS) return kvg_error;
+    device->active = kvg_true;
 #ifdef KOI_GLES20
     if (backend == KOI_BACKEND_GLES20) return kvg__device_init_gles(device, options);
 #endif
-    (void)device;
     return kvg_ok;
 }
 
@@ -9379,6 +9465,10 @@ static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options
 
 static void kvg__device_release(kvg__device * const device)
 {
+    // a read still in flight reads the bump buffer: wait for it first
+    if (device->bump_event != KVG_NULL) koi_event_destroy(device->bump_event);
+    device->bump_event = KVG_NULL;
+
     kvg__frame_buffers * const b = &device->buffers;
     koi_dptr(void) * const buffers[] = {
         (koi_dptr(void) *)&b->info_buffer,
@@ -9438,6 +9528,8 @@ static void kvg__device_release(kvg__device * const device)
     {
         kvg__gpu_buffer_free(buffers[i]);
     }
+    device->active = kvg_false;
+    device->stats = (kvg_frame_stats){0};
     *b = (kvg__frame_buffers){0};
     if (device->target != KVG_NULL) koi_texture_destroy(device->target);
     device->target = KVG_NULL;
@@ -9451,6 +9543,124 @@ static void kvg__device_release(kvg__device * const device)
 static kvg_result kvg__api_write_frame(kvg_api * const api)
 {
     return kvg__device_write_frame(&api->device, &api->encoder, &api->gradients, api->viewport);
+}
+
+/************** FRAME DRIVER ****************/
+
+#define KVG__MAX_RUNS 6u
+
+static kvg_result kvg__device_run(kvg__device * const device)
+{
+    const kvg__frame_buffers * const b = &device->buffers;
+    KVG_TRY(kvg__path_tag_scan_launch(b->path_tags, b->path_reduced, b->path_monoids, b->info.path_tags_n));
+    KVG_TRY(kvg__coverage_tag_scan_launch(b->coverage_tags, b->coverage_reduced, b->coverage_monoids, b->info.draws_n));
+    KVG_TRY(kvg__draw_tag_scan_launch(b->draw_tags, b->draw_reduced, b->draw_monoids, b->info.draws_n));
+    KVG_TRY(kvg__layer_scan_launch(
+        b->draw_tags, b->draw_monoids, b->layer_events, b->layer_reduced, b->layer_monoids,
+        b->layer_block_min, b->layer_links, b->info.draws_n, b->info.layers_n
+    ));
+    KVG_TRY(kvg__device_flatten(device));
+    KVG_TRY(kvg__device_clip(device));
+    KVG_TRY(kvg__device_tile(device));
+    KVG_TRY(kvg__device_sort_tiles(device));
+    KVG_TRY(kvg__device_strips(device));
+    return kvg_ok;
+}
+
+static kvg_result kvg__device_grow(kvg__device * const device, const kvg__bump * const bump)
+{
+    kvg__frame_buffers * const b = &device->buffers;
+    kvg_size lines_capacity;
+    kvg_size tiles_capacity;
+    kvg_size locations_capacity;
+    kvg_size strips_capacity;
+    KVG_TRY(kvg__device_lines_capacity(device, &lines_capacity));
+    KVG_TRY(kvg__device_tiles_capacity(device, &tiles_capacity));
+    KVG_TRY(kvg__device_locations_capacity(device, &locations_capacity));
+    KVG_TRY(kvg__device_strips_capacity(device, &strips_capacity));
+
+    kvg_size tiles = tiles_capacity;
+    if ((bump->failed & kvg__bump_stage_flatten) != 0u && bump->lines > lines_capacity)
+    {
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->lines, (kvg_size)bump->lines * sizeof(kvg__line), KVG_NULL));
+        if (lines_capacity > 0) tiles = KVG_MAX(tiles, tiles_capacity / lines_capacity * bump->lines + tiles_capacity % lines_capacity * bump->lines / lines_capacity);
+    }
+    if ((bump->failed & kvg__bump_stage_tile) != 0u) tiles = KVG_MAX(tiles, (kvg_size)bump->tiles);
+    kvg_size locations = locations_capacity;
+    kvg_size strips = strips_capacity;
+    if (tiles > tiles_capacity)
+    {
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tiles, tiles * sizeof(kvg__tile), KVG_NULL));
+        locations = KVG_MAX(locations, tiles);
+        strips = KVG_MAX(strips, tiles);
+    }
+    if ((bump->failed & kvg__bump_stage_strip) != 0u)
+    {
+        locations = KVG_MAX(locations, (kvg_size)bump->locations);
+        strips = KVG_MAX(strips, (kvg_size)bump->strips);
+    }
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->alphas, locations * 4u * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strips, strips * sizeof(kvg__strip), KVG_NULL));
+    return kvg_ok;
+}
+
+static kvg_result kvg__device_collect(kvg__device * const device)
+{
+    if (device->bump_event == KVG_NULL) return kvg_ok;
+    const koi_result ready = koi_event_query(device->bump_event);
+    if (ready == KOI_NOT_READY) return kvg_ok;
+    koi_event_destroy(device->bump_event);
+    device->bump_event = KVG_NULL;
+    if (ready != KOI_SUCCESS) return kvg_error;
+    if (device->bump_read.failed == 0u) return kvg_ok;
+    device->stats.overflowed_frames++;
+    return kvg__device_grow(device, &device->bump_read);
+}
+
+static kvg_result kvg__api_render(kvg_api * const api)
+{
+    kvg__device * const device = &api->device;
+    kvg__frame_buffers * const b = &device->buffers;
+    const kvg_bool host_memory = koi_context_get_backend(KVG_NULL) == KOI_BACKEND_GLES20;
+    const kvg_bool rerun = host_memory || device->overflow_policy == kvg_overflow_policy_rerun;
+
+    device->stats.runs = 0;
+    KVG_TRY(kvg__device_target_reserve(device, &api->options));
+    KVG_TRY(kvg__device_collect(device));
+    if (api->encoder.draw_tags.len == 0) return kvg_ok;
+    KVG_TRY(kvg__api_write_frame(api));
+
+    kvg__bump bump = {0};
+    for (;;)
+    {
+        KVG_TRY(kvg__device_run(device));
+        device->stats.runs++;
+        if (!rerun) break;
+        KVG_TRY(kvg__device_read_bump(device, &bump));
+        if (bump.failed == 0u) break;
+        if (device->stats.runs == KVG__MAX_RUNS)
+        {
+            device->stats.overflowed_frames++;
+            break;
+        }
+        KVG_TRY(kvg__device_grow(device, &bump));
+    }
+    KVG_TRY(kvg__device_draw(device, &api->options));
+
+    if (host_memory)
+    {
+        kvg__bump drawn;
+        KVG_TRY(kvg__device_read_bump(device, &drawn));
+        if (bump.failed == 0u && drawn.failed != 0u) device->stats.overflowed_frames++;
+    }
+    else if (!rerun && device->bump_event == KVG_NULL)
+    {
+        if (koi_memcpy_async(&device->bump_read, b->bump, sizeof(device->bump_read), &device->bump_event) != KOI_SUCCESS)
+        {
+            return kvg_error;
+        }
+    }
+    return kvg_ok;
 }
 
 #endif

@@ -234,12 +234,9 @@ static float * composite(const kvg__bump bump)
     return pixels;
 }
 
-// draws the frame and checks the texture against the composite
-static float * draw_and_check(void)
+// checks the texture against the composite of the frame's records
+static float * check_target(const kvg__bump bump)
 {
-    const kvg__bump bump = run_until_it_fits();
-    clear_target();
-    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_draw(&api->device, &api->options));
     float * const actual = read_target();
     float * const expected = composite(bump);
 
@@ -261,6 +258,15 @@ static float * draw_and_check(void)
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, wrong, message);
     free(expected);
     return actual;
+}
+
+// draws the frame and checks the texture against the composite
+static float * draw_and_check(void)
+{
+    const kvg__bump bump = run_until_it_fits();
+    clear_target();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_draw(&api->device, &api->options));
+    return check_target(bump);
 }
 
 static void check_pixel(const float * const pixels, const int x, const int y, const float r, const float g, const float b, const float a)
@@ -467,6 +473,103 @@ void test_rgba8_target(void)
     free(pixels);
 }
 
+/************** the frame driver ****************/
+
+static kvg_frame_stats frame_stats(void)
+{
+    kvg_frame_stats stats;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_get_frame_stats(&stats));
+    return stats;
+}
+
+// big circles: more lines per path tag, and tiles per line, than the
+// buffers are first sized for
+static void scene_big(void)
+{
+    for (int i = 0; i < 3; i++)
+    {
+        const kvg_color fill = rgba(0.2f + 0.3f * (float)i, 0.5f, 1.0f - 0.3f * (float)i, 0.8f);
+        fill_with(fill);
+        record_color(fill);
+        circle(80.0f + 80.0f * (float)i, 100.0f, 95.0f);
+    }
+}
+
+static void end_frame_cleared(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clear(rgba(0, 0, 0, 0)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+}
+
+static void check_blank(void)
+{
+    float * const pixels = read_target();
+    for (size_t i = 0; i < (size_t)WIDTH * HEIGHT * 4; i++) TEST_ASSERT_EQUAL_FLOAT(0.0f, pixels[i]);
+    free(pixels);
+}
+
+// kvg_end_frame draws into kvg_get_target; with the rerun policy a frame
+// that overflows grows the buffers and runs again, and the same frame
+// after it fits the first time
+void test_end_frame_reruns(void)
+{
+    TEST_ASSERT_TRUE(kvg_get_target() == api->device.target);
+    TEST_ASSERT_NOT_NULL(kvg_get_target());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    scene_big();
+    end_frame_cleared();
+    TEST_ASSERT_TRUE(frame_stats().runs > 1);
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    free(check_target(read_bump()));
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    colors_n = 0;
+    scene_big();
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(1, frame_stats().runs);
+    TEST_ASSERT_EQUAL(0, frame_stats().overflowed_frames);
+    free(check_target(read_bump()));
+}
+
+// the next frame policy: the frame that overflows draws nothing and runs
+// once; its counts grow the buffers at a later kvg_end_frame, and the
+// same frame then draws. OpenGL ES 2.0 reruns instead.
+void test_end_frame_next_frame(void)
+{
+    TEST_ASSERT_EQUAL(kvg_overflow_policy_next_frame, api->options.overflow_policy);
+    scene_big();
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(1, frame_stats().runs);
+    TEST_ASSERT_TRUE(read_bump().failed != 0u);
+    TEST_ASSERT_TRUE(frame_stats().pending);
+    check_blank();
+
+    // the read has landed once the device is idle
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_device_synchronize());
+    for (int frame = 0; frame < 5; frame++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+        colors_n = 0;
+        scene_big();
+        end_frame_cleared();
+        TEST_ASSERT_EQUAL(kvg_ok, kvg__device_collect(&api->device));
+        if (read_bump().failed == 0u) break;
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_device_synchronize());
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    TEST_ASSERT_TRUE(frame_stats().overflowed_frames >= 1);
+    free(check_target(read_bump()));
+}
+
+// a frame without draws leaves the target as cleared
+void test_end_frame_empty(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clear(rgba(0, 0, 0, 0)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    TEST_ASSERT_EQUAL_UINT32(0, frame_stats().runs);
+    check_blank();
+}
+
 /************** OpenGL ES 2.0 ****************/
 
 static void scene_circles(void)
@@ -592,6 +695,9 @@ int main(void)
         RUN_TEST(test_viewport);
         RUN_TEST(test_failed_frame_draws_nothing);
         RUN_TEST(test_rgba8_target);
+        RUN_TEST(test_end_frame_reruns);
+        RUN_TEST(test_end_frame_next_frame);
+        RUN_TEST(test_end_frame_empty);
         koi_context_destroy(gpu);
     }
 #ifdef KOI_GLES20
@@ -614,6 +720,8 @@ int main(void)
             RUN_TEST(test_viewport);
             RUN_TEST(test_failed_frame_draws_nothing);
             RUN_TEST(test_rgba8_target);
+            RUN_TEST(test_end_frame_reruns);
+            RUN_TEST(test_end_frame_empty);
             RUN_TEST(test_gles_atlas_rows);
             RUN_TEST(test_gles_atlas_overflow);
             RUN_TEST(test_gles_probe);

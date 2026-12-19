@@ -40,6 +40,11 @@ endif()
 
 include(KoiVG)
 
+# not under Emscripten: the harness opens a desktop window
+if (KOIVG_INCLUDE_ALL_EXAMPLES AND NOT EMSCRIPTEN)
+  add_subdirectory("examples/glfw3-harness")
+endif()
+
 if (KOIVG_INCLUDE_TESTS)
   enable_testing()
 
