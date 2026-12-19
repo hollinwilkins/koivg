@@ -3170,6 +3170,8 @@ KVG_EXPORT kvg_result kvg_end_path()
 
     kvg_transform transform = scope->transform;
     kvg_transform_then_translate(&transform, (float)api->viewport.x, (float)api->viewport.y);
+    kvg_transform brush_transform = transform;
+    kvg_transform_inverse(&brush_transform);
 
     KVG_TRY_GUARD(api, kvg__encoder_draw(
         &api->encoder,
@@ -3178,8 +3180,10 @@ KVG_EXPORT kvg_result kvg_end_path()
             .transform = &transform,
             .fill = scope->fill,
             .fill_brush = scope->brushes[0],
+            .fill_brush_transform = &brush_transform,
             .stroke = &scope->stroke,
             .stroke_brush = scope->brushes[1],
+            .stroke_brush_transform = &brush_transform,
             .mix = scope->object_mix,
             .opacity = scope->object_opacity,
         }
@@ -6087,12 +6091,12 @@ typedef struct kvg__line_sink
     float y1;
 } kvg__line_sink;
 
-__device__ static kvg_transform kvg__transform_identity(void)
+__host__ __device__ static kvg_transform kvg__transform_identity(void)
 {
     return (kvg_transform){ .c = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f } };
 }
 
-__device__ static koi_f32_2 kvg__transform_apply(const kvg_transform t, const koi_f32_2 p)
+__host__ __device__ static koi_f32_2 kvg__transform_apply(const kvg_transform t, const koi_f32_2 p)
 {
     return koi_f32_2_make(
         t.c[0] * p.x + t.c[2] * p.y + t.c[4],
@@ -8525,6 +8529,8 @@ typedef struct kvg__strip_varyings
     koi_f32_4 color __flat__;      // premultiplied
     unsigned dense;
     unsigned alpha;
+    koi_f32_2 p;                   // target pixels, for paint
+    unsigned paint __flat__;       // 0: color; else the draw + 1, whose paint the fragment evaluates
 } kvg__strip_varyings;
 
 __host__ __device__ static koi_f32_4 kvg__strip_paint(
@@ -8564,6 +8570,165 @@ __host__ __device__ static koi_f32_4 kvg__strip_paint(
     return koi_f32_4_make(c.x * c.w, c.y * c.w, c.z * c.w, c.w);
 }
 
+/************** GPU: PAINT ****************/
+
+#define KVG__NEARLY_ZERO (1.0f / 4096.0f)
+#define KVG__EXTEND_PAD 0u
+#define KVG__EXTEND_REPEAT 1u
+#define KVG__EXTEND_REFLECT 2u
+
+__host__ __device__ static float kvg__extend_normalized(const float t, const unsigned mode)
+{
+    if (mode == KVG__EXTEND_PAD) return fminf(fmaxf(t, 0.0f), 1.0f);
+    if (mode == KVG__EXTEND_REPEAT) return t - floorf(t);
+    return fabsf(t - 2.0f * floorf(0.5f * t + 0.5f));
+}
+
+__host__ __device__ static koi_f32_4 kvg__gradient_lut(
+    const unsigned * const gradient_colors,
+    const unsigned width_extend,
+    const unsigned gradient_start,
+    const float t
+)
+{
+    const unsigned steps = width_extend & 0x3fffffffu;
+    const float clamped = kvg__extend_normalized(t, width_extend >> 30u);
+    const unsigned texel = gradient_start + (unsigned)(clamped * (float)(steps - 1u));
+    const unsigned w0 = gradient_colors[texel * 2u];
+    const unsigned w1 = gradient_colors[texel * 2u + 1u];
+    return koi_f32_4_make(
+        kvg__half_to_float(w0 & 0xffffu),
+        kvg__half_to_float(w0 >> 16u),
+        kvg__half_to_float(w1 & 0xffffu),
+        kvg__half_to_float(w1 >> 16u)
+    );
+}
+
+__host__ __device__ static float kvg__unit_angle(const float x, const float y)
+{
+    const float xabs = fabsf(x);
+    const float yabs = fabsf(y);
+    const float slope = fminf(xabs, yabs) / fmaxf(xabs, yabs);
+    const float s = slope * slope;
+    float phi = slope * (0.15912117063999176025390625f + s * (-5.185396969318389892578125e-2f +
+        s * (2.476101927459239959716796875e-2f + s * (-7.0547382347285747528076171875e-3f))));
+    if (xabs < yabs) phi = 0.25f - phi;
+    if (x < 0.0f) phi = 0.5f - phi;
+    if (y < 0.0f) phi = 1.0f - phi;
+    if (phi != phi) phi = 0.0f;
+    return phi;
+}
+
+__host__ __device__ static float kvg__radial_t(const koi_f32_2 p, const koi_u32_4 w2, const koi_u32_4 w3, kvg_bool * const valid)
+{
+    const unsigned kind = w2.x & 3u;
+    const unsigned swapped = (w2.x >> 2u) & 1u;
+    *valid = kvg_true;
+    if (kind == kvg__radial_kind_radial)
+    {
+        return koi_u32_as_f32(w2.y) + koi_u32_as_f32(w2.z) * sqrtf(p.x * p.x + p.y * p.y);
+    }
+    if (kind == kvg__radial_kind_strip)
+    {
+        const float q = koi_u32_as_f32(w3.w) - p.y * p.y;
+        *valid = q >= 0.0f;
+        return *valid ? p.x + sqrtf(q) : 0.0f;
+    }
+
+    const float fp0 = koi_u32_as_f32(w2.w);
+    const float fp1 = koi_u32_as_f32(w3.x);
+    const float fr1 = koi_u32_as_f32(w3.y);
+    const float focal_x = koi_u32_as_f32(w3.z);
+    const kvg_bool on_circle = fabsf(1.0f - fr1) <= KVG__NEARLY_ZERO;
+    const kvg_bool well_behaved = !on_circle && fr1 > 1.0f;
+    const kvg_bool natively_focal = fabsf(focal_x) <= KVG__NEARLY_ZERO;
+    float t;
+    if (on_circle)
+    {
+        t = p.x + p.y * p.y / p.x;
+        *valid = t >= 0.0f && p.x != 0.0f;
+    }
+    else if (well_behaved)
+    {
+        t = sqrtf(p.x * p.x + p.y * p.y) - p.x * fp0;
+    }
+    else
+    {
+        const float discriminant = p.x * p.x - p.y * p.y;
+        const float root = sqrtf(fmaxf(discriminant, 0.0f));
+        t = (swapped != 0u || 1.0f - focal_x < 0.0f) ? -root - p.x * fp0 : root - p.x * fp0;
+        *valid = discriminant >= 0.0f && t >= 0.0f;
+    }
+    if (!*valid) return 0.0f;
+    if (1.0f - focal_x < 0.0f) t = -t;
+    if (!natively_focal) t = t + fp1;
+    if (swapped != 0u) t = 1.0f - t;
+    return t;
+}
+
+__host__ __device__ static kvg_transform kvg__draw_brush_transform(
+    const kvg__draw_tag tag,
+    const kvg__draw_monoid monoid,
+    const kvg_transform * const brush_transforms
+)
+{
+    const unsigned index = monoid.brush_transform_index + ((tag & kvg__draw_tag_brush_transform) != 0u ? 1u : 0u);
+    return index > 0u ? brush_transforms[index - 1u] : kvg__transform_identity();
+}
+
+__host__ __device__ static koi_f32_4 kvg__paint_at(
+    const kvg__draw_tag tag,
+    const kvg__draw_monoid monoid,
+    const unsigned * const draw_paints,
+    const koi_u32_4 * const brush_data,
+    const kvg_transform * const brush_transforms,
+    const unsigned * const gradient_colors,
+    const koi_f32_2 p
+)
+{
+    const unsigned kind = tag & kvg__draw_tag_kind_mask;
+    const unsigned offset = draw_paints[monoid.paint_offset];
+    const float opacity = (tag & kvg__draw_tag_opacity) != 0u ? koi_u32_as_f32(draw_paints[monoid.paint_offset + 1u]) : 1.0f;
+    const koi_u32_4 w0 = brush_data[offset];
+    const koi_u32_4 w1 = brush_data[offset + 1u];
+
+    kvg_transform gradient;
+    gradient.c[0] = koi_u32_as_f32(w0.z);
+    gradient.c[1] = koi_u32_as_f32(w0.w);
+    gradient.c[2] = koi_u32_as_f32(w1.x);
+    gradient.c[3] = koi_u32_as_f32(w1.y);
+    gradient.c[4] = koi_u32_as_f32(w1.z);
+    gradient.c[5] = koi_u32_as_f32(w1.w);
+    const koi_f32_2 brush_p = kvg__transform_apply(kvg__draw_brush_transform(tag, monoid, brush_transforms), p);
+    koi_f32_2 g = kvg__transform_apply(gradient, brush_p);
+
+    float t = 0.0f;
+    kvg_bool valid = kvg_true;
+    if (kind == kvg__draw_tag_linear_gradient)
+    {
+        t = g.x + 0.00001f;
+    }
+    else if (kind == kvg__draw_tag_radial_gradient)
+    {
+        t = kvg__radial_t(g, brush_data[offset + 2u], brush_data[offset + 3u], &valid);
+    }
+    else if (kind == kvg__draw_tag_sweep_gradient)
+    {
+        if (fabsf(g.x) < KVG__NEARLY_ZERO) g.x = 0.0f;
+        if (fabsf(g.y) < KVG__NEARLY_ZERO) g.y = 0.0f;
+        const koi_u32_4 w2 = brush_data[offset + 2u];
+        const float angle = kvg__unit_angle(g.x, g.y) * 6.283185307179586f;
+        t = (angle - koi_u32_as_f32(w2.x)) * koi_u32_as_f32(w2.y);
+    }
+    else
+    {
+        return koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    if (!valid) return koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    const koi_f32_4 c = kvg__gradient_lut(gradient_colors, w0.x, w0.y, t);
+    return koi_f32_4_make(c.x * opacity, c.y * opacity, c.z * opacity, c.w * opacity);
+}
+
 __vertex__ kvg__strip_varyings kvg__strip_vs(
     __instance__ const kvg__strip * const strip,
     const kvg__draw_tag * const draw_tags,
@@ -8594,6 +8759,15 @@ __vertex__ kvg__strip_varyings kvg__strip_vs(
     out.color = kvg__strip_paint(draw_tags, draw_monoids, draw_paints, strip->coverage_index);
     out.dense = dense;
     out.alpha = strip->alpha;
+    out.paint = 0u;
+    const kvg__draw_tag tag = draw_tags[strip->coverage_index];
+    const unsigned kind = tag & kvg__draw_tag_kind_mask;
+    if ((tag & kvg__draw_tag_coarse) == 0u &&
+        (kind == kvg__draw_tag_linear_gradient || kind == kvg__draw_tag_radial_gradient || kind == kvg__draw_tag_sweep_gradient))
+    {
+        out.color = koi_f32_4_make(1.0f, 1.0f, 1.0f, 1.0f);
+        out.paint = strip->coverage_index + 1u;
+    }
 
     const unsigned v = koi_vertex_index;
     const kvg_bool right = v == 1u || v == 2u || v == 4u;
@@ -8606,6 +8780,7 @@ __vertex__ kvg__strip_varyings kvg__strip_vs(
         dy = 0.0f;
     }
     out.local = koi_f32_2_make(dx, dy);
+    out.p = koi_f32_2_make((float)x + dx, (float)y + dy);
     out.position = koi_f32_4_make(
         ((float)x + dx) / (float)target_width * 2.0f - 1.0f,
         1.0f - ((float)y + dy) / (float)target_height * 2.0f,
@@ -8615,13 +8790,28 @@ __vertex__ kvg__strip_varyings kvg__strip_vs(
     return out;
 }
 
-__fragment__ koi_f32_4 kvg__strip_fs(const kvg__strip_varyings in, const unsigned * const alphas)
+__fragment__ koi_f32_4 kvg__strip_fs(
+    const kvg__strip_varyings in,
+    const unsigned * const alphas,
+    const kvg__draw_tag * const draw_tags,
+    const kvg__draw_monoid * const draw_monoids,
+    const unsigned * const draw_paints,
+    const koi_u32_4 * const brush_data,
+    const kvg_transform * const brush_transforms,
+    const unsigned * const gradient_colors
+)
 {
     const unsigned dx = (unsigned)in.local.x;
     const unsigned row = (unsigned)in.local.y;
     float a = 1.0f;
     if (dx < in.dense) a = (float)((alphas[in.alpha + dx] >> (8u * row)) & 0xffu) / 255.0f;
-    return koi_f32_4_make(in.color.x * a, in.color.y * a, in.color.z * a, in.color.w * a);
+    koi_f32_4 color = in.color;
+    if (in.paint != 0u)
+    {
+        const unsigned draw = in.paint - 1u;
+        color = kvg__paint_at(draw_tags[draw], draw_monoids[draw], draw_paints, brush_data, brush_transforms, gradient_colors, in.p);
+    }
+    return koi_f32_4_make(color.x * a, color.y * a, color.z * a, color.w * a);
 }
 
 /************** GPU: FAST PATH (OPENGL ES 2.0) ****************/
@@ -9458,7 +9648,10 @@ static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options
             .indirect = b->draw_args
         ),
         (b->strips, b->draw_tags, b->draw_monoids, b->draw_paints, (unsigned)options->max_dimensions.x, (unsigned)options->max_dimensions.y),
-        (b->alphas)
+        (
+            b->alphas, b->draw_tags, b->draw_monoids, b->draw_paints, b->brush_data, b->brush_transforms,
+            (koi_dptr(const unsigned))b->gradient_colors
+        )
     );
     return result == KOI_SUCCESS ? kvg_ok : kvg_error;
 }

@@ -200,6 +200,16 @@ static float * composite(const kvg__bump bump)
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_get_size(b->alphas, &alphas_size));
     kvg_u32 * const alphas = read_back(b->alphas, alphas_size);
 
+    // what paint other than solid colors reads, evaluated per pixel as the
+    // fragment shader does
+    const kvg__frame_info info = b->info;
+    kvg__draw_tag * const draw_tags = read_back(b->draw_tags, info.draws_n * sizeof(kvg__draw_tag));
+    kvg__draw_monoid * const draw_monoids = read_back(b->draw_monoids, info.draws_n * sizeof(kvg__draw_monoid));
+    kvg_u32 * const draw_paints = read_back(b->draw_paints, info.draw_paints_n * sizeof(kvg_u32));
+    koi_u32_4 * const brush_data = read_back(b->brush_data, info.brush_data_n * sizeof(koi_u32_4));
+    kvg_transform * const brush_transforms = read_back(b->brush_transforms, info.brush_transforms_n * sizeof(kvg_transform));
+    kvg_u32 * const gradient_colors = read_back(b->gradient_colors, info.gradient_texels_n * 8u);
+
     // unorm targets clamp what the shader writes, and what blending makes
     const kvg_bool unorm = api->options.target_format == kvg_target_format_rgba8;
     float * const pixels = calloc((size_t)WIDTH * HEIGHT * 4, sizeof(float));
@@ -207,7 +217,9 @@ static float * composite(const kvg__bump bump)
     {
         const kvg__strip strip = strips[s];
         TEST_ASSERT_TRUE(strip.coverage_index < colors_n);
-        const float * const color = colors[strip.coverage_index];
+        const kvg__draw_tag tag = draw_tags[strip.coverage_index];
+        const kvg_u32 kind = tag & kvg__draw_tag_kind_mask;
+        const kvg_bool painted = kind != kvg__draw_tag_solid;
         const kvg_u32 x = strip.xy & 0xffffu;
         const kvg_u32 y = strip.xy >> 16u;
         const kvg_u32 dense = kvg__strip_dense(strip);
@@ -217,6 +229,17 @@ static float * composite(const kvg__bump bump)
             if (!(kvg__strip_rows(strip) & (1u << r))) continue;
             for (kvg_u32 i = 0; i < width; i++)
             {
+                float paint[4];
+                const float * color = colors[strip.coverage_index];
+                if (painted)
+                {
+                    const koi_f32_4 c = kvg__paint_at(
+                        tag, draw_monoids[strip.coverage_index], draw_paints, brush_data, brush_transforms, gradient_colors,
+                        koi_f32_2_make((float)(x + i) + 0.5f, (float)(y + r) + 0.5f)
+                    );
+                    paint[0] = c.x, paint[1] = c.y, paint[2] = c.z, paint[3] = c.w;
+                    color = paint;
+                }
                 const float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
                 float * const p = &pixels[((size_t)(y + r) * WIDTH + x + i) * 4];
                 const float sa = color[3] * a;
@@ -231,6 +254,12 @@ static float * composite(const kvg__bump bump)
     }
     free(strips);
     free(alphas);
+    free(draw_tags);
+    free(draw_monoids);
+    free(draw_paints);
+    free(brush_data);
+    free(brush_transforms);
+    free(gradient_colors);
     return pixels;
 }
 
@@ -473,6 +502,127 @@ void test_rgba8_target(void)
     free(pixels);
 }
 
+/************** gradients ****************/
+
+// a draw whose paint the composite evaluates (its colors entry is unused)
+static void record_painted(void)
+{
+    record_color(rgba(0, 0, 0, 0));
+}
+
+static kvg_stops two_stops(kvg_color_stop stops[2], const kvg_color a, const kvg_color b)
+{
+    stops[0] = (kvg_color_stop){ .offset = 0.0f, .color = a };
+    stops[1] = (kvg_color_stop){ .offset = 1.0f, .color = b };
+    return (kvg_stops){ .len = 2, .stops = stops };
+}
+
+static void no_stroke(void)
+{
+    const kvg_stroke none = { .width = 0.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&none));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_non_zero));
+}
+
+// every gradient kind and extend mode, an HDR ramp, a transformed shape
+// (the paint moves with it) and object opacity, against the composite
+void test_gradients(void)
+{
+    kvg_color_stop stops[2];
+    kvg_color_stop three[3] = {
+        { .offset = 0.0f, .color = rgba(1, 0, 0, 1) },
+        { .offset = 0.5f, .color = rgba(0, 1, 0, 0.5f) },
+        { .offset = 1.0f, .color = rgba(0, 0, 1, 1) },
+    };
+    no_stroke();
+
+    // linear, pad / repeat / reflect: red to blue over 40 pixels
+    const kvg_extend extends[3] = { kvg_extend_pad, kvg_extend_repeat, kvg_extend_reflect };
+    for (int e = 0; e < 3; e++)
+    {
+        const float y0 = 5.0f + 30.0f * (float)e;
+        const kvg_linear_gradient linear = {
+            .extend = extends[e],
+            .stops = two_stops(stops, rgba(1, 0, 0, 1), rgba(0, 0, 1, 1)),
+            .line = { .p0 = { .x = 20.0f, .y = 0.0f }, .p1 = { .x = 60.0f, .y = 0.0f } },
+        };
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_linear_gradient(&linear));
+        record_painted();
+        rect_path(5.0f, y0, 145.0f, y0 + 25.0f);
+    }
+
+    // radial: concentric (three stops, translucent middle), a strip (equal
+    // radii) and focal (off-center start)
+    const kvg_radial_gradient radials[3] = {
+        {
+            .extend = kvg_extend_pad,
+            .stops = { .len = 3, .stops = three },
+            .start_center = { .x = 190.0f, .y = 40.0f }, .start_radius = 5.0f,
+            .end_center = { .x = 190.0f, .y = 40.0f }, .end_radius = 35.0f,
+        },
+        {
+            .extend = kvg_extend_repeat,
+            .stops = { .len = 3, .stops = three },
+            .start_center = { .x = 250.0f, .y = 40.0f }, .start_radius = 10.0f,
+            .end_center = { .x = 280.0f, .y = 50.0f }, .end_radius = 10.0f,
+        },
+        {
+            .extend = kvg_extend_reflect,
+            .stops = { .len = 3, .stops = three },
+            .start_center = { .x = 180.0f, .y = 120.0f }, .start_radius = 0.0f,
+            .end_center = { .x = 195.0f, .y = 130.0f }, .end_radius = 30.0f,
+        },
+    };
+    const float centers[3][2] = { { 190, 40 }, { 260, 45 }, { 190, 125 } };
+    for (int k = 0; k < 3; k++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_radial_gradient(&radials[k]));
+        record_painted();
+        circle(centers[k][0], centers[k][1], 32.0f);
+    }
+
+    // sweep, a quarter turn repeated
+    const kvg_sweep_gradient sweep = {
+        .extend = kvg_extend_repeat,
+        .stops = { .len = 3, .stops = three },
+        .center = { .x = 260.0f, .y = 125.0f },
+        .start_angle = 0.0f,
+        .end_angle = 1.5707963f,
+    };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_sweep_gradient(&sweep));
+    record_painted();
+    circle(260.0f, 125.0f, 32.0f);
+
+    // HDR stops, in a rotated and scaled scope at half opacity: the
+    // gradient line is in the shape's space
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(75.0f, 160.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_rotate(0.3f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_scale(1.5f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_opacity(0.5f));
+    const kvg_linear_gradient hdr = {
+        .extend = kvg_extend_pad,
+        .stops = two_stops(stops, rgba(3.0f, 0.5f, 0.0f, 1), rgba(0.0f, 0.5f, 2.0f, 1)),
+        .line = { .p0 = { .x = -30.0f, .y = 0.0f }, .p1 = { .x = 30.0f, .y = 0.0f } },
+    };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_linear_gradient(&hdr));
+    record_painted();
+    rect_path(-30.0f, -15.0f, 30.0f, 15.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+
+    float * const pixels = draw_and_check();
+    // the linear pad: red before the line, blue after it
+    check_pixel(pixels, 10, 15, 1, 0, 0, 1);
+    check_pixel(pixels, 100, 15, 0, 0, 1, 1);
+    // past the line's end at 60, repeat starts over at red and reflect
+    // turns back from blue (pixel 61's center is 1/27 of the way in)
+    const float * const repeat = &pixels[((size_t)45 * WIDTH + 61) * 4];
+    const float * const reflect = &pixels[((size_t)75 * WIDTH + 61) * 4];
+    TEST_ASSERT_TRUE(repeat[0] > 0.9f && repeat[2] < 0.1f);
+    TEST_ASSERT_TRUE(reflect[2] > 0.9f && reflect[0] < 0.1f);
+    free(pixels);
+}
+
 /************** the frame driver ****************/
 
 static kvg_frame_stats frame_stats(void)
@@ -695,6 +845,7 @@ int main(void)
         RUN_TEST(test_viewport);
         RUN_TEST(test_failed_frame_draws_nothing);
         RUN_TEST(test_rgba8_target);
+        RUN_TEST(test_gradients);
         RUN_TEST(test_end_frame_reruns);
         RUN_TEST(test_end_frame_next_frame);
         RUN_TEST(test_end_frame_empty);

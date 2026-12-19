@@ -156,6 +156,70 @@ static void scene_hdr(const float t)
     }
 }
 
+// linear, radial and sweep gradients, each extend mode; the bottom row is
+// rotated with its gradients, and HDR
+static void scene_gradients(const float t)
+{
+    kvg_color_stop rainbow[4] = {
+        { .offset = 0.0f, .color = rgba(1, 0, 0, 1) },
+        { .offset = 0.33f, .color = rgba(1, 1, 0, 1) },
+        { .offset = 0.66f, .color = rgba(0, 0.6f, 1, 1) },
+        { .offset = 1.0f, .color = rgba(0.5f, 0, 1, 1) },
+    };
+    const kvg_stops stops = { .len = 4, .stops = rainbow };
+    const kvg_extend extends[3] = { kvg_extend_pad, kvg_extend_repeat, kvg_extend_reflect };
+    const kvg_stroke none = { .width = 0.0f };
+    kvg_set_stroke(&none);
+    kvg_set_fill(kvg_fill_non_zero);
+
+    for (int e = 0; e < 3; e++)
+    {
+        const float x = 40.0f + 330.0f * (float)e;
+        // linear: the line is the middle third of the box
+        const kvg_linear_gradient linear = {
+            .extend = extends[e],
+            .stops = stops,
+            .line = { .p0 = { .x = x + 100.0f, .y = 0.0f }, .p1 = { .x = x + 200.0f, .y = 60.0f } },
+        };
+        kvg_set_fill_linear_gradient(&linear);
+        rect_path(x, 40, x + 300, 300);
+
+        // radial: focal, from an off-center point
+        const kvg_radial_gradient radial = {
+            .extend = extends[e],
+            .stops = stops,
+            .start_center = { .x = x + 110.0f, .y = 440.0f }, .start_radius = 10.0f,
+            .end_center = { .x = x + 150.0f, .y = 470.0f }, .end_radius = 60.0f,
+        };
+        kvg_set_fill_radial_gradient(&radial);
+        rect_path(x, 330, x + 300, 590);
+    }
+
+    // sweeps, the bottom row rotated (spinning) with HDR stops
+    kvg_color_stop hdr[3] = {
+        { .offset = 0.0f, .color = rgba(4.0f, 0.5f, 0, 1) },
+        { .offset = 0.5f, .color = rgba(0, 1, 0.2f, 1) },
+        { .offset = 1.0f, .color = rgba(0, 0.5f, 3.0f, 1) },
+    };
+    for (int e = 0; e < 3; e++)
+    {
+        const float cx = 190.0f + 330.0f * (float)e;
+        kvg_push_scope();
+        kvg_translate(cx, 800.0f);
+        kvg_rotate(t * 0.5f);
+        const kvg_sweep_gradient sweep = {
+            .extend = extends[e],
+            .stops = e == 2 ? (kvg_stops){ .len = 3, .stops = hdr } : stops,
+            .center = { .x = 0.0f, .y = 0.0f },
+            .start_angle = 0.5f,
+            .end_angle = 2.5f,
+        };
+        kvg_set_fill_sweep_gradient(&sweep);
+        rect_path(-150, -150, 150, 150);
+        kvg_pop_scope();
+    }
+}
+
 const harness_scene harness_scenes[] = {
     { "blend", "translucent rectangles in draw order", scene_blend },
     { "stars", "nonzero and even-odd stars (spinning)", scene_stars },
@@ -163,6 +227,7 @@ const harness_scene harness_scenes[] = {
     { "strokes", "stroked curves: joins, caps, widths", scene_strokes },
     { "big", "huge circles that overflow the first buffer sizes", scene_big },
     { "hdr", "colors above 1 (an RGBA8 target clamps them)", scene_hdr },
+    { "gradients", "linear, radial and sweep gradients in each extend mode", scene_gradients },
 };
 
 const int harness_scenes_n = (int)(sizeof(harness_scenes) / sizeof(harness_scenes[0]));
