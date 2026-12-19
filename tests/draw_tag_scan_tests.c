@@ -136,7 +136,7 @@ static scan_result gpu_scan(const kvg_u32 * const tags, const kvg_size draws_n)
         TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(r.links, d_links, r.layers_n * sizeof(kvg_u32)));
     }
 
-    // the sequential host versions (the CPU / GLES20 fallback) agree
+    // the sequential host versions (the CPU fallback) agree
     kvg__draw_monoid * const draws_seq = malloc(draws_alloc * sizeof(kvg__draw_monoid));
     kvg__layer_monoid * const layers_seq = malloc(layers_alloc * sizeof(kvg__layer_monoid));
     TEST_ASSERT_NOT_NULL(draws_seq);
@@ -669,10 +669,12 @@ int main(void)
         printf("koi_init_host failed: %s\n", koi_get_error_string());
     }
 
-    // the first GPU backend that starts (KOI_BACKEND picks one)
+    // the first GPU backend that starts (KOI_BACKEND picks one); koivg
+    // doesn't run on OpenGL ES 2.0
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
     koi_context * gpu = KVG_NULL;
-    if (koi_init(getenv("KOI_BACKEND") ? KVG_NULL : gpu_order, &gpu) == KOI_SUCCESS)
+    if (koi_init(getenv("KOI_BACKEND") ? KVG_NULL : gpu_order, &gpu) == KOI_SUCCESS &&
+        koi_context_get_backend(gpu) != KOI_BACKEND_GLES20)
     {
         koi_set_context(gpu);
         switch (koi_context_get_backend(gpu))

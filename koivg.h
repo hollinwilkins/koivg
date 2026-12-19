@@ -862,9 +862,6 @@ typedef kvg_u32 kvg_target_format;
 // - rerun: kvg_end_frame waits for the counts, grows the buffers and runs
 //   the frame again until it fits, then draws. Every frame is complete, but
 //   each one waits on the GPU once (for a screenshot, or tests).
-//
-// OpenGL ES 2.0 always reruns: its device memory is host memory, so the
-// counts cost nothing to read.
 typedef enum kvg_overflow_policy_enum
 {
     kvg_overflow_policy_default = 0,
@@ -892,7 +889,6 @@ typedef struct kvg_options
     kvg_point_u16 max_dimensions;
     kvg_target_format target_format;
     kvg_overflow_policy overflow_policy;
-    kvg_point_u16 alpha_atlas_dimensions;
     kvg_size path_capacity;
     kvg_size frame_capacity;
     kvg_size max_scopes;
@@ -1314,7 +1310,6 @@ typedef enum kvg__bump_stage_enum
     kvg__bump_stage_flatten = 1u << 0u,
     kvg__bump_stage_tile = 1u << 1u,
     kvg__bump_stage_strip = 1u << 2u,
-    kvg__bump_stage_atlas = 1u << 3u,
 } kvg__bump_stage_enum;
 
 typedef enum kvg__bump_slot_enum
@@ -1377,32 +1372,6 @@ typedef struct kvg__paint
 #define KVG__PAINT_IMAGE_MASK_TINT (1u << 9u)
 #define KVG__PAINT_COVERAGE_RECT (1u << 31u)
 
-// OpenGL ES 2.0's paint, in floats (GLSL ES 1.00 has no integer operations).
-// paint.x is the kind:
-//   0 solid: color
-//   1 linear, 3 sweep: (kind, extend, ramp steps, ramp start); sweep's
-//     start angle and 1 / angle range in params.xy
-//   2 radial: (kind, extend + 4 * radial kind + 16 * swapped, steps, start),
-//     params as kvg__radial_t_of's q
-//   4 image: (kind, quality, extend x + 4 * extend y, 1: alpha mask tint),
-//     params (width, height, x, y) in the texture
-
-typedef struct kvg__gles_strip
-{
-    koi_f32_4 rect;  // x0, y0, x1, y1: pixels, the record's rows only
-    koi_f32_4 color; // kvg__paint's
-    koi_f32_4 alpha; // atlas column, atlas row, dense columns, first row
-    koi_f32_4 paint;
-    koi_f32_4 x0;
-    koi_f32_4 x1;
-    koi_f32_4 params;
-} kvg__gles_strip;
-
-#define KVG__GLES_KIND_SOLID 0.0f
-#define KVG__GLES_KIND_LINEAR 1.0f
-#define KVG__GLES_KIND_RADIAL 2.0f
-#define KVG__GLES_KIND_SWEEP 3.0f
-#define KVG__GLES_KIND_IMAGE 4.0f
 // gradient ramps: a texture of KVG__RAMP_WIDTH texels a row
 #define KVG__RAMP_WIDTH 256u
 // alphas: a rgba32uint texture, a location (4 columns of 4 rows) a texel
@@ -1911,12 +1880,6 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg_u32) schedule_draws;
     koi_dptr(kvg_u32) schedule_firsts;
     koi_dptr(kvg_u32) draw_args;
-
-    // OpenGL ES 2.0
-    koi_dptr(kvg__gles_strip) gles_strips;
-    koi_dptr(kvg_u32) alpha_atlas_texels;
-    koi_dptr(kvg_u32) gles_alphas;
-    koi_dptr(kvg__paint) gles_paints;
 } kvg__frame_buffers;
 
 typedef struct kvg__device
@@ -1944,10 +1907,9 @@ typedef struct kvg__device
     // the frame's analytic coverage records
     koi_utexture2d coverage;
     kvg_u32 coverage_rows;
-    // gradient ramps: rgba16float, or the target's format on OpenGL ES 2.0
+    // gradient ramps: rgba16float
     koi_texture2d ramp;
     kvg_u32 ramp_rows;
-    koi_format ramp_format;
 
     kvg__frame_buffers buffers;
 
@@ -1958,11 +1920,6 @@ typedef struct kvg__device
     // the next frame policy's read of a frame's counts, while in flight
     koi_event * bump_event;
     kvg__bump bump_read;
-
-    // OpenGL ES 2.0
-    koi_texture2d alpha_atlas;
-    koi_sampler alpha_sampler;
-    kvg_bool gles_instanced;
 } kvg__device;
 
 typedef enum kvg__api_state_enum
@@ -3686,12 +3643,6 @@ KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * const texture)
 #ifndef KVG_OPTIONS_DEFAULT_OVERFLOW_POLICY
 #   define KVG_OPTIONS_DEFAULT_OVERFLOW_POLICY kvg_overflow_policy_next_frame
 #endif
-#ifndef KVG_OPTIONS_DEFAULT_ALPHA_ATLAS_WIDTH
-#   define KVG_OPTIONS_DEFAULT_ALPHA_ATLAS_WIDTH 1024
-#endif
-#ifndef KVG_OPTIONS_DEFAULT_ALPHA_ATLAS_HEIGHT
-#   define KVG_OPTIONS_DEFAULT_ALPHA_ATLAS_HEIGHT 1024
-#endif
 #ifndef KVG_OPTIONS_DEFAULT_MAX_IMAGES
 #   define KVG_OPTIONS_DEFAULT_MAX_IMAGES 1024
 #endif
@@ -3731,8 +3682,6 @@ KVG_EXPORT void kvg_options_init(kvg_options * options)
     options->max_dimensions.y = options->max_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_MAX_DIMENSIONS_Y : options->max_dimensions.y;
     options->target_format = options->target_format == kvg_target_format_default ? KVG_OPTIONS_DEFAULT_TARGET_FORMAT : options->target_format;
     options->overflow_policy = options->overflow_policy == kvg_overflow_policy_default ? KVG_OPTIONS_DEFAULT_OVERFLOW_POLICY : options->overflow_policy;
-    options->alpha_atlas_dimensions.x = options->alpha_atlas_dimensions.x == 0 ? KVG_OPTIONS_DEFAULT_ALPHA_ATLAS_WIDTH : options->alpha_atlas_dimensions.x;
-    options->alpha_atlas_dimensions.y = options->alpha_atlas_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_ALPHA_ATLAS_HEIGHT : options->alpha_atlas_dimensions.y;
     options->path_capacity = options->path_capacity == 0 ? KVG_OPTIONS_DEFAULT_PATH_CAPACITY : options->path_capacity;
     options->frame_capacity = options->frame_capacity == 0 ? KVG_OPTIONS_DEFAULT_FRAME_CAPACITY : options->frame_capacity;
     options->max_scopes = options->max_scopes == 0 ? KVG_OPTIONS_DEFAULT_MAX_SCOPES : options->max_scopes;
@@ -5251,7 +5200,7 @@ KVG_EXPORT kvg_result kvg_upload_mask(const kvg_u32 mask_id, const kvg_u8 * cons
 
     const kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->masks, mask_id);
     KVG_ENSURE_GUARD(api, kvg_error, allocation != KVG_NULL);
-    if (!api->device.active || koi_context_get_backend(KVG_NULL) == KOI_BACKEND_GLES20) return kvg_ok;
+    if (!api->device.active) return kvg_ok;
 
     KVG_TRY_GUARD(api, kvg__device_masks_reserve(&api->device, &api->options));
     const koi_result written = koi_texture_write_extent(
@@ -5729,7 +5678,6 @@ KVG_EXPORT kvg_result kvg_create_texture_brush(
 
     KVG_ENSURE_GUARD(api, kvg_error, texture->texture != KVG_NULL);
     KVG_ENSURE_GUARD(api, kvg_error, texture->layer <= 0xffu);
-    KVG_ENSURE_GUARD(api, kvg_error, texture->layer == 0u || koi_context_get_backend(KVG_NULL) != KOI_BACKEND_GLES20);
 
     kvg_u32 x, y, width, height;
     if (texture->rect == KVG_NULL)
@@ -7139,12 +7087,9 @@ __device__ static void kvg__draw_cap(
 
 __host__ __device__ static float kvg__half_to_float(const unsigned h)
 {
-    const unsigned sign = (h & 0x8000u) << 16u;
-    const unsigned e = (h >> 10u) & 0x1fu;
-    const unsigned m = h & 0x3ffu;
-    if (e == 0u) return koi_u32_as_f32(sign | koi_f32_as_u32((float)m * (1.0f / 16777216.0f)));
-    if (e == 31u) return koi_u32_as_f32(sign | 0x7f800000u | (m << 13u));
-    return koi_u32_as_f32(sign | ((e + 112u) << 23u) | (m << 13u));
+    koi_float16x2 p;
+    p.bits = h & 0xffffu;
+    return koi_float16x2_unpack(p).x;
 }
 
 typedef struct kvg__stroke_ends
@@ -8277,11 +8222,6 @@ static void kvg__api_draw_transforms(const kvg_api * const api, kvg_transform * 
     kvg_transform_inverse(brush_transform);
 }
 
-static kvg_bool kvg__api_is_gles(void)
-{
-    return koi_context_get_backend(KVG_NULL) == KOI_BACKEND_GLES20;
-}
-
 KVG_EXPORT kvg_result kvg_draw_rect(const float x, const float y, const float width, const float height)
 {
     kvg_api * const api = kvg_get_api();
@@ -8301,9 +8241,8 @@ KVG_EXPORT kvg_result kvg_draw_rect(const float x, const float y, const float wi
         (fabsf(transform.c[1]) <= tiny && fabsf(transform.c[2]) <= tiny) ||
         (fabsf(transform.c[0]) <= tiny && fabsf(transform.c[3]) <= tiny);
 
-    // a path when the rect isn't axis-aligned on the target, has a stroke,
-    // or on OpenGL ES 2.0 (no analytic coverage there)
-    if (!axis_aligned || kvg__scope_has_stroke(scope) || kvg__api_is_gles())
+    // a path when the rect isn't axis-aligned on the target or has a stroke
+    if (!axis_aligned || kvg__scope_has_stroke(scope))
     {
         KVG_TRY(kvg_begin_path());
         KVG_TRY(kvg_move_to(x, y));
@@ -8383,7 +8322,6 @@ KVG_EXPORT kvg_result kvg_draw_blur(const kvg_blur * const blur)
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
-    KVG_ENSURE_GUARD(api, kvg_error, !kvg__api_is_gles());
 
     const kvg__scope * const scope = kvg__api_get_current_scope();
     if (!kvg__scope_has_fill(scope)) return kvg_ok;
@@ -8458,7 +8396,6 @@ KVG_EXPORT kvg_result kvg_draw_mask(const kvg_mask * const mask)
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
-    KVG_ENSURE_GUARD(api, kvg_error, !kvg__api_is_gles());
 
     const kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->masks, mask->mask_id);
     KVG_ENSURE_GUARD(api, kvg_error, allocation != KVG_NULL);
@@ -8526,7 +8463,6 @@ KVG_EXPORT kvg_result kvg_draw_slug(const kvg_slug * const slug)
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
-    KVG_ENSURE_GUARD(api, kvg_error, !kvg__api_is_gles());
 
     if (slug->id == SLUGZ_EMPTY_PATH) return kvg_ok;
     const slugz_shape * const shape = slugz_bundle_get_shape(api->slugs, slug->id);
@@ -9800,7 +9736,7 @@ __host__ __device__ static float kvg__unit_angle(const float x, const float y)
     return phi;
 }
 
-// float only, for OpenGL ES 2.0 too. q by kind: radial (bias, scale),
+// q by kind: radial (bias, scale),
 // strip (r0sq), focal (fp0, fp1, fr1, focal_x)
 __host__ __device__ static float kvg__radial_t_of(
     const koi_f32_2 p,
@@ -9864,22 +9800,17 @@ __host__ __device__ static koi_f32_4 kvg__radial_params(const koi_u32_4 w2, cons
 // rgba8 (r in the low byte) as floats
 __host__ __device__ static koi_f32_4 kvg__unpack_rgba8(const unsigned w)
 {
-    return koi_f32_4_make(
-        (float)(w & 0xffu) / 255.0f,
-        (float)((w >> 8u) & 0xffu) / 255.0f,
-        (float)((w >> 16u) & 0xffu) / 255.0f,
-        (float)(w >> 24u) / 255.0f
-    );
+    koi_unorm8x4 p;
+    p.bits = w;
+    return koi_unorm8x4_unpack(p);
 }
 
 __host__ __device__ static koi_f32_4 kvg__unpack_halves(const unsigned w0, const unsigned w1)
 {
-    return koi_f32_4_make(
-        kvg__half_to_float(w0 & 0xffffu),
-        kvg__half_to_float(w0 >> 16u),
-        kvg__half_to_float(w1 & 0xffffu),
-        kvg__half_to_float(w1 >> 16u)
-    );
+    koi_float16x4 p;
+    p.bits[0] = w0;
+    p.bits[1] = w1;
+    return koi_float16x4_unpack(p);
 }
 
 __host__ __device__ static koi_f32_4 kvg__premultiply(const koi_f32_4 c)
@@ -10360,207 +10291,6 @@ __fragment__ koi_f32_4 kvg__strip_fs(
 }
 
 
-/************** GPU: FAST PATH (OPENGL ES 2.0) ****************/
-
-typedef struct kvg__gles_varyings
-{
-    koi_f32_4 position __position__;
-    koi_f32_4 color;
-    koi_f32_4 local;
-    koi_f32_4 p;      // dense, paint x, paint y, -
-    koi_f32_4 paint;
-    koi_f32_4 params;
-} kvg__gles_varyings;
-
-__device__ static kvg__gles_varyings kvg__gles_corner(
-    const kvg__gles_strip strip,
-    const unsigned corner,
-    const koi_f32_4 sizes
-)
-{
-    const float x = (corner == 1u || corner == 2u || corner == 4u) ? strip.rect.z : strip.rect.x;
-    const float y = (corner == 2u || corner == 4u || corner == 5u) ? strip.rect.w : strip.rect.y;
-    const float dx = x - strip.rect.x;
-    kvg__gles_varyings out;
-    out.position = koi_f32_4_make(x / sizes.x * 2.0f - 1.0f, 1.0f - y / sizes.y * 2.0f, 0.0f, 1.0f);
-    out.color = strip.color;
-    out.local = koi_f32_4_make(
-        dx,
-        strip.alpha.w + (y - strip.rect.y),
-        (strip.alpha.x + dx) / sizes.z,
-        (strip.alpha.y + 0.5f) / sizes.w
-    );
-    out.p = koi_f32_4_make(
-        strip.alpha.z,
-        strip.x0.x * x + strip.x0.y * y + strip.x0.z,
-        strip.x1.x * x + strip.x1.y * y + strip.x1.z,
-        0.0f
-    );
-    out.paint = strip.paint;
-    out.params = strip.params;
-    return out;
-}
-
-__koigles20_vertex__ kvg__gles_varyings kvg__gles_instanced_vs(
-    __instance__ const kvg__gles_strip * const strip,
-    const koi_f32_4 sizes
-)
-{
-    return kvg__gles_corner(*strip, koi_vertex_index, sizes);
-}
-
-__koigles20_vertex__ kvg__gles_varyings kvg__gles_expanded_vs(
-    __vertex__ const kvg__gles_strip * const strip,
-    const koi_f32_4 sizes
-)
-{
-    return kvg__gles_corner(*strip, koi_vertex_index % 6u, sizes);
-}
-
-// texel (x, y) of a texture of size `size`, sampled nearest
-__device__ static koi_f32_4 kvg__gles_fetch(koi_texture2d texture, koi_sampler sampler, const float x, const float y, const koi_f32_2 size)
-{
-    return koi_texture2d_sample(texture, sampler, koi_f32_2_make((x + 0.5f) / size.x, (y + 0.5f) / size.y));
-}
-
-__device__ static koi_f32_4 kvg__gles_texel(
-    koi_texture2d texture, koi_sampler sampler,
-    const float x, const float y,
-    const koi_f32_2 lo, const koi_f32_2 hi,
-    const koi_f32_2 size
-)
-{
-    return kvg__gles_fetch(texture, sampler, floorf(fminf(fmaxf(x, lo.x), hi.x)), floorf(fminf(fmaxf(y, lo.y), hi.y)), size);
-}
-
-// kvg__image_at's sampling, in floats
-__device__ static koi_f32_4 kvg__gles_image(
-    koi_texture2d image, koi_sampler sampler,
-    const koi_f32_4 paint, const koi_f32_4 params,
-    const koi_f32_2 local,
-    const koi_f32_2 size
-)
-{
-    const float quality = paint.y;
-    const float extend_y = floorf(paint.z / 4.0f);
-    const float extend_x = paint.z - 4.0f * extend_y;
-    const koi_f32_2 extent = koi_f32_2_make(params.x, params.y);
-    const koi_f32_2 lo = koi_f32_2_make(params.z, params.w);
-    const koi_f32_2 hi = koi_f32_2_make(lo.x + extent.x - 1.0f, lo.y + extent.y - 1.0f);
-    const float ex = lo.x + kvg__extend_pixels(local.x + 0.00001f, (unsigned)extend_x, extent.x);
-    const float ey = lo.y + kvg__extend_pixels(local.y + 0.00001f, (unsigned)extend_y, extent.y);
-
-    koi_f32_4 c;
-    if (quality > 1.5f)
-    {
-        const koi_f32_4 cx = kvg__cubic_weights((ex + 0.5f) - floorf(ex + 0.5f));
-        const koi_f32_4 cy = kvg__cubic_weights((ey + 0.5f) - floorf(ey + 0.5f));
-        c = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
-        for (unsigned j = 0u; j < 4u; j++)
-        {
-            koi_f32_4 row = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
-            for (unsigned i = 0u; i < 4u; i++)
-            {
-                const koi_f32_4 texel = kvg__gles_texel(image, sampler, ex + (float)i - 1.5f, ey + (float)j - 1.5f, lo, hi, size);
-                row = kvg__f32_4_madd(row, texel, kvg__f32_4_at(cx, i));
-            }
-            c = kvg__f32_4_madd(c, row, kvg__f32_4_at(cy, j));
-        }
-        const float a = fminf(fmaxf(c.w, 0.0f), 1.0f);
-        c = koi_f32_4_make(fminf(fmaxf(c.x, 0.0f), a), fminf(fmaxf(c.y, 0.0f), a), fminf(fmaxf(c.z, 0.0f), a), a);
-    }
-    else if (quality > 0.5f)
-    {
-        const float bx = ex - 0.5f;
-        const float by = ey - 0.5f;
-        const float x0 = floorf(fminf(fmaxf(bx, lo.x), hi.x));
-        const float y0 = floorf(fminf(fmaxf(by, lo.y), hi.y));
-        const float x1 = ceilf(fminf(fmaxf(bx, lo.x), hi.x));
-        const float y1 = ceilf(fminf(fmaxf(by, lo.y), hi.y));
-        const float fx = bx - floorf(bx);
-        const float fy = by - floorf(by);
-        const koi_f32_4 a = kvg__gles_fetch(image, sampler, x0, y0, size);
-        const koi_f32_4 b = kvg__gles_fetch(image, sampler, x0, y1, size);
-        const koi_f32_4 d0 = kvg__gles_fetch(image, sampler, x1, y0, size);
-        const koi_f32_4 d1 = kvg__gles_fetch(image, sampler, x1, y1, size);
-        c = kvg__f32_4_mix(kvg__f32_4_mix(a, b, fy), kvg__f32_4_mix(d0, d1, fy), fx);
-    }
-    else
-    {
-        c = kvg__gles_fetch(image, sampler, floorf(ex), floorf(ey), size);
-    }
-    return c;
-}
-
-// sizes: the image texture's (x, y) and the ramp texture's (z, w)
-__device__ static koi_f32_4 kvg__gles_paint(
-    const kvg__gles_varyings in,
-    koi_texture2d image,
-    koi_texture2d ramp,
-    koi_sampler sampler,
-    const koi_f32_4 sizes
-)
-{
-    const float kind = in.paint.x;
-    if (kind < 0.5f) return in.color;
-    const koi_f32_2 p = koi_f32_2_make(in.p.y, in.p.z);
-    if (kind > 3.5f)
-    {
-        const koi_f32_4 c = kvg__gles_image(image, sampler, in.paint, in.params, p, koi_f32_2_make(sizes.x, sizes.y));
-        if (in.paint.w > 0.5f) return koi_f32_4_make(in.color.x * c.w, in.color.y * c.w, in.color.z * c.w, in.color.w * c.w);
-        return koi_f32_4_make(c.x * in.color.x, c.y * in.color.y, c.z * in.color.z, c.w * in.color.w);
-    }
-
-    float modes = floorf(in.paint.y + 0.5f);
-    float t = 0.0f;
-    kvg_bool valid = kvg_true;
-    if (kind < 1.5f)
-    {
-        t = p.x + 0.00001f;
-    }
-    else if (kind < 2.5f)
-    {
-        const float swapped = floorf(modes / 16.0f);
-        modes = modes - 16.0f * swapped;
-        const float radial = floorf(modes / 4.0f);
-        modes = modes - 4.0f * radial;
-        t = kvg__radial_t_of(p, (unsigned)radial, swapped > 0.5f, in.params, &valid);
-    }
-    else
-    {
-        koi_f32_2 g = p;
-        if (fabsf(g.x) < KVG__NEARLY_ZERO) g.x = 0.0f;
-        if (fabsf(g.y) < KVG__NEARLY_ZERO) g.y = 0.0f;
-        t = (kvg__unit_angle(g.x, g.y) * 6.283185307179586f - in.params.x) * in.params.y;
-    }
-    if (!valid) return koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
-
-    const float steps = floorf(in.paint.z + 0.5f);
-    const float clamped = kvg__extend_normalized(t, (unsigned)modes);
-    const float texel = floorf(in.paint.w + 0.5f) + floorf(clamped * (steps - 1.0f));
-    const float row = floorf(texel / sizes.z);
-    const koi_f32_4 c = kvg__gles_fetch(ramp, sampler, texel - row * sizes.z, row, koi_f32_2_make(sizes.z, sizes.w));
-    return koi_f32_4_make(c.x * in.color.x, c.y * in.color.y, c.z * in.color.z, c.w * in.color.w);
-}
-
-__koigles20_fragment__ koi_f32_4 kvg__gles_strip_fs(
-    const kvg__gles_varyings in,
-    koi_texture2d atlas,
-    koi_sampler sampler,
-    koi_texture2d image,
-    koi_texture2d ramp,
-    const koi_f32_4 paint_sizes
-)
-{
-    // sampled outside the branch: implicit derivatives need uniform control flow
-    const koi_f32_4 texel = koi_texture2d_sample(atlas, sampler, koi_f32_2_make(in.local.z, in.local.w));
-    const float row = floorf(in.local.y);
-    float a = 1.0f;
-    if (in.local.x < in.p.x) a = row < 1.0f ? texel.x : row < 2.0f ? texel.y : row < 3.0f ? texel.z : texel.w;
-    const koi_f32_4 color = kvg__gles_paint(in, image, ramp, sampler, paint_sizes);
-    return koi_f32_4_make(color.x * a, color.y * a, color.z * a, color.w * a);
-}
-
 /************** GPU: FRAME BUFFERS ****************/
 
 #define KVG__GPU_BUFFER_MIN_CAPACITY 256u
@@ -10790,36 +10520,18 @@ static kvg_result kvg__device_paints_reserve(kvg__device * const device, const k
 static kvg_result kvg__device_ramp_reserve(kvg__device * const device, const kvg_u32 rows, kvg_bool * const remade)
 {
     *remade = device->ramp == KVG_NULL || device->ramp_rows < KVG_MAX(rows, 1u);
-    return kvg__device_row_texture(&device->ramp, &device->ramp_rows, KVG__RAMP_WIDTH, rows, device->ramp_format, 0u);
+    return kvg__device_row_texture(&device->ramp, &device->ramp_rows, KVG__RAMP_WIDTH, rows, KOI_FORMAT_RGBA16_FLOAT, 0u);
 }
 
-// the ramps' texels from `from` on (premultiplied halves), in the ramp's
-// format: an 8-bit one clamps them
+// the ramps' texels from `from` on (premultiplied halves)
 static kvg_result kvg__device_ramp_upload(
     kvg__device * const device,
     const kvg_u32 * const colors,
     const kvg_u32 texels_n,
-    kvg_u32 from
+    const kvg_u32 from
 )
 {
-    if (device->ramp_format != KOI_FORMAT_RGBA8_UNORM)
-    {
-        return kvg__device_row_write_at(device->ramp, KVG__RAMP_WIDTH, from, colors + (kvg_size)from * 2u, texels_n - from, 8u);
-    }
-    kvg_u8 bytes[KVG__RAMP_WIDTH * 4u];
-    while (from < texels_n)
-    {
-        const kvg_u32 n = KVG_MIN(KVG__RAMP_WIDTH - from % KVG__RAMP_WIDTH, texels_n - from);
-        const kvg_u16 * const halves = (const kvg_u16 *)(colors + (kvg_size)from * 2u);
-        for (kvg_u32 i = 0; i < n * 4u; i++)
-        {
-            const float v = fminf(fmaxf(kvg__half_to_float(halves[i]), 0.0f), 1.0f);
-            bytes[i] = (kvg_u8)(v * 255.0f + 0.5f);
-        }
-        KVG_TRY(kvg__device_row_write_at(device->ramp, KVG__RAMP_WIDTH, from, bytes, n, 4u));
-        from += n;
-    }
-    return kvg_ok;
+    return kvg__device_row_write_at(device->ramp, KVG__RAMP_WIDTH, from, colors + (kvg_size)from * 2u, texels_n - from, 8u);
 }
 
 static kvg_result kvg__device_coverage_upload(kvg__device * const device, const kvg__brush_data * const data)
@@ -11364,449 +11076,20 @@ static kvg_result kvg__device_read_bump(const kvg__device * const device, kvg__b
     return koi_memcpy(bump, device->buffers.bump, sizeof(*bump)) == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
-#ifdef KOI_GLES20
-
-static kvg_result kvg__gles_map(koi_dptr(const void) const buffer, const kvg_size n, const unsigned flags, void ** const host)
-{
-    *host = KVG_NULL;
-    if (n == 0) return kvg_ok;
-    size_t required = 0;
-    if (koi_host_acquire(buffer, n, flags, KVG_NULL, 0, host, &required) != KOI_SUCCESS) return kvg_error;
-    return kvg_ok;
-}
-
-static void kvg__gles_unmap(koi_dptr(const void) const buffer, void * const host, const kvg_size n, const unsigned flags)
-{
-    if (host != KVG_NULL) koi_host_release((koi_dptr(void))buffer, host, n, flags);
-}
-
-static kvg_result kvg__gles_map_all(koi_dptr(const void) const buffer, const unsigned flags, void ** const host, kvg_size * const n)
-{
-    size_t size = 0;
-    if (koi_get_size(buffer, &size) != KOI_SUCCESS) return kvg_error;
-    *n = size;
-    return kvg__gles_map(buffer, size, flags, host);
-}
-
-typedef struct kvg__gles_frame
-{
-    const kvg__strip * strips;
-    kvg_u32 strips_n;
-    const kvg_u32 * alphas;
-    const kvg__paint * paints;
-    // each scheduler span's first draw; its first record, out
-    const kvg_u32 * span_draws;
-    kvg_u32 * span_records;
-    kvg_u32 spans_n;
-} kvg__gles_frame;
-
-// a draw's paint texels as OpenGL ES 2.0's paint floats
-static koi_f32_4 kvg__gles_paint_of(const kvg__paint paint)
-{
-    const kvg_u32 w = paint.t0.x;
-    switch (w & KVG__PAINT_KIND_MASK)
-    {
-        case KVG__PAINT_IMAGE:
-            return koi_f32_4_make(
-                KVG__GLES_KIND_IMAGE,
-                (float)((w >> 3u) & 3u),
-                (float)((w >> 5u) & 3u) + 4.0f * (float)((w >> 7u) & 3u),
-                (w & KVG__PAINT_IMAGE_MASK_TINT) != 0u ? 1.0f : 0.0f
-            );
-        case KVG__PAINT_LINEAR:
-        case KVG__PAINT_RADIAL:
-        case KVG__PAINT_SWEEP:
-        {
-            const float kind = (w & KVG__PAINT_KIND_MASK) == KVG__PAINT_LINEAR ? KVG__GLES_KIND_LINEAR
-                : (w & KVG__PAINT_KIND_MASK) == KVG__PAINT_RADIAL ? KVG__GLES_KIND_RADIAL : KVG__GLES_KIND_SWEEP;
-            const float modes = (float)((w >> 3u) & 3u) + 4.0f * (float)((w >> 5u) & 3u) + 16.0f * (float)((w >> 7u) & 1u);
-            return koi_f32_4_make(kind, modes, (float)((w >> 8u) & 0xffffu), (float)paint.t0.y);
-        }
-        default:
-            return koi_f32_4_make(KVG__GLES_KIND_SOLID, 0.0f, 0.0f, 0.0f);
-    }
-}
-
-static kvg_bool kvg__gles_pack(
-    const kvg__gles_frame * const f,
-    const kvg_u32 atlas_width,
-    const kvg_u32 atlas_height,
-    kvg_u32 * const texels,
-    const kvg_u32 copies,
-    kvg__gles_strip * const records,
-    kvg_u32 * const records_n,
-    kvg_u32 * const atlas_rows
-)
-{
-    kvg_u32 n = 0;
-    kvg_u32 column = 0;
-    kvg_u32 row = 0;
-    kvg_u32 span = 0;
-    if (f->spans_n > 0u) f->span_records[0] = 0u;
-    for (kvg_u32 s = 0; s < f->strips_n; s++)
-    {
-        const kvg__strip strip = f->strips[s];
-        if ((strip.widths & KVG__STRIP_RECT) != 0u) continue;
-        const kvg_u32 rows = kvg__strip_rows(strip);
-        if (rows == 0u) continue;
-        const kvg__paint paint = f->paints[strip.coverage_index];
-        const koi_f32_4 color = kvg__paint_color(paint.t0);
-        if (color.w == 0.0f) continue;
-
-        kvg_u32 first = 0;
-        while ((rows & (1u << first)) == 0u) first++;
-        kvg_u32 last = 4;
-        while ((rows & (1u << (last - 1u))) == 0u) last--;
-
-        const kvg_u32 dense = kvg__strip_dense(strip);
-        const kvg_u32 width = dense + kvg__strip_solid(strip);
-        kvg_u32 atlas_x = 0;
-        kvg_u32 atlas_y = 0;
-        if (dense > 0u)
-        {
-            if (column + dense > atlas_width)
-            {
-                row++;
-                column = 0;
-            }
-            if (row >= atlas_height) return kvg_false;
-            KVG_MEMCPY(&texels[(kvg_size)row * atlas_width + column], &f->alphas[strip.alpha], dense * sizeof(kvg_u32));
-            atlas_x = column;
-            atlas_y = row;
-            column += dense;
-        }
-
-        while (span + 1u < f->spans_n && strip.coverage_index >= f->span_draws[span + 1u]) f->span_records[++span] = n;
-
-        const kvg_u32 x = strip.xy & 0xffffu;
-        const kvg_u32 y = strip.xy >> 16u;
-        kvg__gles_strip record;
-        record.color = color;
-        record.paint = kvg__gles_paint_of(paint);
-        record.x0 = kvg__u32_4_as_f32_4(paint.t2);
-        record.x1 = kvg__u32_4_as_f32_4(paint.t3);
-        record.params = kvg__u32_4_as_f32_4(paint.t1);
-        record.rect = koi_f32_4_make((float)x, (float)(y + first), (float)(x + width), (float)(y + last));
-        record.alpha = koi_f32_4_make((float)atlas_x, (float)atlas_y, (float)dense, (float)first);
-        for (kvg_u32 c = 0; c < copies; c++) records[(kvg_size)n * copies + c] = record;
-        n++;
-    }
-    while (span + 1u < f->spans_n) f->span_records[++span] = n;
-    *records_n = n;
-    *atlas_rows = column > 0u ? row + 1u : 0u;
-    return kvg_true;
-}
-
-static kvg_u32 kvg__gles_copies(const kvg__device * const device)
-{
-    return device->gles_instanced ? 1u : 6u;
-}
-
-static kvg_result kvg__gles_records_map(kvg__device * const device, const kvg_u32 n, kvg__gles_strip ** const records, kvg_size * const bytes)
-{
-    *bytes = (kvg_size)n * kvg__gles_copies(device) * sizeof(kvg__gles_strip);
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(device->buffers.gles_strips, *bytes, KVG_NULL));
-    return kvg__gles_map(device->buffers.gles_strips, *bytes, KOI_HOST_WRITE, (void **)records);
-}
-
-// records [first, first + n) with image bound as the image texture
-static kvg_result kvg__gles_draw(
-    const kvg__device * const device,
-    const kvg_options * const options,
-    const unsigned target,
-    const kvg_u32 width,
-    const kvg_u32 height,
-    const kvg_u32 first,
-    const kvg_u32 n,
-    koi_texture2d const image
-)
-{
-    if (n == 0u) return kvg_ok;
-    const kvg__frame_buffers * const b = &device->buffers;
-    const koi_f32_4 sizes = koi_f32_4_make(
-        (float)width,
-        (float)height,
-        (float)options->alpha_atlas_dimensions.x,
-        (float)options->alpha_atlas_dimensions.y
-    );
-    const koi_texture_desc image_desc = koi_texture_get_desc(image);
-    const koi_f32_4 paint_sizes = koi_f32_4_make(
-        (float)image_desc.width,
-        (float)image_desc.height,
-        (float)KVG__RAMP_WIDTH,
-        (float)device->ramp_rows
-    );
-    const koi_dptr(kvg__gles_strip) records = b->gles_strips + (kvg_size)first * kvg__gles_copies(device);
-    koi_result result;
-    if (device->gles_instanced)
-    {
-        result = koigles20_draw(
-            kvg__gles_instanced_vs,
-            kvg__gles_strip_fs,
-            koigles20_draw_config(
-                .color = {{ target, .width = width, .height = height }},
-                .vertex_count = 6,
-                .instance_count = n,
-                .blend = koigles20_blend_premultiplied
-            ),
-            (records, sizes),
-            (device->alpha_atlas, device->alpha_sampler, image, device->ramp, paint_sizes)
-        );
-    }
-    else
-    {
-        if (n > (1u << 24u) / 6u) return kvg_error;
-        result = koigles20_draw(
-            kvg__gles_expanded_vs,
-            kvg__gles_strip_fs,
-            koigles20_draw_config(
-                .color = {{ target, .width = width, .height = height }},
-                .vertex_count = 6u * n,
-                .blend = koigles20_blend_premultiplied
-            ),
-            (records, sizes),
-            (device->alpha_atlas, device->alpha_sampler, image, device->ramp, paint_sizes)
-        );
-    }
-    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
-}
-
-
-
-#define KVG__GLES_PROBE_WIDTH KVG__WIDE_TILE_WIDTH
-#define KVG__GLES_PROBE_HEIGHT 4u
-
-static kvg_u32 kvg__gles_probe_column(const kvg_u32 x, const kvg_u32 salt)
-{
-    kvg_u32 column = 0;
-    for (kvg_u32 r = 0; r < 4u; r++) column |= ((x * 13u + r * 61u + salt) & 0xffu) << (8u * r);
-    return column;
-}
-
-static kvg_result kvg__gles_probe(kvg__device * const device, const kvg_options * const options)
-{
-    const kvg_u32 atlas_width = options->alpha_atlas_dimensions.x;
-    const kvg_u32 atlas_height = options->alpha_atlas_dimensions.y;
-    const kvg_u32 x0 = atlas_width - KVG__GLES_PROBE_WIDTH;
-    const kvg_size texels_bytes = (kvg_size)atlas_width * atlas_height * sizeof(kvg_u32);
-    koi_dptr(kvg_u32) const texels_buffer = device->buffers.alpha_atlas_texels;
-
-    kvg_u32 * texels;
-    KVG_TRY(kvg__gles_map(texels_buffer, texels_bytes, KOI_HOST_WRITE, (void **)&texels));
-    const kvg_u32 r0 = atlas_height >= 2u ? atlas_height - 2u : 0u;
-    for (kvg_u32 r = r0; r < atlas_height; r++)
-    {
-        const kvg_u32 salt = r == atlas_height - 1u ? 7u : 131u;
-        for (kvg_u32 x = 0; x < atlas_width; x++) texels[(kvg_size)r * atlas_width + x] = kvg__gles_probe_column(x, salt);
-    }
-    // the last two rows only: the probe reads the last, the row above catches a v off by one
-    const koi_result written = koi_texture_write_extent(
-        device->alpha_atlas, 0, 0, koi_texture_extent(.y = r0, .width = atlas_width, .height = atlas_height - r0),
-        texels + (kvg_size)r0 * atlas_width, 0
-    );
-    kvg__gles_unmap(texels_buffer, texels, texels_bytes, KOI_HOST_WRITE);
-    if (written != KOI_SUCCESS) return kvg_error;
-
-    kvg__gles_strip * records;
-    kvg_size records_bytes;
-    KVG_TRY(kvg__gles_records_map(device, 1u, &records, &records_bytes));
-    const kvg__gles_strip record = {
-        .rect = koi_f32_4_make(0.0f, 0.0f, (float)KVG__GLES_PROBE_WIDTH, (float)KVG__GLES_PROBE_HEIGHT),
-        .color = koi_f32_4_make(1.0f, 1.0f, 1.0f, 1.0f),
-        .alpha = koi_f32_4_make((float)x0, (float)(atlas_height - 1u), (float)KVG__GLES_PROBE_WIDTH, 0.0f),
-        .paint = koi_f32_4_make(KVG__GLES_KIND_SOLID, 0.0f, 0.0f, 0.0f),
-    };
-    for (kvg_u32 c = 0; c < kvg__gles_copies(device); c++) records[c] = record;
-    kvg__gles_unmap(device->buffers.gles_strips, records, records_bytes, KOI_HOST_WRITE);
-
-    koi_texture2d target;
-    if (koi_texture_create(koi_texture_desc(.width = KVG__GLES_PROBE_WIDTH, .height = KVG__GLES_PROBE_HEIGHT), &target) != KOI_SUCCESS) return kvg_error;
-    kvg_u8 pixels[KVG__GLES_PROBE_WIDTH * KVG__GLES_PROBE_HEIGHT * 4u];
-    kvg_result result = koi_texture_clear(target, KVG_NULL) == KOI_SUCCESS ? kvg_ok : kvg_error;
-    if (result == kvg_ok)
-    {
-        result = kvg__gles_draw(
-            device, options, koi_texture_get_koigles20(target).texture, KVG__GLES_PROBE_WIDTH, KVG__GLES_PROBE_HEIGHT,
-            0u, 1u, device->atlas_empty
-        );
-    }
-    if (result == kvg_ok && koi_texture_read(target, 0, 0, pixels, 0) != KOI_SUCCESS) result = kvg_error;
-    koi_texture_destroy(target);
-    KVG_TRY(result);
-
-    for (kvg_u32 r = 0; r < KVG__GLES_PROBE_HEIGHT; r++)
-    {
-        for (kvg_u32 x = 0; x < KVG__GLES_PROBE_WIDTH; x++)
-        {
-            const kvg_u32 expected = (kvg__gles_probe_column(x0 + x, 7u) >> (8u * r)) & 0xffu;
-            const kvg_u8 * const pixel = &pixels[((kvg_size)r * KVG__GLES_PROBE_WIDTH + x) * 4u];
-            for (kvg_u32 c = 0; c < 4u; c++)
-            {
-                const int difference = (int)pixel[c] - (int)expected;
-                if (difference < -1 || difference > 1) return kvg_error;
-            }
-        }
-    }
-    return kvg_ok;
-}
-
-static kvg_result kvg__device_init_gles(kvg__device * const device, const kvg_options * const options)
-{
-    const kvg_u32 atlas_width = options->alpha_atlas_dimensions.x;
-    const kvg_u32 atlas_height = options->alpha_atlas_dimensions.y;
-    koi_limits limits;
-    if (koi_context_get_limits(KVG_NULL, &limits) != KOI_SUCCESS) return kvg_error;
-    if (atlas_width < KVG__WIDE_TILE_WIDTH || atlas_width > limits.max_texture_2d) return kvg_error;
-    if (atlas_height == 0u || atlas_height > limits.max_texture_2d) return kvg_error;
-    // no array textures on OpenGL ES 2.0
-    if (options->atlas_layers > 1u) return kvg_error;
-    if (options->target_format == kvg_target_format_rgba16f &&
-        !koigles20_has_extension("GL_EXT_color_buffer_half_float") &&
-        !koigles20_has_extension("GL_EXT_color_buffer_float"))
-    {
-        return kvg_error;
-    }
-
-    device->gles_instanced =
-        koigles20_has_extension("GL_ANGLE_instanced_arrays") ||
-        koigles20_has_extension("GL_EXT_instanced_arrays");
-    if (koi_texture_create(koi_texture_desc(.width = atlas_width, .height = atlas_height), &device->alpha_atlas) != KOI_SUCCESS) return kvg_error;
-    if (koi_sampler_create(KVG_NULL, &device->alpha_sampler) != KOI_SUCCESS) return kvg_error;
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(device->buffers.alpha_atlas_texels, (kvg_size)atlas_width * atlas_height * sizeof(kvg_u32), KVG_NULL));
-    KVG_TRY(kvg__device_atlas_empty_reserve(device, options));
-    kvg_bool remade;
-    KVG_TRY(kvg__device_ramp_reserve(device, 1u, &remade));
-    return kvg__gles_probe(device, options);
-}
-
-static kvg_result kvg__device_draw_gles(kvg__device * const device, const kvg_options * const options)
-{
-    if (device->alpha_atlas == KVG_NULL) KVG_TRY(kvg__device_init_gles(device, options));
-    KVG_TRY(kvg__device_target_reserve(device, options));
-    kvg__frame_buffers * const b = &device->buffers;
-    kvg__bump bump;
-    KVG_TRY(kvg__device_read_bump(device, &bump));
-    if (bump.failed != 0u || bump.strips == 0u) return kvg_ok;
-
-    const kvg_u32 atlas_width = options->alpha_atlas_dimensions.x;
-    const kvg_u32 atlas_height = options->alpha_atlas_dimensions.y;
-    const kvg_size strips_bytes = (kvg_size)bump.strips * sizeof(kvg__strip);
-    const kvg_size texels_bytes = (kvg_size)atlas_width * atlas_height * sizeof(kvg_u32);
-    const kvg_size spans_bytes = (kvg_size)b->schedules_n * sizeof(kvg_u32);
-    // the paint texture's rows this frame wrote, read back
-    const kvg_u32 paint_rows = (b->info.draws_n * KVG__PAINT_TEXELS + KVG__PAINT_TEXTURE_WIDTH - 1u) / KVG__PAINT_TEXTURE_WIDTH;
-    const kvg_size paints_bytes = (kvg_size)KVG_MAX(paint_rows, 1u) * KVG__PAINT_TEXTURE_WIDTH * sizeof(koi_u32_4);
-    // the alpha texture's rows this frame wrote, read back
-    const kvg_u32 alpha_rows = (bump.locations + KVG__ALPHAS_TEXTURE_WIDTH - 1u) / KVG__ALPHAS_TEXTURE_WIDTH;
-    const kvg_size alphas_bytes = (kvg_size)KVG_MAX(alpha_rows, 1u) * KVG__ALPHAS_TEXTURE_WIDTH * 4u * sizeof(kvg_u32);
-    kvg_size records_bytes = 0;
-    kvg__strip * strips = KVG_NULL;
-    kvg_u32 * alphas = KVG_NULL;
-    kvg__paint * paints = KVG_NULL;
-    kvg_u32 * span_draws = KVG_NULL;
-    kvg_u32 * span_records = KVG_NULL;
-    kvg_u32 * texels = KVG_NULL;
-    kvg__gles_strip * records = KVG_NULL;
-
-    kvg_result result = KVG__GPU_BUFFER_RESERVE(b->gles_alphas, alphas_bytes, KVG_NULL);
-    if (result == kvg_ok) result = KVG__GPU_BUFFER_RESERVE(b->gles_paints, paints_bytes, KVG_NULL);
-    if (result == kvg_ok) result = kvg__gles_map(b->strips, strips_bytes, KOI_HOST_READ, (void **)&strips);
-    if (result == kvg_ok) result = kvg__gles_map(b->gles_alphas, alphas_bytes, KOI_HOST_WRITE, (void **)&alphas);
-    if (result == kvg_ok && alpha_rows > 0u && koi_texture_read_extent(
-        device->alphas, 0, 0, koi_texture_extent(.width = KVG__ALPHAS_TEXTURE_WIDTH, .height = alpha_rows), alphas, 0
-    ) != KOI_SUCCESS) result = kvg_error;
-    if (result == kvg_ok) result = kvg__gles_map(b->gles_paints, paints_bytes, KOI_HOST_WRITE, (void **)&paints);
-    if (result == kvg_ok && paint_rows > 0u && koi_texture_read_extent(
-        device->paints, 0, 0, koi_texture_extent(.width = KVG__PAINT_TEXTURE_WIDTH, .height = paint_rows), paints, 0
-    ) != KOI_SUCCESS) result = kvg_error;
-    if (result == kvg_ok) result = kvg__gles_map(b->schedule_draws, spans_bytes, KOI_HOST_READ, (void **)&span_draws);
-    if (result == kvg_ok) result = kvg__gles_map(b->schedule_firsts, spans_bytes, KOI_HOST_WRITE, (void **)&span_records);
-    if (result == kvg_ok) result = kvg__gles_map(b->alpha_atlas_texels, texels_bytes, KOI_HOST_WRITE, (void **)&texels);
-    if (result == kvg_ok) result = kvg__gles_records_map(device, bump.strips, &records, &records_bytes);
-
-    kvg_bool packed = kvg_false;
-    kvg_u32 records_n = 0;
-    kvg_u32 atlas_rows = 0;
-    if (result == kvg_ok)
-    {
-        const kvg__gles_frame frame = {
-            .strips = strips,
-            .strips_n = bump.strips,
-            .alphas = alphas,
-            .paints = paints,
-            .span_draws = span_draws,
-            .span_records = span_records,
-            .spans_n = b->schedules_n,
-        };
-        packed = kvg__gles_pack(
-            &frame, atlas_width, atlas_height, texels,
-            kvg__gles_copies(device), records, &records_n, &atlas_rows
-        );
-        // the rows this frame packed; rows past atlas_rows are never sampled
-        if (packed && atlas_rows > 0u && koi_texture_write_extent(
-            device->alpha_atlas, 0, 0, koi_texture_extent(.width = atlas_width, .height = atlas_rows), texels, 0
-        ) != KOI_SUCCESS) result = kvg_error;
-    }
-
-    kvg__gles_unmap(b->gles_strips, records, records_bytes, KOI_HOST_WRITE);
-    kvg__gles_unmap(b->alpha_atlas_texels, texels, texels_bytes, KOI_HOST_WRITE);
-    kvg__gles_unmap(b->schedule_draws, span_draws, spans_bytes, KOI_HOST_READ);
-    kvg__gles_unmap(b->gles_paints, paints, paints_bytes, KOI_HOST_WRITE);
-    kvg__gles_unmap(b->gles_alphas, alphas, alphas_bytes, KOI_HOST_WRITE);
-    kvg__gles_unmap(b->strips, strips, strips_bytes, KOI_HOST_READ);
-    if (result != kvg_ok || !packed)
-    {
-        kvg__gles_unmap(b->schedule_firsts, span_records, spans_bytes, KOI_HOST_WRITE);
-        KVG_TRY(result);
-        bump.failed |= kvg__bump_stage_atlas;
-        return koi_memcpy(b->bump, &bump, sizeof(bump)) == KOI_SUCCESS ? kvg_ok : kvg_error;
-    }
-
-    koi_texture2d const atlas = device->atlas != KVG_NULL ? device->atlas : device->atlas_empty;
-    kvg__span_cursor cursor;
-    kvg__span_cursor_init(&cursor, b->schedule_textures);
-    for (kvg_u32 i = 0; i < b->schedules_n && result == kvg_ok; i++)
-    {
-        koi_texture * const span_texture = kvg__span_cursor_next(&cursor);
-        const kvg_u32 first = span_records[i];
-        const kvg_u32 end = i + 1u < b->schedules_n ? span_records[i + 1u] : records_n;
-        result = kvg__gles_draw(
-            device,
-            options,
-            koi_texture_get_koigles20(device->target).texture,
-            options->max_dimensions.x,
-            options->max_dimensions.y,
-            first,
-            end - first,
-            span_texture != KVG_NULL ? span_texture : atlas
-        );
-    }
-    kvg__gles_unmap(b->schedule_firsts, span_records, spans_bytes, KOI_HOST_WRITE);
-    return result;
-}
-
-#endif
-
 static kvg_result kvg__device_init(kvg__device * const device, const kvg_options * const options)
 {
     device->overflow_policy = options->overflow_policy;
     const koi_backend backend = koi_context_get_backend(KVG_NULL);
-    device->ramp_format = backend == KOI_BACKEND_GLES20 ? kvg__target_koi_format(options->target_format) : KOI_FORMAT_RGBA16_FLOAT;
     if (backend == KOI_BACKEND_NONE || backend == KOI_BACKEND_CPU) return kvg_ok;
+    if (backend == KOI_BACKEND_GLES20) return kvg_error;
     if (options->overflow_policy > kvg_overflow_policy_rerun) return kvg_error;
     if (koi_format_supported(kvg__target_koi_format(options->target_format)) != KOI_SUCCESS) return kvg_error;
     device->active = kvg_true;
-#ifdef KOI_GLES20
-    if (backend == KOI_BACKEND_GLES20) return kvg__device_init_gles(device, options);
-#endif
     return kvg_ok;
 }
 
 static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options * const options)
 {
-#ifdef KOI_GLES20
-    if (koi_context_get_backend(KVG_NULL) == KOI_BACKEND_GLES20) return kvg__device_draw_gles(device, options);
-#endif
     KVG_TRY(kvg__device_target_reserve(device, options));
     KVG_TRY(kvg__device_slugs_reserve(device, 1u, 1u));
     KVG_TRY(kvg__device_alphas_reserve(device, 1u));
@@ -11912,10 +11195,6 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->schedule_draws,
         (koi_dptr(void) *)&b->schedule_firsts,
         (koi_dptr(void) *)&b->draw_args,
-        (koi_dptr(void) *)&b->gles_strips,
-        (koi_dptr(void) *)&b->alpha_atlas_texels,
-        (koi_dptr(void) *)&b->gles_alphas,
-        (koi_dptr(void) *)&b->gles_paints,
     };
     for (kvg_size i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
     {
@@ -11940,10 +11219,6 @@ static void kvg__device_release(kvg__device * const device)
     device->slug_bands = KVG_NULL;
     device->slug_curves_rows = 0;
     device->slug_bands_rows = 0;
-    if (device->alpha_atlas != KVG_NULL) koi_texture_destroy(device->alpha_atlas);
-    device->alpha_atlas = KVG_NULL;
-    if (device->alpha_sampler != KVG_NULL) koi_sampler_destroy(device->alpha_sampler);
-    device->alpha_sampler = KVG_NULL;
     kvg__device_alphas_free(device);
     if (device->paints != KVG_NULL) koi_texture_destroy(device->paints);
     device->paints = KVG_NULL;
@@ -11954,7 +11229,6 @@ static void kvg__device_release(kvg__device * const device)
     if (device->ramp != KVG_NULL) koi_texture_destroy(device->ramp);
     device->ramp = KVG_NULL;
     device->ramp_rows = 0;
-    device->gles_instanced = kvg_false;
 }
 
 static kvg_result kvg__api_write_frame(kvg_api * const api)
@@ -12053,8 +11327,7 @@ static kvg_result kvg__api_render(kvg_api * const api)
 {
     kvg__device * const device = &api->device;
     kvg__frame_buffers * const b = &device->buffers;
-    const kvg_bool host_memory = koi_context_get_backend(KVG_NULL) == KOI_BACKEND_GLES20;
-    const kvg_bool rerun = host_memory || device->overflow_policy == kvg_overflow_policy_rerun;
+    const kvg_bool rerun = device->overflow_policy == kvg_overflow_policy_rerun;
 
     device->stats.runs = 0;
     KVG_TRY(kvg__device_target_reserve(device, &api->options));
@@ -12079,13 +11352,7 @@ static kvg_result kvg__api_render(kvg_api * const api)
     }
     KVG_TRY(kvg__device_draw(device, &api->options));
 
-    if (host_memory)
-    {
-        kvg__bump drawn;
-        KVG_TRY(kvg__device_read_bump(device, &drawn));
-        if (bump.failed == 0u && drawn.failed != 0u) device->stats.overflowed_frames++;
-    }
-    else if (!rerun && device->bump_event == KVG_NULL)
+    if (!rerun && device->bump_event == KVG_NULL)
     {
         if (koi_memcpy_async(&device->bump_read, b->bump, sizeof(device->bump_read), &device->bump_event) != KOI_SUCCESS)
         {

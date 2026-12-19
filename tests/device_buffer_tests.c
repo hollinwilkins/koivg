@@ -241,12 +241,6 @@ static void assert_frame_written(void)
     ASSERT_LIST_WRITTEN(kvg__brush_data, koi_u32_4, &e->brush_data, b->brush_data, 0);
 }
 
-// OpenGL ES 2.0 reads back only rgba8unorm textures: not the ramp
-static kvg_bool ramp_readable(void)
-{
-    return koi_context_get_backend(KVG_NULL) != KOI_BACKEND_GLES20;
-}
-
 // the ramp texture's bytes: rgba16float, rows of KVG__RAMP_WIDTH texels
 static kvg_size ramp_capacity(void)
 {
@@ -263,7 +257,6 @@ static kvg_u8 * read_ramp(void)
 
 static void assert_gradients_written(void)
 {
-    if (!ramp_readable()) return;
     const kvg_size n = api->gradients.colors.len;
     kvg_u8 * const bytes = read_ramp();
     if (n > 0) TEST_ASSERT_EQUAL_MEMORY_MESSAGE(api->gradients.colors.items, bytes, n, backend_name);
@@ -392,7 +385,6 @@ static kvg_size scribbled_bytes(const kvg_size from, const kvg_size to)
 
 void test_gradient_colors_write_only_what_changed(void)
 {
-    if (!ramp_readable()) TEST_IGNORE_MESSAGE("OpenGL ES 2.0 can't read the ramp back");
     // three ramps fill a buffer with room for a fourth
     gradient(STOPS(stops_a));
     gradient(STOPS(stops_b));
@@ -427,7 +419,6 @@ void test_gradient_colors_write_only_what_changed(void)
 
 void test_gradient_colors_rewritten_after_eviction(void)
 {
-    if (!ramp_readable()) TEST_IGNORE_MESSAGE("OpenGL ES 2.0 can't read the ramp back");
     gradient(STOPS(stops_a));
     gradient(STOPS(stops_b));
     gradient(STOPS(stops_c));
@@ -451,7 +442,6 @@ void test_gradient_colors_rewritten_after_eviction(void)
 
 void test_gradient_colors_rewritten_when_the_ramp_grows(void)
 {
-    if (!ramp_readable()) TEST_IGNORE_MESSAGE("OpenGL ES 2.0 can't read the ramp back");
     gradient(STOPS(stops_a));
     write_frame();
     const kvg_size capacity = ramp_capacity();
@@ -599,10 +589,12 @@ int main(void)
         printf("koi_init_host failed: %s\n", koi_get_error_string());
     }
 
-    // the first GPU backend that starts (KOI_BACKEND picks one)
+    // the first GPU backend that starts (KOI_BACKEND picks one); koivg
+    // doesn't run on OpenGL ES 2.0
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
     koi_context * gpu = KVG_NULL;
-    if (koi_init(getenv("KOI_BACKEND") ? KVG_NULL : gpu_order, &gpu) == KOI_SUCCESS)
+    if (koi_init(getenv("KOI_BACKEND") ? KVG_NULL : gpu_order, &gpu) == KOI_SUCCESS &&
+        koi_context_get_backend(gpu) != KOI_BACKEND_GLES20)
     {
         koi_set_context(gpu);
         switch (koi_context_get_backend(gpu))

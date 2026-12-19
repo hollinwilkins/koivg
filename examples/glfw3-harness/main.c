@@ -15,24 +15,15 @@
 //                     kvg's overflow policy (windowed default next-frame,
 //                     headless default rerun, so every saved frame is whole)
 //   --format rgba16f|rgba8
-//                     the backing texture (default rgba16f; rgba8 on
-//                     OpenGL ES 2.0, which reads back only RGBA8)
+//                     the backing texture (default rgba16f)
 //
 // Scenes animate with t, the time in seconds: the clock when windowed,
 // frame / 60 when headless, so headless images are the same every run.
 //
-// The koi backend is koi's choice (KOI_BACKEND=metal, vulkan, webgpu or
-// gles20 picks one). How the texture reaches the window:
-//
-// - Metal, Vulkan, WebGPU: the window has a desktop OpenGL context; each
-//   frame the texture is read back, uploaded and blitted to the window
-//   (scaled to its framebuffer, 1024x1024 on a 2x display).
-// - OpenGL ES 2.0: the window has an EGL OpenGL ES 2.0 context, which koi
-//   wraps, and a draw samples the texture into the window directly. GLFW
-//   and koi must load the same libEGL (on macOS, ANGLE's: GLFW finds it by
-//   name through the rpath koicc adds; else put its directory on
-//   DYLD_LIBRARY_PATH); the harness stops if koi's context isn't the
-//   window's. Headless, koi makes a context of its own.
+// The koi backend is koi's choice (KOI_BACKEND=metal, vulkan or webgpu
+// picks one). The window has a desktop OpenGL context; each frame the
+// texture is read back, uploaded and blitted to the window (scaled to its
+// framebuffer, 1024x1024 on a 2x display).
 
 #define KOIVG_IMPLEMENTATION
 #define MEMS_IMPLEMENTATION
@@ -45,8 +36,6 @@
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
-// glfw3native.h's, without needing EGL's headers (EGLContext is a pointer)
-GLFWAPI void * glfwGetEGLContext(GLFWwindow * window);
 
 #include <png.h>
 
@@ -164,31 +153,6 @@ static int blitter_present(blitter * const b, koi_texture * const target, const 
     gl.BindFramebuffer(GL_READ_FRAMEBUFFER, b->framebuffer);
     gl.BlitFramebuffer(0, 0, HARNESS_SIZE, HARNESS_SIZE, 0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     return 1;
-}
-
-/************** OpenGL ES 2.0 ****************/
-
-typedef struct harness_blit_varyings
-{
-    koi_f32_4 position __position__;
-    koi_f32_2 uv;
-} harness_blit_varyings;
-
-// two triangles over the window; the target's row 0 (v = 0) at the top
-__koigles20_vertex__ harness_blit_varyings harness_blit_vs(const float scale)
-{
-    const unsigned corner = koi_vertex_index;
-    const float x = corner == 1u || corner == 2u || corner == 4u ? 1.0f : -1.0f;
-    const float y = corner == 2u || corner == 4u || corner == 5u ? -1.0f : 1.0f;
-    harness_blit_varyings out;
-    out.position = koi_f32_4_make(x * scale, y * scale, 0.0f, 1.0f);
-    out.uv = koi_f32_2_make((x + 1.0f) * 0.5f, (1.0f - y) * 0.5f);
-    return out;
-}
-
-__koigles20_fragment__ koi_f32_4 harness_blit_fs(const harness_blit_varyings in, koi_texture2d target, koi_sampler sampler)
-{
-    return koi_texture2d_sample(target, sampler, in.uv);
 }
 
 /************** PNG ****************/
@@ -325,13 +289,11 @@ static void glfw_error(const int code, const char * const description)
 typedef struct harness
 {
     kvg_bool headless;
-    kvg_bool gles;
     kvg_target_format format;
     long frames;
     const char * out;
     GLFWwindow * window;
     blitter blit;
-    koi_sampler sampler;
 } harness;
 
 // shows the frame in the window
@@ -339,24 +301,7 @@ static int present(harness * const h)
 {
     int width, height;
     glfwGetFramebufferSize(h->window, &width, &height);
-    if (h->gles)
-    {
-#ifdef KOI_GLES20
-        const koi_result drawn = koigles20_draw(
-            harness_blit_vs,
-            harness_blit_fs,
-            koigles20_draw_config(.vertex_count = 6, .viewport = { 0, 0, (double)width, (double)height }),
-            (1.0f),
-            (kvg_get_target(), h->sampler)
-        );
-        if (drawn != KOI_SUCCESS)
-        {
-            fprintf(stderr, "glfw3-harness: drawing to the window: %s\n", koi_get_error_string());
-            return 0;
-        }
-#endif
-    }
-    else if (!blitter_present(&h->blit, kvg_get_target(), width, height))
+    if (!blitter_present(&h->blit, kvg_get_target(), width, height))
     {
         return 0;
     }
@@ -480,7 +425,6 @@ int main(int argc, char ** argv)
     if (h.headless && policy == kvg_overflow_policy_default) policy = kvg_overflow_policy_rerun;
 
     const char * const backend_env = getenv("KOI_BACKEND");
-    h.gles = backend_env != NULL && strcmp(backend_env, "gles20") == 0;
 
     if (!h.headless)
     {
@@ -491,21 +435,11 @@ int main(int argc, char ** argv)
             return 1;
         }
         glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
-        if (h.gles)
-        {
-            glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_ES_API);
-            glfwWindowHint(GLFW_CONTEXT_CREATION_API, GLFW_EGL_CONTEXT_API);
-            glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 2);
-            glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
-        }
-        else
-        {
-            glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_API);
-            glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-            glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
-            glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-            glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
-        }
+        glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_API);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
+        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+        glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
         char title[128];
         snprintf(title, sizeof(title), "koivg: %s", scenes[0]->name);
         h.window = glfwCreateWindow(WINDOW_SIZE, WINDOW_SIZE, title, NULL, NULL);
@@ -518,8 +452,6 @@ int main(int argc, char ** argv)
         glfwSwapInterval(1);
     }
 
-    // OpenGL ES 2.0 wraps the window's context, current on this thread
-    // (headless: makes one of its own)
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
     koi_context * context = NULL;
     if (koi_init(backend_env != NULL ? NULL : gpu_order, &context) != KOI_SUCCESS)
@@ -529,21 +461,12 @@ int main(int argc, char ** argv)
     }
     koi_set_context(context);
     const koi_backend backend = koi_context_get_backend(context);
-    if (backend == KOI_BACKEND_CPU || (backend == KOI_BACKEND_GLES20) != h.gles)
+    if (backend == KOI_BACKEND_CPU || backend == KOI_BACKEND_GLES20)
     {
         fprintf(stderr, "glfw3-harness: koi started a backend this harness can't draw with (set KOI_BACKEND)\n");
         return 1;
     }
-#ifdef KOI_GLES20
-    // koi must draw with the window's context, not one of its own: both
-    // must have loaded the same libEGL
-    if (h.gles && !h.headless && koigles20_context_get_egl_context(context) != glfwGetEGLContext(h.window))
-    {
-        fprintf(stderr, "glfw3-harness: koi didn't wrap the window's EGL context (GLFW and koi loaded different libEGLs?)\n");
-        return 1;
-    }
-#endif
-    if (h.format == kvg_target_format_default) h.format = h.gles ? kvg_target_format_rgba8 : kvg_target_format_rgba16f;
+    if (h.format == kvg_target_format_default) h.format = kvg_target_format_rgba16f;
 
     kvg_options options = {
         .max_dimensions = { .x = HARNESS_SIZE, .y = HARNESS_SIZE },
@@ -561,21 +484,7 @@ int main(int argc, char ** argv)
         h.format == kvg_target_format_rgba8 ? "rgba8" : "rgba16f", h.headless ? "headless" : "windowed");
 
     int status = 0;
-    if (!h.headless)
-    {
-        if (h.gles)
-        {
-            if (koi_sampler_create(koi_sampler_desc(.min_filter = KOI_FILTER_LINEAR, .mag_filter = KOI_FILTER_LINEAR), &h.sampler) != KOI_SUCCESS)
-            {
-                fprintf(stderr, "glfw3-harness: koi_sampler_create: %s\n", koi_get_error_string());
-                status = 1;
-            }
-        }
-        else
-        {
-            blitter_init(&h.blit, h.format == kvg_target_format_rgba16f);
-        }
-    }
+    if (!h.headless) blitter_init(&h.blit, h.format == kvg_target_format_rgba16f);
 
     for (int s = 0; s < scenes_n && status == 0; s++)
     {
@@ -583,7 +492,6 @@ int main(int argc, char ** argv)
     }
 
     free(h.blit.pixels);
-    if (h.sampler != NULL) koi_sampler_destroy(h.sampler);
     kvg_api_deinit_alloc(api, &mems_system_allocator);
     koi_context_destroy(context);
     if (h.window != NULL) glfwDestroyWindow(h.window);
