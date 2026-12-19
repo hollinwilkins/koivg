@@ -1222,7 +1222,10 @@ typedef enum kvg__draw_tag_enum
     // opacity < 1: one more f32 paint word (solid colors fold it into alpha)
     kvg__draw_tag_opacity = 1u << 7u,
 
-    // bits 8-23 - reserved
+    // bit 8 - a layer whose coverage entry clips it (begin and end)
+    kvg__draw_tag_clip = 1u << 8u,
+
+    // bits 9-23 - reserved
 
     // bits 24-31 - blend: mix in 24-27, compose in 28-31. 0 = normal +
     // src-over, the only blend the fast path supports.
@@ -1241,9 +1244,10 @@ __host__ __device__ static kvg_u32 kvg__draw_tag_paint_size(const kvg__draw_tag 
 
     switch (kind)
     {
-        case kvg__draw_tag_none:
+        // a layer begin's opacity; an end's begin draw index
         case kvg__draw_tag_begin_layer:
-        case kvg__draw_tag_end_layer: return opacity;
+        case kvg__draw_tag_end_layer: return 1;
+        case kvg__draw_tag_none: return opacity;
         case kvg__draw_tag_solid: return ((tag & kvg__draw_tag_hdr) ? 2 : 1) + opacity;
         default: return 1 + opacity;
     }
@@ -1307,6 +1311,8 @@ typedef struct kvg__bump
     // table's entries
     kvg_u32 ptcl;
     kvg_u32 table;
+    // coarse: the words of the blend stacks spilled past the registers
+    kvg_u32 blend;
 } kvg__bump;
 
 typedef enum kvg__bump_stage_enum
@@ -1316,6 +1322,7 @@ typedef enum kvg__bump_stage_enum
     kvg__bump_stage_strip = 1u << 2u,
     kvg__bump_stage_table = 1u << 3u,
     kvg__bump_stage_ptcl = 1u << 4u,
+    kvg__bump_stage_blend = 1u << 5u,
 } kvg__bump_stage_enum;
 
 typedef enum kvg__bump_slot_enum
@@ -1327,6 +1334,7 @@ typedef enum kvg__bump_slot_enum
     kvg__bump_slot_locations = 4,
     kvg__bump_slot_ptcl = 5,
     kvg__bump_slot_table = 6,
+    kvg__bump_slot_blend = 7,
     kvg__bump_slot_n,
 } kvg__bump_slot_enum;
 
@@ -1375,9 +1383,16 @@ typedef struct kvg__paint
 #define KVG__PAINT_RADIAL 2u
 #define KVG__PAINT_SWEEP 3u
 #define KVG__PAINT_IMAGE 4u
+// layers: t0.y an end's begin draw, t0.z the opacity (f32 bits)
+#define KVG__PAINT_BEGIN_LAYER 5u
+#define KVG__PAINT_END_LAYER 6u
 #define KVG__PAINT_KIND_MASK 7u
 #define KVG__PAINT_HDR (1u << 3u)
 #define KVG__PAINT_IMAGE_MASK_TINT (1u << 9u)
+// a layer's compose (kvg_compose), and whether its coverage clips it
+#define KVG__PAINT_COMPOSE_SHIFT 16u
+#define KVG__PAINT_COMPOSE_MASK (0xfu << 16u)
+#define KVG__PAINT_LAYER_CLIP (1u << 8u)
 // a coarse draw (the fast path skips it) and its mix (kvg_mix)
 #define KVG__PAINT_MIX_SHIFT 24u
 #define KVG__PAINT_MIX_MASK (0xfu << 24u)
@@ -1732,10 +1747,70 @@ typedef enum kvg__encoder_bits_enum
 #define HWDS_ITEM koi_texture *
 #include "hw_ds.h"
 
+// an open layer: its blend is set inside it and written into its begin
+// when it ends
+typedef struct kvg__layer
+{
+    kvg__draw_tag * begin_tag;
+    kvg_u32 * opacity_word;
+    kvg_u32 begin; // the begin's draw index
+    kvg_mix mix;
+    kvg_compose compose;
+    float opacity;
+    kvg_bool clip;
+} kvg__layer;
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__layers
+#define HWDS_ITEM kvg__layer
+#include "hw_ds.h"
+
+// draws [first, last)
+typedef struct kvg__draw_range
+{
+    kvg_u32 first;
+    kvg_u32 last;
+} kvg__draw_range;
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__draw_ranges
+#define HWDS_ITEM kvg__draw_range
+#include "hw_ds.h"
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__span_uses
+#define HWDS_ITEM kvg__draw_range
+#include "hw_ds.h"
+
+// a run of draws drawn one way: the fast path or coarse rendering, binding
+// one texture (NULL: the atlas)
+typedef struct kvg__pass
+{
+    kvg_u32 first;
+    kvg_bool coarse;
+    koi_texture * texture;
+} kvg__pass;
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__passes
+#define HWDS_ITEM kvg__pass
+#include "hw_ds.h"
+
+// Spans: where the bound texture changes (span_draws, from 0), and the
+// draws that use each one's texture (span_uses, first and last + 1).
+// coarse: the draws coarse rendering must draw (a mix, a layer's), in order.
 typedef struct kvg__scheduler
 {
     kvg__span_draws span_draws;
     kvg__span_textures span_textures;
+    kvg__span_uses span_uses;
+    kvg__draw_ranges coarse;
+    // the frame's, built by kvg__scheduler_build
+    kvg__passes passes;
 } kvg__scheduler;
 
 typedef struct kvg__encoder
@@ -1767,6 +1842,7 @@ typedef struct kvg__encoder
     kvg_size paths_n;
     kvg_size layers_n;
     kvg_size layer_begins_n;
+    kvg__layers layers;
 } kvg__encoder;
 
 typedef enum kvg__path_builder_state_enum
@@ -1797,7 +1873,18 @@ typedef struct kvg__scope
     kvg_brush brushes[2];
     kvg_mix object_mix;
     float object_opacity;
+    // what pushed this scope: kvg__scope_kind
+    kvg_u32 kind;
 } kvg__scope;
+
+typedef enum kvg__scope_kind_enum
+{
+    kvg__scope_kind_scope = 0,
+    kvg__scope_kind_layer = 1,
+    kvg__scope_kind_clip = 2,
+    // kvg_begin_clip's, until kvg_end_clip
+    kvg__scope_kind_clip_path = 3,
+} kvg__scope_kind_enum;
 
 #define HWDS_LIST_DECLARATION
 #define HWDS_LIST_IMPLEMENTATION
@@ -1894,6 +1981,8 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg_u32) draw_args;
     // the encoder's span first draws, until the next frame
     const kvg__span_draws * schedule_span_draws;
+    // the encoder's passes (schedule_draws holds their first draws)
+    const kvg__passes * passes;
 
     // coarse (see GPU: COARSE)
     koi_dptr(kvg_u32) coarse_boxes;
@@ -1903,6 +1992,11 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg_u32) coarse_table;
     koi_dptr(kvg_u32) coarse_bitmaps;
     koi_dptr(kvg_u32) ptcl;
+    koi_dptr(kvg_u32) coarse_blend;
+    // the coarse passes' table (see GPU: COARSE), its passes and draws
+    koi_dptr(kvg_u32) coarse_passes;
+    kvg_u32 coarse_passes_n;
+    kvg_u32 coarse_n;
 } kvg__frame_buffers;
 
 typedef struct kvg__device
@@ -1932,6 +2026,11 @@ typedef struct kvg__device
     kvg_u32 coverage_rows;
     // what fine draws, rgba16float, the target's size
     koi_texture2d coarse_scratch;
+    // the target's size
+    kvg_u32 width;
+    kvg_u32 height;
+    // tests: every draw drawn by coarse rendering (a pass per span)
+    kvg_bool force_coarse;
     // gradient ramps: rgba16float
     koi_texture2d ramp;
     kvg_u32 ramp_rows;
@@ -2199,13 +2298,8 @@ static kvg_result kvg__encoder_push_draw(
     float opacity
 );
 
-static kvg_result kvg__encoder_push_layer(
-    kvg__encoder * encoder,
-    kvg__draw_tag kind,
-    kvg_mix mix,
-    kvg_compose compose,
-    float opacity
-);
+static kvg_result kvg__encoder_begin_layer(kvg__encoder * encoder, kvg_bool clip);
+static kvg_result kvg__encoder_end_layer(kvg__encoder * encoder);
 
 static kvg_result kvg__gradient_cache_init(
     kvg__gradient_cache * cache,
@@ -3134,6 +3228,8 @@ KVG_EXPORT kvg_result kvg_end_frame()
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    // every layer and clip popped
+    KVG_ENSURE_GUARD(api, kvg_error, api->encoder.layers.len == 0);
 
     kvg__api_set_state(kvg__api_state_init);
     if (!api->device.active) return kvg_ok;
@@ -3177,6 +3273,7 @@ KVG_EXPORT kvg_result kvg_push_scope()
     kvg__scope * const scope = kvg__scopes_append(&api->scopes);
     KVG_ENSURE_GUARD(api, kvg_alloc, scope != KVG_NULL);
     *scope = api->scopes.items[api->scopes.len - 2];
+    scope->kind = kvg__scope_kind_scope;
 
     return kvg_ok;
 }
@@ -3187,6 +3284,7 @@ KVG_EXPORT kvg_result kvg_pop_scope()
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
     KVG_ASSERT(api->scopes.len > 1);
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__api_get_current_scope()->kind == kvg__scope_kind_scope);
 
     api->scopes.len--;
 
@@ -3329,18 +3427,6 @@ KVG_EXPORT kvg_result kvg_rotate(const float rot)
     return kvg_ok;
 }
 
-KVG_EXPORT kvg_result kvg_push_layer();
-
-KVG_EXPORT kvg_result kvg_pop_layer();
-
-KVG_EXPORT kvg_result kvg_set_layer_opacity(float opacity);
-
-KVG_EXPORT kvg_result kvg_set_layer_blend(kvg_mix mix, kvg_compose compose);
-
-KVG_EXPORT kvg_result kvg_set_layer_mix(kvg_mix mix);
-
-KVG_EXPORT kvg_result kvg_set_layer_compose(kvg_compose compose);
-
 KVG_EXPORT kvg_result kvg_begin_path()
 {
     kvg_api * const api = kvg_get_api();
@@ -3363,7 +3449,7 @@ KVG_EXPORT kvg_result kvg_end_path()
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_draw);
-    KVG_ASSERT(kvg__api_get_draw_state() != kvg__api_state_draw_init);
+    KVG_ASSERT(kvg__api_get_draw_state() == kvg__api_state_draw_path);
 
     kvg__api_set_state(kvg__api_state_frame);
     kvg__api_set_draw_state(kvg__api_state_draw_init);
@@ -4301,15 +4387,171 @@ static kvg_result kvg__scheduler_use_texture(
 )
 {
     koi_texture * const * const last = kvg__span_textures_get_last(&scheduler->span_textures);
-    if (last != KVG_NULL && *last == texture) return kvg_ok;
+    if (last != KVG_NULL && *last == texture)
+    {
+        kvg__span_uses_get_last(&scheduler->span_uses)->last = draw + 1u;
+        return kvg_ok;
+    }
 
     kvg_u32 * const span_draw = kvg__span_draws_append_alloc(&scheduler->span_draws, allocator);
     if (span_draw == KVG_NULL) return kvg_alloc;
     koi_texture ** const span_texture = kvg__span_textures_append_alloc(&scheduler->span_textures, allocator);
     if (span_texture == KVG_NULL) return kvg_alloc;
+    kvg__draw_range * const use = kvg__span_uses_append_alloc(&scheduler->span_uses, allocator);
+    if (use == KVG_NULL) return kvg_alloc;
 
     *span_draw = last == KVG_NULL ? 0u : draw;
     *span_texture = texture;
+    *use = (kvg__draw_range){ draw, draw + 1u };
+    return kvg_ok;
+}
+
+// draws [first, last) need coarse rendering; a range swallows the ones it
+// contains (a layer's contents)
+static kvg_result kvg__scheduler_coarse(
+    kvg__scheduler * const scheduler,
+    const mems_allocator * const allocator,
+    const kvg_u32 first,
+    const kvg_u32 last
+)
+{
+    kvg__draw_ranges * const ranges = &scheduler->coarse;
+    while (ranges->len > 0 && kvg__draw_ranges_get_last(ranges)->first >= first) kvg__draw_ranges_pop(ranges);
+    KVG_ASSERT(ranges->len == 0 || kvg__draw_ranges_get_last(ranges)->last <= first);
+    kvg__draw_range * const range = kvg__draw_ranges_append_alloc(ranges, allocator);
+    if (range == KVG_NULL) return kvg_alloc;
+    *range = (kvg__draw_range){ first, last };
+    return kvg_ok;
+}
+
+// the spans' textures used by draws [first, last): kvg_error past one
+static kvg_result kvg__scheduler_range_texture(
+    const kvg__scheduler * const scheduler,
+    const kvg_u32 first,
+    const kvg_u32 last,
+    koi_texture ** const texture
+)
+{
+    *texture = KVG_NULL;
+    kvg_bool found = kvg_false;
+    kvg__span_uses_segment_iter uses;
+    kvg__span_textures_segment_iter textures;
+    kvg__span_uses_segment_iter_init(&uses, &scheduler->span_uses);
+    kvg__span_textures_segment_iter_init(&textures, &scheduler->span_textures);
+    hwds_size uses_n = 0, textures_n = 0, u = 0, t = 0;
+    kvg__draw_range * use_items = KVG_NULL;
+    koi_texture ** texture_items = KVG_NULL;
+    for (;;)
+    {
+        if (u == uses_n)
+        {
+            u = 0;
+            if (!kvg__span_uses_segment_iter_next(&uses, &uses_n, &use_items)) break;
+        }
+        if (t == textures_n)
+        {
+            t = 0;
+            if (!kvg__span_textures_segment_iter_next(&textures, &textures_n, &texture_items)) break;
+        }
+        const kvg__draw_range use = use_items[u++];
+        koi_texture * const span_texture = texture_items[t++];
+        if (use.first >= last) break;
+        if (use.last <= first) continue;
+        if (found && span_texture != *texture) return kvg_error;
+        *texture = span_texture;
+        found = kvg_true;
+    }
+    return kvg_ok;
+}
+
+// The frame's segments: coarse ranges (adjacent ones joined while they
+// share a texture), and between them fast runs split where spans start.
+// kvg_error: a coarse range would bind two external textures.
+static kvg_result kvg__scheduler_build(
+    kvg__scheduler * const scheduler,
+    const mems_allocator * const allocator,
+    const kvg_u32 draws_n,
+    const kvg_bool force_coarse
+)
+{
+    kvg__passes * const segments = &scheduler->passes;
+    kvg__passes_reset(segments);
+    if (draws_n == 0) return kvg_ok;
+    if (force_coarse)
+    {
+        // a coarse pass per span
+        const hwds_size n = scheduler->span_draws.len > 0 ? scheduler->span_draws.len : 1u;
+        for (hwds_size i = 0; i < n; i++)
+        {
+            kvg__pass * const pass = kvg__passes_append_alloc(segments, allocator);
+            if (pass == KVG_NULL) return kvg_alloc;
+            *pass = scheduler->span_draws.len > 0 ?
+                (kvg__pass){ *kvg__span_draws_get(&scheduler->span_draws, i), kvg_true, *kvg__span_textures_get(&scheduler->span_textures, i) } :
+                (kvg__pass){ 0u, kvg_true, KVG_NULL };
+        }
+        return kvg_ok;
+    }
+
+    // span starts and their textures, as arrays
+    const hwds_size spans_n = scheduler->span_draws.len;
+    kvg__pass * const spans = spans_n > 0 ?
+        (kvg__pass *)mems_allocator_alloc(allocator, KVG_ALIGNOF(kvg__pass), spans_n * sizeof(kvg__pass)) : KVG_NULL;
+    if (spans_n > 0 && spans == KVG_NULL) return kvg_alloc;
+    for (hwds_size i = 0; i < spans_n; i++)
+    {
+        spans[i].first = *kvg__span_draws_get(&scheduler->span_draws, i);
+        spans[i].texture = *kvg__span_textures_get(&scheduler->span_textures, i);
+        spans[i].coarse = kvg_false;
+    }
+
+    hwds_size span = 0;
+    kvg_u32 at = 0;
+    hwds_size r = 0;
+    while (at < draws_n)
+    {
+        const kvg__draw_range * const range = r < scheduler->coarse.len ? kvg__draw_ranges_get(&scheduler->coarse, r) : KVG_NULL;
+        if (range != KVG_NULL && range->first == at)
+        {
+            // a user's error, not a failure: returned, not raised
+            koi_texture * texture;
+            const kvg_result one_texture = kvg__scheduler_range_texture(scheduler, range->first, range->last, &texture);
+            if (one_texture != kvg_ok) return one_texture;
+            kvg__pass * const last = kvg__passes_get_last(segments);
+            kvg_bool joined = kvg_false;
+            if (last != KVG_NULL && last->coarse)
+            {
+                // the joined range must still bind one texture
+                koi_texture * both;
+                if (kvg__scheduler_range_texture(scheduler, last->first, range->last, &both) == kvg_ok)
+                {
+                    last->texture = both;
+                    joined = kvg_true;
+                }
+            }
+            if (!joined)
+            {
+                kvg__pass * const segment = kvg__passes_append_alloc(segments, allocator);
+                if (segment == KVG_NULL) return kvg_alloc;
+                *segment = (kvg__pass){ range->first, kvg_true, texture };
+            }
+            at = range->last;
+            r++;
+            continue;
+        }
+        // fast draws up to the next coarse range, split where spans start
+        const kvg_u32 end = range != KVG_NULL ? range->first : draws_n;
+        while (span + 1u < spans_n && spans[span + 1u].first <= at) span++;
+        while (at < end)
+        {
+            kvg_u32 next = end;
+            if (span + 1u < spans_n && spans[span + 1u].first < next) next = spans[span + 1u].first;
+            kvg__pass * const segment = kvg__passes_append_alloc(segments, allocator);
+            if (segment == KVG_NULL) return kvg_alloc;
+            *segment = (kvg__pass){ at, kvg_false, spans_n > 0 ? spans[span].texture : KVG_NULL };
+            at = next;
+            while (span + 1u < spans_n && spans[span + 1u].first <= at) span++;
+        }
+    }
     return kvg_ok;
 }
 
@@ -4391,54 +4633,110 @@ static kvg_result kvg__encoder_push_draw(
         (pushed_brush_transform ? kvg__draw_tag_brush_transform : 0);
 
     KVG_ASSERT(paint_n == kvg__draw_tag_paint_size(*draw_tag));
+    if (mix != kvg_mix_normal)
+    {
+        const kvg_u32 draw = (kvg_u32)(encoder->draw_tags.len - 1u);
+        KVG_TRY(kvg__scheduler_coarse(&encoder->scheduler, &encoder->allocator, draw, draw + 1u));
+    }
     return kvg__encoder_push_paint_words(encoder, paint_n, paint);
 }
 
-static kvg_result kvg__encoder_push_layer(
+// A begin_layer; a clip's coverage entry is already pushed. Its blend and
+// opacity are kvg__encoder_end_layer's to write.
+static kvg_result kvg__encoder_begin_layer(kvg__encoder * const encoder, const kvg_bool clip)
+{
+    if (!clip)
+    {
+        // layers have no coverage: a placeholder keeps draw i at coverage i
+        kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(&encoder->coverage_tags, &encoder->allocator);
+        if (coverage_tag == KVG_NULL) return kvg_alloc;
+        *coverage_tag = kvg__coverage_tag_none;
+    }
+    KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len + 1u);
+
+    kvg__layer * const layer = kvg__layers_append_alloc(&encoder->layers, &encoder->allocator);
+    if (layer == KVG_NULL) return kvg_alloc;
+    kvg__draw_tag * const draw_tag = kvg__draw_tags_append_alloc(&encoder->draw_tags, &encoder->allocator);
+    if (draw_tag == KVG_NULL) return kvg_alloc;
+    kvg_u32 * const word = kvg__draw_paints_append_alloc(&encoder->draw_paints, &encoder->allocator);
+    if (word == KVG_NULL) return kvg_alloc;
+
+    *draw_tag = kvg__draw_tag_begin_layer | kvg__draw_tag_coarse | (clip ? kvg__draw_tag_clip : 0u);
+    *word = kvg__opacity_word(1.0f);
+    *layer = (kvg__layer){
+        .begin_tag = draw_tag,
+        .opacity_word = word,
+        .begin = (kvg_u32)(encoder->draw_tags.len - 1u),
+        .mix = kvg_mix_normal,
+        .compose = kvg_compose_src_over,
+        .opacity = 1.0f,
+        .clip = clip,
+    };
+    encoder->layers_n++;
+    encoder->layer_begins_n++;
+    return kvg_ok;
+}
+
+static kvg__layer * kvg__encoder_top_layer(kvg__encoder * const encoder)
+{
+    return kvg__layers_get_last(&encoder->layers);
+}
+
+// Ends the innermost layer, writing its blend into its begin. A layer that
+// changes nothing (no clip, normal, src-over, opaque) becomes a placeholder
+// whose draws can go to the fast path.
+static kvg_result kvg__encoder_end_layer(kvg__encoder * const encoder)
+{
+    KVG_ASSERT(encoder->layers.len > 0);
+    const kvg__layer layer = *kvg__layers_pop(&encoder->layers);
+    const float opacity = layer.opacity < 1.0f ? (layer.opacity > 0.0f ? layer.opacity : 0.0f) : 1.0f;
+    KVG_ASSERT(layer.mix <= (kvg__draw_tag_mix_mask >> kvg__draw_tag_mix_shift));
+    KVG_ASSERT(layer.compose <= (kvg__draw_tag_compose_mask >> kvg__draw_tag_compose_shift));
+
+    if (!layer.clip && layer.mix == kvg_mix_normal && layer.compose == kvg_compose_src_over && opacity >= 1.0f)
+    {
+        // none with OPACITY keeps the begin's word
+        *layer.begin_tag = kvg__draw_tag_none | kvg__draw_tag_opacity;
+        encoder->layers_n--;
+        encoder->layer_begins_n--;
+        return kvg_ok;
+    }
+
+    const kvg__draw_tag blend = (kvg__draw_tag)layer.mix << kvg__draw_tag_mix_shift |
+        (kvg__draw_tag)layer.compose << kvg__draw_tag_compose_shift;
+    *layer.begin_tag |= blend;
+    *layer.opacity_word = kvg__opacity_word(opacity);
+
+    kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(&encoder->coverage_tags, &encoder->allocator);
+    if (coverage_tag == KVG_NULL) return kvg_alloc;
+    *coverage_tag = kvg__coverage_tag_none;
+    kvg__draw_tag * const draw_tag = kvg__draw_tags_append_alloc(&encoder->draw_tags, &encoder->allocator);
+    if (draw_tag == KVG_NULL) return kvg_alloc;
+    *draw_tag = kvg__draw_tag_end_layer | kvg__draw_tag_coarse | (layer.clip ? kvg__draw_tag_clip : 0u) | blend;
+    encoder->layers_n++;
+    KVG_TRY(kvg__scheduler_coarse(&encoder->scheduler, &encoder->allocator, layer.begin, (kvg_u32)encoder->draw_tags.len));
+    return kvg__encoder_push_paint_words(encoder, 1, &layer.begin);
+}
+
+// a clip's coverage entry (a fill of the path pushed after it) and its begin
+static kvg_result kvg__encoder_begin_clip_path(
     kvg__encoder * const encoder,
-    const kvg__draw_tag kind,
-    const kvg_mix mix,
-    const kvg_compose compose,
-    const float opacity
+    const kvg_transform * const transform,
+    const kvg_fill_kind fill
 )
 {
-    KVG_ASSERT(kind == kvg__draw_tag_begin_layer || kind == kvg__draw_tag_end_layer);
-    KVG_ASSERT(
-        kind == kvg__draw_tag_begin_layer ||
-        (mix == kvg_mix_normal && compose == kvg_compose_src_over && opacity == 1.0f)
-    );
-    KVG_ASSERT(mix <= (kvg__draw_tag_mix_mask >> kvg__draw_tag_mix_shift));
-    KVG_ASSERT(compose <= (kvg__draw_tag_compose_mask >> kvg__draw_tag_compose_shift));
-
-    // layers have no coverage: a placeholder keeps draw i at coverage i
-    kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(
-        &encoder->coverage_tags,
-        &encoder->allocator
-    );
+    KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len);
+    kvg_bool pushed_transform;
+    KVG_TRY(kvg__encoder_push_transform(encoder, transform, &pushed_transform));
+    kvg_bool pushed_style;
+    KVG_TRY(kvg__encoder_push_fill_style(encoder, fill, &pushed_style));
+    kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(&encoder->coverage_tags, &encoder->allocator);
     if (coverage_tag == KVG_NULL) return kvg_alloc;
-
-    *coverage_tag = kvg__coverage_tag_none;
-
-    const kvg_bool has_opacity = opacity < 1.0f;
-
-    kvg__draw_tag * const draw_tag = kvg__draw_tags_append_alloc(
-        &encoder->draw_tags,
-        &encoder->allocator
-    );
-    if (draw_tag == KVG_NULL) return kvg_alloc;
-
-    *draw_tag = kind |
-        kvg__draw_tag_coarse |
-        (has_opacity ? kvg__draw_tag_opacity : 0) |
-        (kvg__draw_tag)mix << kvg__draw_tag_mix_shift |
-        (kvg__draw_tag)compose << kvg__draw_tag_compose_shift;
-    encoder->layers_n++;
-    if (kind == kvg__draw_tag_begin_layer) encoder->layer_begins_n++;
-
-    if (!has_opacity) return kvg_ok;
-
-    const kvg_u32 word = kvg__opacity_word(opacity);
-    return kvg__encoder_push_paint_words(encoder, 1, &word);
+    *coverage_tag = kvg__coverage_tag_path |
+        kvg__coverage_tag_fill |
+        (pushed_style ? kvg__coverage_tag_style : 0) |
+        (pushed_transform ? kvg__coverage_tag_transform : 0);
+    return kvg__encoder_begin_layer(encoder, kvg_true);
 }
 
 static kvg_result kvg__encoder_draw(
@@ -4461,16 +4759,7 @@ static kvg_result kvg__encoder_draw(
     const kvg_mix mix = needs_layer ? kvg_mix_normal : desc->mix;
     const float draw_opacity = needs_layer ? 1.0f : opacity;
 
-    if (needs_layer)
-    {
-        KVG_TRY(kvg__encoder_push_layer(
-            encoder,
-            kvg__draw_tag_begin_layer,
-            desc->mix,
-            kvg_compose_src_over,
-            opacity
-        ));
-    }
+    if (needs_layer) KVG_TRY(kvg__encoder_begin_layer(encoder, kvg_false));
 
     kvg_bool pushed_transform = kvg_false;
     if (is_fill || is_stroke)
@@ -4546,13 +4835,10 @@ static kvg_result kvg__encoder_draw(
 
     if (needs_layer)
     {
-        KVG_TRY(kvg__encoder_push_layer(
-            encoder,
-            kvg__draw_tag_end_layer,
-            kvg_mix_normal,
-            kvg_compose_src_over,
-            1.0f
-        ));
+        kvg__layer * const layer = kvg__encoder_top_layer(encoder);
+        layer->mix = desc->mix;
+        layer->opacity = opacity;
+        KVG_TRY(kvg__encoder_end_layer(encoder));
     }
 
     return kvg_ok;
@@ -7858,6 +8144,24 @@ __host__ __device__ static kvg__bbox kvg__analytic_pixels(const koi_u32_4 * cons
     return r;
 }
 
+// an analytic entry's bbox (flatten's are the paths'), inside the viewport:
+// what clips by it bound their contents with
+__compute__ koi_workgroup_size(KVG__CLIP_WG, 1, 1)
+void kvg__analytic_bboxes(
+    const kvg__frame_info * const info,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const koi_u32_4 * const coverage_data,
+    kvg__bbox * const bboxes
+)
+{
+    const unsigned draw = koi_global_id.x;
+    if (draw >= info[0].draws_n) return;
+    if (!kvg__coverage_is_analytic(kvg__tag_byte(coverage_tag_words, draw) & kvg__coverage_tag_kind_mask)) return;
+    const unsigned offset = kvg__coverage_tag_prefix_tag_monoid(coverage_tag_words, coverage_monoids, draw).data_offset;
+    bboxes[draw] = kvg__analytic_pixels(coverage_data, offset, kvg__viewport_bbox(info[0]));
+}
+
 __host__ __device__ static float kvg__erf7(const float x)
 {
     const float y = fminf(fmaxf(x * 1.1283791671f, -100.0f), 100.0f);
@@ -8215,13 +8519,14 @@ static kvg_result kvg__encoder_push_analytic(
     const kvg_brush brush,
     const kvg_transform * const brush_transform,
     const kvg_mix mix,
-    const float opacity
+    const float opacity,
+    const kvg_bool clip
 )
 {
     KVG_ASSERT(kvg__coverage_is_analytic(kind));
     KVG_ASSERT(record_n == kvg__coverage_tag_data_size(kind));
     KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len);
-    if (!(opacity > 0.0f)) return kvg_ok;
+    if (!clip && !(opacity > 0.0f)) return kvg_ok;
 
     kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(&encoder->coverage_tags, &encoder->allocator);
     if (coverage_tag == KVG_NULL) return kvg_alloc;
@@ -8235,6 +8540,7 @@ static kvg_result kvg__encoder_push_analytic(
     }
     encoder->analytic_n++;
 
+    if (clip) return kvg__encoder_begin_layer(encoder, kvg_true);
     return kvg__encoder_push_draw(encoder, brush, brush_transform, mix, opacity < 1.0f ? opacity : 1.0f);
 }
 
@@ -8247,15 +8553,18 @@ static void kvg__api_draw_transforms(const kvg_api * const api, kvg_transform * 
     kvg_transform_inverse(brush_transform);
 }
 
-KVG_EXPORT kvg_result kvg_draw_rect(const float x, const float y, const float width, const float height)
+static kvg_result kvg__api_empty_clip(kvg_api * api);
+static kvg_result kvg__api_begin_clip_path(kvg_api * api);
+static kvg_result kvg__api_end_clip_path(kvg_api * api);
+
+// a rect drawn, or (clip) the clip pushed by kvg_clip_rect
+static kvg_result kvg__api_rect(kvg_api * const api, const float x, const float y, const float width, const float height, const kvg_bool clip)
 {
-    kvg_api * const api = kvg_get_api();
-    KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
 
     const kvg__scope * const scope = kvg__api_get_current_scope();
-    if (!kvg__scope_has_fill(scope) && !kvg__scope_has_stroke(scope)) return kvg_ok;
-    if (!(scope->object_opacity > 0.0f)) return kvg_ok;
+    if (!clip && !kvg__scope_has_fill(scope) && !kvg__scope_has_stroke(scope)) return kvg_ok;
+    if (!clip && !(scope->object_opacity > 0.0f)) return kvg_ok;
 
     kvg_transform transform, brush_transform;
     kvg__api_draw_transforms(api, &transform, &brush_transform);
@@ -8267,21 +8576,21 @@ KVG_EXPORT kvg_result kvg_draw_rect(const float x, const float y, const float wi
         (fabsf(transform.c[0]) <= tiny && fabsf(transform.c[3]) <= tiny);
 
     // a path when the rect isn't axis-aligned on the target or has a stroke
-    if (!axis_aligned || kvg__scope_has_stroke(scope))
+    if (!axis_aligned || (!clip && kvg__scope_has_stroke(scope)))
     {
-        KVG_TRY(kvg_begin_path());
+        KVG_TRY(clip ? kvg__api_begin_clip_path(api) : kvg_begin_path());
         KVG_TRY(kvg_move_to(x, y));
         KVG_TRY(kvg_line_to(x + width, y));
         KVG_TRY(kvg_line_to(x + width, y + height));
         KVG_TRY(kvg_line_to(x, y + height));
         KVG_TRY(kvg_close());
-        return kvg_end_path();
+        return clip ? kvg__api_end_clip_path(api) : kvg_end_path();
     }
 
     kvg_bounds bounds;
     kvg_bounds_init(&bounds, KVG_MIN(x, x + width), KVG_MIN(y, y + height), KVG_MAX(x, x + width), KVG_MAX(y, y + height));
     kvg_bounds_transform_in_place(&bounds, &transform);
-    if (!(bounds.min.x < bounds.max.x) || !(bounds.min.y < bounds.max.y)) return kvg_ok;
+    if (!(bounds.min.x < bounds.max.x) || !(bounds.min.y < bounds.max.y)) return clip ? kvg__api_empty_clip(api) : kvg_ok;
 
     koi_u32_4 record[KVG__ANALYTIC_HEADER + 1u];
     kvg__analytic_header(record, &bounds, &(kvg_transform)KVG_IDENTITY, kvg__coverage_tag_rectangle);
@@ -8289,9 +8598,30 @@ KVG_EXPORT kvg_result kvg_draw_rect(const float x, const float y, const float wi
 
     KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
         &api->encoder, kvg__coverage_tag_rectangle, record, KVG__ANALYTIC_HEADER + 1u,
-        scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity
+        scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity, clip
     ));
     return kvg_ok;
+}
+
+// a rectangle clip with no area: clips everything
+static kvg_result kvg__api_empty_clip(kvg_api * const api)
+{
+    const kvg_bounds bounds = { { 0.0f, 0.0f }, { 0.0f, 0.0f } };
+    koi_u32_4 record[KVG__ANALYTIC_HEADER + 1u];
+    kvg__analytic_header(record, &bounds, &(kvg_transform)KVG_IDENTITY, kvg__coverage_tag_rectangle);
+    record[KVG__ANALYTIC_HEADER] = kvg__f32_4_bits(0.0f, 0.0f, 0.0f, 0.0f);
+    KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
+        &api->encoder, kvg__coverage_tag_rectangle, record, KVG__ANALYTIC_HEADER + 1u,
+        (kvg_brush){0}, KVG_NULL, kvg_mix_normal, 1.0f, kvg_true
+    ));
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_draw_rect(const float x, const float y, const float width, const float height)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    return kvg__api_rect(api, x, y, width, height, kvg_false);
 }
 
 typedef struct kvg__blur_shape
@@ -8342,18 +8672,16 @@ static void kvg__blur_shape_init(
     };
 }
 
-KVG_EXPORT kvg_result kvg_draw_blur(const kvg_blur * const blur)
+static kvg_result kvg__api_blur(kvg_api * const api, const kvg_blur * const blur, const kvg_bool clip)
 {
-    kvg_api * const api = kvg_get_api();
-    KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
 
     const kvg__scope * const scope = kvg__api_get_current_scope();
-    if (!kvg__scope_has_fill(scope)) return kvg_ok;
-    if (!(scope->object_opacity > 0.0f)) return kvg_ok;
+    if (!clip && !kvg__scope_has_fill(scope)) return kvg_ok;
+    if (!clip && !(scope->object_opacity > 0.0f)) return kvg_ok;
 
     const kvg_bool empty = !(blur->rect.min.x < blur->rect.max.x) || !(blur->rect.min.y < blur->rect.max.y);
-    if (empty && !blur->invert) return kvg_ok;
+    if (empty && !blur->invert) return clip ? kvg__api_empty_clip(api) : kvg_ok;
     const kvg_bool border = blur->border &&
         blur->inner_rect.min.x < blur->inner_rect.max.x && blur->inner_rect.min.y < blur->inner_rect.max.y;
 
@@ -8411,15 +8739,20 @@ KVG_EXPORT kvg_result kvg_draw_blur(const kvg_blur * const blur)
 
     KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
         &api->encoder, kvg__coverage_tag_blur, record, KVG__ANALYTIC_HEADER + 6u,
-        scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity
+        scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity, clip
     ));
     return kvg_ok;
 }
 
-KVG_EXPORT kvg_result kvg_draw_mask(const kvg_mask * const mask)
+KVG_EXPORT kvg_result kvg_draw_blur(const kvg_blur * const blur)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
+    return kvg__api_blur(api, blur, kvg_false);
+}
+
+static kvg_result kvg__api_mask(kvg_api * const api, const kvg_mask * const mask, const kvg_bool clip)
+{
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
 
     const kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->masks, mask->mask_id);
@@ -8441,9 +8774,9 @@ KVG_EXPORT kvg_result kvg_draw_mask(const kvg_mask * const mask)
     }
 
     const kvg__scope * const scope = kvg__api_get_current_scope();
-    if (!kvg__scope_has_fill(scope)) return kvg_ok;
-    if (!(scope->object_opacity > 0.0f)) return kvg_ok;
-    if ((width == 0 || height == 0) && !mask->invert) return kvg_ok;
+    if (!clip && !kvg__scope_has_fill(scope)) return kvg_ok;
+    if (!clip && !(scope->object_opacity > 0.0f)) return kvg_ok;
+    if ((width == 0 || height == 0) && !mask->invert) return clip ? kvg__api_empty_clip(api) : kvg_ok;
 
     kvg_transform transform, brush_transform;
     kvg__api_draw_transforms(api, &transform, &brush_transform);
@@ -8472,9 +8805,16 @@ KVG_EXPORT kvg_result kvg_draw_mask(const kvg_mask * const mask)
 
     KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
         &api->encoder, kvg__coverage_tag_mask, record, KVG__ANALYTIC_HEADER + 1u,
-        scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity
+        scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity, clip
     ));
     return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_draw_mask(const kvg_mask * const mask)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    return kvg__api_mask(api, mask, kvg_false);
 }
 
 KVG_EXPORT slugz_bundle * kvg_get_slug_bundle()
@@ -8483,19 +8823,17 @@ KVG_EXPORT slugz_bundle * kvg_get_slug_bundle()
     return api == KVG_NULL ? KVG_NULL : api->slugs;
 }
 
-KVG_EXPORT kvg_result kvg_draw_slug(const kvg_slug * const slug)
+static kvg_result kvg__api_slug(kvg_api * const api, const kvg_slug * const slug, const kvg_bool clip)
 {
-    kvg_api * const api = kvg_get_api();
-    KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
 
-    if (slug->id == SLUGZ_EMPTY_PATH) return kvg_ok;
+    if (slug->id == SLUGZ_EMPTY_PATH) return clip ? kvg__api_empty_clip(api) : kvg_ok;
     const slugz_shape * const shape = slugz_bundle_get_shape(api->slugs, slug->id);
     KVG_ENSURE_GUARD(api, kvg_error, shape != KVG_NULL);
 
     const kvg__scope * const scope = kvg__api_get_current_scope();
-    if (!kvg__scope_has_fill(scope)) return kvg_ok;
-    if (!(scope->object_opacity > 0.0f)) return kvg_ok;
+    if (!clip && !kvg__scope_has_fill(scope)) return kvg_ok;
+    if (!clip && !(scope->object_opacity > 0.0f)) return kvg_ok;
 
     kvg_transform transform, brush_transform;
     kvg__api_draw_transforms(api, &transform, &brush_transform);
@@ -8524,10 +8862,192 @@ KVG_EXPORT kvg_result kvg_draw_slug(const kvg_slug * const slug)
     const kvg_size analytic_n = api->encoder.analytic_n;
     KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
         &api->encoder, kvg__coverage_tag_slug, record, KVG__ANALYTIC_HEADER + 2u,
-        scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity
+        scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity, clip
     ));
     if (api->encoder.analytic_n > analytic_n) api->encoder.slug_n++;
     return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_draw_slug(const kvg_slug * const slug)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    return kvg__api_slug(api, slug, kvg_false);
+}
+
+/************** LAYERS AND CLIPS ****************/
+
+// a copy of the current scope, pushed by a layer or clip
+static kvg_result kvg__api_push_scope_kind(kvg_api * const api, const kvg_u32 kind)
+{
+    kvg__scope * const scope = kvg__scopes_append(&api->scopes);
+    KVG_ENSURE_GUARD(api, kvg_alloc, scope != KVG_NULL);
+    *scope = api->scopes.items[api->scopes.len - 2];
+    scope->kind = kind;
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_push_layer()
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_TRY(kvg__api_push_scope_kind(api, kvg__scope_kind_layer));
+    KVG_TRY_GUARD(api, kvg__encoder_begin_layer(&api->encoder, kvg_false));
+    return kvg_ok;
+}
+
+static kvg_result kvg__api_pop_layer_kind(kvg_api * const api, const kvg_u32 kind)
+{
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ENSURE_GUARD(api, kvg_error, api->scopes.len > 1 && kvg__api_get_current_scope()->kind == kind);
+    KVG_TRY_GUARD(api, kvg__encoder_end_layer(&api->encoder));
+    api->scopes.len--;
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_pop_layer()
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    return kvg__api_pop_layer_kind(api, kvg__scope_kind_layer);
+}
+
+static kvg__layer * kvg__api_layer(kvg_api * const api)
+{
+    return kvg__encoder_top_layer(&api->encoder);
+}
+
+KVG_EXPORT kvg_result kvg_set_layer_opacity(const float opacity)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    kvg__layer * const layer = kvg__api_layer(api);
+    KVG_ENSURE_GUARD(api, kvg_error, layer != KVG_NULL);
+    layer->opacity = opacity;
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_set_layer_blend(const kvg_mix mix, const kvg_compose compose)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    kvg__layer * const layer = kvg__api_layer(api);
+    KVG_ENSURE_GUARD(api, kvg_error, layer != KVG_NULL);
+    KVG_ENSURE_GUARD(api, kvg_error, mix <= kvg_mix_luminosity && compose <= kvg_compose_clear);
+    layer->mix = mix;
+    layer->compose = compose;
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_set_layer_mix(const kvg_mix mix)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    kvg__layer * const layer = kvg__api_layer(api);
+    KVG_ENSURE_GUARD(api, kvg_error, layer != KVG_NULL);
+    return kvg_set_layer_blend(mix, layer->compose);
+}
+
+KVG_EXPORT kvg_result kvg_set_layer_compose(const kvg_compose compose)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    kvg__layer * const layer = kvg__api_layer(api);
+    KVG_ENSURE_GUARD(api, kvg_error, layer != KVG_NULL);
+    return kvg_set_layer_blend(layer->mix, compose);
+}
+
+// a clip path's builder, without a scope
+static kvg_result kvg__api_begin_clip_path(kvg_api * const api)
+{
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    mems_bump_reset(&api->path_arena);
+    kvg__path_builder_init(&api->path_builder, &api->path_allocator);
+    kvg__api_set_state(kvg__api_state_draw);
+    kvg__api_set_draw_state(kvg__api_state_draw_clip);
+    return kvg_ok;
+}
+
+// the clip path's coverage and its begin; an empty path clips everything
+static kvg_result kvg__api_end_clip_path(kvg_api * const api)
+{
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_draw);
+    KVG_ASSERT(kvg__api_get_draw_state() == kvg__api_state_draw_clip);
+    kvg__api_set_state(kvg__api_state_frame);
+    kvg__api_set_draw_state(kvg__api_state_draw_init);
+
+    if (api->path_builder.tags.len == 0) return kvg__api_empty_clip(api);
+
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    kvg_transform transform = scope->transform;
+    kvg_transform_then_translate(&transform, (float)api->viewport.x, (float)api->viewport.y);
+    const kvg_fill_kind fill = scope->fill == kvg_fill_even_odd ? kvg_fill_even_odd : kvg_fill_non_zero;
+    KVG_TRY_GUARD(api, kvg__encoder_begin_clip_path(&api->encoder, &transform, fill));
+    KVG_TRY_GUARD(api, kvg__path_builder_finish(&api->path_builder));
+    KVG_TRY_GUARD(api, kvg__encoder_push_path(&api->encoder, &api->path_builder.tags, &api->path_builder.points));
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_begin_clip()
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_TRY(kvg__api_push_scope_kind(api, kvg__scope_kind_clip_path));
+    return kvg__api_begin_clip_path(api);
+}
+
+KVG_EXPORT kvg_result kvg_end_clip()
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__api_get_current_scope()->kind == kvg__scope_kind_clip_path);
+    kvg__api_get_current_scope()->kind = kvg__scope_kind_clip;
+    return kvg__api_end_clip_path(api);
+}
+
+KVG_EXPORT kvg_result kvg_pop_clip()
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    return kvg__api_pop_layer_kind(api, kvg__scope_kind_clip);
+}
+
+KVG_EXPORT kvg_result kvg_clip_rect(const float x, const float y, const float width, const float height)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_TRY(kvg__api_push_scope_kind(api, kvg__scope_kind_clip));
+    return kvg__api_rect(api, x, y, width, height, kvg_true);
+}
+
+KVG_EXPORT kvg_result kvg_clip_blur(const kvg_blur * const blur)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_TRY(kvg__api_push_scope_kind(api, kvg__scope_kind_clip));
+    return kvg__api_blur(api, blur, kvg_true);
+}
+
+KVG_EXPORT kvg_result kvg_clip_slug(const kvg_slug * const slug)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_TRY(kvg__api_push_scope_kind(api, kvg__scope_kind_clip));
+    return kvg__api_slug(api, slug, kvg_true);
+}
+
+KVG_EXPORT kvg_result kvg_clip_mask(const kvg_mask * const mask)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_TRY(kvg__api_push_scope_kind(api, kvg__scope_kind_clip));
+    return kvg__api_mask(api, mask, kvg_true);
 }
 
 /************** GPU: TILE ****************/
@@ -9874,6 +10394,23 @@ __host__ __device__ static kvg__paint kvg__paint_decode(
     const unsigned coarse = (tag & kvg__draw_tag_coarse) != 0u ?
         KVG__PAINT_COARSE | ((tag & kvg__draw_tag_mix_mask) >> kvg__draw_tag_mix_shift) << KVG__PAINT_MIX_SHIFT : 0u;
     const kvg__draw_monoid monoid = draw_monoids[draw];
+    if (kind == kvg__draw_tag_begin_layer || kind == kvg__draw_tag_end_layer)
+    {
+        const unsigned layer = KVG__PAINT_COARSE |
+            ((tag & kvg__draw_tag_mix_mask) >> kvg__draw_tag_mix_shift) << KVG__PAINT_MIX_SHIFT |
+            ((tag & kvg__draw_tag_compose_mask) >> kvg__draw_tag_compose_shift) << KVG__PAINT_COMPOSE_SHIFT |
+            ((tag & kvg__draw_tag_clip) != 0u ? KVG__PAINT_LAYER_CLIP : 0u);
+        const unsigned word = draw_paints[monoid.paint_offset];
+        if (kind == kvg__draw_tag_begin_layer)
+        {
+            out.t0 = koi_u32_4_make(KVG__PAINT_BEGIN_LAYER | layer, 0u, word, 0u);
+        }
+        else
+        {
+            out.t0 = koi_u32_4_make(KVG__PAINT_END_LAYER | layer, word, draw_paints[draw_monoids[word].paint_offset], 0u);
+        }
+        return out;
+    }
     if (kind == kvg__draw_tag_solid)
     {
         const unsigned w0 = draw_paints[monoid.paint_offset];
@@ -10507,12 +11044,41 @@ typedef char kvg__coarse_wg_check[KVG__BIN_TILES_X * KVG__BIN_TILES_Y == KVG__CO
 #define KVG__PTCL_HEADROOM 2u
 
 #define KVG__CMD_END 0u
-#define KVG__CMD_STRIPS 1u // draw, first strip, strips
-#define KVG__CMD_JUMP 2u   // the next command's word
+#define KVG__CMD_STRIPS 1u      // draw, first strip, strips
+#define KVG__CMD_JUMP 2u        // the next command's word
+#define KVG__CMD_BEGIN_LAYER 3u
+// | KVG__CMD_LAYER_CLIP: end draw, its begin's first strip and strips here,
+// the layer's bounds (x0 | y0 << 16, x1 | y1 << 16 pixels)
+#define KVG__CMD_END_LAYER 4u
+#define KVG__CMD_LAYER_CLIP (1u << 8u)
+
+// the layers deeper than this spill to memory, as halves
+#define KVG__BLEND_STACK_SPLIT 4u
+#define KVG__WIDE_TILE_PIXELS (KVG__WIDE_TILE_WIDTH * KVG__WIDE_TILE_HEIGHT)
 
 #define KVG__COARSE_RECT 1u
 #define KVG__COARSE_OPAQUE 2u
 #define KVG__COARSE_CULLED 4u
+#define KVG__COARSE_HAS_STRIPS 8u
+#define KVG__COARSE_BEGIN 16u
+#define KVG__COARSE_END 32u
+#define KVG__COARSE_CLIP 64u
+#define KVG__COARSE_DESTRUCTIVE 128u
+
+// Coarse draws (the draws of the coarse passes) are numbered without the
+// fast ones: c. The pass table holds each coarse pass's first draw and
+// first c, then (draws_n, coarse draws).
+//
+// A coarse draw's words in the coarse boxes: its strips' box and the box
+// coarse visits it in (wide tiles, ~x0 ~y0 x1 y1: atomic maxes from zero),
+// a begin's bounds (pixels x0 y0 x1 y1), then its pass, its owner (the c
+// an end is visited as: its begin's) and its draw.
+#define KVG__COARSE_BOX_WORDS 16u
+#define KVG__COARSE_VISIT 4u
+#define KVG__COARSE_BOUNDS 8u
+#define KVG__COARSE_PASS 12u
+#define KVG__COARSE_OWNER 13u
+#define KVG__COARSE_DRAW 14u
 
 #define KVG__COARSE_INPUT_STAGES (kvg__bump_stage_flatten | kvg__bump_stage_tile | kvg__bump_stage_strip)
 
@@ -10542,15 +11108,31 @@ __host__ __device__ static kvg__wide_box kvg__strip_wide_box(const kvg__strip st
     return box;
 }
 
-// boxes hold ~x0, ~y0, x1, y1 (atomic maxes from zero)
-__device__ static kvg__wide_box kvg__coarse_box(const unsigned * const boxes, const unsigned draw)
+__device__ static kvg__wide_box kvg__coarse_box_at(const unsigned * const boxes, const unsigned at)
 {
     kvg__wide_box box;
-    box.x0 = ~boxes[draw * 4u];
-    box.y0 = ~boxes[draw * 4u + 1u];
-    box.x1 = boxes[draw * 4u + 2u];
-    box.y1 = boxes[draw * 4u + 3u];
+    box.x0 = ~boxes[at];
+    box.y0 = ~boxes[at + 1u];
+    box.x1 = boxes[at + 2u];
+    box.y1 = boxes[at + 3u];
     return box;
+}
+
+// the draw' strips' box
+__device__ static kvg__wide_box kvg__coarse_box(const unsigned * const boxes, const unsigned draw)
+{
+    return kvg__coarse_box_at(boxes, draw * KVG__COARSE_BOX_WORDS);
+}
+
+__device__ static kvg__wide_box kvg__coarse_visit(const unsigned * const boxes, const unsigned draw)
+{
+    return kvg__coarse_box_at(boxes, draw * KVG__COARSE_BOX_WORDS + KVG__COARSE_VISIT);
+}
+
+__host__ __device__ static kvg_bool kvg__compose_destructive(const unsigned compose)
+{
+    return compose == kvg_compose_src || compose == kvg_compose_src_in || compose == kvg_compose_dst_in ||
+        compose == kvg_compose_src_out || compose == kvg_compose_dst_atop || compose == kvg_compose_clear;
 }
 
 __device__ static unsigned kvg__coarse_strips_n(_Atomic unsigned * const bump)
@@ -10560,40 +11142,172 @@ __device__ static unsigned kvg__coarse_strips_n(_Atomic unsigned * const bump)
     return atomic_load_explicit(&bump[kvg__bump_slot_strips], memory_order_relaxed);
 }
 
+__device__ static unsigned kvg__coarse_pass_of(const unsigned * const passes, const unsigned passes_n, const unsigned draw)
+{
+    unsigned lo = 0u;
+    unsigned hi = passes_n;
+    while (lo < hi)
+    {
+        const unsigned mid = lo + (hi - lo) / 2u;
+        if (passes[mid * 2u] <= draw) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (lo == 0u) return KVG__NOT_FOUND;
+    const unsigned k = lo - 1u;
+    return draw - passes[k * 2u] < passes[k * 2u + 3u] - passes[k * 2u + 1u] ? k : KVG__NOT_FOUND;
+}
+
+__device__ static unsigned kvg__coarse_index(const unsigned * const passes, const unsigned passes_n, const unsigned draw)
+{
+    const unsigned k = kvg__coarse_pass_of(passes, passes_n, draw);
+    return k == KVG__NOT_FOUND ? KVG__NOT_FOUND : passes[k * 2u + 1u] + draw - passes[k * 2u];
+}
+
+__device__ static unsigned kvg__coarse_pass_at(const unsigned * const passes, const unsigned passes_n, const unsigned c)
+{
+    unsigned lo = 0u;
+    unsigned hi = passes_n;
+    while (lo < hi)
+    {
+        const unsigned mid = lo + (hi - lo) / 2u;
+        if (passes[mid * 2u + 1u] <= c) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo - 1u;
+}
+
 __compute__ koi_workgroup_size(KVG__COARSE_WG, 1, 1)
 void kvg__coarse_boxes(
     _Atomic unsigned * const bump,
     const kvg__strip * const strips,
     _Atomic unsigned * const boxes,
-    const unsigned first,
-    const unsigned last
+    const unsigned * const passes,
+    const unsigned passes_n
 )
 {
     const unsigned s = koi_global_id.x;
     if (s >= kvg__coarse_strips_n(bump)) return;
     const kvg__strip strip = strips[s];
-    const unsigned draw = strip.coverage_index;
-    if (draw < first || draw >= last) return;
+    const unsigned c = kvg__coarse_index(passes, passes_n, strip.coverage_index);
+    if (c == KVG__NOT_FOUND) return;
     const kvg__wide_box box = kvg__strip_wide_box(strip);
-    koi_atomic_fetch_max_explicit(&boxes[draw * 4u], ~box.x0, memory_order_relaxed);
-    koi_atomic_fetch_max_explicit(&boxes[draw * 4u + 1u], ~box.y0, memory_order_relaxed);
-    koi_atomic_fetch_max_explicit(&boxes[draw * 4u + 2u], box.x1, memory_order_relaxed);
-    koi_atomic_fetch_max_explicit(&boxes[draw * 4u + 3u], box.y1, memory_order_relaxed);
+    const unsigned at = c * KVG__COARSE_BOX_WORDS;
+    koi_atomic_fetch_max_explicit(&boxes[at], ~box.x0, memory_order_relaxed);
+    koi_atomic_fetch_max_explicit(&boxes[at + 1u], ~box.y0, memory_order_relaxed);
+    koi_atomic_fetch_max_explicit(&boxes[at + 2u], box.x1, memory_order_relaxed);
+    koi_atomic_fetch_max_explicit(&boxes[at + 3u], box.y1, memory_order_relaxed);
+}
+
+// Where coarse visits each draw: a shape its strips' box; a layer that
+// changes nothing where it is empty the union of its contents' boxes (by
+// kvg__coarse_visit_up); any other layer its bounds, the clip region it is
+// in. Begins also get their bounds in pixels; every coarse draw its pass,
+// owner and draw.
+__compute__ koi_workgroup_size(KVG__COARSE_WG, 1, 1)
+void kvg__coarse_visit_init(
+    unsigned * const boxes,
+    koi_utexture2d paints,
+    const kvg__draw_monoid * const draw_monoids,
+    const kvg__layer_monoid * const layer_monoids,
+    const kvg__bbox * const layer_clips,
+    const unsigned * const passes,
+    const unsigned passes_n
+)
+{
+    const unsigned c = koi_global_id.x;
+    if (c >= passes[passes_n * 2u + 1u]) return;
+    const unsigned k = kvg__coarse_pass_at(passes, passes_n, c);
+    const unsigned draw = passes[k * 2u] + c - passes[k * 2u + 1u];
+    const unsigned at = c * KVG__COARSE_BOX_WORDS;
+    const koi_u32_4 t0 = kvg__paint_texel(paints, draw, 0u);
+    const unsigned kind = t0.x & KVG__PAINT_KIND_MASK;
+    boxes[at + KVG__COARSE_PASS] = k;
+    boxes[at + KVG__COARSE_OWNER] = kind == KVG__PAINT_END_LAYER ? kvg__coarse_index(passes, passes_n, t0.y) : c;
+    boxes[at + KVG__COARSE_DRAW] = draw;
+    if (kind == KVG__PAINT_BEGIN_LAYER)
+    {
+        const kvg__bbox bounds = layer_clips[kvg__layer_begin_index(layer_monoids, draw_monoids[draw].layer_index)];
+        const unsigned x0 = (unsigned)KVG_MIN(KVG_MAX(bounds.x0, 0), 0xffff);
+        const unsigned y0 = (unsigned)KVG_MIN(KVG_MAX(bounds.y0, 0), 0xffff);
+        const unsigned x1 = (unsigned)KVG_MIN(KVG_MAX(bounds.x1, 0), 0xffff);
+        const unsigned y1 = (unsigned)KVG_MIN(KVG_MAX(bounds.y1, 0), 0xffff);
+        boxes[at + KVG__COARSE_BOUNDS] = x0;
+        boxes[at + KVG__COARSE_BOUNDS + 1u] = y0;
+        boxes[at + KVG__COARSE_BOUNDS + 2u] = x1;
+        boxes[at + KVG__COARSE_BOUNDS + 3u] = y1;
+        const kvg_bool full = kvg__compose_destructive((t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT) && x0 < x1 && y0 < y1;
+        boxes[at + KVG__COARSE_VISIT] = full ? ~(x0 / KVG__WIDE_TILE_WIDTH) : 0u;
+        boxes[at + KVG__COARSE_VISIT + 1u] = full ? ~(y0 / KVG__WIDE_TILE_HEIGHT) : 0u;
+        boxes[at + KVG__COARSE_VISIT + 2u] = full ? (x1 - 1u) / KVG__WIDE_TILE_WIDTH + 1u : 0u;
+        boxes[at + KVG__COARSE_VISIT + 3u] = full ? (y1 - 1u) / KVG__WIDE_TILE_HEIGHT + 1u : 0u;
+        return;
+    }
+    for (unsigned j = 0u; j < 4u; j++)
+    {
+        boxes[at + KVG__COARSE_VISIT + j] = kind == KVG__PAINT_END_LAYER ? 0u : boxes[at + j];
+    }
+}
+
+// a shape's (or a full layer's) visit box joined to the layers around it
+__compute__ koi_workgroup_size(KVG__COARSE_WG, 1, 1)
+void kvg__coarse_visit_up(
+    _Atomic unsigned * const boxes,
+    koi_utexture2d paints,
+    const kvg__draw_monoid * const draw_monoids,
+    const unsigned * const events,
+    const unsigned * const links,
+    const unsigned * const passes,
+    const unsigned passes_n
+)
+{
+    const unsigned c = koi_global_id.x;
+    if (c >= passes[passes_n * 2u + 1u]) return;
+    const unsigned at = c * KVG__COARSE_BOX_WORDS;
+    const unsigned draw = atomic_load_explicit(&boxes[at + KVG__COARSE_DRAW], memory_order_relaxed);
+    const unsigned kind = kvg__paint_texel(paints, draw, 0u).x & KVG__PAINT_KIND_MASK;
+    if (kind == KVG__PAINT_END_LAYER) return;
+    const unsigned x1 = atomic_load_explicit(&boxes[at + KVG__COARSE_VISIT + 2u], memory_order_relaxed);
+    if (x1 == 0u) return;
+    const unsigned nx0 = atomic_load_explicit(&boxes[at + KVG__COARSE_VISIT], memory_order_relaxed);
+    const unsigned ny0 = atomic_load_explicit(&boxes[at + KVG__COARSE_VISIT + 1u], memory_order_relaxed);
+    const unsigned y1 = atomic_load_explicit(&boxes[at + KVG__COARSE_VISIT + 3u], memory_order_relaxed);
+
+    // the layer around it: a begin's parent; else the one open after the
+    // last layer event before it (layers are whole inside a coarse pass)
+    const unsigned e = draw_monoids[draw].layer_index;
+    unsigned j = KVG__NOT_FOUND;
+    if (kind == KVG__PAINT_BEGIN_LAYER) j = links[e];
+    else if (e > 0u)
+    {
+        const unsigned last = e - 1u;
+        if ((events[last] & KVG__LAYER_EVENT_BEGIN) != 0u) j = last;
+        else if (links[last] != KVG__NOT_FOUND) j = links[links[last]];
+    }
+    for (; j != KVG__NOT_FOUND; j = links[j])
+    {
+        const unsigned up_c = kvg__coarse_index(passes, passes_n, kvg__layer_event_draw_index(events[j]));
+        if (up_c == KVG__NOT_FOUND) break;
+        const unsigned up = up_c * KVG__COARSE_BOX_WORDS + KVG__COARSE_VISIT;
+        koi_atomic_fetch_max_explicit(&boxes[up], nx0, memory_order_relaxed);
+        koi_atomic_fetch_max_explicit(&boxes[up + 1u], ny0, memory_order_relaxed);
+        koi_atomic_fetch_max_explicit(&boxes[up + 2u], x1, memory_order_relaxed);
+        koi_atomic_fetch_max_explicit(&boxes[up + 3u], y1, memory_order_relaxed);
+    }
 }
 
 // a draw's table entries: one per wide tile of its box, and its end
 __compute__ koi_workgroup_size(KVG__COARSE_WG, 1, 1)
-void kvg__coarse_areas(const unsigned * const boxes, unsigned * const counts, const unsigned first, const unsigned n)
+void kvg__coarse_areas(const unsigned * const boxes, unsigned * const counts, const unsigned n)
 {
-    const unsigned i = koi_global_id.x;
-    if (i > n) return;
+    const unsigned c = koi_global_id.x;
+    if (c > n) return;
     unsigned count = 0u;
-    if (i < n)
+    if (c < n)
     {
-        const kvg__wide_box box = kvg__coarse_box(boxes, first + i);
+        const kvg__wide_box box = kvg__coarse_box(boxes, c);
         if (box.x1 != 0u) count = (box.x1 - box.x0) * (box.y1 - box.y0) + 1u;
     }
-    counts[i] = count;
+    counts[c] = count;
 }
 
 // Entry k of a draw's table is its first strip in wide tile k or after it
@@ -10606,8 +11320,8 @@ void kvg__coarse_table(
     const unsigned * const boxes,
     const unsigned * const offsets,
     unsigned * const table,
-    const unsigned first,
-    const unsigned last,
+    const unsigned * const passes,
+    const unsigned passes_n,
     const unsigned table_capacity
 )
 {
@@ -10616,9 +11330,10 @@ void kvg__coarse_table(
     if (s >= n) return;
     const kvg__strip strip = strips[s];
     const unsigned draw = strip.coverage_index;
-    if (draw < first || draw >= last) return;
+    const unsigned c = kvg__coarse_index(passes, passes_n, draw);
+    if (c == KVG__NOT_FOUND) return;
 
-    const unsigned total = offsets[last - first];
+    const unsigned total = offsets[passes[passes_n * 2u + 1u]];
     if (total > table_capacity)
     {
         atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_table, memory_order_relaxed);
@@ -10626,10 +11341,10 @@ void kvg__coarse_table(
         return;
     }
 
-    const kvg__wide_box box = kvg__coarse_box(boxes, draw);
+    const kvg__wide_box box = kvg__coarse_box(boxes, c);
     const unsigned width = box.x1 - box.x0;
     const unsigned area = width * (box.y1 - box.y0);
-    const unsigned base = offsets[draw - first];
+    const unsigned base = offsets[c];
     if ((strip.widths & KVG__STRIP_RECT) != 0u)
     {
         for (unsigned k = 0u; k <= area; k++) table[base + k] = s;
@@ -10656,26 +11371,27 @@ void kvg__coarse_bin(
     _Atomic unsigned * const bump,
     const unsigned * const boxes,
     _Atomic unsigned * const bitmaps,
-    const unsigned first,
     const unsigned n,
     const unsigned bins_x,
     const unsigned bins_y
 )
 {
-    const unsigned i = koi_global_id.x;
-    if (i >= n) return;
+    const unsigned c = koi_global_id.x;
+    if (c >= n) return;
     const unsigned failed = atomic_load_explicit(&bump[kvg__bump_slot_failed], memory_order_relaxed);
     if ((failed & (KVG__COARSE_INPUT_STAGES | kvg__bump_stage_table)) != 0u) return;
-    const kvg__wide_box box = kvg__coarse_box(boxes, first + i);
+    const unsigned owner = boxes[c * KVG__COARSE_BOX_WORDS + KVG__COARSE_OWNER];
+    if (owner == KVG__NOT_FOUND) return;
+    const kvg__wide_box box = kvg__coarse_visit(boxes, owner);
     if (box.x1 == 0u) return;
 
     const unsigned bx0 = box.x0 / KVG__BIN_TILES_X;
     const unsigned by0 = box.y0 / KVG__BIN_TILES_Y;
     const unsigned bx1 = KVG_MIN((box.x1 - 1u) / KVG__BIN_TILES_X + 1u, bins_x);
     const unsigned by1 = KVG_MIN((box.y1 - 1u) / KVG__BIN_TILES_Y + 1u, bins_y);
-    const unsigned chunk = i / KVG__CHUNK_DRAWS;
-    const unsigned word = (i % KVG__CHUNK_DRAWS) / 32u;
-    const unsigned mask = 1u << (i % 32u);
+    const unsigned chunk = c / KVG__CHUNK_DRAWS;
+    const unsigned word = (c % KVG__CHUNK_DRAWS) / 32u;
+    const unsigned mask = 1u << (c % 32u);
     for (unsigned by = by0; by < by1; by++)
     {
         for (unsigned bx = bx0; bx < bx1; bx++)
@@ -10736,21 +11452,26 @@ void kvg__coarse(
     const unsigned * const bitmaps,
     koi_utexture2d paints,
     unsigned * const ptcl,
-    const unsigned first,
     const unsigned n,
+    const unsigned passes_n,
     const unsigned wide_width,
     const unsigned wide_height,
     const unsigned target_width,
-    const unsigned ptcl_capacity
+    const unsigned ptcl_capacity,
+    const unsigned blend_capacity
 )
 {
     __workgroup__ unsigned sh_failed;
     __workgroup__ unsigned sh_words[KVG__CHUNK_WORDS];
     __workgroup__ unsigned sh_draws[KVG__CHUNK_DRAWS];
+    __workgroup__ unsigned sh_owners[KVG__CHUNK_DRAWS];
     __workgroup__ unsigned sh_xs[KVG__CHUNK_DRAWS];
     __workgroup__ unsigned sh_ys[KVG__CHUNK_DRAWS];
+    __workgroup__ unsigned sh_strip_xs[KVG__CHUNK_DRAWS];
+    __workgroup__ unsigned sh_strip_ys[KVG__CHUNK_DRAWS];
     __workgroup__ unsigned sh_tables[KVG__CHUNK_DRAWS];
     __workgroup__ unsigned sh_flags[KVG__CHUNK_DRAWS];
+    __workgroup__ unsigned sh_passes[KVG__CHUNK_DRAWS];
 
     const unsigned l = koi_local_index;
     const unsigned bins_x = koi_num_workgroups.x;
@@ -10759,21 +11480,40 @@ void kvg__coarse(
     const unsigned tx = koi_workgroup_id.x * KVG__BIN_TILES_X + l % KVG__BIN_TILES_X;
     const unsigned ty = koi_workgroup_id.y * KVG__BIN_TILES_Y + l / KVG__BIN_TILES_X;
     const kvg_bool valid = tx < wide_width && ty < wide_height;
-    const unsigned header = (ty * wide_width + tx) * KVG__PTCL_INITIAL;
+    // the start table (each pass's first command, per wide tile), then each
+    // wide tile's words (a header, then commands), then more as needed
+    const unsigned tiles_n = wide_width * wide_height;
+    const unsigned tile = ty * wide_width + tx;
+    const unsigned header = passes_n * tiles_n + tile * KVG__PTCL_INITIAL;
     const unsigned start = header + 1u;
     kvg__ptcl_cursor cursor;
     cursor.offset = start;
     cursor.limit = header + KVG__PTCL_INITIAL - KVG__PTCL_HEADROOM;
-    const unsigned dynamic_start = wide_width * wide_height * KVG__PTCL_INITIAL;
+    const unsigned dynamic_start = passes_n * tiles_n + tiles_n * KVG__PTCL_INITIAL;
 
     if (l == 0u) sh_failed = atomic_load_explicit(&bump[kvg__bump_slot_failed], memory_order_relaxed) & (KVG__COARSE_INPUT_STAGES | kvg__bump_stage_table);
     koi_workgroup_barrier();
     const unsigned failed = sh_failed;
     if (failed != 0u)
     {
-        if (valid) ptcl[start] = KVG__CMD_END;
+        if (valid)
+        {
+            ptcl[start] = KVG__CMD_END;
+            for (unsigned k = 0u; k < passes_n; k++) ptcl[k * tiles_n + tile] = start;
+        }
         return;
     }
+    // the pass being written and where its commands began
+    unsigned pass = 0u;
+    if (valid) ptcl[tile] = start;
+    kvg__ptcl_cursor pass_cursor = cursor;
+
+    // layers: all of them (depth), the ones written (render_depth), and
+    // while a clip covers none of this wide tile, the depth inside it
+    unsigned depth = 0u;
+    unsigned render_depth = 0u;
+    unsigned max_depth = 0u;
+    unsigned clip_zero = 0u;
 
     const unsigned chunks = (n + KVG__CHUNK_DRAWS - 1u) / KVG__CHUNK_DRAWS;
     for (unsigned c = 0u; c < chunks; c++)
@@ -10796,19 +11536,40 @@ void kvg__coarse(
         if (((word >> bit) & 1u) != 0u)
         {
             const unsigned slot = before + koi_count_one_bits(word & ((1u << bit) - 1u));
-            const unsigned draw = first + c * KVG__CHUNK_DRAWS + l;
-            const kvg__wide_box box = kvg__coarse_box(boxes, draw);
-            const unsigned table_at = offsets[draw - first];
-            const koi_f32_4 color = kvg__paint_color(kvg__paint_texel(paints, draw, 0u));
-            const unsigned kind = kvg__paint_texel(paints, draw, 0u).x & KVG__PAINT_KIND_MASK;
+            const unsigned ci = c * KVG__CHUNK_DRAWS + l;
+            const unsigned draw = boxes[ci * KVG__COARSE_BOX_WORDS + KVG__COARSE_DRAW];
+            const koi_u32_4 t0 = kvg__paint_texel(paints, draw, 0u);
+            const unsigned kind = t0.x & KVG__PAINT_KIND_MASK;
+            // an end is visited, and finds its clip's strips, as its begin
+            const unsigned owner = boxes[ci * KVG__COARSE_BOX_WORDS + KVG__COARSE_OWNER];
+            const kvg__wide_box visit = kvg__coarse_visit(boxes, owner);
+            const kvg__wide_box box = kvg__coarse_box(boxes, owner);
+            const unsigned table_at = offsets[owner];
+            sh_passes[slot] = boxes[ci * KVG__COARSE_BOX_WORDS + KVG__COARSE_PASS];
             unsigned flags = 0u;
-            if ((strips[table[table_at]].widths & KVG__STRIP_RECT) != 0u) flags |= KVG__COARSE_RECT;
-            const unsigned mix = kvg__paint_texel(paints, draw, 0u).x & KVG__PAINT_MIX_MASK;
-            if (kind == KVG__PAINT_SOLID && mix == 0u && color.w >= 1.0f) flags |= KVG__COARSE_OPAQUE;
-            if (color.w == 0.0f) flags |= KVG__COARSE_CULLED;
+            if (box.x1 != 0u)
+            {
+                flags |= KVG__COARSE_HAS_STRIPS;
+                if ((strips[table[table_at]].widths & KVG__STRIP_RECT) != 0u) flags |= KVG__COARSE_RECT;
+            }
+            if (kind == KVG__PAINT_BEGIN_LAYER || kind == KVG__PAINT_END_LAYER)
+            {
+                flags |= kind == KVG__PAINT_BEGIN_LAYER ? KVG__COARSE_BEGIN : KVG__COARSE_END;
+                if ((t0.x & KVG__PAINT_LAYER_CLIP) != 0u) flags |= KVG__COARSE_CLIP;
+                if (kvg__compose_destructive((t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT)) flags |= KVG__COARSE_DESTRUCTIVE;
+            }
+            else
+            {
+                const koi_f32_4 color = kvg__paint_color(t0);
+                if (kind == KVG__PAINT_SOLID && (t0.x & KVG__PAINT_MIX_MASK) == 0u && color.w >= 1.0f) flags |= KVG__COARSE_OPAQUE;
+                if (color.w == 0.0f) flags |= KVG__COARSE_CULLED;
+            }
             sh_draws[slot] = draw;
-            sh_xs[slot] = box.x0 | (box.x1 << 16u);
-            sh_ys[slot] = box.y0 | (box.y1 << 16u);
+            sh_owners[slot] = owner;
+            sh_xs[slot] = visit.x0 | (visit.x1 << 16u);
+            sh_ys[slot] = visit.y0 | (visit.y1 << 16u);
+            sh_strip_xs[slot] = box.x0 | (box.x1 << 16u);
+            sh_strip_ys[slot] = box.y0 | (box.y1 << 16u);
             sh_tables[slot] = table_at;
             sh_flags[slot] = flags;
         }
@@ -10819,19 +11580,86 @@ void kvg__coarse(
             for (unsigned i = 0u; i < total; i++)
             {
                 const unsigned flags = sh_flags[i];
-                const unsigned x0 = sh_xs[i] & 0xffffu;
-                const unsigned x1 = sh_xs[i] >> 16u;
-                const unsigned y0 = sh_ys[i] & 0xffffu;
-                const unsigned y1 = sh_ys[i] >> 16u;
-                if ((flags & KVG__COARSE_CULLED) != 0u || tx < x0 || tx >= x1 || ty < y0 || ty >= y1) continue;
-                const unsigned at = sh_tables[i] + (ty - y0) * (x1 - x0) + (tx - x0);
-                const unsigned s = table[at];
-                const unsigned count = (flags & KVG__COARSE_RECT) != 0u ? 1u : table[at + 1u] - s;
-                if (count == 0u) continue;
-                if ((flags & KVG__COARSE_OPAQUE) != 0u && count == 1u && kvg__strip_covers_wide(strips[s], tx, target_width))
+                if ((flags & KVG__COARSE_CULLED) != 0u) continue;
+                if (tx < (sh_xs[i] & 0xffffu) || tx >= (sh_xs[i] >> 16u) || ty < (sh_ys[i] & 0xffffu) || ty >= (sh_ys[i] >> 16u)) continue;
+
+                // a later pass: end this one's commands; passes with none here
+                // start at that end
+                if (sh_passes[i] != pass)
                 {
-                    cursor.offset = start;
-                    cursor.limit = header + KVG__PTCL_INITIAL - KVG__PTCL_HEADROOM;
+                    cursor = kvg__ptcl_alloc(cursor, 1u, ptcl, bump, dynamic_start, ptcl_capacity);
+                    const unsigned end = cursor.offset;
+                    ptcl[end] = KVG__CMD_END;
+                    cursor.offset += 1u;
+                    for (unsigned k = pass + 1u; k < sh_passes[i]; k++) ptcl[k * tiles_n + tile] = end;
+                    pass = sh_passes[i];
+                    ptcl[pass * tiles_n + tile] = cursor.offset;
+                    pass_cursor = cursor;
+                    depth = 0u;
+                    render_depth = 0u;
+                    clip_zero = 0u;
+                }
+
+                // the strips in this wide tile (a clip's, for a layer)
+                unsigned s = 0u;
+                unsigned count = 0u;
+                const unsigned sx0 = sh_strip_xs[i] & 0xffffu;
+                const unsigned sx1 = sh_strip_xs[i] >> 16u;
+                const unsigned sy0 = sh_strip_ys[i] & 0xffffu;
+                const unsigned sy1 = sh_strip_ys[i] >> 16u;
+                if ((flags & KVG__COARSE_HAS_STRIPS) != 0u && tx >= sx0 && tx < sx1 && ty >= sy0 && ty < sy1)
+                {
+                    const unsigned at = sh_tables[i] + (ty - sy0) * (sx1 - sx0) + (tx - sx0);
+                    s = table[at];
+                    count = (flags & KVG__COARSE_RECT) != 0u ? 1u : table[at + 1u] - s;
+                }
+
+                if (clip_zero != 0u)
+                {
+                    if ((flags & KVG__COARSE_BEGIN) != 0u) depth++;
+                    if ((flags & KVG__COARSE_END) != 0u)
+                    {
+                        if (depth == clip_zero) clip_zero = 0u;
+                        depth--;
+                    }
+                    continue;
+                }
+                if ((flags & KVG__COARSE_BEGIN) != 0u)
+                {
+                    depth++;
+                    // inside a clip that covers none of it, nothing shows
+                    if ((flags & (KVG__COARSE_CLIP | KVG__COARSE_DESTRUCTIVE)) == KVG__COARSE_CLIP && count == 0u)
+                    {
+                        clip_zero = depth;
+                        continue;
+                    }
+                    cursor = kvg__ptcl_alloc(cursor, 1u, ptcl, bump, dynamic_start, ptcl_capacity);
+                    ptcl[cursor.offset] = KVG__CMD_BEGIN_LAYER;
+                    cursor.offset += 1u;
+                    render_depth++;
+                    max_depth = KVG_MAX(max_depth, render_depth);
+                    continue;
+                }
+                if ((flags & KVG__COARSE_END) != 0u)
+                {
+                    depth--;
+                    render_depth--;
+                    const unsigned bounds = sh_owners[i] * KVG__COARSE_BOX_WORDS + KVG__COARSE_BOUNDS;
+                    cursor = kvg__ptcl_alloc(cursor, 6u, ptcl, bump, dynamic_start, ptcl_capacity);
+                    ptcl[cursor.offset] = KVG__CMD_END_LAYER | ((flags & KVG__COARSE_CLIP) != 0u ? KVG__CMD_LAYER_CLIP : 0u);
+                    ptcl[cursor.offset + 1u] = sh_draws[i];
+                    ptcl[cursor.offset + 2u] = s;
+                    ptcl[cursor.offset + 3u] = count;
+                    ptcl[cursor.offset + 4u] = boxes[bounds] | (boxes[bounds + 1u] << 16u);
+                    ptcl[cursor.offset + 5u] = boxes[bounds + 2u] | (boxes[bounds + 3u] << 16u);
+                    cursor.offset += 6u;
+                    continue;
+                }
+                if (count == 0u) continue;
+                // outside layers, an opaque draw over all of it hides what came before
+                if (render_depth == 0u && (flags & KVG__COARSE_OPAQUE) != 0u && count == 1u && kvg__strip_covers_wide(strips[s], tx, target_width))
+                {
+                    cursor = pass_cursor;
                 }
                 cursor = kvg__ptcl_alloc(cursor, 4u, ptcl, bump, dynamic_start, ptcl_capacity);
                 ptcl[cursor.offset] = KVG__CMD_STRIPS;
@@ -10846,10 +11674,25 @@ void kvg__coarse(
     if (valid)
     {
         ptcl[cursor.offset] = KVG__CMD_END;
-        ptcl[header] = 0u;
+        for (unsigned k = pass + 1u; k < passes_n; k++) ptcl[k * tiles_n + tile] = cursor.offset;
+        // the blend stack's layers past the registers (fine draws one pass at
+        // a time: the deepest pass's)
+        unsigned spill = 0u;
+        if (max_depth > KVG__BLEND_STACK_SPLIT)
+        {
+            const unsigned words = (max_depth - KVG__BLEND_STACK_SPLIT) * KVG__WIDE_TILE_PIXELS * 2u;
+            spill = atomic_fetch_add_explicit(&bump[kvg__bump_slot_blend], words, memory_order_relaxed);
+            if (spill + words > blend_capacity)
+            {
+                atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_blend, memory_order_relaxed);
+            }
+        }
+        ptcl[header] = spill;
     }
 }
 
+// a draw's coverage of 4 rows of pixel column px, from its strips in a wide
+// tile; rows past the target are 0
 __device__ static koi_f32_4 kvg__fine_coverage(
     const kvg__strip * const strips,
     const unsigned first,
@@ -10917,6 +11760,13 @@ __host__ __device__ static koi_f32_4 kvg__fine_blend(const koi_f32_4 color, cons
     return out;
 }
 
+// a blend stack entry: the first KVG__BLEND_STACK_SPLIT in registers, the
+// rest in the wide tile's spill words as halves
+__device__ static unsigned kvg__fine_spill_at(const unsigned spill, const unsigned level, const unsigned column, const unsigned row)
+{
+    return spill + (((level - KVG__BLEND_STACK_SPLIT) * KVG__WIDE_TILE_WIDTH + column) * 4u + row) * 2u;
+}
+
 // A workgroup per wide tile, a thread per pixel column: the target's pixels,
 // then each command over them, into the scratch texture. unorm: clamp as an
 // 8-bit target's blending does.
@@ -10924,6 +11774,7 @@ __compute__ koi_workgroup_size(KVG__WIDE_TILE_WIDTH, 1, 1)
 void kvg__fine(
     _Atomic unsigned * const bump,
     const unsigned * const ptcl,
+    unsigned * const blend_spill,
     const kvg__strip * const strips,
     koi_utexture2d alphas,
     koi_utexture2d coverage,
@@ -10935,6 +11786,8 @@ void kvg__fine(
     koi_utexture2d slug_bands,
     koi_texture2d target,
     __texture_format__(rgba16float) koi_storage_texture2d scratch,
+    const unsigned pass,
+    const unsigned passes_n,
     const unsigned target_width,
     const unsigned target_height,
     const unsigned unorm
@@ -10943,17 +11796,25 @@ void kvg__fine(
     if (atomic_load_explicit(&bump[kvg__bump_slot_failed], memory_order_relaxed) != 0u) return;
     const unsigned tx = koi_workgroup_id.x;
     const unsigned ty = koi_workgroup_id.y;
-    unsigned at = (ty * koi_num_workgroups.x + tx) * KVG__PTCL_INITIAL + 1u;
+    const unsigned tiles_n = koi_num_workgroups.x * koi_num_workgroups.y;
+    const unsigned tile = ty * koi_num_workgroups.x + tx;
+    const unsigned header = passes_n * tiles_n + tile * KVG__PTCL_INITIAL;
+    unsigned at = ptcl[pass * tiles_n + tile];
     if (ptcl[at] == KVG__CMD_END) return;
-    const unsigned px = tx * KVG__WIDE_TILE_WIDTH + koi_local_index;
+    const unsigned spill = ptcl[header];
+    const unsigned column = koi_local_index;
+    const unsigned px = tx * KVG__WIDE_TILE_WIDTH + column;
     const unsigned py = ty * KVG__WIDE_TILE_HEIGHT;
     if (px >= target_width) return;
 
+    const koi_f32_4 clear = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
     koi_f32_4 p[4];
     for (unsigned r = 0u; r < 4u; r++)
     {
-        p[r] = py + r < target_height ? koi_texture2d_load(target, koi_i32_2_make((int)px, (int)(py + r)), 0) : koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+        p[r] = py + r < target_height ? koi_texture2d_load(target, koi_i32_2_make((int)px, (int)(py + r)), 0) : clear;
     }
+    koi_f32_4 stack[KVG__BLEND_STACK_SPLIT * 4u];
+    unsigned depth = 0u;
     for (;;)
     {
         const unsigned command = ptcl[at];
@@ -10961,6 +11822,77 @@ void kvg__fine(
         if (command == KVG__CMD_JUMP)
         {
             at = ptcl[at + 1u];
+            continue;
+        }
+        if (command == KVG__CMD_BEGIN_LAYER)
+        {
+            // the layer starts transparent over what it will blend onto
+            for (unsigned r = 0u; r < 4u; r++)
+            {
+                if (depth < KVG__BLEND_STACK_SPLIT)
+                {
+                    stack[depth * 4u + r] = p[r];
+                }
+                else
+                {
+                    const koi_float16x4 h = koi_float16x4_pack(p[r]);
+                    const unsigned w = kvg__fine_spill_at(spill, depth, column, r);
+                    blend_spill[w] = h.bits[0];
+                    blend_spill[w + 1u] = h.bits[1];
+                }
+                p[r] = clear;
+            }
+            depth++;
+            at += 1u;
+            continue;
+        }
+        if ((command & 0xffu) == KVG__CMD_END_LAYER)
+        {
+            // the layer (with its opacity) blended onto what it began over,
+            // shown in proportion to its clip's coverage inside its bounds
+            depth--;
+            const unsigned end = ptcl[at + 1u];
+            const unsigned b0 = ptcl[at + 4u];
+            const unsigned b1 = ptcl[at + 5u];
+            koi_f32_4 c = koi_f32_4_make(1.0f, 1.0f, 1.0f, 1.0f);
+            if ((command & KVG__CMD_LAYER_CLIP) != 0u)
+            {
+                c = kvg__fine_coverage(strips, ptcl[at + 2u], ptcl[at + 3u], px, py, target_height, alphas, coverage, masks, slug_curves, slug_bands);
+            }
+            at += 6u;
+            const koi_u32_4 t0 = kvg__paint_texel(paints, end, 0u);
+            const unsigned mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
+            const unsigned compose = (t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
+            const float opacity = koi_u32_as_f32(t0.z);
+            const float cr[4] = { c.x, c.y, c.z, c.w };
+            const kvg_bool in_x = px >= (b0 & 0xffffu) && px < (b1 & 0xffffu);
+            for (unsigned r = 0u; r < 4u; r++)
+            {
+                koi_f32_4 back;
+                if (depth < KVG__BLEND_STACK_SPLIT)
+                {
+                    back = stack[depth * 4u + r];
+                }
+                else
+                {
+                    const unsigned w = kvg__fine_spill_at(spill, depth, column, r);
+                    koi_float16x4 h;
+                    h.bits[0] = blend_spill[w];
+                    h.bits[1] = blend_spill[w + 1u];
+                    back = koi_float16x4_unpack(h);
+                }
+                const unsigned row = py + r;
+                const float k = in_x && row >= (b0 >> 16u) && row < (b1 >> 16u) ? cr[r] : 0.0f;
+                if (k == 0.0f)
+                {
+                    p[r] = back;
+                    continue;
+                }
+                const koi_f32_4 layer = koi_f32_4_make(p[r].x * opacity, p[r].y * opacity, p[r].z * opacity, p[r].w * opacity);
+                koi_f32_4 out = kvg__blend(back, layer, mix, compose);
+                if (unorm != 0u) out = koi_f32_4_make(fminf(out.x, 1.0f), fminf(out.y, 1.0f), fminf(out.z, 1.0f), fminf(out.w, 1.0f));
+                p[r] = kvg__f32_4_mix(back, out, k);
+            }
             continue;
         }
         const unsigned draw = ptcl[at + 1u];
@@ -11006,6 +11938,8 @@ typedef struct kvg__coarse_copy_output
 __vertex__ kvg__coarse_copy_output kvg__coarse_copy_vs(
     const unsigned * const bump,
     const unsigned * const ptcl,
+    const unsigned pass,
+    const unsigned tiles_n,
     const unsigned wide_width,
     const unsigned target_width,
     const unsigned target_height
@@ -11014,7 +11948,7 @@ __vertex__ kvg__coarse_copy_output kvg__coarse_copy_vs(
     const unsigned tile = koi_instance_index;
     const unsigned tx = tile % wide_width;
     const unsigned ty = tile / wide_width;
-    const kvg_bool touched = bump[kvg__bump_slot_failed] == 0u && ptcl[tile * KVG__PTCL_INITIAL + 1u] != KVG__CMD_END;
+    const kvg_bool touched = bump[kvg__bump_slot_failed] == 0u && ptcl[ptcl[pass * tiles_n + tile]] != KVG__CMD_END;
     const kvg_bool right = (koi_vertex_index & 1u) != 0u;
     const kvg_bool bottom = koi_vertex_index >= 2u;
     float px = (float)(right ? KVG_MIN((tx + 1u) * KVG__WIDE_TILE_WIDTH, target_width) : tx * KVG__WIDE_TILE_WIDTH);
@@ -11361,8 +12295,8 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(kvg__device_alphas_reserve(device, (kvg_size)info.path_tags_n * KVG__LINES_PER_PATH_TAG * KVG__TILES_PER_LINE / KVG__LOCATIONS_PER_TILE_DIVISOR));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->dispatch, kvg__dispatch_slot_n * sizeof(koi_dispatch_indirect_args), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_sizes, kvg__strip_size_n * sizeof(kvg_u32), KVG_NULL));
-    // no spans: one, the draws with no texture
-    const kvg_size schedules_n = encoder->scheduler.span_draws.len > 0 ? encoder->scheduler.span_draws.len : 1u;
+    // a segment each (none: one, from draw 0)
+    const kvg_size schedules_n = encoder->scheduler.passes.len > 0 ? encoder->scheduler.passes.len : 1u;
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->schedule_draws, schedules_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->schedule_firsts, schedules_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_args, schedules_n * 4u * sizeof(kvg_u32), KVG_NULL));
@@ -11387,14 +12321,36 @@ static kvg_result kvg__device_write_frame(
     b->schedules_n = (kvg_u32)schedules_n;
     b->schedule_textures = &encoder->scheduler.span_textures;
     b->schedule_span_draws = &encoder->scheduler.span_draws;
-    if (encoder->scheduler.span_draws.len > 0)
+    b->passes = &encoder->scheduler.passes;
     {
-        KVG_TRY(kvg__span_draws_write_gpu(&encoder->scheduler.span_draws, b->schedule_draws, 0));
-    }
-    else
-    {
-        const kvg_u32 first = 0u;
-        KVG_TRY(kvg__gpu_buffer_write(b->schedule_draws, 0, &first, sizeof(first)));
+        kvg_u32 * const firsts = (kvg_u32 *)mems_allocator_alloc(&encoder->allocator, KVG_ALIGNOF(kvg_u32), schedules_n * sizeof(kvg_u32));
+        if (firsts == KVG_NULL) return kvg_alloc;
+        firsts[0] = 0u;
+        for (hwds_size i = 0; i < encoder->scheduler.passes.len; i++) firsts[i] = kvg__passes_get(&encoder->scheduler.passes, i)->first;
+        KVG_TRY(kvg__gpu_buffer_write(b->schedule_draws, 0, firsts, schedules_n * sizeof(kvg_u32)));
+
+        // the coarse passes' first draws and first coarse draws
+        const kvg__passes * const passes = &encoder->scheduler.passes;
+        kvg_u32 * const table = (kvg_u32 *)mems_allocator_alloc(&encoder->allocator, KVG_ALIGNOF(kvg_u32), (passes->len + 1u) * 2u * sizeof(kvg_u32));
+        if (table == KVG_NULL) return kvg_alloc;
+        kvg_u32 k = 0u;
+        kvg_u32 c = 0u;
+        for (hwds_size i = 0; i < passes->len; i++)
+        {
+            const kvg__pass * const pass = kvg__passes_get(passes, i);
+            if (!pass->coarse) continue;
+            const kvg_u32 last = i + 1u < passes->len ? kvg__passes_get(passes, i + 1u)->first : info.draws_n;
+            table[k * 2u] = pass->first;
+            table[k * 2u + 1u] = c;
+            c += last - pass->first;
+            k++;
+        }
+        table[k * 2u] = info.draws_n;
+        table[k * 2u + 1u] = c;
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_passes, (k + 1u) * 2u * sizeof(kvg_u32), KVG_NULL));
+        KVG_TRY(kvg__gpu_buffer_write(b->coarse_passes, 0, table, (k + 1u) * 2u * sizeof(kvg_u32)));
+        b->coarse_passes_n = k;
+        b->coarse_n = c;
     }
 
     const kvg_size dirty_from = ramp_remade ? 0 : gradients->colors_dirty_from;
@@ -11491,6 +12447,15 @@ static kvg_result kvg__device_tile(kvg__device * const device)
 static kvg_result kvg__device_clip(kvg__device * const device)
 {
     const kvg__frame_buffers * const b = &device->buffers;
+    if (b->analytic_n > 0u)
+    {
+        const kvg_u32 groups_n = kvg__clip_groups_n(b->info.draws_n);
+        if (groups_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
+        if (koi_launch(
+            kvg__analytic_bboxes, koi_dim3_make(groups_n, 1, 1),
+            b->info_buffer, b->coverage_tags, b->coverage_monoids, b->coverage_data, b->coverage_bboxes
+        ) != KOI_SUCCESS) return kvg_error;
+    }
     return kvg__clip_launch(
         b->info_buffer,
         b->coverage_tags,
@@ -11830,6 +12795,8 @@ static kvg_result kvg__device_read_bump(const kvg__device * const device, kvg__b
 static kvg_result kvg__device_init(kvg__device * const device, const kvg_options * const options)
 {
     device->overflow_policy = options->overflow_policy;
+    device->width = options->max_dimensions.x;
+    device->height = options->max_dimensions.y;
     const koi_backend backend = koi_context_get_backend(KVG_NULL);
     if (backend == KOI_BACKEND_NONE || backend == KOI_BACKEND_CPU) return kvg_ok;
     if (backend == KOI_BACKEND_GLES20) return kvg_error;
@@ -11838,6 +12805,8 @@ static kvg_result kvg__device_init(kvg__device * const device, const kvg_options
     device->active = kvg_true;
     return kvg_ok;
 }
+
+static kvg_result kvg__device_fine(kvg__device * device, const kvg_options * options, kvg_u32 k, koi_texture * texture);
 
 // what draws bind, made if a frame hasn't
 static kvg_result kvg__device_draw_reserve(kvg__device * const device, const kvg_options * const options)
@@ -11859,12 +12828,17 @@ static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options
     const kvg__frame_buffers * const b = &device->buffers;
     koi_texture2d_array const atlas = device->atlas != KVG_NULL ? device->atlas : device->atlas_empty;
 
-    kvg__span_cursor cursor;
-    kvg__span_cursor_init(&cursor, b->schedule_textures);
+    kvg_u32 coarse = 0u;
     for (kvg_u32 i = 0; i < b->schedules_n; i++)
     {
-        koi_texture * const span_texture = kvg__span_cursor_next(&cursor);
-        koi_texture * const texture = span_texture != KVG_NULL ? span_texture : atlas;
+        const kvg__pass segment = b->passes != KVG_NULL && i < b->passes->len ?
+            *kvg__passes_get(b->passes, i) : (kvg__pass){ 0u, kvg_false, KVG_NULL };
+        if (segment.coarse)
+        {
+            KVG_TRY(kvg__device_fine(device, options, coarse++, segment.texture));
+            continue;
+        }
+        koi_texture * const texture = segment.texture != KVG_NULL ? segment.texture : atlas;
         const koi_result result = koi_draw(
             kvg__strip_vs,
             kvg__strip_fs,
@@ -11895,97 +12869,138 @@ static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options
 
 #define KVG__COARSE_TRY(launch) do { if ((launch) != KOI_SUCCESS) return kvg_error; } while (0)
 
-static kvg_result kvg__device_coarse(
-    kvg__device * const device,
-    const kvg_options * const options,
-    const kvg_u32 first,
-    const kvg_u32 last,
-    koi_texture * const texture
-)
+typedef struct kvg__coarse_grid
+{
+    kvg_u32 wide_width;
+    kvg_u32 wide_height;
+    kvg_size tiles_n;
+    kvg_u32 bins_x;
+    kvg_u32 bins_y;
+} kvg__coarse_grid;
+
+static kvg__coarse_grid kvg__coarse_grid_of(const kvg__device * const device)
+{
+    kvg__coarse_grid g;
+    g.wide_width = (device->width + KVG__WIDE_TILE_WIDTH - 1u) / KVG__WIDE_TILE_WIDTH;
+    g.wide_height = (device->height + KVG__WIDE_TILE_HEIGHT - 1u) / KVG__WIDE_TILE_HEIGHT;
+    g.tiles_n = (kvg_size)g.wide_width * g.wide_height;
+    g.bins_x = (g.wide_width + KVG__BIN_TILES_X - 1u) / KVG__BIN_TILES_X;
+    g.bins_y = (g.wide_height + KVG__BIN_TILES_Y - 1u) / KVG__BIN_TILES_Y;
+    return g;
+}
+
+// Once a frame, after the strips: every coarse pass's commands, from boxes,
+// tables and bins over all the coarse draws.
+static kvg_result kvg__device_coarse_prepare(kvg__device * const device)
 {
     kvg__frame_buffers * const b = &device->buffers;
-    if (last <= first || last > b->info.draws_n) return last <= first ? kvg_ok : kvg_error;
-    KVG_TRY(kvg__device_draw_reserve(device, options));
-    const kvg_u32 width = options->max_dimensions.x;
-    const kvg_u32 height = options->max_dimensions.y;
-    if (device->coarse_scratch == KVG_NULL)
-    {
-        const koi_result made = koi_texture_create(
-            koi_texture_desc(
-                .format = KOI_FORMAT_RGBA16_FLOAT, .width = width, .height = height,
-                .usage = KOI_TEXTURE_USAGE_SAMPLED | KOI_TEXTURE_USAGE_STORAGE
-            ),
-            &device->coarse_scratch
-        );
-        if (made != KOI_SUCCESS) return kvg_error;
-    }
-
-    const kvg_u32 wide_width = (width + KVG__WIDE_TILE_WIDTH - 1u) / KVG__WIDE_TILE_WIDTH;
-    const kvg_u32 wide_height = (height + KVG__WIDE_TILE_HEIGHT - 1u) / KVG__WIDE_TILE_HEIGHT;
-    const kvg_size wide_n = (kvg_size)wide_width * wide_height;
-    const kvg_u32 bins_x = (wide_width + KVG__BIN_TILES_X - 1u) / KVG__BIN_TILES_X;
-    const kvg_u32 bins_y = (wide_height + KVG__BIN_TILES_Y - 1u) / KVG__BIN_TILES_Y;
-    const kvg_u32 n = last - first;
+    const kvg_u32 n = b->coarse_n;
+    const kvg_u32 passes_n = b->coarse_passes_n;
+    if (n == 0u) return kvg_ok;
+    const kvg__coarse_grid g = kvg__coarse_grid_of(device);
     const kvg_size chunks = (n + KVG__CHUNK_DRAWS - 1u) / KVG__CHUNK_DRAWS;
-    const kvg_size bitmaps_bytes = chunks * bins_x * bins_y * KVG__CHUNK_WORDS * sizeof(kvg_u32);
-    const kvg_size boxes_bytes = (kvg_size)b->info.draws_n * 4u * sizeof(kvg_u32);
+    const kvg_size bitmaps_bytes = chunks * g.bins_x * g.bins_y * KVG__CHUNK_WORDS * sizeof(kvg_u32);
+    const kvg_size boxes_bytes = (kvg_size)n * KVG__COARSE_BOX_WORDS * sizeof(kvg_u32);
 
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_boxes, boxes_bytes, KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_counts, ((kvg_size)n + 1u) * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_offsets, ((kvg_size)n + 1u) * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_offsets_reduced, kvg__u32_sum_prefix_groups_n(n + 1u) * sizeof(kvg_u32), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_table, KVG_MAX(wide_n, (kvg_size)n * 8u) * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_table, KVG_MAX(g.tiles_n, (kvg_size)n * 8u) * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_bitmaps, bitmaps_bytes, KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->ptcl, (wide_n * KVG__PTCL_INITIAL + 64u * KVG__PTCL_INCREMENT) * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->ptcl, ((kvg_size)passes_n * g.tiles_n + g.tiles_n * KVG__PTCL_INITIAL + 64u * KVG__PTCL_INCREMENT) * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_blend, 16u * KVG__WIDE_TILE_PIXELS * 2u * sizeof(kvg_u32), KVG_NULL));
 
-    kvg_size strips_capacity, table_bytes, ptcl_bytes;
+    kvg_size strips_capacity, table_bytes, ptcl_bytes, blend_bytes;
     KVG_TRY(kvg__device_strips_capacity(device, &strips_capacity));
     if (koi_get_size(b->coarse_table, &table_bytes) != KOI_SUCCESS) return kvg_error;
     if (koi_get_size(b->ptcl, &ptcl_bytes) != KOI_SUCCESS) return kvg_error;
+    if (koi_get_size(b->coarse_blend, &blend_bytes) != KOI_SUCCESS) return kvg_error;
     const kvg_u32 strip_groups = koi_algo_groups_for((kvg_u32)KVG_MIN(strips_capacity, (kvg_size)0xffffffffu), KVG__COARSE_WG);
     if (strip_groups > KOI_ALGO_MAX_GROUPS || koi_algo_groups_for(n + 1u, KVG__COARSE_WG) > KOI_ALGO_MAX_GROUPS) return kvg_error;
-    if (wide_height > KOI_ALGO_MAX_GROUPS || bins_y > KOI_ALGO_MAX_GROUPS) return kvg_error;
+    if (g.bins_y > KOI_ALGO_MAX_GROUPS) return kvg_error;
 
     koi_dptr(void) const bump = (koi_dptr(void))b->bump;
+    const koi_dim3 draw_groups = koi_dim3_make(koi_algo_groups_for(n, KVG__COARSE_WG), 1, 1);
     KVG__COARSE_TRY(koi_memset(b->coarse_boxes, 0, boxes_bytes));
     KVG__COARSE_TRY(koi_memset(b->coarse_bitmaps, 0, bitmaps_bytes));
     if (strip_groups > 0u)
     {
-        KVG__COARSE_TRY(koi_launch(kvg__coarse_boxes, koi_dim3_make(strip_groups, 1, 1), bump, b->strips, (koi_dptr(void))b->coarse_boxes, first, last));
+        KVG__COARSE_TRY(koi_launch(
+            kvg__coarse_boxes, koi_dim3_make(strip_groups, 1, 1),
+            bump, b->strips, (koi_dptr(void))b->coarse_boxes, b->coarse_passes, passes_n
+        ));
     }
     KVG__COARSE_TRY(koi_launch(
+        kvg__coarse_visit_init, draw_groups,
+        b->coarse_boxes, device->paints, b->draw_monoids, b->layer_monoids, b->layer_clips, b->coarse_passes, passes_n
+    ));
+    KVG__COARSE_TRY(koi_launch(
+        kvg__coarse_visit_up, draw_groups,
+        (koi_dptr(void))b->coarse_boxes, device->paints, b->draw_monoids, b->layer_events, b->layer_links, b->coarse_passes, passes_n
+    ));
+    KVG__COARSE_TRY(koi_launch(
         kvg__coarse_areas, koi_dim3_make(koi_algo_groups_for(n + 1u, KVG__COARSE_WG), 1, 1),
-        b->coarse_boxes, b->coarse_counts, first, n
+        b->coarse_boxes, b->coarse_counts, n
     ));
     KVG__COARSE_TRY(kvg__u32_sum_prefix_sum(b->coarse_counts, b->coarse_offsets_reduced, b->coarse_offsets, n + 1u));
     if (strip_groups > 0u)
     {
         KVG__COARSE_TRY(koi_launch(
             kvg__coarse_table, koi_dim3_make(strip_groups, 1, 1),
-            bump, b->strips, b->coarse_boxes, b->coarse_offsets, b->coarse_table, first, last,
+            bump, b->strips, b->coarse_boxes, b->coarse_offsets, b->coarse_table, b->coarse_passes, passes_n,
             (unsigned)KVG_MIN(table_bytes / sizeof(kvg_u32), (kvg_size)0xffffffffu)
         ));
     }
     KVG__COARSE_TRY(koi_launch(
-        kvg__coarse_bin, koi_dim3_make(koi_algo_groups_for(n, KVG__COARSE_WG), 1, 1),
-        bump, b->coarse_boxes, (koi_dptr(void))b->coarse_bitmaps, first, n, bins_x, bins_y
+        kvg__coarse_bin, draw_groups,
+        bump, b->coarse_boxes, (koi_dptr(void))b->coarse_bitmaps, n, g.bins_x, g.bins_y
     ));
     KVG__COARSE_TRY(koi_launch(
-        kvg__coarse, koi_dim3_make(bins_x, bins_y, 1),
+        kvg__coarse, koi_dim3_make(g.bins_x, g.bins_y, 1),
         bump, b->strips, b->coarse_boxes, b->coarse_offsets, b->coarse_table, b->coarse_bitmaps, device->paints, b->ptcl,
-        first, n, wide_width, wide_height, width, (unsigned)KVG_MIN(ptcl_bytes / sizeof(kvg_u32), (kvg_size)0xffffffffu)
+        n, passes_n, g.wide_width, g.wide_height, device->width,
+        (unsigned)KVG_MIN(ptcl_bytes / sizeof(kvg_u32), (kvg_size)0xffffffffu),
+        (unsigned)KVG_MIN(blend_bytes / sizeof(kvg_u32), (kvg_size)0xffffffffu)
     ));
+    return kvg_ok;
+}
 
+// coarse pass k drawn: fine over the target into the scratch texture, then
+// the touched wide tiles copied back; texture (NULL: the atlas) for images
+static kvg_result kvg__device_fine(
+    kvg__device * const device,
+    const kvg_options * const options,
+    const kvg_u32 k,
+    koi_texture * const texture
+)
+{
+    const kvg__frame_buffers * const b = &device->buffers;
+    KVG_TRY(kvg__device_draw_reserve(device, options));
+    if (device->coarse_scratch == KVG_NULL)
+    {
+        const koi_result made = koi_texture_create(
+            koi_texture_desc(
+                .format = KOI_FORMAT_RGBA16_FLOAT, .width = device->width, .height = device->height,
+                .usage = KOI_TEXTURE_USAGE_SAMPLED | KOI_TEXTURE_USAGE_STORAGE
+            ),
+            &device->coarse_scratch
+        );
+        if (made != KOI_SUCCESS) return kvg_error;
+    }
+    const kvg__coarse_grid g = kvg__coarse_grid_of(device);
+    if (g.wide_height > KOI_ALGO_MAX_GROUPS) return kvg_error;
     koi_texture2d_array const atlas = device->atlas != KVG_NULL ? device->atlas : device->atlas_empty;
     KVG__COARSE_TRY(koi_launch(
-        kvg__fine, koi_dim3_make(wide_width, wide_height, 1),
-        bump, b->ptcl, b->strips,
+        kvg__fine, koi_dim3_make(g.wide_width, g.wide_height, 1),
+        (koi_dptr(void))b->bump, b->ptcl, b->coarse_blend, b->strips,
         device->alphas, device->coverage, device->paints, device->ramp,
         texture != KVG_NULL ? texture : atlas,
         device->masks != KVG_NULL ? device->masks : device->masks_empty,
         device->slug_curves, device->slug_bands,
         device->target, device->coarse_scratch,
-        width, height, options->target_format == kvg_target_format_rgba8 ? 1u : 0u
+        k, b->coarse_passes_n, device->width, device->height,
+        options->target_format == kvg_target_format_rgba8 ? 1u : 0u
     ));
     KVG__COARSE_TRY(koi_draw(
         kvg__coarse_copy_vs,
@@ -11993,44 +13008,19 @@ static kvg_result kvg__device_coarse(
         koi_draw_config(
             .color = {{ device->target }},
             .vertex_count = 4,
-            .instance_count = (uint32_t)wide_n,
+            .instance_count = (uint32_t)g.tiles_n,
             .primitive = KOI_PRIMITIVE_TRIANGLE_STRIP
         ),
-        ((koi_dptr(const unsigned))b->bump, (koi_dptr(const unsigned))b->ptcl, wide_width, width, height),
+        (
+            (koi_dptr(const unsigned))b->bump, (koi_dptr(const unsigned))b->ptcl,
+            k, (unsigned)g.tiles_n, g.wide_width, device->width, device->height
+        ),
         (device->coarse_scratch)
     ));
     return kvg_ok;
 }
 
 #undef KVG__COARSE_TRY
-
-static kvg_result kvg__device_draw_coarse(kvg__device * const device, const kvg_options * const options)
-{
-    const kvg__frame_buffers * const b = &device->buffers;
-    kvg_u32 first = 0u;
-    koi_texture * texture = KVG_NULL;
-    if (b->schedule_span_draws != KVG_NULL && b->schedule_span_draws->len > 0)
-    {
-        kvg__span_cursor cursor;
-        kvg__span_cursor_init(&cursor, b->schedule_textures);
-        kvg__span_draws_segment_iter iter;
-        kvg__span_draws_segment_iter_init(&iter, b->schedule_span_draws);
-        hwds_size len;
-        kvg_u32 * firsts;
-        kvg_bool started = kvg_false;
-        while (kvg__span_draws_segment_iter_next(&iter, &len, &firsts))
-        {
-            for (hwds_size j = 0; j < len; j++)
-            {
-                if (started) KVG_TRY(kvg__device_coarse(device, options, first, firsts[j], texture));
-                first = firsts[j];
-                texture = kvg__span_cursor_next(&cursor);
-                started = kvg_true;
-            }
-        }
-    }
-    return kvg__device_coarse(device, options, first, device->buffers.info.draws_n, texture);
-}
 
 static void kvg__device_release(kvg__device * const device)
 {
@@ -12098,6 +13088,8 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->coarse_table,
         (koi_dptr(void) *)&b->coarse_bitmaps,
         (koi_dptr(void) *)&b->ptcl,
+        (koi_dptr(void) *)&b->coarse_blend,
+        (koi_dptr(void) *)&b->coarse_passes,
     };
     for (kvg_size i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
     {
@@ -12138,6 +13130,10 @@ static void kvg__device_release(kvg__device * const device)
 
 static kvg_result kvg__api_write_frame(kvg_api * const api)
 {
+    const kvg_result built = kvg__scheduler_build(
+        &api->encoder.scheduler, &api->encoder.allocator, (kvg_u32)api->encoder.draw_tags.len, api->device.force_coarse
+    );
+    if (built != kvg_ok) return built;
     return kvg__device_write_frame(&api->device, &api->encoder, &api->gradients, api->viewport, api->slugs);
 }
 
@@ -12175,6 +13171,7 @@ static kvg_result kvg__device_run(kvg__device * const device)
     KVG_TRY(kvg__device_tile(device));
     KVG_TRY(kvg__device_sort_tiles(device));
     KVG_TRY(kvg__device_strips(device));
+    KVG_TRY(kvg__device_coarse_prepare(device));
     return kvg_ok;
 }
 
@@ -12223,6 +13220,10 @@ static kvg_result kvg__device_grow(kvg__device * const device, const kvg__bump *
         if (koi_get_size(b->ptcl, &ptcl_bytes) != KOI_SUCCESS) return kvg_error;
         KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->ptcl, ptcl_bytes + ((kvg_size)bump->ptcl + KVG__PTCL_INCREMENT) * sizeof(kvg_u32), KVG_NULL));
     }
+    if ((bump->failed & kvg__bump_stage_blend) != 0u)
+    {
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_blend, (kvg_size)bump->blend * sizeof(kvg_u32), KVG_NULL));
+    }
     return kvg_ok;
 }
 
@@ -12249,7 +13250,8 @@ static kvg_result kvg__api_render(kvg_api * const api)
     KVG_TRY(kvg__device_target_reserve(device, &api->options));
     KVG_TRY(kvg__device_collect(device));
     if (api->encoder.draw_tags.len == 0) return kvg_ok;
-    KVG_TRY(kvg__api_write_frame(api));
+    const kvg_result written = kvg__api_write_frame(api);
+    if (written != kvg_ok) return written;
 
     kvg__bump bump = {0};
     for (;;)

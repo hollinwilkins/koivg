@@ -370,22 +370,35 @@ static void assert_stream_invariants(void)
         const kvg_bool is_layer = kind == kvg__draw_tag_begin_layer || kind == kvg__draw_tag_end_layer;
         const kvg_bool has_coverage = (coverage_at(i) & kvg__coverage_tag_kind_mask) != kvg__coverage_tag_none;
 
+        // a clip's begin has its coverage entry; other layers have none
+        const kvg_bool clip_begin = kind == kvg__draw_tag_begin_layer && (tag & kvg__draw_tag_clip) != 0u;
         TEST_ASSERT_EQUAL_MESSAGE(
             has_coverage,
-            kind != kvg__draw_tag_none && !is_layer,
+            (kind != kvg__draw_tag_none && !is_layer) || clip_begin,
             "draw kind disagrees with its coverage entry"
         );
-        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tag & 0x00ffff00u, "reserved draw tag bits set");
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tag & 0x00fffe00u, "reserved draw tag bits set");
+        if (!is_layer) TEST_ASSERT_FALSE_MESSAGE(tag & kvg__draw_tag_clip, "CLIP on a draw that isn't a layer");
         paint_n += kvg__draw_tag_paint_size(tag);
 
         // shapes only mix; compose is bounded by a layer
-        if (kind != kvg__draw_tag_begin_layer)
+        if (!is_layer)
         {
-            TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, compose, "compose on a draw that isn't begin_layer");
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, compose, "compose on a draw that isn't a layer");
+        }
+        if (is_layer)
+        {
+            TEST_ASSERT_FALSE_MESSAGE(tag & kvg__draw_tag_opacity, "layer with OPACITY: its opacity is its begin's word");
         }
         if (kind == kvg__draw_tag_end_layer)
         {
-            TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tag & (kvg__draw_tag_blend_mask | kvg__draw_tag_opacity), "end_layer with a blend");
+            // the end names its begin, which has the same blend and clip bit
+            const kvg_size begin = paint_word(i, 0);
+            TEST_ASSERT_TRUE_MESSAGE(begin < i, "end_layer's begin after it");
+            const kvg_u32 begin_tag = draw_tag_at(begin);
+            TEST_ASSERT_EQUAL_HEX32_MESSAGE(
+                kvg__draw_tag_begin_layer | (tag & ~kvg__draw_tag_kind_mask), begin_tag, "end_layer's begin disagrees"
+            );
         }
         if (kind == kvg__draw_tag_solid)
         {
@@ -405,7 +418,7 @@ static void assert_stream_invariants(void)
         }
 
         // only shape draws use brush transforms; the first one must push
-        if (is_layer)
+        if (is_layer || kind == kvg__draw_tag_none)
         {
             TEST_ASSERT_FALSE_MESSAGE(tag & kvg__draw_tag_brush_transform, "layer with BRUSH_TRANSFORM");
         }
@@ -1088,11 +1101,13 @@ void test_fill_and_stroke_with_a_mix_use_an_implicit_layer(void)
     );
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_solid | kvg__draw_tag_brush_transform, draw_tag_at(1));
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_solid, draw_tag_at(2));
-    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | kvg__draw_tag_coarse, draw_tag_at(3));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | kvg__draw_tag_coarse | kvg_mix_multiply << kvg__draw_tag_mix_shift, draw_tag_at(3));
 
-    // the layers carry no paint
-    TEST_ASSERT_EQUAL_UINT64(2, api->encoder.draw_paints.len);
+    // the begin's opacity, the end's begin
+    TEST_ASSERT_EQUAL_UINT64(4, api->encoder.draw_paints.len);
+    TEST_ASSERT_EQUAL_HEX32(0x3f800000u, paint_word(0, 0));
     TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, paint_word(1, 0));
+    TEST_ASSERT_EQUAL_UINT32(0, paint_word(3, 0));
     assert_stream_invariants();
 }
 
@@ -1105,18 +1120,15 @@ void test_fill_and_stroke_with_opacity_use_an_implicit_layer(void)
     triangle(0.0f);
 
     TEST_ASSERT_EQUAL_UINT64(4, api->encoder.draw_tags.len);
-    TEST_ASSERT_EQUAL_HEX32(
-        kvg__draw_tag_begin_layer | kvg__draw_tag_coarse | kvg__draw_tag_opacity,
-        draw_tag_at(0)
-    );
-    // the opacity is the layer's paint word, as f32 bits
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | kvg__draw_tag_coarse, draw_tag_at(0));
+    // the opacity is the begin's paint word, as f32 bits
     TEST_ASSERT_EQUAL_HEX32(0x3f000000u, paint_word(0, 0));
 
     // inside the layer the fill is fully opaque and on the fast path
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_solid | kvg__draw_tag_brush_transform, draw_tag_at(1));
     TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, paint_word(1, 0));
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | kvg__draw_tag_coarse, draw_tag_at(3));
-    TEST_ASSERT_EQUAL_UINT64(3, api->encoder.draw_paints.len);
+    TEST_ASSERT_EQUAL_UINT64(4, api->encoder.draw_paints.len);
     assert_stream_invariants();
 }
 
@@ -1199,14 +1211,142 @@ void test_mix_and_opacity_follow_scope(void)
     // [begin fill stroke end] then a plain [fill stroke]
     TEST_ASSERT_EQUAL_UINT64(6, api->encoder.draw_tags.len);
     TEST_ASSERT_EQUAL_HEX32(
-        kvg__draw_tag_begin_layer | kvg__draw_tag_coarse | kvg__draw_tag_opacity |
-            kvg_mix_darken << kvg__draw_tag_mix_shift,
+        kvg__draw_tag_begin_layer | kvg__draw_tag_coarse | kvg_mix_darken << kvg__draw_tag_mix_shift,
         draw_tag_at(0)
     );
     TEST_ASSERT_EQUAL_HEX32(0x3e800000u, paint_word(0, 0));
-    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | kvg__draw_tag_coarse, draw_tag_at(3));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | kvg__draw_tag_coarse | kvg_mix_darken << kvg__draw_tag_mix_shift, draw_tag_at(3));
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_solid, draw_tag_at(4));
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_solid, draw_tag_at(5));
+    assert_stream_invariants();
+}
+
+// kvg_set_layer_* inside the layer configure it: its blend is written into
+// its begin when it pops
+void test_push_layer_takes_its_blend_at_pop(void)
+{
+    set_fill(kvg_fill_non_zero);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    triangle(0.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.75f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_blend(kvg_mix_screen, kvg_compose_src_in));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_mix(kvg_mix_overlay));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+
+    ASSERT_COVERAGE(0, CPATH | FILL | STYLE | XFORM, 0);
+    const kvg_u32 blend = kvg_mix_overlay << kvg__draw_tag_mix_shift | kvg_compose_src_in << kvg__draw_tag_compose_shift;
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | kvg__draw_tag_coarse | blend, draw_tag_at(0));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | kvg__draw_tag_coarse | blend, draw_tag_at(2));
+    TEST_ASSERT_EQUAL_HEX32(0x3f400000u, paint_word(0, 0));
+    TEST_ASSERT_EQUAL_UINT32(0, paint_word(2, 0));
+    TEST_ASSERT_EQUAL_UINT64(2, api->encoder.layers_n);
+    TEST_ASSERT_EQUAL_UINT64(1, api->encoder.layer_begins_n);
+    assert_stream_invariants();
+}
+
+// a layer that changes nothing leaves a placeholder and no end
+void test_trivial_layer_is_dropped(void)
+{
+    set_fill(kvg_fill_non_zero);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    triangle(0.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+
+    TEST_ASSERT_EQUAL_UINT64(2, api->encoder.draw_tags.len);
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_none | kvg__draw_tag_opacity, draw_tag_at(0));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_solid | kvg__draw_tag_brush_transform, draw_tag_at(1));
+    TEST_ASSERT_EQUAL_UINT64(0, api->encoder.layers_n);
+    TEST_ASSERT_EQUAL_UINT64(0, api->encoder.layer_begins_n);
+    assert_stream_invariants();
+}
+
+// clips: a path's coverage entry on the begin, analytic ones too; an empty
+// path clips everything (an empty rect)
+void test_clips(void)
+{
+    set_fill(kvg_fill_even_odd);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_clip());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(0.0f, 0.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(1.0f, 0.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(1.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_clip());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(0.0f, 0.0f, 2.0f, 2.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_clip());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_clip());
+    TEST_ASSERT_EQUAL(kvg_error, kvg_pop_layer());
+    api->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+
+    const kvg_u32 clip = kvg__draw_tag_coarse | kvg__draw_tag_clip;
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | clip, draw_tag_at(0));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | clip, draw_tag_at(1));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | clip, draw_tag_at(2));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | clip, draw_tag_at(3));
+    TEST_ASSERT_EQUAL_UINT32(2, paint_word(3, 0));
+    TEST_ASSERT_EQUAL_UINT32(1, paint_word(4, 0));
+    TEST_ASSERT_EQUAL_UINT32(0, paint_word(5, 0));
+    TEST_ASSERT_EQUAL_UINT32(CPATH | FILL | STYLE | XFORM, coverage_at(0));
+    TEST_ASSERT_EQUAL_UINT32(kvg__coverage_tag_rectangle | FILL, coverage_at(1));
+    TEST_ASSERT_EQUAL_UINT32(kvg__coverage_tag_rectangle | FILL, coverage_at(2));
+    TEST_ASSERT_EQUAL_UINT64(1, api->encoder.paths_n);
+    TEST_ASSERT_EQUAL_UINT64(2, api->encoder.analytic_n);
+    assert_stream_invariants();
+}
+
+// a frame ends with every layer popped; scopes pop in order
+void test_layers_must_balance(void)
+{
+    TEST_ASSERT_EQUAL(kvg_error, kvg_set_layer_opacity(0.5f));
+    api->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_error, kvg_pop_scope());
+    api->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_error, kvg_pop_clip());
+    api->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_error, kvg_end_frame());
+    api->last_error = kvg_ok;
+}
+
+// The scheduler's passes: fast runs, and coarse ranges (a mix draw, a
+// layer that blends, a mix inside a layer joins it); adjacent coarse ranges
+// join; a trivial layer stays fast.
+void test_schedule_passes(void)
+{
+    set_fill(kvg_fill_non_zero);
+    triangle(0.0f);                                              // 0 fast
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_mix(kvg_mix_multiply));
+    triangle(1.0f);                                              // 1 coarse
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_mix(kvg_mix_normal));
+    triangle(2.0f);                                              // 2 fast
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());                 // 3 coarse..
+    triangle(3.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_mix(kvg_mix_screen));
+    triangle(4.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_mix(kvg_mix_normal));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.5f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());                  // ..6
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());                 // 7..9, joined
+    triangle(5.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_mix(kvg_mix_darken));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());                 // 10 placeholder, fast
+    triangle(6.0f);                                              // 11 fast
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+
+    kvg__scheduler * const scheduler = &api->encoder.scheduler;
+    TEST_ASSERT_EQUAL_UINT64(12, api->encoder.draw_tags.len);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__scheduler_build(scheduler, &api->encoder.allocator, 12u, kvg_false));
+    const kvg_u32 firsts[] = { 0, 1, 2, 3, 10 };
+    const kvg_bool coarse[] = { kvg_false, kvg_true, kvg_false, kvg_true, kvg_false };
+    TEST_ASSERT_EQUAL_UINT64(5, scheduler->passes.len);
+    for (hwds_size i = 0; i < 5; i++)
+    {
+        TEST_ASSERT_EQUAL_UINT32(firsts[i], kvg__passes_get(&scheduler->passes, i)->first);
+        TEST_ASSERT_EQUAL(coarse[i], kvg__passes_get(&scheduler->passes, i)->coarse);
+    }
     assert_stream_invariants();
 }
 
@@ -1343,6 +1483,11 @@ int main(void)
     RUN_TEST(test_transparent_draws_nothing);
     RUN_TEST(test_opacity_above_one_is_opaque);
     RUN_TEST(test_mix_and_opacity_follow_scope);
+    RUN_TEST(test_push_layer_takes_its_blend_at_pop);
+    RUN_TEST(test_trivial_layer_is_dropped);
+    RUN_TEST(test_clips);
+    RUN_TEST(test_layers_must_balance);
+    RUN_TEST(test_schedule_passes);
     RUN_TEST(test_brush_transforms_are_deduped);
     RUN_TEST(test_draw_without_fill_or_stroke_pushes_nothing);
 

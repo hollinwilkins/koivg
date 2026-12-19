@@ -66,6 +66,7 @@ static void init_api(const kvg_target_format format)
     TEST_ASSERT_NOT_NULL(api_buffer);
     TEST_ASSERT_EQUAL(kvg_ok, kvg_api_init(&api, &options, required_size, api_buffer, &required_size));
     kvg_set_api(api);
+    api->device.force_coarse = use_coarse;
     TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
     colors_n = 0;
 }
@@ -129,6 +130,7 @@ static void run_pipeline(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg__device_tile(device));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__device_sort_tiles(device));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__device_strips(device));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_coarse_prepare(device));
 }
 
 // writes and runs the frame, growing what overflowed until it fits
@@ -142,7 +144,8 @@ static kvg__bump run_until_it_fits(void)
     {
         kvg_size locations_capacity;
         TEST_ASSERT_EQUAL(kvg_ok, kvg__device_locations_capacity(&api->device, &locations_capacity));
-        if (bump.failed & kvg__bump_stage_flatten) TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->lines, bump.lines * sizeof(kvg__line), KVG_NULL));
+        if (bump.failed & (kvg__bump_stage_table | kvg__bump_stage_ptcl | kvg__bump_stage_blend)) TEST_ASSERT_EQUAL(kvg_ok, kvg__device_grow(&api->device, &bump));
+        else if (bump.failed & kvg__bump_stage_flatten) TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->lines, bump.lines * sizeof(kvg__line), KVG_NULL));
         else if (bump.failed & kvg__bump_stage_tile) TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->tiles, bump.tiles * sizeof(kvg__tile), KVG_NULL));
         else if (bump.locations > locations_capacity) TEST_ASSERT_EQUAL(kvg_ok, kvg__device_alphas_reserve(&api->device, bump.locations));
         else TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->strips, bump.strips * sizeof(kvg__strip), KVG_NULL));
@@ -191,6 +194,23 @@ static float * read_target(void)
     return pixels;
 }
 
+// a coarse draw's index among the coarse passes' draws
+static kvg_u32 coarse_index(const kvg_u32 draw)
+{
+    const kvg__passes * const passes = &api->encoder.scheduler.passes;
+    kvg_u32 c = 0u;
+    for (hwds_size i = 0; i < passes->len; i++)
+    {
+        const kvg__pass * const pass = kvg__passes_get(passes, i);
+        const kvg_u32 last = i + 1u < passes->len ? kvg__passes_get(passes, i + 1u)->first : api->device.buffers.info.draws_n;
+        if (!pass->coarse) continue;
+        if (draw >= pass->first && draw < last) return c + draw - pass->first;
+        c += last - pass->first;
+    }
+    TEST_FAIL_MESSAGE("not a coarse draw");
+    return 0u;
+}
+
 // the records composited on the host
 static float * composite(const kvg__bump bump)
 {
@@ -223,53 +243,132 @@ static float * composite(const kvg__bump bump)
 
     // unorm targets clamp what the shader writes, and what blending makes
     const kvg_bool unorm = api->options.target_format == kvg_target_format_rgba8;
-    float * const pixels = calloc((size_t)target_w * target_h * 4, sizeof(float));
-    const kvg__host_atlas_copy atlas = kvg__host_atlas;
-    for (kvg_u32 s = 0; s < bump.strips; s++)
+    const size_t pixels_n = (size_t)target_w * target_h;
+    float * pixels = calloc(pixels_n * 4, sizeof(float));
+    // layers: what each began over; a clip's coverage
+    float * stack[64];
+    int depth = 0;
+    float * const cover = malloc(pixels_n * sizeof(float));
+    kvg_size boxes_size = 0;
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_get_size(b->coarse_boxes, &boxes_size));
+    kvg_u32 * const boxes = boxes_size > 0 ? read_back(b->coarse_boxes, boxes_size) : KVG_NULL;
+    // each draw's strips (they are in draw order)
+    kvg_u32 * const firsts = calloc((size_t)info.draws_n + 1u, sizeof(kvg_u32));
+    for (kvg_u32 s = 0, d = 0; d <= info.draws_n; d++)
     {
-        const kvg__strip strip = strips[s];
-        TEST_ASSERT_TRUE(strip.coverage_index < colors_n);
-        const kvg_bool painted = (draw_tags[strip.coverage_index] & kvg__draw_tag_kind_mask) != kvg__draw_tag_solid;
-        const kvg__paint paint = paints[strip.coverage_index];
-        // the fast path leaves coarse draws (a mix) to coarse rendering
-        if ((paint.t0.x & KVG__PAINT_COARSE) != 0u && !use_coarse) continue;
-        const unsigned mix = (paint.t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
-        kvg__host_atlas = sources[strip.coverage_index].texels != KVG_NULL ? sources[strip.coverage_index] : atlas;
-        const kvg_u32 x = strip.xy & 0xffffu;
-        const kvg_u32 y = strip.xy >> 16u;
-        const kvg_bool rect = (strip.widths & KVG__STRIP_RECT) != 0u;
-        const kvg_u32 dense = rect ? 0u : kvg__strip_dense(strip);
-        const kvg_u32 width = rect ? strip.widths & 0xffffu : dense + kvg__strip_solid(strip);
-        const kvg_u32 height = rect ? (strip.widths >> 16u) & 0x7fffu : 4u;
-        for (kvg_u32 r = 0; r < height; r++)
+        while (s < bump.strips && strips[s].coverage_index < d) s++;
+        firsts[d] = s;
+    }
+    const kvg__host_atlas_copy atlas = kvg__host_atlas;
+    for (kvg_u32 d = 0; d < info.draws_n; d++)
+    {
+        const kvg__paint paint = paints[d];
+        const unsigned kind = paint.t0.x & KVG__PAINT_KIND_MASK;
+        if (kind == KVG__PAINT_BEGIN_LAYER)
         {
-            if (!rect && !(kvg__strip_rows(strip) & (1u << r))) continue;
-            for (kvg_u32 i = 0; i < width; i++)
+            TEST_ASSERT_TRUE(depth < 64);
+            stack[depth++] = pixels;
+            pixels = calloc(pixels_n * 4, sizeof(float));
+            continue;
+        }
+        if (kind == KVG__PAINT_END_LAYER)
+        {
+            TEST_ASSERT_TRUE(depth > 0);
+            const kvg_u32 begin = paint.t0.y;
+            const kvg_u32 * const bounds = &boxes[coarse_index(begin) * KVG__COARSE_BOX_WORDS + KVG__COARSE_BOUNDS];
+            const kvg_bool clip = (paint.t0.x & KVG__PAINT_LAYER_CLIP) != 0u;
+            for (size_t i = 0; i < pixels_n; i++) cover[i] = clip ? 0.0f : 1.0f;
+            for (kvg_u32 s = firsts[begin]; clip && s < firsts[begin + 1u]; s++)
             {
-                const float px = (float)(x + i) + 0.5f;
-                const float py = (float)(y + r) + 0.5f;
-                float color_painted[4];
-                const float * color = colors[strip.coverage_index];
-                if (painted)
+                const kvg__strip strip = strips[s];
+                const kvg_u32 x = strip.xy & 0xffffu;
+                const kvg_u32 y = strip.xy >> 16u;
+                const kvg_bool rect = (strip.widths & KVG__STRIP_RECT) != 0u;
+                const kvg_u32 dense = rect ? 0u : kvg__strip_dense(strip);
+                const kvg_u32 width = rect ? strip.widths & 0xffffu : dense + kvg__strip_solid(strip);
+                const kvg_u32 height = rect ? (strip.widths >> 16u) & 0x7fffu : 4u;
+                for (kvg_u32 r = 0; r < height; r++)
                 {
-                    const koi_f32_4 x0 = kvg__u32_4_as_f32_4(paint.t2);
-                    const koi_f32_4 x1 = kvg__u32_4_as_f32_4(paint.t3);
-                    const koi_f32_2 g = koi_f32_2_make(x0.x * px + x0.y * py + x0.z, x1.x * px + x1.y * py + x1.z);
-                    const koi_f32_4 c = kvg__paint_eval(paint.t0.x, strip.coverage_index, g, KVG_NULL, KVG_NULL, KVG_NULL);
-                    color_painted[0] = c.x, color_painted[1] = c.y, color_painted[2] = c.z, color_painted[3] = c.w;
-                    color = color_painted;
+                    if (!rect && !(kvg__strip_rows(strip) & (1u << r))) continue;
+                    for (kvg_u32 i = 0; i < width; i++)
+                    {
+                        float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
+                        if (rect) a = kvg__analytic_coverage(KVG_NULL, strip.alpha, koi_f32_2_make((float)(x + i) + 0.5f, (float)(y + r) + 0.5f), KVG_NULL, KVG_NULL, KVG_NULL);
+                        cover[(size_t)(y + r) * target_w + x + i] = a;
+                    }
                 }
-                float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
-                if (rect) a = kvg__analytic_coverage(KVG_NULL, strip.alpha, koi_f32_2_make(px, py), KVG_NULL, KVG_NULL, KVG_NULL);
-                float * const p = &pixels[((size_t)(y + r) * target_w + x + i) * 4];
-                const koi_f32_4 out = kvg__fine_blend(
-                    koi_f32_4_make(color[0], color[1], color[2], color[3]), a,
-                    koi_f32_4_make(p[0], p[1], p[2], p[3]), mix, unorm ? 1u : 0u
-                );
+            }
+            const unsigned mix = (paint.t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
+            const unsigned compose = (paint.t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
+            const float opacity = koi_u32_as_f32(paint.t0.z);
+            float * const back = stack[--depth];
+            for (size_t i = 0; i < pixels_n; i++)
+            {
+                const kvg_u32 x = (kvg_u32)(i % target_w);
+                const kvg_u32 y = (kvg_u32)(i / target_w);
+                const kvg_bool inside = x >= bounds[0] && y >= bounds[1] && x < bounds[2] && y < bounds[3];
+                const float k = inside ? cover[i] : 0.0f;
+                if (k == 0.0f) continue;
+                float * const q = &pixels[i * 4];
+                float * const p = &back[i * 4];
+                const koi_f32_4 under = koi_f32_4_make(p[0], p[1], p[2], p[3]);
+                koi_f32_4 out = kvg__blend(under, koi_f32_4_make(q[0] * opacity, q[1] * opacity, q[2] * opacity, q[3] * opacity), mix, compose);
+                if (unorm) out = koi_f32_4_make(fminf(out.x, 1.0f), fminf(out.y, 1.0f), fminf(out.z, 1.0f), fminf(out.w, 1.0f));
+                out = kvg__f32_4_mix(under, out, k);
                 p[0] = out.x, p[1] = out.y, p[2] = out.z, p[3] = out.w;
+            }
+            free(pixels);
+            pixels = back;
+            continue;
+        }
+        if (firsts[d] == firsts[d + 1u]) continue;
+        TEST_ASSERT_TRUE(d < colors_n);
+        const kvg_bool painted = (draw_tags[d] & kvg__draw_tag_kind_mask) != kvg__draw_tag_solid;
+        const unsigned mix = (paint.t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
+        kvg__host_atlas = sources[d].texels != KVG_NULL ? sources[d] : atlas;
+        for (kvg_u32 s = firsts[d]; s < firsts[d + 1u]; s++)
+        {
+            const kvg__strip strip = strips[s];
+            const kvg_u32 x = strip.xy & 0xffffu;
+            const kvg_u32 y = strip.xy >> 16u;
+            const kvg_bool rect = (strip.widths & KVG__STRIP_RECT) != 0u;
+            const kvg_u32 dense = rect ? 0u : kvg__strip_dense(strip);
+            const kvg_u32 width = rect ? strip.widths & 0xffffu : dense + kvg__strip_solid(strip);
+            const kvg_u32 height = rect ? (strip.widths >> 16u) & 0x7fffu : 4u;
+            for (kvg_u32 r = 0; r < height; r++)
+            {
+                if (!rect && !(kvg__strip_rows(strip) & (1u << r))) continue;
+                for (kvg_u32 i = 0; i < width; i++)
+                {
+                    const float px = (float)(x + i) + 0.5f;
+                    const float py = (float)(y + r) + 0.5f;
+                    float color_painted[4];
+                    const float * color = colors[d];
+                    if (painted)
+                    {
+                        const koi_f32_4 x0 = kvg__u32_4_as_f32_4(paint.t2);
+                        const koi_f32_4 x1 = kvg__u32_4_as_f32_4(paint.t3);
+                        const koi_f32_2 g = koi_f32_2_make(x0.x * px + x0.y * py + x0.z, x1.x * px + x1.y * py + x1.z);
+                        const koi_f32_4 c = kvg__paint_eval(paint.t0.x, d, g, KVG_NULL, KVG_NULL, KVG_NULL);
+                        color_painted[0] = c.x, color_painted[1] = c.y, color_painted[2] = c.z, color_painted[3] = c.w;
+                        color = color_painted;
+                    }
+                    float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
+                    if (rect) a = kvg__analytic_coverage(KVG_NULL, strip.alpha, koi_f32_2_make(px, py), KVG_NULL, KVG_NULL, KVG_NULL);
+                    float * const p = &pixels[((size_t)(y + r) * target_w + x + i) * 4];
+                    const koi_f32_4 out = kvg__fine_blend(
+                        koi_f32_4_make(color[0], color[1], color[2], color[3]), a,
+                        koi_f32_4_make(p[0], p[1], p[2], p[3]), mix, unorm ? 1u : 0u
+                    );
+                    p[0] = out.x, p[1] = out.y, p[2] = out.z, p[3] = out.w;
+                }
             }
         }
     }
+    TEST_ASSERT_EQUAL_INT(0, depth);
+    free(cover);
+    free(boxes);
+    free(firsts);
     kvg__host_atlas = atlas;
     kvg__host_ramp = (kvg__host_ramp_copy){0};
     kvg__host_coverage = (kvg__host_coverage_copy){0};
@@ -312,25 +411,10 @@ static float * check_target(const kvg__bump bump)
 // draws the frame and checks the texture against the composite
 static float * draw_and_check(void)
 {
-    kvg__bump bump = run_until_it_fits();
+    const kvg__bump bump = run_until_it_fits();
     clear_target();
-    if (!use_coarse)
-    {
-        TEST_ASSERT_EQUAL(kvg_ok, kvg__device_draw(&api->device, &api->options));
-        return check_target(bump);
-    }
-    // coarse's buffers grow from what it asked for, and the frame reruns
-    for (int attempt = 0;; attempt++)
-    {
-        TEST_ASSERT_EQUAL(kvg_ok, kvg__device_draw_coarse(&api->device, &api->options));
-        const kvg__bump drawn = read_bump();
-        if (drawn.failed == 0u) break;
-        TEST_ASSERT_TRUE_MESSAGE(attempt < 3, backend_name);
-        TEST_ASSERT_EQUAL_UINT32(0, drawn.failed & ~(kvg__bump_stage_table | kvg__bump_stage_ptcl));
-        TEST_ASSERT_EQUAL(kvg_ok, kvg__device_grow(&api->device, &drawn));
-        bump = run_until_it_fits();
-        clear_target();
-    }
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_draw(&api->device, &api->options));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, read_bump().failed, backend_name);
     return check_target(bump);
 }
 
@@ -380,6 +464,25 @@ static void rect_path(const float x0, const float y0, const float x1, const floa
     TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(x0, y1));
     TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
     TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+}
+
+// a draw with no color of its own (a layer's begin or end, a clip)
+static void skip_draw(void)
+{
+    TEST_ASSERT_TRUE(colors_n < MAX_DRAWS);
+    sources[colors_n] = (kvg__host_atlas_copy){0};
+    colors_n++;
+}
+
+static void circle_commands(const float cx, const float cy, const float r)
+{
+    const float k = KAPPA * r;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(cx + r, cy));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(cx - r, cy - k, cx - k, cy - r, cx, cy - r));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(cx + k, cy - r, cx + r, cy - k, cx + r, cy));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
 }
 
 static void circle(const float cx, const float cy, const float r)
@@ -1399,17 +1502,293 @@ void test_mix_modes(void)
     float * const pixels = draw_and_check();
     // opaque (0.5, 1, 0.5) over opaque (0.5, 0.25, 1)
     check_pixel(pixels, 20, 50, 0.5f, 1.0f, 0.5f, 1.0f);
-    if (use_coarse)
+    check_pixel(pixels, 100, 50, 0.75f, 1.0f, 1.0f, 1.0f); // screen
+    check_pixel(pixels, 180, 50, 0.5f, 0.25f, 0.5f, 1.0f); // darken
+    check_pixel(pixels, 260, 50, 1.0f, 1.0f, 1.0f, 1.0f);  // color dodge
+    free(pixels);
+}
+
+// Layers: group opacity (the overlap blends once), a mix, and nesting past
+// the blend stack's registers. The fast path leaves layers out (their
+// contents draw as they are).
+void test_layers(void)
+{
+    no_stroke();
+    const kvg_color under = rgba(0.2f, 0.4f, 0.8f, 1.0f);
+    fill_with(under);
+    record_color(under);
+    rect_path(0.0f, 0.0f, 320.0f, 200.0f);
+
+    const kvg_color red = rgba(1.0f, 0.0f, 0.0f, 1.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    skip_draw();
+    fill_with(red);
+    record_color(red);
+    circle(40.0f, 50.0f, 25.0f);
+    record_color(red);
+    circle(60.0f, 50.0f, 25.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.5f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    skip_draw();
+
+    const kvg_color green = rgba(0.5f, 1.0f, 0.5f, 1.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    skip_draw();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_mix(kvg_mix_multiply));
+    fill_with(green);
+    record_color(green);
+    circle(150.0f, 50.0f, 25.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    skip_draw();
+
+    for (int k = 0; k < 6; k++)
     {
-        check_pixel(pixels, 100, 50, 0.75f, 1.0f, 1.0f, 1.0f); // screen
-        check_pixel(pixels, 180, 50, 0.5f, 0.25f, 0.5f, 1.0f); // darken
-        check_pixel(pixels, 260, 50, 1.0f, 1.0f, 1.0f, 1.0f);  // color dodge
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+        skip_draw();
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.9f));
+        const kvg_color c = rgba((float)k / 5.0f, 0.5f, 1.0f - (float)k / 5.0f, 0.5f);
+        fill_with(c);
+        record_color(c);
+        rect_path(220.0f + (float)k * 8.0f, 80.0f, 300.0f, 160.0f - (float)k * 8.0f);
     }
-    else
+    for (int k = 0; k < 6; k++)
     {
-        check_pixel(pixels, 100, 50, 0.5f, 0.25f, 1.0f, 1.0f);
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+        skip_draw();
+    }
+
+    float * const pixels = draw_and_check();
+    {
+        check_pixel(pixels, 50, 50, 0.6f, 0.2f, 0.4f, 1.0f);  // half red, once
+        check_pixel(pixels, 150, 50, 0.1f, 0.4f, 0.4f, 1.0f); // multiply
     }
     free(pixels);
+}
+
+// A destructive compose at the top level reaches the whole viewport: dst-in
+// keeps what is under the layer's content and clears the rest.
+void test_destructive_layer(void)
+{
+    no_stroke();
+    const kvg_color under = rgba(0.2f, 0.4f, 0.8f, 1.0f);
+    fill_with(under);
+    record_color(under);
+    rect_path(0.0f, 0.0f, 320.0f, 200.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    skip_draw();
+    const kvg_color red = rgba(1.0f, 0.0f, 0.0f, 1.0f);
+    fill_with(red);
+    record_color(red);
+    circle(160.0f, 100.0f, 40.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_compose(kvg_compose_dst_in));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    skip_draw();
+
+    float * const pixels = draw_and_check();
+    {
+        check_pixel(pixels, 160, 100, 0.2f, 0.4f, 0.8f, 1.0f);
+        check_pixel(pixels, 10, 10, 0.0f, 0.0f, 0.0f, 0.0f);
+        check_pixel(pixels, 310, 190, 0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    free(pixels);
+}
+
+// Clips: a path, a rect nested in it (their intersection), an empty clip
+// (hides everything), a blur, and a destructive layer inside a clip (only
+// the clip's region changes).
+void test_clips(void)
+{
+    no_stroke();
+    const kvg_color under = rgba(0.2f, 0.4f, 0.8f, 1.0f);
+    fill_with(under);
+    record_color(under);
+    rect_path(0.0f, 0.0f, 320.0f, 200.0f);
+
+    const kvg_color red = rgba(1.0f, 0.0f, 0.0f, 1.0f);
+    const kvg_color green = rgba(0.0f, 1.0f, 0.0f, 1.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_clip());
+    circle_commands(60.0f, 60.0f, 40.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_clip());
+    skip_draw();
+    fill_with(red);
+    record_color(red);
+    rect_path(0.0f, 0.0f, 320.0f, 200.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(60.0f, 0.0f, 100.0f, 200.0f));
+    skip_draw();
+    fill_with(green);
+    record_color(green);
+    rect_path(0.0f, 0.0f, 320.0f, 200.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+    skip_draw();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+    skip_draw();
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_clip());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_clip());
+    skip_draw();
+    fill_with(red);
+    record_color(red);
+    rect_path(0.0f, 0.0f, 320.0f, 200.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+    skip_draw();
+
+    const kvg_blur blur = { .rect = { { 200.0f, 20.0f }, { 280.0f, 80.0f } }, .radius = 6.0f, .stddev = 4.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_blur(&blur));
+    skip_draw();
+    fill_with(green);
+    record_color(green);
+    rect_path(180.0f, 0.0f, 320.0f, 100.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+    skip_draw();
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(200.0f, 120.0f, 80.0f, 60.0f));
+    skip_draw();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    skip_draw();
+    fill_with(red);
+    record_color(red);
+    circle(240.0f, 150.0f, 20.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_compose(kvg_compose_src));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    skip_draw();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+    skip_draw();
+
+    float * const pixels = draw_and_check();
+    {
+        check_pixel(pixels, 40, 60, 1.0f, 0.0f, 0.0f, 1.0f);   // circle, left of the rect clip
+        check_pixel(pixels, 80, 60, 0.0f, 1.0f, 0.0f, 1.0f);   // circle and rect
+        check_pixel(pixels, 140, 60, 0.2f, 0.4f, 0.8f, 1.0f);  // outside the circle
+        check_pixel(pixels, 60, 150, 0.2f, 0.4f, 0.8f, 1.0f);  // the empty clip hid its rect
+        check_pixel(pixels, 240, 50, 0.0f, 1.0f, 0.0f, 1.0f);  // inside the blur
+        check_pixel(pixels, 190, 90, 0.2f, 0.4f, 0.8f, 1.0f);  // well outside it
+        check_pixel(pixels, 240, 150, 1.0f, 0.0f, 0.0f, 1.0f); // the src layer's circle
+        check_pixel(pixels, 205, 125, 0.2f, 0.4f, 0.8f, 1.0f); // clip starts transparent: src over it
+        check_pixel(pixels, 190, 150, 0.2f, 0.4f, 0.8f, 1.0f); // outside the clip
+    }
+    free(pixels);
+}
+
+// The scheduler alternates fast and coarse passes in draw order: each one
+// overlaps the last, so a pass out of order shows.
+void test_schedule_interleaves(void)
+{
+    no_stroke();
+    const kvg_color a = rgba(0.9f, 0.2f, 0.1f, 0.8f);
+    const kvg_color b = rgba(0.1f, 0.8f, 0.3f, 0.7f);
+    const kvg_color c = rgba(0.2f, 0.3f, 0.9f, 0.6f);
+    for (int k = 0; k < 3; k++)
+    {
+        const float x = 20.0f + (float)k * 90.0f;
+        fill_with(a);
+        record_color(a);
+        rect_path(x, 20.0f, x + 80.0f, 120.0f);
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_mix(kvg_mix_multiply));
+        fill_with(b);
+        record_color(b);
+        circle(x + 40.0f, 70.0f, 35.0f);
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_mix(kvg_mix_normal));
+        fill_with(c);
+        record_color(c);
+        rect_path(x + 10.0f, 60.0f, x + 70.0f, 160.0f);
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+        skip_draw();
+        fill_with(a);
+        record_color(a);
+        circle(x + 40.0f, 140.0f, 30.0f);
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.5f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+        skip_draw();
+    }
+    float * const pixels = draw_and_check();
+    free(pixels);
+    if (!use_coarse)
+    {
+        // [fast, coarse (the mix), fast, coarse (the layer)] three times
+        const kvg__passes * const passes = &api->encoder.scheduler.passes;
+        TEST_ASSERT_EQUAL_UINT64(12, passes->len);
+        for (hwds_size i = 0; i < passes->len; i++) TEST_ASSERT_EQUAL(i % 2 == 1, kvg__passes_get(passes, i)->coarse);
+    }
+}
+
+// a coarse pass binds one external texture: a layer may use one, not two
+void test_coarse_one_texture(void)
+{
+    float texels[2 * 2 * 4] = { 1, 0, 0, 1,  0, 1, 0, 1,  0, 0, 1, 1,  1, 1, 1, 1 };
+    kvg__host_atlas_copy copy_a, copy_b;
+    koi_texture * const ta = external_texture(KOI_FORMAT_RGBA16_FLOAT, 2, 2, texels, &copy_a);
+    koi_texture * const tb = external_texture(KOI_FORMAT_RGBA16_FLOAT, 2, 2, texels, &copy_b);
+    no_stroke();
+    kvg_transform place = KVG_IDENTITY;
+    kvg_transform_init_translate(&place, 20.0f, 20.0f);
+    kvg_transform_scale(&place, 40.0f, 40.0f);
+    const kvg_texture brush_a = { .transform = &place, .texture = ta };
+    const kvg_texture brush_b = { .transform = &place, .texture = tb };
+
+    fill_texture(&brush_b, copy_b);
+    rect_path(0.0f, 0.0f, 100.0f, 100.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    skip_draw();
+    fill_texture(&brush_a, copy_a);
+    rect_path(20.0f, 20.0f, 100.0f, 100.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.5f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    skip_draw();
+    float * const pixels = draw_and_check();
+    free(pixels);
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    colors_n = 0;
+    no_stroke();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    fill_texture(&brush_a, copy_a);
+    rect_path(20.0f, 20.0f, 100.0f, 100.0f);
+    fill_texture(&brush_b, copy_b);
+    rect_path(40.0f, 40.0f, 120.0f, 120.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.5f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_error, kvg__api_write_frame(api));
+    koi_texture_destroy(ta);
+    koi_texture_destroy(tb);
+}
+
+static kvg_frame_stats frame_stats(void);
+static void end_frame_cleared(void);
+
+// with the rerun policy, coarse's memory (commands, the blend stack's
+// spill) grows before the frame draws: a deep pile of draws in nested layers
+void test_end_frame_coarse_reruns(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    no_stroke();
+    const kvg_color under = rgba(0.2f, 0.4f, 0.8f, 1.0f);
+    fill_with(under);
+    record_color(under);
+    rect_path(0.0f, 0.0f, 320.0f, 200.0f);
+    for (int k = 0; k < 6; k++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+        skip_draw();
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.95f));
+    }
+    for (int i = 0; i < 300; i++)
+    {
+        const kvg_color fill = rgba((float)(i % 4) / 3.0f, 0.5f, (float)(i % 6) / 5.0f, 0.05f);
+        fill_with(fill);
+        record_color(fill);
+        rect_path(20.0f + (float)(i % 10), 20.0f + (float)(i % 7), 300.0f - (float)(i % 13), 180.0f);
+    }
+    for (int k = 0; k < 6; k++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+        skip_draw();
+    }
+    end_frame_cleared();
+    TEST_ASSERT_TRUE(frame_stats().runs > 1);
+    TEST_ASSERT_EQUAL(0, frame_stats().overflowed_frames);
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    free(check_target(read_bump()));
 }
 
 // Coarse over several bins (KVG__BIN_TILES_X x KVG__BIN_TILES_Y wide tiles)
@@ -1584,6 +1963,12 @@ int main(void)
         RUN_TEST(test_masks);
         RUN_TEST(test_slugs);
         RUN_TEST(test_mix_modes);
+        RUN_TEST(test_layers);
+        RUN_TEST(test_destructive_layer);
+        RUN_TEST(test_clips);
+        RUN_TEST(test_schedule_interleaves);
+        RUN_TEST(test_coarse_one_texture);
+        RUN_TEST(test_end_frame_coarse_reruns);
         RUN_TEST(test_analytic_takes_no_alphas);
         RUN_TEST(test_end_frame_reruns);
         RUN_TEST(test_end_frame_next_frame);
@@ -1608,6 +1993,10 @@ int main(void)
         RUN_TEST(test_masks);
         RUN_TEST(test_slugs);
         RUN_TEST(test_mix_modes);
+        RUN_TEST(test_layers);
+        RUN_TEST(test_destructive_layer);
+        RUN_TEST(test_clips);
+        RUN_TEST(test_schedule_interleaves);
         RUN_TEST(test_coarse_bins);
         use_coarse = kvg_false;
         koi_context_destroy(gpu);
