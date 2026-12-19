@@ -231,6 +231,9 @@ static float * composite(const kvg__bump bump)
         TEST_ASSERT_TRUE(strip.coverage_index < colors_n);
         const kvg_bool painted = (draw_tags[strip.coverage_index] & kvg__draw_tag_kind_mask) != kvg__draw_tag_solid;
         const kvg__paint paint = paints[strip.coverage_index];
+        // the fast path leaves coarse draws (a mix) to coarse rendering
+        if ((paint.t0.x & KVG__PAINT_COARSE) != 0u && !use_coarse) continue;
+        const unsigned mix = (paint.t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
         kvg__host_atlas = sources[strip.coverage_index].texels != KVG_NULL ? sources[strip.coverage_index] : atlas;
         const kvg_u32 x = strip.xy & 0xffffu;
         const kvg_u32 y = strip.xy >> 16u;
@@ -259,13 +262,11 @@ static float * composite(const kvg__bump bump)
                 float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
                 if (rect) a = kvg__analytic_coverage(KVG_NULL, strip.alpha, koi_f32_2_make(px, py), KVG_NULL, KVG_NULL, KVG_NULL);
                 float * const p = &pixels[((size_t)(y + r) * target_w + x + i) * 4];
-                const float sa = color[3] * a;
-                for (int k = 0; k < 4; k++)
-                {
-                    const float src = unorm ? fminf(color[k] * a, 1.0f) : color[k] * a;
-                    p[k] = src + p[k] * (1.0f - sa);
-                    if (unorm) p[k] = fminf(p[k], 1.0f);
-                }
+                const koi_f32_4 out = kvg__fine_blend(
+                    koi_f32_4_make(color[0], color[1], color[2], color[3]), a,
+                    koi_f32_4_make(p[0], p[1], p[2], p[3]), mix, unorm ? 1u : 0u
+                );
+                p[0] = out.x, p[1] = out.y, p[2] = out.z, p[3] = out.w;
             }
         }
     }
@@ -1338,6 +1339,79 @@ void test_analytic_takes_no_alphas(void)
 
 /************** the frame driver ****************/
 
+static void check_rgba(const koi_f32_4 c, const float r, const float g, const float b, const float a)
+{
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, r, c.x);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, g, c.y);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, b, c.z);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, a, c.w);
+}
+
+// kvg__blend's math by hand (host only)
+void test_blend_functions(void)
+{
+    const koi_f32_4 cb = koi_f32_4_make(0.2f, 0.4f, 0.6f, 0.0f);
+    const koi_f32_4 cs = koi_f32_4_make(0.9f, 0.1f, 0.5f, 0.0f);
+    // hue: cs's saturation moved to cb's (0.4), then cb's luminosity (0.362)
+    const koi_f32_4 hue = kvg__blend_mix(cb, cs, kvg_mix_hue);
+    check_rgba(koi_f32_4_make(hue.x, hue.y, hue.z, 0.0f), 0.62f, 0.22f, 0.42f, 0.0f);
+    const koi_f32_4 lum = kvg__blend_mix(cb, cs, kvg_mix_luminosity);
+    check_rgba(koi_f32_4_make(lum.x, lum.y, lum.z, 0.0f), 0.222f, 0.422f, 0.622f, 0.0f);
+
+    const koi_f32_4 red = koi_f32_4_make(1.0f, 0.0f, 0.0f, 0.0f);
+    const koi_f32_4 green = koi_f32_4_make(0.0f, 1.0f, 0.0f, 0.0f);
+    check_rgba(kvg__blend_compose(green, red, 0.5f, 0.8f, kvg_compose_src_in), 0.4f, 0.0f, 0.0f, 0.4f);
+    check_rgba(kvg__blend_compose(green, red, 0.5f, 0.8f, kvg_compose_xor), 0.4f, 0.1f, 0.0f, 0.5f);
+    check_rgba(kvg__blend_compose(green, red, 0.5f, 0.8f, kvg_compose_clear), 0.0f, 0.0f, 0.0f, 0.0f);
+
+    // a mix over nothing is the source
+    const koi_f32_4 src = koi_f32_4_make(0.3f, 0.0f, 0.0f, 0.5f);
+    check_rgba(kvg__blend(koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f), src, kvg_mix_multiply, kvg_compose_src_over), 0.3f, 0.0f, 0.0f, 0.5f);
+    // multiply over opaque white is the source over it
+    check_rgba(kvg__blend(koi_f32_4_make(1.0f, 1.0f, 1.0f, 1.0f), src, kvg_mix_multiply, kvg_compose_src_over), 0.8f, 0.5f, 0.5f, 1.0f);
+}
+
+// Every mix over an opaque backdrop and over a translucent one; the fast
+// path leaves them out, coarse rendering mixes them. A few pixels check the
+// separable modes by hand.
+void test_mix_modes(void)
+{
+    no_stroke();
+    const kvg_color under = rgba(0.5f, 0.25f, 1.0f, 1.0f);
+    fill_with(under);
+    record_color(under);
+    rect_path(0.0f, 0.0f, 320.0f, 100.0f);
+    const kvg_color thin = rgba(0.2f, 0.8f, 0.4f, 0.5f);
+    fill_with(thin);
+    record_color(thin);
+    rect_path(0.0f, 100.0f, 320.0f, 200.0f);
+
+    const kvg_color over = rgba(0.5f, 1.0f, 0.5f, 1.0f);
+    for (int m = 0; m < 16; m++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_mix((kvg_mix)m));
+        const kvg_color c = m % 2 == 0 ? over : rgba(0.9f, 0.3f, 0.1f, 0.6f);
+        fill_with(c);
+        record_color(c);
+        circle(20.0f + (float)(m % 8) * 40.0f, m < 8 ? 50.0f : 150.0f, 14.0f);
+    }
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_mix(kvg_mix_normal));
+    float * const pixels = draw_and_check();
+    // opaque (0.5, 1, 0.5) over opaque (0.5, 0.25, 1)
+    check_pixel(pixels, 20, 50, 0.5f, 1.0f, 0.5f, 1.0f);
+    if (use_coarse)
+    {
+        check_pixel(pixels, 100, 50, 0.75f, 1.0f, 1.0f, 1.0f); // screen
+        check_pixel(pixels, 180, 50, 0.5f, 0.25f, 0.5f, 1.0f); // darken
+        check_pixel(pixels, 260, 50, 1.0f, 1.0f, 1.0f, 1.0f);  // color dodge
+    }
+    else
+    {
+        check_pixel(pixels, 100, 50, 0.5f, 0.25f, 1.0f, 1.0f);
+    }
+    free(pixels);
+}
+
 // Coarse over several bins (KVG__BIN_TILES_X x KVG__BIN_TILES_Y wide tiles)
 // and chunks of draws: translucent shapes everywhere, hundreds piled on one
 // spot (their wide tiles' commands jump to more words, and those grow), and
@@ -1476,6 +1550,7 @@ int main(void)
 {
     static char coarse_name[64];
     UNITY_BEGIN();
+    RUN_TEST(test_blend_functions);
 
     // the first GPU backend that starts (KOI_BACKEND picks one)
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
@@ -1508,6 +1583,7 @@ int main(void)
         RUN_TEST(test_blurs);
         RUN_TEST(test_masks);
         RUN_TEST(test_slugs);
+        RUN_TEST(test_mix_modes);
         RUN_TEST(test_analytic_takes_no_alphas);
         RUN_TEST(test_end_frame_reruns);
         RUN_TEST(test_end_frame_next_frame);
@@ -1531,6 +1607,7 @@ int main(void)
         RUN_TEST(test_blurs);
         RUN_TEST(test_masks);
         RUN_TEST(test_slugs);
+        RUN_TEST(test_mix_modes);
         RUN_TEST(test_coarse_bins);
         use_coarse = kvg_false;
         koi_context_destroy(gpu);

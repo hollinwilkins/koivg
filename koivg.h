@@ -1378,6 +1378,10 @@ typedef struct kvg__paint
 #define KVG__PAINT_KIND_MASK 7u
 #define KVG__PAINT_HDR (1u << 3u)
 #define KVG__PAINT_IMAGE_MASK_TINT (1u << 9u)
+// a coarse draw (the fast path skips it) and its mix (kvg_mix)
+#define KVG__PAINT_MIX_SHIFT 24u
+#define KVG__PAINT_MIX_MASK (0xfu << 24u)
+#define KVG__PAINT_COARSE (1u << 30u)
 #define KVG__PAINT_COVERAGE_RECT (1u << 31u)
 
 // gradient ramps: a texture of KVG__RAMP_WIDTH texels a row
@@ -9867,18 +9871,19 @@ __host__ __device__ static kvg__paint kvg__paint_decode(
 
     const kvg__draw_tag tag = draw_tags[draw];
     const unsigned kind = tag & kvg__draw_tag_kind_mask;
-    if ((tag & kvg__draw_tag_coarse) != 0u) return out;
+    const unsigned coarse = (tag & kvg__draw_tag_coarse) != 0u ?
+        KVG__PAINT_COARSE | ((tag & kvg__draw_tag_mix_mask) >> kvg__draw_tag_mix_shift) << KVG__PAINT_MIX_SHIFT : 0u;
     const kvg__draw_monoid monoid = draw_monoids[draw];
     if (kind == kvg__draw_tag_solid)
     {
         const unsigned w0 = draw_paints[monoid.paint_offset];
         if ((tag & kvg__draw_tag_hdr) != 0u)
         {
-            out.t0 = koi_u32_4_make(KVG__PAINT_SOLID | KVG__PAINT_HDR, 0u, w0, draw_paints[monoid.paint_offset + 1u]);
+            out.t0 = koi_u32_4_make(KVG__PAINT_SOLID | KVG__PAINT_HDR | coarse, 0u, w0, draw_paints[monoid.paint_offset + 1u]);
         }
         else
         {
-            out.t0 = koi_u32_4_make(KVG__PAINT_SOLID, w0, 0u, 0u);
+            out.t0 = koi_u32_4_make(KVG__PAINT_SOLID | coarse, w0, 0u, 0u);
         }
         return out;
     }
@@ -9903,7 +9908,7 @@ __host__ __device__ static kvg__paint kvg__paint_decode(
         // w0.x: quality, extend x, extend y (2 bits each), layer (8 bits)
         const unsigned word = KVG__PAINT_IMAGE | (w0.x & 0x3fu) << 3u | ((w0.x >> 6u) & 0xffu) << 16u |
             (tint != 0u && w2.z != kvg_tint_multiply ? KVG__PAINT_IMAGE_MASK_TINT : 0u);
-        out.t0 = koi_u32_4_make(word, 0u, opacity, tint != 0u ? tint : 0xffffffffu);
+        out.t0 = koi_u32_4_make(word | coarse, 0u, opacity, tint != 0u ? tint : 0xffffffffu);
         out.t1 = koi_u32_4_make(
             koi_f32_as_u32((float)(w0.y >> 16u)), koi_f32_as_u32((float)(w0.y & 0xffffu)),
             koi_f32_as_u32((float)(w0.z >> 16u)), koi_f32_as_u32((float)(w0.z & 0xffffu))
@@ -9933,7 +9938,7 @@ __host__ __device__ static kvg__paint kvg__paint_decode(
             word = KVG__PAINT_SWEEP | ramp;
             out.t1 = koi_u32_4_make(w2.x, w2.y, 0u, 0u);
         }
-        out.t0 = koi_u32_4_make(word, w0.y, opacity, 0xffffffffu);
+        out.t0 = koi_u32_4_make(word | coarse, w0.y, opacity, 0xffffffffu);
     }
 
     // target pixels to the paint's space: t after the brush transform
@@ -10259,7 +10264,7 @@ __vertex__ kvg__strip_vertex_output kvg__strip_vs(
     const kvg_bool bottom = koi_vertex_index >= 2u;
     float dx = right ? (float)width : 0.0f;
     float dy = bottom ? (float)last : (float)first;
-    if (kvg__paint_color(t0).w == 0.0f || first >= last)
+    if (kvg__paint_color(t0).w == 0.0f || first >= last || (t0.x & KVG__PAINT_COARSE) != 0u)
     {
         dx = 0.0f;
         dy = 0.0f;
@@ -10311,6 +10316,180 @@ __fragment__ koi_f32_4 kvg__strip_fs(
     return koi_f32_4_make(color.x * a, color.y * a, color.z * a, color.w * a);
 }
 
+
+/************** GPU: BLEND ****************/
+
+__host__ __device__ static koi_f32_4 kvg__rgb(const float r, const float g, const float b)
+{
+    return koi_f32_4_make(r, g, b, 0.0f);
+}
+
+__host__ __device__ static float kvg__blend_lum(const koi_f32_4 c)
+{
+    return 0.3f * c.x + 0.59f * c.y + 0.11f * c.z;
+}
+
+__host__ __device__ static float kvg__blend_sat(const koi_f32_4 c)
+{
+    return fmaxf(c.x, fmaxf(c.y, c.z)) - fminf(c.x, fminf(c.y, c.z));
+}
+
+__host__ __device__ static koi_f32_4 kvg__blend_clip_color(koi_f32_4 c)
+{
+    const float l = kvg__blend_lum(c);
+    const float n = fminf(c.x, fminf(c.y, c.z));
+    const float x = fmaxf(c.x, fmaxf(c.y, c.z));
+    if (n < 0.0f && l - n > 0.0f)
+    {
+        c = kvg__rgb(l + (c.x - l) * l / (l - n), l + (c.y - l) * l / (l - n), l + (c.z - l) * l / (l - n));
+    }
+    if (x > 1.0f && x - l > 0.0f)
+    {
+        const float k = (1.0f - l) / (x - l);
+        c = kvg__rgb(l + (c.x - l) * k, l + (c.y - l) * k, l + (c.z - l) * k);
+    }
+    return c;
+}
+
+__host__ __device__ static koi_f32_4 kvg__blend_set_lum(const koi_f32_4 c, const float l)
+{
+    const float d = l - kvg__blend_lum(c);
+    return kvg__blend_clip_color(kvg__rgb(c.x + d, c.y + d, c.z + d));
+}
+
+__host__ __device__ static koi_f32_4 kvg__blend_set_sat(const koi_f32_4 c, const float s)
+{
+    const float lo = fminf(c.x, fminf(c.y, c.z));
+    const float hi = fmaxf(c.x, fmaxf(c.y, c.z));
+    if (!(hi > lo)) return kvg__rgb(0.0f, 0.0f, 0.0f);
+    const float k = s / (hi - lo);
+    return kvg__rgb((c.x - lo) * k, (c.y - lo) * k, (c.z - lo) * k);
+}
+
+__host__ __device__ static float kvg__blend_dodge(const float cb, const float cs)
+{
+    if (cb <= 0.0f) return 0.0f;
+    if (cs >= 1.0f) return 1.0f;
+    return fminf(1.0f, cb / (1.0f - cs));
+}
+
+__host__ __device__ static float kvg__blend_burn(const float cb, const float cs)
+{
+    if (cb >= 1.0f) return 1.0f;
+    if (cs <= 0.0f) return 0.0f;
+    return 1.0f - fminf(1.0f, (1.0f - cb) / cs);
+}
+
+__host__ __device__ static float kvg__blend_hard_light(const float cb, const float cs)
+{
+    if (cs <= 0.5f) return cb * 2.0f * cs;
+    const float s = 2.0f * cs - 1.0f;
+    return cb + s - cb * s;
+}
+
+__host__ __device__ static float kvg__blend_soft_light(const float cb, const float cs)
+{
+    const float d = cb <= 0.25f ? ((16.0f * cb - 12.0f) * cb + 4.0f) * cb : sqrtf(cb);
+    if (cs <= 0.5f) return cb - (1.0f - 2.0f * cs) * cb * (1.0f - cb);
+    return cb + (2.0f * cs - 1.0f) * (d - cb);
+}
+
+__host__ __device__ static koi_f32_4 kvg__blend_mix(const koi_f32_4 cb, const koi_f32_4 cs, const unsigned mix)
+{
+    switch (mix)
+    {
+        case kvg_mix_multiply: return kvg__rgb(cb.x * cs.x, cb.y * cs.y, cb.z * cs.z);
+        case kvg_mix_screen: return kvg__rgb(cb.x + cs.x - cb.x * cs.x, cb.y + cs.y - cb.y * cs.y, cb.z + cs.z - cb.z * cs.z);
+        case kvg_mix_overlay:
+            return kvg__rgb(kvg__blend_hard_light(cs.x, cb.x), kvg__blend_hard_light(cs.y, cb.y), kvg__blend_hard_light(cs.z, cb.z));
+        case kvg_mix_darken: return kvg__rgb(fminf(cb.x, cs.x), fminf(cb.y, cs.y), fminf(cb.z, cs.z));
+        case kvg_mix_lighten: return kvg__rgb(fmaxf(cb.x, cs.x), fmaxf(cb.y, cs.y), fmaxf(cb.z, cs.z));
+        case kvg_mix_color_dodge:
+            return kvg__rgb(kvg__blend_dodge(cb.x, cs.x), kvg__blend_dodge(cb.y, cs.y), kvg__blend_dodge(cb.z, cs.z));
+        case kvg_mix_color_burn:
+            return kvg__rgb(kvg__blend_burn(cb.x, cs.x), kvg__blend_burn(cb.y, cs.y), kvg__blend_burn(cb.z, cs.z));
+        case kvg_mix_hard_light:
+            return kvg__rgb(kvg__blend_hard_light(cb.x, cs.x), kvg__blend_hard_light(cb.y, cs.y), kvg__blend_hard_light(cb.z, cs.z));
+        case kvg_mix_soft_light:
+            return kvg__rgb(kvg__blend_soft_light(cb.x, cs.x), kvg__blend_soft_light(cb.y, cs.y), kvg__blend_soft_light(cb.z, cs.z));
+        case kvg_mix_difference: return kvg__rgb(fabsf(cb.x - cs.x), fabsf(cb.y - cs.y), fabsf(cb.z - cs.z));
+        case kvg_mix_exclusion:
+            return kvg__rgb(cb.x + cs.x - 2.0f * cb.x * cs.x, cb.y + cs.y - 2.0f * cb.y * cs.y, cb.z + cs.z - 2.0f * cb.z * cs.z);
+        case kvg_mix_hue: return kvg__blend_set_lum(kvg__blend_set_sat(cs, kvg__blend_sat(cb)), kvg__blend_lum(cb));
+        case kvg_mix_saturation: return kvg__blend_set_lum(kvg__blend_set_sat(cb, kvg__blend_sat(cs)), kvg__blend_lum(cb));
+        case kvg_mix_color: return kvg__blend_set_lum(cs, kvg__blend_lum(cb));
+        case kvg_mix_luminosity: return kvg__blend_set_lum(cb, kvg__blend_lum(cs));
+        default: return cs;
+    }
+}
+
+__host__ __device__ static koi_f32_4 kvg__blend_compose(
+    const koi_f32_4 cb,
+    const koi_f32_4 cs,
+    const float ab,
+    const float as,
+    const unsigned compose
+)
+{
+    float fa = 0.0f;
+    float fb = 0.0f;
+    switch (compose)
+    {
+        case kvg_compose_src_over: fa = 1.0f; fb = 1.0f - as; break;
+        case kvg_compose_dst_over: fa = 1.0f - ab; fb = 1.0f; break;
+        case kvg_compose_src: fa = 1.0f; fb = 0.0f; break;
+        case kvg_compose_dst: fa = 0.0f; fb = 1.0f; break;
+        case kvg_compose_src_in: fa = ab; fb = 0.0f; break;
+        case kvg_compose_dst_in: fa = 0.0f; fb = as; break;
+        case kvg_compose_src_out: fa = 1.0f - ab; fb = 0.0f; break;
+        case kvg_compose_dst_out: fa = 0.0f; fb = 1.0f - as; break;
+        case kvg_compose_src_atop: fa = ab; fb = 1.0f - as; break;
+        case kvg_compose_dst_atop: fa = 1.0f - ab; fb = as; break;
+        case kvg_compose_xor: fa = 1.0f - ab; fb = 1.0f - as; break;
+        case kvg_compose_plus: fa = 1.0f; fb = 1.0f; break;
+        case kvg_compose_plus_lighter:
+            return koi_f32_4_make(
+                fminf(as * cs.x + ab * cb.x, 1.0f), fminf(as * cs.y + ab * cb.y, 1.0f),
+                fminf(as * cs.z + ab * cb.z, 1.0f), fminf(as + ab, 1.0f)
+            );
+        default: break; // clear
+    }
+    const float sa = as * fa;
+    const float ba = ab * fb;
+    return koi_f32_4_make(sa * cs.x + ba * cb.x, sa * cs.y + ba * cb.y, sa * cs.z + ba * cb.z, fminf(sa + ba, 1.0f));
+}
+
+__host__ __device__ static koi_f32_4 kvg__blend_unpremultiply(const koi_f32_4 c)
+{
+    const float k = 1.0f / fmaxf(c.w, 1e-15f);
+    return kvg__rgb(c.x * k, c.y * k, c.z * k);
+}
+
+__host__ __device__ static koi_f32_4 kvg__blend(const koi_f32_4 backdrop, const koi_f32_4 src, const unsigned mix, const unsigned compose)
+{
+    if (mix == kvg_mix_normal && compose == kvg_compose_src_over)
+    {
+        const float k = 1.0f - src.w;
+        return koi_f32_4_make(src.x + backdrop.x * k, src.y + backdrop.y * k, src.z + backdrop.z * k, src.w + backdrop.w * k);
+    }
+    const koi_f32_4 cb = kvg__blend_unpremultiply(backdrop);
+    koi_f32_4 cs = kvg__blend_unpremultiply(src);
+    if (mix != kvg_mix_normal)
+    {
+        const koi_f32_4 mixed = kvg__blend_mix(cb, cs, mix);
+        const float ab = backdrop.w;
+        cs = kvg__rgb(cs.x + (mixed.x - cs.x) * ab, cs.y + (mixed.y - cs.y) * ab, cs.z + (mixed.z - cs.z) * ab);
+    }
+    if (compose == kvg_compose_src_over)
+    {
+        const float k = 1.0f - src.w;
+        return koi_f32_4_make(
+            backdrop.x * k + cs.x * src.w, backdrop.y * k + cs.y * src.w, backdrop.z * k + cs.z * src.w,
+            src.w + backdrop.w * k
+        );
+    }
+    return kvg__blend_compose(cb, cs, backdrop.w, src.w, compose);
+}
 
 /************** GPU: COARSE ****************/
 
@@ -10624,7 +10803,8 @@ void kvg__coarse(
             const unsigned kind = kvg__paint_texel(paints, draw, 0u).x & KVG__PAINT_KIND_MASK;
             unsigned flags = 0u;
             if ((strips[table[table_at]].widths & KVG__STRIP_RECT) != 0u) flags |= KVG__COARSE_RECT;
-            if (kind == KVG__PAINT_SOLID && color.w >= 1.0f) flags |= KVG__COARSE_OPAQUE;
+            const unsigned mix = kvg__paint_texel(paints, draw, 0u).x & KVG__PAINT_MIX_MASK;
+            if (kind == KVG__PAINT_SOLID && mix == 0u && color.w >= 1.0f) flags |= KVG__COARSE_OPAQUE;
             if (color.w == 0.0f) flags |= KVG__COARSE_CULLED;
             sh_draws[slot] = draw;
             sh_xs[slot] = box.x0 | (box.x1 << 16u);
@@ -10727,12 +10907,12 @@ __device__ static koi_f32_4 kvg__fine_coverage(
     return koi_f32_4_make(a[0], a[1], a[2], a[3]);
 }
 
-__device__ static koi_f32_4 kvg__fine_over(const koi_f32_4 color, const float a, const koi_f32_4 under, const unsigned unorm)
+// color with coverage a mixed over under (src-over)
+__host__ __device__ static koi_f32_4 kvg__fine_blend(const koi_f32_4 color, const float a, const koi_f32_4 under, const unsigned mix, const unsigned unorm)
 {
     koi_f32_4 src = koi_f32_4_make(color.x * a, color.y * a, color.z * a, color.w * a);
     if (unorm != 0u) src = koi_f32_4_make(fminf(src.x, 1.0f), fminf(src.y, 1.0f), fminf(src.z, 1.0f), fminf(src.w, 1.0f));
-    const float k = 1.0f - color.w * a;
-    koi_f32_4 out = koi_f32_4_make(src.x + under.x * k, src.y + under.y * k, src.z + under.z * k, src.w + under.w * k);
+    koi_f32_4 out = kvg__blend(under, src, mix, kvg_compose_src_over);
     if (unorm != 0u) out = koi_f32_4_make(fminf(out.x, 1.0f), fminf(out.y, 1.0f), fminf(out.z, 1.0f), fminf(out.w, 1.0f));
     return out;
 }
@@ -10792,6 +10972,7 @@ void kvg__fine(
         const kvg_bool rgba8 = (t0.x & (KVG__PAINT_KIND_MASK | KVG__PAINT_HDR)) == KVG__PAINT_SOLID;
         const unsigned payload = rgba8 ? t0.y : draw;
         const kvg_bool painted = (t0.x & KVG__PAINT_KIND_MASK) != KVG__PAINT_SOLID;
+        const unsigned mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
         koi_f32_4 x0 = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
         koi_f32_4 x1 = x0;
         if (painted)
@@ -10807,7 +10988,7 @@ void kvg__fine(
             const float sy = (float)(py + r) + 0.5f;
             const koi_f32_2 g = koi_f32_2_make(x0.x * sx + x0.y * sy + x0.z, x1.x * sx + x1.y * sy + x1.z);
             const koi_f32_4 color = kvg__paint_eval(t0.x, payload, g, paints, atlas, ramp);
-            p[r] = kvg__fine_over(color, ar[r], p[r], unorm);
+            p[r] = kvg__fine_blend(color, ar[r], p[r], mix, unorm);
         }
     }
     for (unsigned r = 0u; r < 4u; r++)
