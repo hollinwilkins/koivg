@@ -241,10 +241,31 @@ static void assert_frame_written(void)
     ASSERT_LIST_WRITTEN(kvg__brush_data, koi_u32_4, &e->brush_data, b->brush_data, 0);
 }
 
+// OpenGL ES 2.0 reads back only rgba8unorm textures: not the ramp
+static kvg_bool ramp_readable(void)
+{
+    return koi_context_get_backend(KVG_NULL) != KOI_BACKEND_GLES20;
+}
+
+// the ramp texture's bytes: rgba16float, rows of KVG__RAMP_WIDTH texels
+static kvg_size ramp_capacity(void)
+{
+    return (kvg_size)api->device.ramp_rows * KVG__RAMP_WIDTH * 8u;
+}
+
+static kvg_u8 * read_ramp(void)
+{
+    kvg_u8 * const bytes = malloc(ramp_capacity());
+    TEST_ASSERT_NOT_NULL(bytes);
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.ramp, 0, 0, bytes, 0));
+    return bytes;
+}
+
 static void assert_gradients_written(void)
 {
+    if (!ramp_readable()) return;
     const kvg_size n = api->gradients.colors.len;
-    kvg_u8 * const bytes = read_back(api->device.buffers.gradient_colors, n);
+    kvg_u8 * const bytes = read_ramp();
     if (n > 0) TEST_ASSERT_EQUAL_MEMORY_MESSAGE(api->gradients.colors.items, bytes, n, backend_name);
     free(bytes);
 }
@@ -260,7 +281,7 @@ void test_empty_frame(void)
     koi_dptr(const void) const buffers[] = {
         b->info_buffer, b->path_tags, b->points, b->transforms, b->styles,
         b->coverage_tags, b->draw_tags, b->draw_paints, b->brush_transforms,
-        b->brush_data, b->gradient_colors,
+        b->brush_data,
         b->path_monoids, b->path_reduced, b->coverage_monoids, b->coverage_reduced,
         b->draw_monoids, b->draw_reduced, b->layer_events, b->layer_monoids,
         b->layer_reduced,
@@ -353,13 +374,16 @@ void test_release_frees_the_buffers(void)
 // overwrites the device copy, so a later check shows which bytes were written
 static void scribble_gradients(void)
 {
-    koi_dptr(kvg_u8) const buffer = api->device.buffers.gradient_colors;
-    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memset(buffer, 0xa5, capacity_of(buffer)));
+    kvg_u8 * const bytes = malloc(ramp_capacity());
+    TEST_ASSERT_NOT_NULL(bytes);
+    memset(bytes, 0xa5, ramp_capacity());
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_write(api->device.ramp, 0, 0, bytes, 0));
+    free(bytes);
 }
 
 static kvg_size scribbled_bytes(const kvg_size from, const kvg_size to)
 {
-    kvg_u8 * const bytes = read_back(api->device.buffers.gradient_colors, to);
+    kvg_u8 * const bytes = read_ramp();
     kvg_size n = 0;
     for (kvg_size i = from; i < to; i++) n += bytes[i] == 0xa5;
     free(bytes);
@@ -368,6 +392,7 @@ static kvg_size scribbled_bytes(const kvg_size from, const kvg_size to)
 
 void test_gradient_colors_write_only_what_changed(void)
 {
+    if (!ramp_readable()) TEST_IGNORE_MESSAGE("OpenGL ES 2.0 can't read the ramp back");
     // three ramps fill a buffer with room for a fourth
     gradient(STOPS(stops_a));
     gradient(STOPS(stops_b));
@@ -375,7 +400,7 @@ void test_gradient_colors_write_only_what_changed(void)
     write_frame();
     assert_gradients_written();
     const kvg_size three = api->gradients.colors.len;
-    const kvg_size capacity = capacity_of(api->device.buffers.gradient_colors);
+    const kvg_size capacity = ramp_capacity();
     TEST_ASSERT_EQUAL_UINT32(KVG__CLEAN, api->gradients.colors_dirty_from);
 
     // nothing changed: nothing is written
@@ -393,15 +418,16 @@ void test_gradient_colors_write_only_what_changed(void)
     TEST_ASSERT_EQUAL_UINT32(three, api->gradients.colors_dirty_from);
     scribble_gradients();
     write_frame();
-    TEST_ASSERT_EQUAL_UINT32(capacity, capacity_of(api->device.buffers.gradient_colors));
+    TEST_ASSERT_EQUAL_UINT32(capacity, ramp_capacity());
     TEST_ASSERT_EQUAL_UINT32(three, scribbled_bytes(0, three));
-    kvg_u8 * const bytes = read_back(api->device.buffers.gradient_colors, four);
+    kvg_u8 * const bytes = read_ramp();
     TEST_ASSERT_EQUAL_MEMORY(api->gradients.colors.items + three, bytes + three, four - three);
     free(bytes);
 }
 
 void test_gradient_colors_rewritten_after_eviction(void)
 {
+    if (!ramp_readable()) TEST_IGNORE_MESSAGE("OpenGL ES 2.0 can't read the ramp back");
     gradient(STOPS(stops_a));
     gradient(STOPS(stops_b));
     gradient(STOPS(stops_c));
@@ -423,18 +449,19 @@ void test_gradient_colors_rewritten_after_eviction(void)
     assert_gradients_written();
 }
 
-void test_gradient_colors_rewritten_when_the_buffer_grows(void)
+void test_gradient_colors_rewritten_when_the_ramp_grows(void)
 {
+    if (!ramp_readable()) TEST_IGNORE_MESSAGE("OpenGL ES 2.0 can't read the ramp back");
     gradient(STOPS(stops_a));
     write_frame();
-    const kvg_size capacity = capacity_of(api->device.buffers.gradient_colors);
+    const kvg_size capacity = ramp_capacity();
 
     next_frame();
     gradient(STOPS(stops_a));
     gradient(STOPS(stops_b));
     gradient(STOPS(stops_c));
     TEST_ASSERT_TRUE(api->gradients.colors.len > capacity);
-    // only b and c are dirty, but the new buffer needs a too
+    // only b and c are dirty, but the new texture needs a too
     TEST_ASSERT_TRUE(api->gradients.colors_dirty_from > 0);
     write_frame();
     assert_gradients_written();
@@ -551,7 +578,7 @@ static void run_all(void)
     RUN_TEST(test_release_frees_the_buffers);
     RUN_TEST(test_gradient_colors_write_only_what_changed);
     RUN_TEST(test_gradient_colors_rewritten_after_eviction);
-    RUN_TEST(test_gradient_colors_rewritten_when_the_buffer_grows);
+    RUN_TEST(test_gradient_colors_rewritten_when_the_ramp_grows);
     RUN_TEST(test_scans_run_on_the_written_buffers);
 }
 

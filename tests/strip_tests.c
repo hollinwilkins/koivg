@@ -192,7 +192,7 @@ static kvg__bump run_until_it_fits(void)
             TEST_ASSERT_EQUAL(kvg_ok, kvg__device_locations_capacity(&api->device, &locations_capacity));
             if (bump.locations > locations_capacity)
             {
-                TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->alphas, bump.locations * 4u * sizeof(kvg_u32), KVG_NULL));
+                TEST_ASSERT_EQUAL(kvg_ok, kvg__device_alphas_reserve(&api->device, bump.locations));
             }
             else
             {
@@ -216,8 +216,11 @@ static strip_frame read_frame(const kvg__bump bump)
     f.strips_n = bump.strips;
     f.lines = read_back(b->lines, f.lines_n * sizeof(kvg__line));
     f.strips = read_back(b->strips, f.strips_n * sizeof(kvg__strip));
-    f.alphas_n = buffer_size(b->alphas) / sizeof(kvg_u32);
-    f.alphas = read_back(b->alphas, f.alphas_n * sizeof(kvg_u32));
+    // the alpha texture, a location's 4 columns a texel
+    f.alphas_n = (kvg_size)api->device.alphas_rows * KVG__ALPHAS_TEXTURE_WIDTH * 4u;
+    f.alphas = malloc(f.alphas_n * sizeof(kvg_u32));
+    TEST_ASSERT_NOT_NULL(f.alphas);
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.alphas, 0, 0, f.alphas, 0));
 
     // each draw's clip bounds, resolved: its layer_clips entry or the viewport
     kvg_u32 * const indices = read_back(b->draw_clip_indices, f.draws_n * sizeof(kvg_u32));
@@ -783,16 +786,16 @@ void test_overflow(void)
 void test_location_overflow(void)
 {
     fill_only(kvg_fill_non_zero);
-    for (int i = 0; i < 40; i++) circle(30.0f + (float)(i % 10) * 98.0f, 30.0f + (float)(i / 10) * 60.0f, 25.0f);
+    for (int i = 0; i < 40; i++) circle(30.0f + (float)(i % 10) * 98.0f, 30.0f + (float)(i / 10) * 60.0f, 60.0f);
     strip_frame f = strip_frame_run();
     const kvg_u32 needed = read_bump().locations;
     const kvg_u32 strips_n = f.strips_n;
-    TEST_ASSERT_TRUE(needed > 64);
+    // more than the alpha texture's smallest capacity, a row
+    TEST_ASSERT_TRUE(needed > KVG__ALPHAS_TEXTURE_WIDTH);
     free_frame(&f);
 
-    kvg__frame_buffers * const b = &api->device.buffers;
-    kvg__gpu_buffer_free((koi_dptr(void) *)&b->alphas);
-    TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->alphas, 64 * 4 * sizeof(kvg_u32), KVG_NULL));
+    kvg__device_alphas_free(&api->device);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_alphas_reserve(&api->device, 64));
     run_pipeline();
     kvg__bump bump = read_bump();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(kvg__bump_stage_strip, bump.failed, backend_name);

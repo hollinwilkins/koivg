@@ -129,6 +129,7 @@ static void run_pipeline(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg__path_tag_scan_launch(b->path_tags, b->path_reduced, b->path_monoids, b->info.path_tags_n));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__coverage_tag_scan_launch(b->coverage_tags, b->coverage_reduced, b->coverage_monoids, b->info.draws_n));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__draw_tag_scan_launch(b->draw_tags, b->draw_reduced, b->draw_monoids, b->info.draws_n));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__paint_decode_launch(device));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__layer_scan_launch(
         b->draw_tags, b->draw_monoids, b->layer_events, b->layer_reduced, b->layer_monoids,
         b->layer_block_min, b->layer_links, b->info.draws_n, b->info.layers_n
@@ -153,7 +154,7 @@ static kvg__bump run_until_it_fits(void)
         TEST_ASSERT_EQUAL(kvg_ok, kvg__device_locations_capacity(&api->device, &locations_capacity));
         if (bump.failed & kvg__bump_stage_flatten) TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->lines, bump.lines * sizeof(kvg__line), KVG_NULL));
         else if (bump.failed & kvg__bump_stage_tile) TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->tiles, bump.tiles * sizeof(kvg__tile), KVG_NULL));
-        else if (bump.locations > locations_capacity) TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->alphas, bump.locations * 4u * sizeof(kvg_u32), KVG_NULL));
+        else if (bump.locations > locations_capacity) TEST_ASSERT_EQUAL(kvg_ok, kvg__device_alphas_reserve(&api->device, bump.locations));
         else TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(b->strips, bump.strips * sizeof(kvg__strip), KVG_NULL));
         run_pipeline();
         bump = read_bump();
@@ -205,37 +206,36 @@ static float * composite(const kvg__bump bump)
 {
     const kvg__frame_buffers * const b = &api->device.buffers;
     kvg__strip * const strips = read_back(b->strips, bump.strips * sizeof(kvg__strip));
-    kvg_size alphas_size = 0;
-    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_get_size(b->alphas, &alphas_size));
-    kvg_u32 * const alphas = read_back(b->alphas, alphas_size);
+    // the alpha texture, a location's 4 columns a texel
+    kvg_u32 * const alphas = malloc((size_t)api->device.alphas_rows * KVG__ALPHAS_TEXTURE_WIDTH * 4u * sizeof(kvg_u32));
+    TEST_ASSERT_NOT_NULL(alphas);
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.alphas, 0, 0, alphas, 0));
 
-    // what paint other than solid colors reads, evaluated per pixel as the
-    // fragment shader does
+    // each draw's decoded paint, evaluated per pixel as the fragment shader does
     const kvg__frame_info info = b->info;
     kvg__draw_tag * const draw_tags = read_back(b->draw_tags, info.draws_n * sizeof(kvg__draw_tag));
-    kvg__draw_monoid * const draw_monoids = read_back(b->draw_monoids, info.draws_n * sizeof(kvg__draw_monoid));
-    kvg_u32 * const draw_paints = read_back(b->draw_paints, info.draw_paints_n * sizeof(kvg_u32));
-    koi_u32_4 * const brush_data = read_back(b->brush_data, info.brush_data_n * sizeof(koi_u32_4));
-    kvg_transform * const brush_transforms = read_back(b->brush_transforms, info.brush_transforms_n * sizeof(kvg_transform));
-    kvg_u32 * const gradient_colors = read_back(b->gradient_colors, info.gradient_texels_n * 8u);
+    // the paint texture, KVG__PAINT_TEXELS a draw
+    kvg__paint * const paints = malloc((size_t)api->device.paints_rows * KVG__PAINT_TEXTURE_WIDTH * sizeof(koi_u32_4));
+    TEST_ASSERT_NOT_NULL(paints);
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.paints, 0, 0, paints, 0));
     kvg_size coverage_data_size = 0;
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_get_size(b->coverage_data, &coverage_data_size));
     koi_u32_4 * const coverage_data = read_back(b->coverage_data, coverage_data_size);
-    // OpenGL ES 2.0 reads the ramps from a texture in the target's format
-    if (is_gles() && api->options.target_format == kvg_target_format_rgba8)
+
+    // the ramps as the fragment shader reads them: OpenGL ES 2.0's are in the
+    // target's format
+    const kvg_u16 * const halves = (const kvg_u16 *)api->gradients.colors.items;
+    float * const ramp = malloc(((size_t)info.gradient_texels_n + 1u) * 4u * sizeof(float));
+    TEST_ASSERT_NOT_NULL(ramp);
+    const kvg_bool ramp_unorm = is_gles() && api->options.target_format == kvg_target_format_rgba8;
+    for (kvg_u32 i = 0; i < info.gradient_texels_n * 4u; i++)
     {
-        for (kvg_u32 i = 0; i < info.gradient_texels_n; i++)
-        {
-            float c[4];
-            for (int k = 0; k < 4; k++)
-            {
-                const kvg_u32 word = gradient_colors[i * 2u + (kvg_u32)k / 2u];
-                const float v = fminf(fmaxf(half_to_float((kvg_u16)(k % 2 == 0 ? word & 0xffffu : word >> 16u)), 0.0f), 1.0f);
-                c[k] = (float)(kvg_u8)(v * 255.0f + 0.5f) / 255.0f;
-            }
-            kvg__float_to_halves(c, (kvg_u16 *)&gradient_colors[i * 2u]);
-        }
+        const float v = half_to_float(halves[i]);
+        ramp[i] = ramp_unorm ? (float)(kvg_u8)(fminf(fmaxf(v, 0.0f), 1.0f) * 255.0f + 0.5f) / 255.0f : v;
     }
+    kvg__host_ramp = (kvg__host_ramp_copy){ .texels = ramp };
+    kvg__host_coverage = (kvg__host_coverage_copy){ .words = coverage_data };
+    kvg__host_paints = (kvg__host_paints_copy){ .texels = (const koi_u32_4 *)paints };
 
     // unorm targets clamp what the shader writes, and what blending makes
     const kvg_bool unorm = api->options.target_format == kvg_target_format_rgba8;
@@ -245,9 +245,8 @@ static float * composite(const kvg__bump bump)
     {
         const kvg__strip strip = strips[s];
         TEST_ASSERT_TRUE(strip.coverage_index < colors_n);
-        const kvg__draw_tag tag = draw_tags[strip.coverage_index];
-        const kvg_u32 kind = tag & kvg__draw_tag_kind_mask;
-        const kvg_bool painted = kind != kvg__draw_tag_solid;
+        const kvg_bool painted = (draw_tags[strip.coverage_index] & kvg__draw_tag_kind_mask) != kvg__draw_tag_solid;
+        const kvg__paint paint = paints[strip.coverage_index];
         kvg__host_atlas = sources[strip.coverage_index].texels != KVG_NULL ? sources[strip.coverage_index] : atlas;
         const kvg_u32 x = strip.xy & 0xffffu;
         const kvg_u32 y = strip.xy >> 16u;
@@ -260,22 +259,21 @@ static float * composite(const kvg__bump bump)
             if (!rect && !(kvg__strip_rows(strip) & (1u << r))) continue;
             for (kvg_u32 i = 0; i < width; i++)
             {
-                float paint[4];
+                const float px = (float)(x + i) + 0.5f;
+                const float py = (float)(y + r) + 0.5f;
+                float color_painted[4];
                 const float * color = colors[strip.coverage_index];
                 if (painted)
                 {
-                    const koi_f32_4 c = kvg__paint_at(
-                        tag, draw_monoids[strip.coverage_index], draw_paints, brush_data, brush_transforms, gradient_colors, KVG_NULL,
-                        koi_f32_2_make((float)(x + i) + 0.5f, (float)(y + r) + 0.5f)
-                    );
-                    paint[0] = c.x, paint[1] = c.y, paint[2] = c.z, paint[3] = c.w;
-                    color = paint;
+                    const koi_f32_4 x0 = kvg__u32_4_as_f32_4(paint.t2);
+                    const koi_f32_4 x1 = kvg__u32_4_as_f32_4(paint.t3);
+                    const koi_f32_2 g = koi_f32_2_make(x0.x * px + x0.y * py + x0.z, x1.x * px + x1.y * py + x1.z);
+                    const koi_f32_4 c = kvg__paint_eval(paint.t0.x, strip.coverage_index, g, KVG_NULL, KVG_NULL, KVG_NULL);
+                    color_painted[0] = c.x, color_painted[1] = c.y, color_painted[2] = c.z, color_painted[3] = c.w;
+                    color = color_painted;
                 }
                 float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
-                if (rect)
-                {
-                    a = kvg__analytic_coverage(coverage_data, strip.alpha, koi_f32_2_make((float)(x + i) + 0.5f, (float)(y + r) + 0.5f), KVG_NULL, KVG_NULL, KVG_NULL);
-                }
+                if (rect) a = kvg__analytic_coverage(KVG_NULL, strip.alpha, koi_f32_2_make(px, py), KVG_NULL, KVG_NULL, KVG_NULL);
                 float * const p = &pixels[((size_t)(y + r) * WIDTH + x + i) * 4];
                 const float sa = color[3] * a;
                 for (int k = 0; k < 4; k++)
@@ -288,14 +286,14 @@ static float * composite(const kvg__bump bump)
         }
     }
     kvg__host_atlas = atlas;
+    kvg__host_ramp = (kvg__host_ramp_copy){0};
+    kvg__host_coverage = (kvg__host_coverage_copy){0};
+    kvg__host_paints = (kvg__host_paints_copy){0};
     free(strips);
     free(alphas);
     free(draw_tags);
-    free(draw_monoids);
-    free(draw_paints);
-    free(brush_data);
-    free(brush_transforms);
-    free(gradient_colors);
+    free(paints);
+    free(ramp);
     free(coverage_data);
     return pixels;
 }
@@ -514,7 +512,7 @@ void test_failed_frame_draws_nothing(void)
 
     kvg_u32 args[4];
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(args, b->draw_args, sizeof(args)));
-    TEST_ASSERT_EQUAL_UINT32(6, args[0]);
+    TEST_ASSERT_EQUAL_UINT32(4, args[0]);
     TEST_ASSERT_EQUAL_UINT32(0, args[1]);
 
     clear_target();
