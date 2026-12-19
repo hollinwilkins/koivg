@@ -92,6 +92,11 @@ void tearDown(void)
     release_api();
 }
 
+static kvg_bool is_gles(void)
+{
+    return koi_context_get_backend(KVG_NULL) == KOI_BACKEND_GLES20;
+}
+
 static void * read_back(koi_dptr(const void) const buffer, const kvg_size n)
 {
     void * const host = malloc(n > 0 ? n : 1);
@@ -212,6 +217,21 @@ static float * composite(const kvg__bump bump)
     koi_u32_4 * const brush_data = read_back(b->brush_data, info.brush_data_n * sizeof(koi_u32_4));
     kvg_transform * const brush_transforms = read_back(b->brush_transforms, info.brush_transforms_n * sizeof(kvg_transform));
     kvg_u32 * const gradient_colors = read_back(b->gradient_colors, info.gradient_texels_n * 8u);
+    // OpenGL ES 2.0 reads the ramps from a texture in the target's format
+    if (is_gles() && api->options.target_format == kvg_target_format_rgba8)
+    {
+        for (kvg_u32 i = 0; i < info.gradient_texels_n; i++)
+        {
+            float c[4];
+            for (int k = 0; k < 4; k++)
+            {
+                const kvg_u32 word = gradient_colors[i * 2u + (kvg_u32)k / 2u];
+                const float v = fminf(fmaxf(half_to_float((kvg_u16)(k % 2 == 0 ? word & 0xffffu : word >> 16u)), 0.0f), 1.0f);
+                c[k] = (float)(kvg_u8)(v * 255.0f + 0.5f) / 255.0f;
+            }
+            kvg__float_to_halves(c, (kvg_u16 *)&gradient_colors[i * 2u]);
+        }
+    }
 
     // unorm targets clamp what the shader writes, and what blending makes
     const kvg_bool unorm = api->options.target_format == kvg_target_format_rgba8;
@@ -834,12 +854,16 @@ void test_external_textures(void)
         }
     }
     for (int i = 0; i < 4 * 3 * 4; i++) a_texels[i] = (float)lrintf(a_texels[i] * 255.0f) / 255.0f;
-    // 2x2, HDR
+    // 2x2, HDR (8 bits, clamped, on OpenGL ES 2.0)
     float b_texels[2 * 2 * 4] = { 3, 0.5f, 0, 1,  0, 2, 0.25f, 1,  0.5f, 0, 0.5f, 0.5f,  1, 1, 1, 1 };
+    if (is_gles())
+    {
+        for (int i = 0; i < 2 * 2 * 4; i++) b_texels[i] = (float)lrintf(fminf(b_texels[i], 1.0f) * 255.0f) / 255.0f;
+    }
 
     kvg__host_atlas_copy a_copy, b_copy;
     koi_texture * const a = external_texture(KOI_FORMAT_RGBA8_UNORM, 4, 3, a_texels, &a_copy);
-    koi_texture * const b = external_texture(KOI_FORMAT_RGBA16_FLOAT, 2, 2, b_texels, &b_copy);
+    koi_texture * const b = external_texture(is_gles() ? KOI_FORMAT_RGBA8_UNORM : KOI_FORMAT_RGBA16_FLOAT, 2, 2, b_texels, &b_copy);
     const kvg_u32 id = upload_test_image();
     no_stroke();
 
@@ -1096,6 +1120,27 @@ static kvg_result try_init(const kvg_target_format format, const kvg_u16 atlas_w
 // kvg_api_init checks the options against the context: an atlas narrower
 // than a wide tile, or larger than its textures, and a half-float target it
 // can't render to, are errors
+// no array textures on OpenGL ES 2.0: a layer past 0, or atlas layers
+void test_gles_rejects_layers(void)
+{
+    koi_texture * texture = KVG_NULL;
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_create(koi_texture_desc(.width = 2, .height = 2), &texture));
+    const kvg_texture layered = { .texture = texture, .layer = 1 };
+    kvg_brush brush;
+    TEST_ASSERT_EQUAL(kvg_error, kvg_create_texture_brush(&layered, &brush));
+    koi_texture_destroy(texture);
+
+    kvg_options options = options_for(default_format);
+    options.atlas_layers = 2;
+    kvg_size required_size = 0;
+    kvg_api * other = KVG_NULL;
+    TEST_ASSERT_EQUAL(kvg_alloc, kvg_api_init(&other, &options, 0, KVG_NULL, &required_size));
+    void * const buffer = malloc(required_size);
+    TEST_ASSERT_EQUAL(kvg_error, kvg_api_init(&other, &options, required_size, buffer, &required_size));
+    free(buffer);
+    kvg_set_api(api);
+}
+
 void test_gles_init_checks(void)
 {
     koi_limits limits;
@@ -1188,6 +1233,9 @@ int main(void)
             RUN_TEST(test_viewport);
             RUN_TEST(test_failed_frame_draws_nothing);
             RUN_TEST(test_rgba8_target);
+            RUN_TEST(test_gradients);
+            RUN_TEST(test_images);
+            RUN_TEST(test_external_textures);
             RUN_TEST(test_end_frame_reruns);
             RUN_TEST(test_end_frame_empty);
             RUN_TEST(test_gles_atlas_rows);
@@ -1195,6 +1243,7 @@ int main(void)
             RUN_TEST(test_gles_probe);
         }
         RUN_TEST(test_gles_init_checks);
+        RUN_TEST(test_gles_rejects_layers);
         koi_context_destroy(gpu);
     }
 #endif
