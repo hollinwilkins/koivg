@@ -26,11 +26,13 @@ static const char * backend_name = "";
 static void * api_buffer;
 static kvg_api * api;
 static kvg_target_format default_format = kvg_target_format_default;
+// draw_and_check draws with coarse rendering, not the fast path
+static kvg_bool use_coarse;
 
 #define KAPPA 0.5522847498f
-#define WIDTH 320
-#define HEIGHT 200
-#define MAX_DRAWS 256
+static int target_w = 320;
+static int target_h = 200;
+#define MAX_DRAWS 1024
 
 // each draw's color, premultiplied, as the encoder quantizes it
 static float colors[MAX_DRAWS][4];
@@ -41,7 +43,7 @@ static kvg__host_atlas_copy sources[MAX_DRAWS];
 static kvg_options options_for(const kvg_target_format format)
 {
     return (kvg_options){
-        .max_dimensions = { .x = WIDTH, .y = HEIGHT },
+        .max_dimensions = { .x = target_w, .y = target_h },
         .target_format = format,
         .path_capacity = 64 * 1024,
         .frame_capacity = 16 * 1024 * 1024,
@@ -171,19 +173,19 @@ static float half_to_float(const kvg_u16 h)
 // the backing texture as floats, 4 per pixel
 static float * read_target(void)
 {
-    float * const pixels = malloc((size_t)WIDTH * HEIGHT * 4 * sizeof(float));
+    float * const pixels = malloc((size_t)target_w * target_h * 4 * sizeof(float));
     if (api->options.target_format == kvg_target_format_rgba8)
     {
-        kvg_u8 * const raw = malloc((size_t)WIDTH * HEIGHT * 4);
+        kvg_u8 * const raw = malloc((size_t)target_w * target_h * 4);
         TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.target, 0, 0, raw, 0));
-        for (size_t i = 0; i < (size_t)WIDTH * HEIGHT * 4; i++) pixels[i] = raw[i] / 255.0f;
+        for (size_t i = 0; i < (size_t)target_w * target_h * 4; i++) pixels[i] = raw[i] / 255.0f;
         free(raw);
     }
     else
     {
-        kvg_u16 * const raw = malloc((size_t)WIDTH * HEIGHT * 4 * sizeof(kvg_u16));
+        kvg_u16 * const raw = malloc((size_t)target_w * target_h * 4 * sizeof(kvg_u16));
         TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.target, 0, 0, raw, 0));
-        for (size_t i = 0; i < (size_t)WIDTH * HEIGHT * 4; i++) pixels[i] = half_to_float(raw[i]);
+        for (size_t i = 0; i < (size_t)target_w * target_h * 4; i++) pixels[i] = half_to_float(raw[i]);
         free(raw);
     }
     return pixels;
@@ -221,7 +223,7 @@ static float * composite(const kvg__bump bump)
 
     // unorm targets clamp what the shader writes, and what blending makes
     const kvg_bool unorm = api->options.target_format == kvg_target_format_rgba8;
-    float * const pixels = calloc((size_t)WIDTH * HEIGHT * 4, sizeof(float));
+    float * const pixels = calloc((size_t)target_w * target_h * 4, sizeof(float));
     const kvg__host_atlas_copy atlas = kvg__host_atlas;
     for (kvg_u32 s = 0; s < bump.strips; s++)
     {
@@ -256,7 +258,7 @@ static float * composite(const kvg__bump bump)
                 }
                 float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
                 if (rect) a = kvg__analytic_coverage(KVG_NULL, strip.alpha, koi_f32_2_make(px, py), KVG_NULL, KVG_NULL, KVG_NULL);
-                float * const p = &pixels[((size_t)(y + r) * WIDTH + x + i) * 4];
+                float * const p = &pixels[((size_t)(y + r) * target_w + x + i) * 4];
                 const float sa = color[3] * a;
                 for (int k = 0; k < 4; k++)
                 {
@@ -289,13 +291,13 @@ static float * check_target(const kvg__bump bump)
     // rgba8 rounds each blend; half floats keep 11 bits
     const float tolerance = api->options.target_format == kvg_target_format_rgba8 ? 2.5f / 255.0f : 1.5f / 255.0f;
     kvg_u32 wrong = 0;
-    for (size_t i = 0; i < (size_t)WIDTH * HEIGHT * 4; i++)
+    for (size_t i = 0; i < (size_t)target_w * target_h * 4; i++)
     {
         if (fabsf(actual[i] - expected[i]) <= tolerance) continue;
         if (wrong < 8)
         {
             printf("%s: pixel %zu, %zu channel %zu: %f, expected %f\n",
-                backend_name, (i / 4) % WIDTH, (i / 4) / WIDTH, i % 4, actual[i], expected[i]);
+                backend_name, (i / 4) % target_w, (i / 4) / target_w, i % 4, actual[i], expected[i]);
         }
         wrong++;
     }
@@ -309,15 +311,31 @@ static float * check_target(const kvg__bump bump)
 // draws the frame and checks the texture against the composite
 static float * draw_and_check(void)
 {
-    const kvg__bump bump = run_until_it_fits();
+    kvg__bump bump = run_until_it_fits();
     clear_target();
-    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_draw(&api->device, &api->options));
+    if (!use_coarse)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg__device_draw(&api->device, &api->options));
+        return check_target(bump);
+    }
+    // coarse's buffers grow from what it asked for, and the frame reruns
+    for (int attempt = 0;; attempt++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg__device_draw_coarse(&api->device, &api->options));
+        const kvg__bump drawn = read_bump();
+        if (drawn.failed == 0u) break;
+        TEST_ASSERT_TRUE_MESSAGE(attempt < 3, backend_name);
+        TEST_ASSERT_EQUAL_UINT32(0, drawn.failed & ~(kvg__bump_stage_table | kvg__bump_stage_ptcl));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg__device_grow(&api->device, &drawn));
+        bump = run_until_it_fits();
+        clear_target();
+    }
     return check_target(bump);
 }
 
 static void check_pixel(const float * const pixels, const int x, const int y, const float r, const float g, const float b, const float a)
 {
-    const float * const p = &pixels[((size_t)y * WIDTH + x) * 4];
+    const float * const p = &pixels[((size_t)y * target_w + x) * 4];
     char message[160];
     snprintf(message, sizeof(message), "%s: pixel %d, %d is %f %f %f %f", backend_name, x, y, p[0], p[1], p[2], p[3]);
     TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2.5f / 255.0f, r, p[0], message);
@@ -500,7 +518,7 @@ void test_failed_frame_draws_nothing(void)
     clear_target();
     TEST_ASSERT_EQUAL(kvg_ok, kvg__device_draw(&api->device, &api->options));
     float * const pixels = read_target();
-    for (size_t i = 0; i < (size_t)WIDTH * HEIGHT * 4; i++) TEST_ASSERT_EQUAL_FLOAT(0.0f, pixels[i]);
+    for (size_t i = 0; i < (size_t)target_w * target_h * 4; i++) TEST_ASSERT_EQUAL_FLOAT(0.0f, pixels[i]);
     free(pixels);
 }
 
@@ -634,8 +652,8 @@ void test_gradients(void)
     check_pixel(pixels, 100, 15, 0, 0, 1, 1);
     // past the line's end at 60, repeat starts over at red and reflect
     // turns back from blue (pixel 61's center is 1/27 of the way in)
-    const float * const repeat = &pixels[((size_t)45 * WIDTH + 61) * 4];
-    const float * const reflect = &pixels[((size_t)75 * WIDTH + 61) * 4];
+    const float * const repeat = &pixels[((size_t)45 * target_w + 61) * 4];
+    const float * const reflect = &pixels[((size_t)75 * target_w + 61) * 4];
     TEST_ASSERT_TRUE(repeat[0] > 0.9f && repeat[2] < 0.1f);
     TEST_ASSERT_TRUE(reflect[2] > 0.9f && reflect[0] < 0.1f);
     free(pixels);
@@ -1085,15 +1103,15 @@ void test_blurs(void)
     float * const pixels = draw_and_check();
     TEST_ASSERT_EQUAL_UINT32(4, rect_strips());
 
-    const float * const center = &pixels[((size_t)50 * WIDTH + 60) * 4];
+    const float * const center = &pixels[((size_t)50 * target_w + 60) * 4];
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 1.0f, center[3]);
     // the ring: covered on it, open inside the inner rect (where only the
     // inverted blur's shade, drawn last, is)
     check_pixel(pixels, 137, 60, 0.0f, 0.25f, 0.5f, 1.0f);
     check_pixel(pixels, 180, 60, 0.0f, 0.0f, 0.0f, 0.5f);
     // inverted: the half-transparent shade outside, none in the middle
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.5f, pixels[((size_t)195 * WIDTH + 10) * 4 + 3]);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, pixels[((size_t)150 * WIDTH + 100) * 4 + 3]);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.5f, pixels[((size_t)195 * target_w + 10) * 4 + 3]);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, pixels[((size_t)150 * target_w + 100) * 4 + 3]);
     free(pixels);
 }
 
@@ -1320,6 +1338,43 @@ void test_analytic_takes_no_alphas(void)
 
 /************** the frame driver ****************/
 
+// Coarse over several bins (KVG__BIN_TILES_X x KVG__BIN_TILES_Y wide tiles)
+// and chunks of draws: translucent shapes everywhere, hundreds piled on one
+// spot (their wide tiles' commands jump to more words, and those grow), and
+// an opaque rect covering whole wide tiles part way through.
+void test_coarse_bins(void)
+{
+    release_api();
+    target_w = 1300;
+    target_h = 300;
+    init_api(default_format);
+    no_stroke();
+    for (int i = 0; i < 300; i++)
+    {
+        const kvg_color fill = rgba((float)(i % 7) / 6.0f, (float)(i % 5) / 4.0f, (float)(i % 3) / 2.0f, 0.6f);
+        fill_with(fill);
+        record_color(fill);
+        circle(20.0f + (float)(i * 37 % 1260), 20.0f + (float)(i * 53 % 260), 6.0f + (float)(i % 9));
+    }
+    const kvg_color opaque = rgba(0.1f, 0.3f, 0.9f, 1.0f);
+    fill_with(opaque);
+    record_color(opaque);
+    rect_path(256.0f, 40.0f, 856.0f, 120.0f);
+    for (int i = 0; i < 400; i++)
+    {
+        const kvg_color fill = rgba((float)(i % 4) / 3.0f, 0.5f, (float)(i % 6) / 5.0f, 0.05f);
+        fill_with(fill);
+        record_color(fill);
+        rect_path(500.0f + (float)(i % 10), 60.0f + (float)(i % 7), 900.0f - (float)(i % 13), 110.0f);
+    }
+    float * const pixels = draw_and_check();
+    free(pixels);
+    release_api();
+    target_w = 320;
+    target_h = 200;
+    init_api(default_format);
+}
+
 static kvg_frame_stats frame_stats(void)
 {
     kvg_frame_stats stats;
@@ -1349,7 +1404,7 @@ static void end_frame_cleared(void)
 static void check_blank(void)
 {
     float * const pixels = read_target();
-    for (size_t i = 0; i < (size_t)WIDTH * HEIGHT * 4; i++) TEST_ASSERT_EQUAL_FLOAT(0.0f, pixels[i]);
+    for (size_t i = 0; i < (size_t)target_w * target_h * 4; i++) TEST_ASSERT_EQUAL_FLOAT(0.0f, pixels[i]);
     free(pixels);
 }
 
@@ -1419,6 +1474,7 @@ void test_end_frame_empty(void)
 
 int main(void)
 {
+    static char coarse_name[64];
     UNITY_BEGIN();
 
     // the first GPU backend that starts (KOI_BACKEND picks one)
@@ -1456,6 +1512,27 @@ int main(void)
         RUN_TEST(test_end_frame_reruns);
         RUN_TEST(test_end_frame_next_frame);
         RUN_TEST(test_end_frame_empty);
+
+        // the same frames with coarse rendering
+        use_coarse = kvg_true;
+        snprintf(coarse_name, sizeof(coarse_name), "%s (coarse)", backend_name);
+        backend_name = coarse_name;
+        printf("GPU backend: %s\n", backend_name);
+        RUN_TEST(test_draw_order_and_blending);
+        RUN_TEST(test_scene);
+        RUN_TEST(test_hdr_color);
+        RUN_TEST(test_viewport);
+        RUN_TEST(test_rgba8_target);
+        RUN_TEST(test_gradients);
+        RUN_TEST(test_images);
+        RUN_TEST(test_external_textures);
+        RUN_TEST(test_external_texture_array_layer);
+        RUN_TEST(test_rects);
+        RUN_TEST(test_blurs);
+        RUN_TEST(test_masks);
+        RUN_TEST(test_slugs);
+        RUN_TEST(test_coarse_bins);
+        use_coarse = kvg_false;
         koi_context_destroy(gpu);
     }
     else
