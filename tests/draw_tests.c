@@ -39,6 +39,8 @@ static kvg_point_u16 alpha_atlas_dimensions;
 // each draw's color, premultiplied, as the encoder quantizes it
 static float colors[MAX_DRAWS][4];
 static kvg_u32 colors_n;
+// each draw's external texture, for the composite (texels NULL: the atlas)
+static kvg__host_atlas_copy sources[MAX_DRAWS];
 
 static kvg_options options_for(const kvg_target_format format)
 {
@@ -214,6 +216,7 @@ static float * composite(const kvg__bump bump)
     // unorm targets clamp what the shader writes, and what blending makes
     const kvg_bool unorm = api->options.target_format == kvg_target_format_rgba8;
     float * const pixels = calloc((size_t)WIDTH * HEIGHT * 4, sizeof(float));
+    const kvg__host_atlas_copy atlas = kvg__host_atlas;
     for (kvg_u32 s = 0; s < bump.strips; s++)
     {
         const kvg__strip strip = strips[s];
@@ -221,6 +224,7 @@ static float * composite(const kvg__bump bump)
         const kvg__draw_tag tag = draw_tags[strip.coverage_index];
         const kvg_u32 kind = tag & kvg__draw_tag_kind_mask;
         const kvg_bool painted = kind != kvg__draw_tag_solid;
+        kvg__host_atlas = sources[strip.coverage_index].texels != KVG_NULL ? sources[strip.coverage_index] : atlas;
         const kvg_u32 x = strip.xy & 0xffffu;
         const kvg_u32 y = strip.xy >> 16u;
         const kvg_u32 dense = kvg__strip_dense(strip);
@@ -253,6 +257,7 @@ static float * composite(const kvg__bump bump)
             }
         }
     }
+    kvg__host_atlas = atlas;
     free(strips);
     free(alphas);
     free(draw_tags);
@@ -324,6 +329,7 @@ static void record_color(const kvg_color color)
         colors[colors_n][k] = c * a;
     }
     colors[colors_n][3] = a;
+    sources[colors_n] = (kvg__host_atlas_copy){0};
     colors_n++;
 }
 
@@ -766,6 +772,171 @@ void test_images(void)
     free(atlas);
 }
 
+/************** external textures ****************/
+
+static koi_texture * external_texture(
+    const koi_format format, const int width, const int height,
+    const float * const texels, kvg__host_atlas_copy * const copy
+)
+{
+    koi_texture * texture = KVG_NULL;
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_create(koi_texture_desc(.format = format, .width = width, .height = height), &texture));
+    const int n = width * height * 4;
+    if (format == KOI_FORMAT_RGBA8_UNORM)
+    {
+        kvg_u8 * const raw = malloc((size_t)n);
+        for (int i = 0; i < n; i++) raw[i] = (kvg_u8)lrintf(texels[i] * 255.0f);
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_write(texture, 0, 0, raw, 0));
+        free(raw);
+    }
+    else
+    {
+        kvg_u16 * const raw = malloc((size_t)n * sizeof(kvg_u16));
+        for (int i = 0; i < n; i += 4) kvg__float_to_halves(texels + i, raw + i);
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_write(texture, 0, 0, raw, 0));
+        free(raw);
+    }
+    *copy = (kvg__host_atlas_copy){ .texels = texels, .width = width, .height = height };
+    return texture;
+}
+
+static void fill_texture(const kvg_texture * const texture, const kvg__host_atlas_copy source)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_texture(texture));
+    const kvg_u32 draw = colors_n;
+    record_painted();
+    sources[draw] = source;
+}
+
+static void fill_image(const kvg_image * const image)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_image(image));
+    record_painted();
+}
+
+// Atlas images and two external textures (8-bit and HDR half floats)
+// interleaved and overlapping: five spans that keep the draw order across
+// them.
+void test_external_textures(void)
+{
+    // 4x3, premultiplied: opaque across the top, fading below
+    float a_texels[4 * 3 * 4];
+    for (int y = 0; y < 3; y++)
+    {
+        for (int x = 0; x < 4; x++)
+        {
+            float * const t = &a_texels[(y * 4 + x) * 4];
+            const float alpha = (float)(255 - y * 85) / 255.0f;
+            t[0] = (float)(x * 60) / 255.0f * alpha;
+            t[1] = (float)(200 - x * 50) / 255.0f * alpha;
+            t[2] = (float)(y * 100) / 255.0f * alpha;
+            t[3] = alpha;
+        }
+    }
+    for (int i = 0; i < 4 * 3 * 4; i++) a_texels[i] = (float)lrintf(a_texels[i] * 255.0f) / 255.0f;
+    // 2x2, HDR
+    float b_texels[2 * 2 * 4] = { 3, 0.5f, 0, 1,  0, 2, 0.25f, 1,  0.5f, 0, 0.5f, 0.5f,  1, 1, 1, 1 };
+
+    kvg__host_atlas_copy a_copy, b_copy;
+    koi_texture * const a = external_texture(KOI_FORMAT_RGBA8_UNORM, 4, 3, a_texels, &a_copy);
+    koi_texture * const b = external_texture(KOI_FORMAT_RGBA16_FLOAT, 2, 2, b_texels, &b_copy);
+    const kvg_u32 id = upload_test_image();
+    no_stroke();
+
+    kvg_transform at_a = KVG_IDENTITY;
+    kvg_transform_init_translate(&at_a, 70.0f, 10.0f);
+    kvg_transform_scale(&at_a, 10.0f, 10.0f);
+    kvg_transform at_image = KVG_IDENTITY;
+    kvg_transform_init_translate(&at_image, 10.0f, 10.0f);
+    kvg_transform_scale(&at_image, 8.0f, 8.0f);
+    kvg_transform at_b = KVG_IDENTITY;
+    kvg_transform_init_translate(&at_b, 150.0f, 20.0f);
+    kvg_transform_scale(&at_b, 16.0f, 16.0f);
+
+    const kvg_image image = { .transform = &at_image, .extend_x = kvg_extend_repeat, .extend_y = kvg_extend_reflect, .image_id = id };
+    const kvg_texture texture_a = { .transform = &at_a, .texture = a, .extend_x = kvg_extend_repeat, .extend_y = kvg_extend_pad };
+    const kvg_texture texture_a_smooth = { .transform = &at_a, .texture = a, .quality = kvg_quality_medium, .extend_x = kvg_extend_reflect };
+    const kvg_texture texture_b = { .transform = &at_b, .texture = b, .quality = kvg_quality_medium };
+    const kvg_bounds_u16 corner = { .min = { 1, 0 }, .max = { 3, 2 } };
+    const kvg_tint tint = { .mode = kvg_tint_multiply, .color = rgba(1.0f, 0.5f, 0.25f, 0.75f) };
+    const kvg_texture texture_a_corner = {
+        .transform = &at_a, .texture = a, .rect = &corner, .tint = &tint,
+        .extend_x = kvg_extend_repeat, .extend_y = kvg_extend_repeat,
+    };
+
+    fill_with(rgba(0.1f, 0.2f, 0.3f, 1.0f));     // 0: span 0, the atlas
+    record_color(rgba(0.1f, 0.2f, 0.3f, 1.0f));
+    rect_path(0.0f, 0.0f, 300.0f, 200.0f);
+    fill_image(&image);                         // 1
+    rect_path(10.0f, 10.0f, 90.0f, 90.0f);
+    fill_texture(&texture_a, a_copy);           // 2: span 1, a
+    rect_path(60.0f, 5.0f, 140.0f, 70.0f);
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 0.5f));      // 3
+    record_color(rgba(1.0f, 0.0f, 0.0f, 0.5f));
+    rect_path(40.0f, 40.0f, 120.0f, 60.0f);
+    fill_texture(&texture_a_smooth, a_copy);    // 4
+    rect_path(20.0f, 100.0f, 130.0f, 150.0f);
+    fill_texture(&texture_b, b_copy);           // 5: span 2, b
+    rect_path(130.0f, 10.0f, 200.0f, 90.0f);
+    fill_image(&image);                         // 6: span 3, the atlas
+    rect_path(170.0f, 60.0f, 260.0f, 130.0f);
+    fill_texture(&texture_a_corner, a_copy);    // 7: span 4, a
+    rect_path(100.0f, 120.0f, 290.0f, 190.0f);
+
+    TEST_ASSERT_EQUAL_UINT64(5, api->encoder.scheduler.span_draws.len);
+
+    float * const atlas = read_atlas();
+    float * const pixels = draw_and_check();
+    kvg__host_atlas = (kvg__host_atlas_copy){0};
+
+    // nearest: a's texel (1, 0)
+    check_pixel(pixels, 70 + 10 + 5, 10 + 5, a_texels[4], a_texels[5], a_texels[6], a_texels[7]);
+    free(pixels);
+    free(atlas);
+    koi_texture_destroy(a);
+    koi_texture_destroy(b);
+}
+
+// a layer of a 2D array texture: layer 1 of two
+void test_external_texture_array_layer(void)
+{
+    float texels[2 * 2 * 2 * 4] = {
+        1, 0, 0, 1,  1, 0, 0, 1,  1, 0, 0, 1,  1, 0, 0, 1,
+        0, 1, 0, 1,  0, 0, 1, 1,  0, 0.5f, 0.5f, 1,  0.25f, 0.25f, 0.25f, 0.5f,
+    };
+    koi_texture * texture = KVG_NULL;
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_create(
+        koi_texture_desc(.format = KOI_FORMAT_RGBA16_FLOAT, .width = 2, .height = 2, .depth_or_layers = 2),
+        &texture
+    ));
+    for (int layer = 0; layer < 2; layer++)
+    {
+        kvg_u16 raw[2 * 2 * 4];
+        for (int i = 0; i < 2 * 2 * 4; i += 4) kvg__float_to_halves(texels + layer * 16 + i, raw + i);
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_write(texture, 0, (uint32_t)layer, raw, 0));
+    }
+    // the composite reads layer 1 of the copy
+    const kvg__host_atlas_copy copy = { .texels = texels, .width = 2, .height = 2 };
+    no_stroke();
+
+    kvg_transform place = KVG_IDENTITY;
+    kvg_transform_init_translate(&place, 20.0f, 20.0f);
+    kvg_transform_scale(&place, 20.0f, 20.0f);
+    const kvg_texture brush = { .transform = &place, .texture = texture, .layer = 1 };
+    fill_texture(&brush, copy);
+    rect_path(20.0f, 20.0f, 60.0f, 60.0f);
+
+    const kvg_texture out_of_range = { .texture = texture, .layer = 2 };
+    kvg_brush unused;
+    TEST_ASSERT_EQUAL(kvg_error, kvg_create_texture_brush(&out_of_range, &unused));
+
+    float * const pixels = draw_and_check();
+    check_pixel(pixels, 30, 30, 0.0f, 1.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 50, 30, 0.0f, 0.0f, 1.0f, 1.0f);
+    free(pixels);
+    koi_texture_destroy(texture);
+}
+
 /************** the frame driver ****************/
 
 static kvg_frame_stats frame_stats(void)
@@ -990,6 +1161,8 @@ int main(void)
         RUN_TEST(test_rgba8_target);
         RUN_TEST(test_gradients);
         RUN_TEST(test_images);
+        RUN_TEST(test_external_textures);
+        RUN_TEST(test_external_texture_array_layer);
         RUN_TEST(test_end_frame_reruns);
         RUN_TEST(test_end_frame_next_frame);
         RUN_TEST(test_end_frame_empty);

@@ -597,11 +597,14 @@ void test_reset_images_frees_everything(void)
 
 void test_texture_brush(void)
 {
+    // never read: a rect keeps the brush from asking the texture its size
     int texture;
+    const kvg_bounds_u16 rect = { .min = { 2, 3 }, .max = { 12, 23 } };
     const kvg_texture tex = {
-        .texture = &texture,
+        .texture = (koi_texture *)&texture,
         .is_opaque = kvg_true,
         .quality = kvg_quality_low,
+        .rect = &rect,
     };
     kvg_brush brush;
     TEST_ASSERT_EQUAL(kvg_ok, kvg_create_texture_brush(&tex, &brush));
@@ -614,11 +617,68 @@ void test_texture_brush(void)
     kvg__gpu_image data;
     brush_data(brush, &data, sizeof(data));
     TEST_ASSERT_TRUE(data.atlas_index & KVG__EXTERNAL_IMAGE_SOURCE_FLAG);
-    // no rect: the whole texture
-    TEST_ASSERT_EQUAL_HEX32(0xffffffffu, data.size);
+    TEST_ASSERT_EQUAL_HEX32(20u | (10u << 16u), data.size);
+    TEST_ASSERT_EQUAL_HEX32(3u | (2u << 16u), data.offset);
 
     fill_with(brush);
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_external_texture, draw_tag_at(0) & kvg__draw_tag_kind_mask);
+}
+
+static kvg_brush texture_brush(koi_texture * const texture)
+{
+    const kvg_bounds_u16 rect = { .min = { 0, 0 }, .max = { 4, 4 } };
+    const kvg_texture tex = { .texture = texture, .rect = &rect };
+    kvg_brush brush;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_texture_brush(&tex, &brush));
+    return brush;
+}
+
+static void assert_span(const kvg_size i, const kvg_u32 draw, koi_texture * const texture)
+{
+    const kvg__scheduler * const scheduler = &api->encoder.scheduler;
+    TEST_ASSERT_EQUAL_UINT32(draw, *kvg__span_draws_get(&scheduler->span_draws, i));
+    TEST_ASSERT_EQUAL_PTR(texture, *kvg__span_textures_get(&scheduler->span_textures, i));
+}
+
+// A span starts where a draw reads a texture other than the current span's:
+// draws that read none join whichever span they're in.
+void test_scheduler_splits_at_texture_changes(void)
+{
+    int a_storage, b_storage;
+    koi_texture * const a = (koi_texture *)&a_storage;
+    koi_texture * const b = (koi_texture *)&b_storage;
+    kvg_u32 id;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_image(8, 8, &id));
+    const kvg_image image = { .image_id = id };
+    kvg_brush image_brush;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_image_brush(&image, &image_brush));
+    const kvg_brush solid = { .kind = kvg_brush_kind_color, .data.color = rgba(1, 0, 0, 1) };
+
+    fill_with(solid);              // 0
+    fill_with(image_brush);        // 1: the atlas, from draw 0
+    fill_with(texture_brush(a));   // 2
+    fill_with(solid);              // 3
+    fill_with(texture_brush(a));   // 4
+    fill_with(texture_brush(b));   // 5
+    fill_with(image_brush);        // 6
+    fill_with(image_brush);        // 7
+
+    TEST_ASSERT_EQUAL_UINT64(4, api->encoder.scheduler.span_draws.len);
+    assert_span(0, 0, KVG_NULL);
+    assert_span(1, 2, a);
+    assert_span(2, 5, b);
+    assert_span(3, 6, KVG_NULL);
+}
+
+void test_scheduler_first_texture_span_starts_at_draw_zero(void)
+{
+    int a_storage;
+    koi_texture * const a = (koi_texture *)&a_storage;
+    const kvg_brush solid = { .kind = kvg_brush_kind_color, .data.color = rgba(1, 0, 0, 1) };
+    fill_with(solid);
+    fill_with(texture_brush(a));
+    TEST_ASSERT_EQUAL_UINT64(1, api->encoder.scheduler.span_draws.len);
+    assert_span(0, 0, a);
 }
 
 /************** draws ****************/
@@ -666,6 +726,8 @@ int main(void)
     RUN_TEST(test_image_that_does_not_fit_is_refused);
     RUN_TEST(test_reset_images_frees_everything);
     RUN_TEST(test_texture_brush);
+    RUN_TEST(test_scheduler_splits_at_texture_changes);
+    RUN_TEST(test_scheduler_first_texture_span_starts_at_draw_zero);
 
     RUN_TEST(test_indexed_brush_with_opacity_adds_a_word);
 

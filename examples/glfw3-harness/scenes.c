@@ -278,6 +278,109 @@ static void scene_images(const float t)
     }
 }
 
+// premultiplied: a ring pattern in 8 bits and an HDR ramp in floats
+static void make_textures(koi_texture ** const rings, koi_texture ** const ramp)
+{
+    kvg_u8 ring_pixels[32 * 32 * 4];
+    for (int y = 0; y < 32; y++)
+    {
+        for (int x = 0; x < 32; x++)
+        {
+            kvg_u8 * const p = &ring_pixels[(y * 32 + x) * 4];
+            const float d = sqrtf((float)((x - 16) * (x - 16) + (y - 16) * (y - 16)));
+            const int on = ((int)d / 3) & 1;
+            const kvg_u8 a = on ? 255 : 90;
+            p[0] = (kvg_u8)(on ? 240 : 20 * a / 255);
+            p[1] = (kvg_u8)((x * 8) * a / 255);
+            p[2] = (kvg_u8)((255 - y * 8) * a / 255);
+            p[3] = a;
+        }
+    }
+    koi_texture_create(koi_texture_desc(.format = KOI_FORMAT_RGBA8_UNORM, .width = 32, .height = 32), rings);
+    koi_texture_write(*rings, 0, 0, ring_pixels, 0);
+
+    float ramp_pixels[8 * 2 * 4];
+    for (int y = 0; y < 2; y++)
+    {
+        for (int x = 0; x < 8; x++)
+        {
+            float * const p = &ramp_pixels[(y * 8 + x) * 4];
+            const float v = 0.5f * (float)(x + 1);
+            p[0] = y == 0 ? v : 0.2f;
+            p[1] = y == 0 ? 0.3f : v * 0.5f;
+            p[2] = y == 0 ? 0.1f : v;
+            p[3] = 1.0f;
+        }
+    }
+    koi_texture_create(koi_texture_desc(.format = KOI_FORMAT_RGBA32_FLOAT, .width = 8, .height = 2), ramp);
+    koi_texture_write(*ramp, 0, 0, ramp_pixels, 0);
+}
+
+static void scene_textures(const float t)
+{
+    static koi_texture * rings = NULL;
+    static koi_texture * ramp = NULL;
+    static kvg_u32 image = 0xffffffffu;
+    if (rings == NULL)
+    {
+        make_textures(&rings, &ramp);
+        kvg_u8 pixels[8 * 8 * 4];
+        for (int i = 0; i < 8 * 8; i++)
+        {
+            const int checker = ((i % 8) + (i / 8)) & 1;
+            pixels[i * 4 + 0] = (kvg_u8)(checker ? 255 : 30);
+            pixels[i * 4 + 1] = (kvg_u8)(checker ? 255 : 30);
+            pixels[i * 4 + 2] = (kvg_u8)(checker ? 255 : 30);
+            pixels[i * 4 + 3] = 255;
+        }
+        kvg_create_image(8, 8, &image);
+        kvg_upload_image(image, kvg_pixel_format_rgba8, pixels);
+    }
+    const kvg_stroke none = { .width = 0.0f };
+    kvg_set_stroke(&none);
+    kvg_set_fill(kvg_fill_non_zero);
+
+    // alternating sources, overlapping: each change is a new draw call
+    for (int k = 0; k < 6; k++)
+    {
+        const float x = 60.0f + 140.0f * (float)k;
+        const float y = 60.0f + 70.0f * (float)k;
+        kvg_transform place;
+        kvg_transform_init_translate(&place, x, y);
+        if (k % 3 == 0)
+        {
+            kvg_transform_scale(&place, 24.0f, 24.0f);
+            const kvg_image brush = { .transform = &place, .extend_x = kvg_extend_repeat, .extend_y = kvg_extend_repeat, .image_id = image };
+            kvg_set_fill_image(&brush);
+        }
+        else if (k % 3 == 1)
+        {
+            kvg_transform_scale(&place, 10.0f, 10.0f);
+            const kvg_texture brush = { .transform = &place, .texture = rings, .quality = kvg_quality_high, .extend_x = kvg_extend_reflect, .extend_y = kvg_extend_reflect };
+            kvg_set_fill_texture(&brush);
+        }
+        else
+        {
+            kvg_transform_scale(&place, 40.0f, 160.0f);
+            const kvg_texture brush = { .transform = &place, .texture = ramp, .quality = kvg_quality_medium };
+            kvg_set_fill_texture(&brush);
+        }
+        rect_path(x, y, x + 320.0f, y + 320.0f);
+    }
+
+    kvg_push_scope();
+    kvg_translate(512.0f, 512.0f);
+    kvg_rotate(t * 0.3f);
+    kvg_transform place;
+    kvg_transform_init_translate(&place, -160.0f, -160.0f);
+    kvg_transform_scale(&place, 10.0f, 10.0f);
+    const kvg_tint tint = { .mode = kvg_tint_multiply, .color = rgba(1.0f, 1.0f, 1.0f, 0.6f) };
+    const kvg_texture brush = { .transform = &place, .texture = rings, .quality = kvg_quality_high, .tint = &tint };
+    kvg_set_fill_texture(&brush);
+    circle_path(0, 0, 160);
+    kvg_pop_scope();
+}
+
 const harness_scene harness_scenes[] = {
     { "blend", "translucent rectangles in draw order", scene_blend },
     { "stars", "nonzero and even-odd stars (spinning)", scene_stars },
@@ -287,6 +390,7 @@ const harness_scene harness_scenes[] = {
     { "hdr", "colors above 1 (an RGBA8 target clamps them)", scene_hdr },
     { "images", "an atlas image at each quality and extend mode, tinted and rotated", scene_images },
     { "gradients", "linear, radial and sweep gradients in each extend mode", scene_gradients },
+    { "textures", "external textures (8-bit and float) interleaved with an atlas image", scene_textures },
 };
 
 const int harness_scenes_n = (int)(sizeof(harness_scenes) / sizeof(harness_scenes[0]));
