@@ -37,6 +37,8 @@ static test_api koi_api;
 static test_api cpu_api;
 
 static kvg_cpu_pool * pool;
+// the gradient format the next apis made take
+static kvg_gradient_format test_gradient_format = kvg_gradient_format_half16;
 
 static test_api make_api_sized(const kvg_backend backend, const kvg_bool threaded, const kvg_size cpu_frame)
 {
@@ -47,6 +49,7 @@ static test_api make_api_sized(const kvg_backend backend, const kvg_bool threade
         .cpu_frame_capacity = cpu_frame,
         .max_dimensions = { .x = 512, .y = 512 },
         .backend = backend,
+        .gradient_format = test_gradient_format,
         .path_capacity = 1024 * 1024,
         .frame_capacity = 32 * 1024 * 1024,
         .max_scopes = 16,
@@ -1038,6 +1041,164 @@ void test_cpu_hit_only(void)
     assert_pixel(px, 305, 305, 1, 0, 0, 1);
 }
 
+// luminosity of red over gray: gray at red's weight, by the frame's luma
+void test_cpu_luma_blend_modes(void)
+{
+    const kvg_luma_preset presets[] = { kvg_luma_rec709, kvg_luma_display_p3, kvg_luma_rec2020, kvg_luma_compositing };
+    const float red_weight[] = { 0.2126f, 0.2289746f, 0.2627f, 0.3f };
+    kvg_set_api(cpu_api.api);
+    for (int i = 0; i < 4; i++)
+    {
+        ok(kvg_set_luma_preset(presets[i]));
+        ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+        ok(kvg_begin_frame());
+        fill_color(0.5f, 0.5f, 0.5f, 1);
+        ok(kvg_draw_rect(0, 0, 100, 100));
+        ok(kvg_push_scope());
+        ok(kvg_set_object_mix(kvg_mix_luminosity));
+        fill_color(1, 0, 0, 1);
+        ok(kvg_draw_rect(0, 0, 100, 100));
+        ok(kvg_pop_scope());
+        ok(kvg_end_frame());
+        const float * const px = cpu_pixels();
+        // (rgba8 colors: 0.5 is 0.498)
+        const float l = red_weight[i];
+        assert_pixel(px, 50, 50, l, l, l, 1);
+    }
+    ok(kvg_set_luma_preset(kvg_luma_rec709));
+}
+
+// grayscale to the weights; hue-rotate keeps gray and (in gamut) luma
+void test_cpu_luma_filters(void)
+{
+    kvg_set_api(cpu_api.api);
+    ok(kvg_set_luma_preset(kvg_luma_display_p3));
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    ok(kvg_push_layer());
+    ok(kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_grayscale, .amount = 1.0f }));
+    fill_color(1, 0, 0, 1);
+    ok(kvg_draw_rect(0, 0, 100, 100));
+    ok(kvg_pop_layer());
+    ok(kvg_push_layer());
+    ok(kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_hue_rotate, .amount = 2.0f }));
+    fill_color(0.5f, 0.5f, 0.5f, 1);
+    ok(kvg_draw_rect(100, 0, 100, 100));
+    // (in gamut once turned: a saturated one would clamp below 0)
+    fill_color(0.6f, 0.45f, 0.4f, 1);
+    ok(kvg_draw_rect(200, 0, 100, 100));
+    ok(kvg_pop_layer());
+    fill_color(0.6f, 0.45f, 0.4f, 1);
+    ok(kvg_draw_rect(300, 0, 100, 100));
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    assert_pixel(px, 50, 50, 0.2289746f, 0.2289746f, 0.2289746f, 1);
+    assert_pixel(px, 150, 50, 0.498f, 0.498f, 0.498f, 1);
+    const float * const p = pixel_at(px, 250, 50);
+    // the same color unfiltered (solid colors are 8-bit)
+    const float * const q = pixel_at(px, 350, 50);
+    const float in = 0.2289746f * q[0] + 0.6917385f * q[1] + 0.0792869f * q[2];
+    TEST_ASSERT_FLOAT_WITHIN(2e-3f, in, 0.2289746f * p[0] + 0.6917385f * p[1] + 0.0792869f * p[2]);
+    TEST_ASSERT_TRUE(fabsf(p[0] - q[0]) > 0.05f);
+    ok(kvg_set_luma_preset(kvg_luma_rec709));
+}
+
+// a frame's own: not set in one; weights that sum to 1
+void test_luma_errors(void)
+{
+    kvg_set_api(cpu_api.api);
+    TEST_ASSERT_EQUAL(kvg_error, kvg_set_luma(0.5f, 0.5f, 0.5f));
+    cpu_api.api->last_error = kvg_ok;
+    ok(kvg_begin_frame());
+    TEST_ASSERT_EQUAL(kvg_error, kvg_set_luma_preset(kvg_luma_rec2020));
+    cpu_api.api->last_error = kvg_ok;
+    ok(kvg_end_frame());
+}
+
+// a horizontal gradient over x 0..256, its pixel 128's color (t 128.5 / 256)
+static const float * gradient_pixel(const kvg_color a, const kvg_color b, const kvg_interpolation space, const kvg_hue_direction hue, const kvg_bool unpremultiplied)
+{
+    kvg_set_api(cpu_api.api);
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    kvg_color_stop stops[] = { { 0.0f, a }, { 1.0f, b } };
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    ok(kvg_set_fill_linear_gradient(&(kvg_linear_gradient){
+        .line = { { 0, 0 }, { 256, 0 } },
+        .stops = { .len = 2, .stops = stops, .interpolation = space, .hue = hue, .unpremultiplied = unpremultiplied },
+    }));
+    ok(kvg_draw_rect(0, 0, 256, 16));
+    ok(kvg_end_frame());
+    return pixel_at(cpu_pixels(), 128, 8);
+}
+
+void test_cpu_gradient_spaces(void)
+{
+    const kvg_color black = { .c = { 0, 0, 0, 1 } }, white = { .c = { 1, 1, 1, 1 } };
+    const float t = 128.5f / 256.0f;
+    // in sRGB: the midpoint's the sRGB curve's
+    const float s = powf((t + 0.055f) / 1.055f, 2.4f);
+    const float * p = gradient_pixel(black, white, kvg_interpolation_srgb, kvg_hue_shorter, kvg_false);
+    TEST_ASSERT_FLOAT_WITHIN(5e-3f, s, p[0]);
+    // in Oklab: L is luminance's cube root
+    p = gradient_pixel(black, white, kvg_interpolation_oklab, kvg_hue_shorter, kvg_false);
+    TEST_ASSERT_FLOAT_WITHIN(5e-3f, t * t * t, p[0]);
+    TEST_ASSERT_FLOAT_WITHIN(5e-3f, p[0], p[1]);
+    // linear: t
+    p = gradient_pixel(black, white, kvg_interpolation_linear, kvg_hue_shorter, kvg_false);
+    TEST_ASSERT_FLOAT_WITHIN(5e-3f, t, p[0]);
+
+    // OkLCh, red to blue: the shorter way through magenta, the longer through green
+    const kvg_color red = { .c = { 1, 0, 0, 1 } }, blue = { .c = { 0, 0, 1, 1 } };
+    p = gradient_pixel(red, blue, kvg_interpolation_oklch, kvg_hue_shorter, kvg_false);
+    TEST_ASSERT_TRUE(p[0] > p[1] && p[2] > p[1]);
+    p = gradient_pixel(red, blue, kvg_interpolation_oklch, kvg_hue_longer, kvg_false);
+    TEST_ASSERT_TRUE(p[1] > p[0] && p[1] > p[2]);
+
+    // premultiplied, transparent red's color doesn't show; unpremultiplied, it does
+    const kvg_color clear_red = { .c = { 1, 0, 0, 0 } };
+    p = gradient_pixel(clear_red, blue, kvg_interpolation_linear, kvg_hue_shorter, kvg_false);
+    TEST_ASSERT_FLOAT_WITHIN(5e-3f, 0.0f, p[0]);
+    TEST_ASSERT_FLOAT_WITHIN(5e-3f, t, p[3]);
+    p = gradient_pixel(clear_red, blue, kvg_interpolation_linear, kvg_hue_shorter, kvg_true);
+    TEST_ASSERT_FLOAT_WITHIN(5e-3f, (1.0f - t) * t, p[0]);
+}
+
+// each ramp format: black to white near exact in halves, within a step in 8
+// bits (linear, or sRGB-encoded); an HDR stop kept in halves, clamped in 8
+void test_cpu_gradient_formats(void)
+{
+    const kvg_gradient_format formats[] = { kvg_gradient_format_half16, kvg_gradient_format_unorm, kvg_gradient_format_unorm_srgb };
+    const float t = 128.5f / 256.0f;
+    for (int i = 0; i < 3; i++)
+    {
+        test_gradient_format = formats[i];
+        test_api a = make_api(kvg_backend_cpu);
+        kvg_set_api(a.api);
+        ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+        ok(kvg_begin_frame());
+        kvg_color_stop gray[] = { { 0.0f, { .c = { 0, 0, 0, 1 } } }, { 1.0f, { .c = { 1, 1, 1, 1 } } } };
+        kvg_color_stop bright[] = { { 0.0f, { .c = { 3, 3, 3, 1 } } }, { 1.0f, { .c = { 3, 3, 3, 1 } } } };
+        ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+        ok(kvg_set_fill(kvg_fill_non_zero));
+        ok(kvg_set_fill_linear_gradient(&(kvg_linear_gradient){ .line = { { 0, 0 }, { 256, 0 } }, .stops = { .len = 2, .stops = gray } }));
+        ok(kvg_draw_rect(0, 0, 256, 16));
+        ok(kvg_set_fill_linear_gradient(&(kvg_linear_gradient){ .line = { { 0, 0 }, { 256, 0 } }, .stops = { .len = 2, .stops = bright } }));
+        ok(kvg_draw_rect(0, 20, 256, 16));
+        ok(kvg_end_frame());
+        const float * const px = cpu_pixels();
+        const float * const p = pixel_at(px, 128, 8);
+        const float step = i == 0 ? 2e-3f : i == 1 ? 1.0f / 255.0f : 4.0f / 255.0f;
+        TEST_ASSERT_FLOAT_WITHIN(step + 2e-3f, t, p[0]);
+        TEST_ASSERT_FLOAT_WITHIN(1e-6f, p[0], p[1]);
+        TEST_ASSERT_FLOAT_WITHIN(i == 0 ? 1e-2f : 1e-6f, i == 0 ? 3.0f : 1.0f, pixel_at(px, 128, 28)[0]);
+        kvg_set_api(KVG_NULL);
+        free_api(&a);
+    }
+    test_gradient_format = kvg_gradient_format_half16;
+}
+
 // a triangle's coverage adds up to its area
 void test_cpu_triangle_area(void)
 {
@@ -1677,6 +1838,44 @@ void test_gpu_hits_match_cpu(void)
     koi_set_context(host);
 }
 
+// gradients in each interpolation space, kind and extend
+static void gradients_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    kvg_color_stop warm[] = {
+        { 0.0f, { .c = { 0.9f, 0.1f, 0.1f, 1 } } }, { 0.4f, { .c = { 0.95f, 0.8f, 0.1f, 0.8f } } }, { 1.0f, { .c = { 0.1f, 0.2f, 0.9f, 1 } } },
+    };
+    const kvg_interpolation spaces[] = { kvg_interpolation_linear, kvg_interpolation_srgb, kvg_interpolation_oklab, kvg_interpolation_oklch };
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    for (int i = 0; i < 4; i++)
+    {
+        const kvg_stops stops = { .len = 3, .stops = warm, .interpolation = spaces[i], .hue = (kvg_hue_direction)i, .unpremultiplied = i == 2 };
+        const float y = 16.0f + (float)i * 60.0f;
+        ok(kvg_set_fill_linear_gradient(&(kvg_linear_gradient){ .line = { { 20, y }, { 492, y } }, .stops = stops }));
+        ok(kvg_draw_rect(10, y - 20, 492, 40));
+    }
+    ok(kvg_set_fill_radial_gradient(&(kvg_radial_gradient){
+        .start_center = { 130, 380 }, .end_center = { 130, 380 }, .end_radius = 110,
+        .stops = { .len = 3, .stops = warm, .interpolation = kvg_interpolation_oklch, .hue = kvg_hue_longer },
+    }));
+    ok(kvg_draw_rect(10, 260, 240, 240));
+    ok(kvg_set_fill_sweep_gradient(&(kvg_sweep_gradient){
+        .center = { 380, 380 }, .start_angle = 0, .end_angle = 6.2831853f,
+        .stops = { .len = 3, .stops = warm, .interpolation = kvg_interpolation_oklab, .primaries = kvg_primaries_display_p3 },
+    }));
+    ok(kvg_draw_rect(260, 260, 240, 240));
+}
+
+static void compare_with_gpu(void (* scene)(kvg_u32), kvg_u32 frames, double worst_allowed);
+
+static void gradients_in(const kvg_gradient_format format)
+{
+    test_gradient_format = format;
+    compare_with_gpu(gradients_scene, 1u, 0.02);
+    test_gradient_format = kvg_gradient_format_half16;
+}
+
 // a scene's frames drawn by the GPU and the CPU, the last's pixels compared
 static void compare_with_gpu(void (* const scene)(kvg_u32), const kvg_u32 frames, const double worst_allowed)
 {
@@ -1735,6 +1934,8 @@ void test_cpu_textures(void) { compare_with_gpu(textures_scene, 1u, 0.02); }
 void test_cpu_dashes(void) { compare_with_gpu(dashes_scene, 1u, 0.02); }
 void test_cpu_backdrops(void) { compare_with_gpu(backdrops_scene, 1u, 0.02); }
 void test_cpu_fast_clips(void) { compare_with_gpu(fast_clips_scene, 1u, 0.02); }
+void test_cpu_gradients_half16(void) { gradients_in(kvg_gradient_format_half16); }
+void test_cpu_gradients_unorm_srgb(void) { gradients_in(kvg_gradient_format_unorm_srgb); }
 void test_cpu_mask_clips(void) { compare_with_gpu(mask_clips_scene, 1u, 0.02); }
 
 int main(void)
@@ -1773,6 +1974,11 @@ int main(void)
     RUN_TEST(test_cpu_hit_threshold);
     RUN_TEST(test_cpu_hits_in_clips);
     RUN_TEST(test_cpu_hit_only);
+    RUN_TEST(test_cpu_luma_blend_modes);
+    RUN_TEST(test_cpu_luma_filters);
+    RUN_TEST(test_luma_errors);
+    RUN_TEST(test_cpu_gradient_spaces);
+    RUN_TEST(test_cpu_gradient_formats);
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
     if (getenv("KOI_BACKEND") == KVG_NULL && koi_init(gpu_order, &gpu) == KOI_SUCCESS)
     {
@@ -1793,6 +1999,8 @@ int main(void)
     RUN_TEST(test_cpu_fast_clips);
     RUN_TEST(test_cpu_mask_clips);
     RUN_TEST(test_gpu_hits_match_cpu);
+    RUN_TEST(test_cpu_gradients_half16);
+    RUN_TEST(test_cpu_gradients_unorm_srgb);
     if (gpu != KVG_NULL) koi_context_destroy(gpu);
     kvg_cpu_pool_destroy(pool);
     koi_context_destroy(host);

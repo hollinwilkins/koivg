@@ -631,10 +631,48 @@ typedef struct kvg_color_stop
     kvg_color color;
 } kvg_color_stop;
 
+// How a gradient's colors run between its stops (CSS Color 4's color
+// interpolation): in the stops' linear RGB (the default), with the sRGB curve
+// on them (CSS srgb; display-p3 with P3 primaries), in Oklab, or in OkLCh
+// (along a hue direction).
+typedef kvg_u32 kvg_interpolation;
+typedef enum kvg_interpolation_enum
+{
+    kvg_interpolation_linear = 0,
+    kvg_interpolation_srgb = 1,
+    kvg_interpolation_oklab = 2,
+    kvg_interpolation_oklch = 3,
+} kvg_interpolation_enum;
+
+typedef kvg_u32 kvg_hue_direction;
+typedef enum kvg_hue_direction_enum
+{
+    kvg_hue_shorter = 0,
+    kvg_hue_longer = 1,
+    kvg_hue_increasing = 2,
+    kvg_hue_decreasing = 3,
+} kvg_hue_direction_enum;
+
+// the primaries of colors given in linear RGB (Oklab's from them)
+typedef kvg_u32 kvg_primaries;
+typedef enum kvg_primaries_enum
+{
+    kvg_primaries_srgb = 0,
+    kvg_primaries_display_p3 = 1,
+    kvg_primaries_rec2020 = 2,
+} kvg_primaries_enum;
+
+// A gradient's stops, and how it runs between them; zero: as linear RGB,
+// premultiplied, sRGB primaries.
 typedef struct kvg_stops
 {
     kvg_u32 len;
     kvg_color_stop * stops;
+    kvg_interpolation interpolation;
+    kvg_hue_direction hue;
+    // the colors run unpremultiplied (HTML canvas's), not premultiplied (CSS's)
+    kvg_bool unpremultiplied;
+    kvg_primaries primaries;
 } kvg_stops;
 
 typedef union kvg_brush_data
@@ -963,6 +1001,17 @@ typedef enum kvg_target_format_enum
 } kvg_target_format_enum;
 typedef kvg_u32 kvg_target_format;
 
+// How gradient ramps are stored (premultiplied, in the working space's
+// linear values): half floats (HDR stops kept), or 8 bits a channel, linear
+// or sRGB-encoded (decoded when sampled); 8 bits clamp to [0, 1].
+typedef kvg_u32 kvg_gradient_format;
+typedef enum kvg_gradient_format_enum
+{
+    kvg_gradient_format_half16 = 0,
+    kvg_gradient_format_unorm = 1,
+    kvg_gradient_format_unorm_srgb = 2,
+} kvg_gradient_format_enum;
+
 // What renders frames: a koi context's device, or the CPU into koivg's own
 // f32 target (kvg_get_target_pixels). The default is koi when a koi context
 // is current, else the CPU.
@@ -1040,6 +1089,7 @@ typedef struct kvg_options
     kvg_point_u16 max_dimensions;
     kvg_backend backend;
     kvg_target_format target_format;
+    kvg_gradient_format gradient_format;
     kvg_overflow_policy overflow_policy;
     kvg_size path_capacity;
     kvg_size frame_capacity;
@@ -1154,6 +1204,27 @@ KVG_EXPORT void kvg_cpu_pool_start(void * pool, kvg_job_fn fn, void * job, kvg_u
 KVG_EXPORT void kvg_cpu_pool_finish(void * pool);
 #endif
 KVG_EXPORT kvg_result kvg_set_overflow_policy(kvg_overflow_policy policy);
+
+// The luma weights (how much red, green and blue make a color's
+// brightness): the hue, saturation, color and luminosity mixes' and the
+// grayscale, saturate and hue-rotate filters'. They follow the working
+// space's primaries; set between frames, for the frames after (default
+// kvg_luma_rec709).
+typedef kvg_u32 kvg_luma_preset;
+typedef enum kvg_luma_preset_enum
+{
+    // sRGB's primaries (Rec.709): 0.2126, 0.7152, 0.0722
+    kvg_luma_rec709 = 0,
+    // Display P3's: 0.2290, 0.6917, 0.0793
+    kvg_luma_display_p3 = 1,
+    // Rec.2020's: 0.2627, 0.6780, 0.0593
+    kvg_luma_rec2020 = 2,
+    // the W3C Compositing spec's mixes (browsers'): 0.3, 0.59, 0.11
+    kvg_luma_compositing = 3,
+} kvg_luma_preset_enum;
+
+KVG_EXPORT kvg_result kvg_set_luma(float r, float g, float b);
+KVG_EXPORT kvg_result kvg_set_luma_preset(kvg_luma_preset preset);
 
 // Hit testing, from what's drawn. Draws carry the scope's hit id (0: none);
 // each frame, every probe finds the tagged draws covering a pixel (at least
@@ -2056,6 +2127,9 @@ typedef struct kvg__gradient_cache
     kvg__color_stops stops;
     kvg__u8_list colors;
     kvg_size colors_dirty_from;
+    // the ramps' texels: kvg_gradient_format, and their bytes (8 or 4)
+    kvg_gradient_format format;
+    kvg_u32 texel_bytes;
 } kvg__gradient_cache;
 
 #define KVG__CLEAN ((kvg_size)0 - 1)
@@ -2722,6 +2796,8 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg_u32) hit_out;
     const kvg__filter_layer * filter_layers;
     kvg_bool pls;
+    // the frame's luma weights
+    koi_f32_4 luma;
 } kvg__frame_buffers;
 
 typedef struct kvg__device
@@ -2783,8 +2859,9 @@ typedef struct kvg__device
     // in pixel-local storage (koi_limits.color_attachment_read and
     // pixel_local); tests may turn it off
     kvg_bool pls;
-    // gradient ramps: rgba16float
+    // gradient ramps: kvg_gradient_format's
     koi_texture2d ramp;
+    kvg_gradient_format gradient_format;
     kvg_u32 ramp_rows;
 
     kvg__frame_buffers buffers;
@@ -2961,6 +3038,7 @@ typedef struct kvg__cpu_frame
     // backdrops' captures: their filter layers, and the slices' pixels
     const kvg__filter_layer * filter_layers;
     float * filter_pixels[2];
+    koi_f32_4 luma;
     kvg_u32 filter_width, filter_height;
     // each draw's fast clips' rect (a layer end's: its parent's)
     koi_f32_4 * fast_clips;
@@ -3058,6 +3136,8 @@ struct kvg_api
     kvg_hit_probe hit_probes[KVG_MAX_HIT_PROBES];
     kvg_u32 hit_probes_n;
     float hit_threshold;
+    // the luma weights (x, y, z; w unused)
+    koi_f32_4 luma;
     kvg_u64 frames;
     kvg_u64 hit_frame;
     kvg_u32 hit_results_n;
@@ -3521,6 +3601,7 @@ KVG_EXPORT kvg_result kvg_api_init(
         .buffer = buffer,
         .backend = options2.backend,
         .hit_threshold = 0.5f,
+        .luma = { 0.2126f, 0.7152f, 0.0722f, 0.0f },
     };
 
     buffer_offset += sizeof(kvg_api);
@@ -3572,6 +3653,8 @@ KVG_EXPORT kvg_result kvg_api_init(
         (void *)((mems_ptr)buffer + buffer_offset),
         &memory.gradients_bytes
     ) == kvg_ok);
+    (*api)->gradients.format = options2.gradient_format <= kvg_gradient_format_unorm_srgb ? options2.gradient_format : kvg_gradient_format_half16;
+    (*api)->gradients.texel_bytes = (*api)->gradients.format == kvg_gradient_format_half16 ? 8u : 4u;
 
     buffer_offset += memory.gradients_bytes;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
@@ -7039,12 +7122,14 @@ static kvg_result kvg__encoder_draw(
 
 static kvg_u32 kvg__color_stops_hash(const kvg_stops stops)
 {
-    return hwds_jenkins32(stops.stops, stops.len * sizeof(kvg_color_stop));
+    const kvg_u32 options[4] = { stops.interpolation, stops.hue, stops.unpremultiplied ? 1u : 0u, stops.primaries };
+    return hwds_jenkins32(stops.stops, stops.len * sizeof(kvg_color_stop)) ^ hwds_jenkins32(options, sizeof(options));
 }
 
 static kvg_bool kvg__color_stops_equal(const kvg_stops a, const kvg_stops b)
 {
-    if (a.len != b.len) return kvg_false;
+    if (a.len != b.len || a.interpolation != b.interpolation || a.hue != b.hue || a.primaries != b.primaries) return kvg_false;
+    if ((a.unpremultiplied != 0) != (b.unpremultiplied != 0)) return kvg_false;
 
     for (kvg_u32 i = 0; i < a.len; i++)
     {
@@ -7256,7 +7341,184 @@ static kvg_u16 kvg__gradient_determine_expanded_size(
     return KVG_MAX(stops_len, min_size);
 }
 
+// A stop's color in a gradient's interpolation space (x, y, z, alpha): the
+// stops' linear RGB, sRGB-curved, Oklab, or OkLCh (L, C, hue in turns).
+typedef struct kvg__interp
+{
+    kvg_interpolation space;
+    // linear RGB to Oklab's LMS, and back
+    float to_lms[9];
+    float from_lms[9];
+} kvg__interp;
+
+static void kvg__mat3_mul(const float * const a, const float * const b, float * const out)
+{
+    for (int i = 0; i < 3; i++)
+    {
+        for (int j = 0; j < 3; j++) out[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
+    }
+}
+
+static void kvg__mat3_inverse(const float * const m, float * const out)
+{
+    const float a = m[4] * m[8] - m[5] * m[7];
+    const float b = m[5] * m[6] - m[3] * m[8];
+    const float c = m[3] * m[7] - m[4] * m[6];
+    const float det = m[0] * a + m[1] * b + m[2] * c;
+    const float k = 1.0f / det;
+    out[0] = a * k; out[1] = (m[2] * m[7] - m[1] * m[8]) * k; out[2] = (m[1] * m[5] - m[2] * m[4]) * k;
+    out[3] = b * k; out[4] = (m[0] * m[8] - m[2] * m[6]) * k; out[5] = (m[2] * m[3] - m[0] * m[5]) * k;
+    out[6] = c * k; out[7] = (m[1] * m[6] - m[0] * m[7]) * k; out[8] = (m[0] * m[4] - m[1] * m[3]) * k;
+}
+
+static kvg__interp kvg__interp_of(const kvg_stops * const stops)
+{
+    // the primaries' linear RGB to XYZ (D65), and XYZ to Oklab's LMS
+    static const float xyz[3][9] = {
+        { 0.4123908f, 0.3575843f, 0.1804808f, 0.2126390f, 0.7151687f, 0.0721923f, 0.0193308f, 0.1191948f, 0.9505322f },
+        { 0.4865709f, 0.2656677f, 0.1982173f, 0.2289746f, 0.6917385f, 0.0792869f, 0.0f, 0.0451134f, 1.0439444f },
+        { 0.6369580f, 0.1446169f, 0.1688810f, 0.2627002f, 0.6779981f, 0.0593017f, 0.0f, 0.0280727f, 1.0609851f },
+    };
+    static const float lms[9] = {
+        0.8189330f, 0.3618667f, -0.1288597f, 0.0329845f, 0.9293119f, 0.0361456f, 0.0482003f, 0.2643663f, 0.6338517f,
+    };
+    kvg__interp in = { .space = stops->interpolation };
+    kvg__mat3_mul(lms, xyz[stops->primaries <= kvg_primaries_rec2020 ? stops->primaries : 0u], in.to_lms);
+    kvg__mat3_inverse(in.to_lms, in.from_lms);
+    return in;
+}
+
+// the sRGB curve, extended (past 1, and mirrored below 0)
+static float kvg__srgb_encode_ext(const float v)
+{
+    const float a = fabsf(v);
+    const float e = a <= 0.0031308f ? 12.92f * a : 1.055f * powf(a, 1.0f / 2.4f) - 0.055f;
+    return v < 0.0f ? -e : e;
+}
+
+static float kvg__srgb_decode_ext(const float v)
+{
+    const float a = fabsf(v);
+    const float d = a <= 0.04045f ? a / 12.92f : powf((a + 0.055f) / 1.055f, 2.4f);
+    return v < 0.0f ? -d : d;
+}
+
+static const float kvg__oklab_m2[9] = {
+    0.2104542553f, 0.7936177850f, -0.0040720468f, 1.9779984951f, -2.4285922050f, 0.4505937099f, 0.0259040371f, 0.7827717662f, -0.8086757660f,
+};
+static const float kvg__oklab_m2_inverse[9] = {
+    1.0f, 0.3963377774f, 0.2158037573f, 1.0f, -0.1055613458f, -0.0638541728f, 1.0f, -0.0894841775f, -1.2914855480f,
+};
+
+static void kvg__mat3_apply(const float * const m, const float * const v, float * const out)
+{
+    out[0] = m[0] * v[0] + m[1] * v[1] + m[2] * v[2];
+    out[1] = m[3] * v[0] + m[4] * v[1] + m[5] * v[2];
+    out[2] = m[6] * v[0] + m[7] * v[1] + m[8] * v[2];
+}
+
+// a color (unpremultiplied linear RGB) into the space, and back
+static void kvg__interp_to(const kvg__interp * const in, const kvg_color c, float * const out)
+{
+    const float rgb[3] = { c.s.r, c.s.g, c.s.b };
+    out[3] = c.s.a;
+    if (in->space == kvg_interpolation_srgb)
+    {
+        for (int i = 0; i < 3; i++) out[i] = kvg__srgb_encode_ext(rgb[i]);
+        return;
+    }
+    if (in->space != kvg_interpolation_oklab && in->space != kvg_interpolation_oklch)
+    {
+        for (int i = 0; i < 3; i++) out[i] = rgb[i];
+        return;
+    }
+    float l[3], lab[3];
+    kvg__mat3_apply(in->to_lms, rgb, l);
+    for (int i = 0; i < 3; i++) l[i] = cbrtf(l[i]);
+    kvg__mat3_apply(kvg__oklab_m2, l, lab);
+    if (in->space == kvg_interpolation_oklab)
+    {
+        for (int i = 0; i < 3; i++) out[i] = lab[i];
+        return;
+    }
+    out[0] = lab[0];
+    out[1] = sqrtf(lab[1] * lab[1] + lab[2] * lab[2]);
+    float h = atan2f(lab[2], lab[1]) / (2.0f * 3.14159265358979f);
+    out[2] = h < 0.0f ? h + 1.0f : h;
+}
+
+static kvg_color kvg__interp_from(const kvg__interp * const in, const float * const v)
+{
+    float rgb[3];
+    if (in->space == kvg_interpolation_srgb)
+    {
+        for (int i = 0; i < 3; i++) rgb[i] = kvg__srgb_decode_ext(v[i]);
+    }
+    else if (in->space == kvg_interpolation_oklab || in->space == kvg_interpolation_oklch)
+    {
+        float lab[3] = { v[0], v[1], v[2] };
+        if (in->space == kvg_interpolation_oklch)
+        {
+            const float h = v[2] * 2.0f * 3.14159265358979f;
+            lab[1] = v[1] * cosf(h);
+            lab[2] = v[1] * sinf(h);
+        }
+        float l[3];
+        kvg__mat3_apply(kvg__oklab_m2_inverse, lab, l);
+        for (int i = 0; i < 3; i++) l[i] = l[i] * l[i] * l[i];
+        kvg__mat3_apply(in->from_lms, l, rgb);
+    }
+    else
+    {
+        for (int i = 0; i < 3; i++) rgb[i] = v[i];
+    }
+    return (kvg_color){ .c = { rgb[0], rgb[1], rgb[2], v[3] } };
+}
+
+// between two stops' colors at t, in the stops' space: premultiplied there
+// (CSS: hue isn't), or not; an achromatic stop takes the other's hue
+static kvg_color kvg__interp_lerp(const kvg__interp * const in, const kvg_stops * const stops, const kvg_color a, const kvg_color b, const float t)
+{
+    float p[4], q[4], out[4];
+    kvg__interp_to(in, a, p);
+    kvg__interp_to(in, b, q);
+    const kvg_bool lch = in->space == kvg_interpolation_oklch;
+    if (lch)
+    {
+        // a hue too faint to see is missing: the other's (CSS)
+        const float faint = 1e-5f;
+        if (p[1] < faint && q[1] >= faint) p[2] = q[2];
+        if (q[1] < faint && p[1] >= faint) q[2] = p[2];
+        float d = q[2] - p[2];
+        switch (stops->hue)
+        {
+            case kvg_hue_longer: if (d > 0.0f && d < 0.5f) d -= 1.0f; else if (d <= 0.0f && d > -0.5f) d += 1.0f; break;
+            case kvg_hue_increasing: if (d < 0.0f) d += 1.0f; break;
+            case kvg_hue_decreasing: if (d > 0.0f) d -= 1.0f; break;
+            default: if (d > 0.5f) d -= 1.0f; else if (d < -0.5f) d += 1.0f; break;
+        }
+        q[2] = p[2] + d;
+    }
+    const int premul_n = lch ? 2 : 3;
+    if (!stops->unpremultiplied)
+    {
+        for (int i = 0; i < premul_n; i++)
+        {
+            p[i] *= p[3];
+            q[i] *= q[3];
+        }
+    }
+    for (int i = 0; i < 4; i++) out[i] = p[i] + (q[i] - p[i]) * t;
+    if (!stops->unpremultiplied && out[3] > 0.0f)
+    {
+        for (int i = 0; i < premul_n; i++) out[i] /= out[3];
+    }
+    if (lch) out[2] -= floorf(out[2]);
+    return kvg_color_premultiply(kvg__interp_from(in, out));
+}
+
 static kvg_result kvg__gradient_expand(
+    const kvg_gradient_format format,
     kvg_stops * const stops,
     kvg__u8_list * const colors,
     kvg__gradient_ramp * const ramp
@@ -7270,9 +7532,11 @@ static kvg_result kvg__gradient_expand(
     const kvg_bool is_opaque = kvg__color_stops_is_opaque(stops);
     const kvg_u16 steps = kvg__gradient_determine_expanded_size(stops);
 
-    const kvg_size required_capacity = 8 * steps;
+    const kvg_size texel_bytes = format == kvg_gradient_format_half16 ? 8u : 4u;
+    const kvg_size required_capacity = texel_bytes * steps;
 
-    ramp->is_hdr = is_hdr;
+    // 8 bits a channel: clamped to [0, 1]
+    ramp->is_hdr = is_hdr && format == kvg_gradient_format_half16;
     ramp->is_opaque = is_opaque;
     ramp->byte_index = (kvg_u32)colors->len;
     ramp->byte_len = (kvg_u32)required_capacity;
@@ -7290,6 +7554,12 @@ static kvg_result kvg__gradient_expand(
     kvg_color stop_color = kvg_color_premultiply(stop.color);
     kvg_size stop_i = 2;
 
+    // another space (or unpremultiplied): each texel the true color at its t
+    const kvg_bool plain = stops->interpolation == kvg_interpolation_linear && !stops->unpremultiplied;
+    const kvg__interp interp = kvg__interp_of(stops);
+    kvg_color_stop previous_raw = stops->stops[0];
+    kvg_color_stop stop_raw = stops->stops[1];
+
     kvg_size byte_index = ramp->byte_index;
     for (kvg_u16 i = 0; i < steps; i++)
     {
@@ -7299,17 +7569,34 @@ static kvg_result kvg__gradient_expand(
         {
             previous_stop = stop;
             previous_color = stop_color;
+            previous_raw = stop_raw;
             KVG_ASSERT(stop_i < stops->len);
             stop = stops->stops[stop_i];
+            stop_raw = stop;
             KVG_ASSERT(stop.offset != previous_stop.offset);
             stop_color = kvg_color_premultiply(stop.color);
             stop_i += 1;
         }
 
         const float lerp_t = (t - previous_stop.offset) / (stop.offset - previous_stop.offset);
-        kvg_color ramp_color = kvg_color_lerp(previous_color, stop_color, lerp_t);
+        kvg_color ramp_color = plain ? kvg_color_lerp(previous_color, stop_color, lerp_t) :
+            kvg__interp_lerp(&interp, stops, previous_raw.color, stop_raw.color, lerp_t);
 
         ramp_color.s.a = KVG_FMINF(ramp_color.s.a, 1.0f);
+        if (format != kvg_gradient_format_half16)
+        {
+            kvg_u8 * const texel = colors->items + byte_index;
+            for (int k = 0; k < 4; k++)
+            {
+                float v = ramp_color.c[k];
+                v = v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
+                // alpha stays linear in an sRGB format
+                if (format == kvg_gradient_format_unorm_srgb && k < 3) v = kvg__srgb_encode_ext(v);
+                texel[k] = (kvg_u8)(v * 255.0f + 0.5f);
+            }
+            byte_index += 4;
+            continue;
+        }
         hwsimd_f32x4 color = hwsimd_f32x4_load(ramp_color.c);
         color = hwsimd_f32x4_safemax(color, hwsimd_f32x4_splat(0.0f));
         kvg_u16 * const halfs = (kvg_u16 *)(colors->items + byte_index);
@@ -7416,6 +7703,7 @@ static kvg_result kvg__gradient_cache_expand(
 
         kvg__gradient_ramp expansion_ramp;
         const kvg_result result = kvg__gradient_expand(
+            cache->format,
             gop.key,
             &(cache->colors),
             &expansion_ramp
@@ -7987,7 +8275,7 @@ KVG_EXPORT kvg_result kvg_create_linear_gradient_brush(
 
     const kvg__gpu_linear_gradient data = {
         .width_extend = kvg__gradient_width_extend(&ramp, gradient->extend),
-        .gradient_start = ramp.byte_index / 8u,
+        .gradient_start = ramp.byte_index / api->gradients.texel_bytes,
         .transform = base_transform,
     };
 
@@ -8099,7 +8387,7 @@ KVG_EXPORT kvg_result kvg_create_radial_gradient_brush(
 
     const kvg__gpu_radial_gradient data = {
         .width_extend = kvg__gradient_width_extend(&ramp, gradient->extend),
-        .gradient_start = ramp.byte_index / 8u,
+        .gradient_start = ramp.byte_index / api->gradients.texel_bytes,
         .transform = base_transform,
         .kind_swapped = (kvg_u32)kind | ((kvg_u32)swapped << 2u),
         .bias = bias,
@@ -8147,7 +8435,7 @@ KVG_EXPORT kvg_result kvg_create_sweep_gradient_brush(
 
     const kvg__gpu_sweep_gradient data = {
         .width_extend = kvg__gradient_width_extend(&ramp, gradient->extend),
-        .gradient_start = ramp.byte_index / 8u,
+        .gradient_start = ramp.byte_index / api->gradients.texel_bytes,
         .transform = base_transform,
         .start_angle = gradient->start_angle,
         .inv_angle_delta = 1.0f / (gradient->end_angle - gradient->start_angle),
@@ -12116,8 +12404,9 @@ static kvg__color_matrix kvg__color_matrix_make(const float m[9], const float of
 }
 
 // CSS's matrices (Filter Effects, its shorthands)
-static kvg__color_matrix kvg__color_matrix_of(const kvg_filter * const f)
+static kvg__color_matrix kvg__color_matrix_of(const kvg_filter * const f, const koi_f32_4 luma)
 {
+    const float lr = luma.x, lg = luma.y, lb = luma.z;
     const float a = f->amount;
     const float u = 1.0f - fminf(fmaxf(a, 0.0f), 1.0f);
     switch (f->kind)
@@ -12141,10 +12430,11 @@ static kvg__color_matrix kvg__color_matrix_of(const kvg_filter * const f)
         }
         case kvg_filter_grayscale:
         {
+            // toward each channel being the luma
             const float m[9] = {
-                0.2126f + 0.7874f * u, 0.7152f - 0.7152f * u, 0.0722f - 0.0722f * u,
-                0.2126f - 0.2126f * u, 0.7152f + 0.2848f * u, 0.0722f - 0.0722f * u,
-                0.2126f - 0.2126f * u, 0.7152f - 0.7152f * u, 0.0722f + 0.9278f * u,
+                lr + (1.0f - lr) * u, lg - lg * u, lb - lb * u,
+                lr - lr * u, lg + (1.0f - lg) * u, lb - lb * u,
+                lr - lr * u, lg - lg * u, lb + (1.0f - lb) * u,
             };
             return kvg__color_matrix_make(m, 0.0f);
         }
@@ -12161,20 +12451,27 @@ static kvg__color_matrix kvg__color_matrix_of(const kvg_filter * const f)
         {
             const float v = fmaxf(a, 0.0f);
             const float m[9] = {
-                0.213f + 0.787f * v, 0.715f - 0.715f * v, 0.072f - 0.072f * v,
-                0.213f - 0.213f * v, 0.715f + 0.285f * v, 0.072f - 0.072f * v,
-                0.213f - 0.213f * v, 0.715f - 0.715f * v, 0.072f + 0.928f * v,
+                lr + (1.0f - lr) * v, lg - lg * v, lb - lb * v,
+                lr - lr * v, lg + (1.0f - lg) * v, lb - lb * v,
+                lr - lr * v, lg - lg * v, lb + (1.0f - lb) * v,
             };
             return kvg__color_matrix_make(m, 0.0f);
         }
         case kvg_filter_hue_rotate:
         {
+            // a turn about the gray axis that keeps luma: L + cos (I - L) +
+            // sin S, S's rows summing to 0 (gray stays) and its columns by
+            // the weights to 0 (luma stays); CSS's matrix with its weights
             const float c = cosf(a);
             const float n = sinf(a);
+            const float s0[3] = { -lr, -lg, 1.0f - lb };
+            const float s2[3] = { -(1.0f - lr), lg, lb };
+            float s1[3];
+            for (int j = 0; j < 3; j++) s1[j] = -(lr * s0[j] + lb * s2[j]) / lg;
             const float m[9] = {
-                0.213f + c * 0.787f - n * 0.213f, 0.715f - c * 0.715f - n * 0.715f, 0.072f - c * 0.072f + n * 0.928f,
-                0.213f - c * 0.213f + n * 0.143f, 0.715f + c * 0.285f + n * 0.140f, 0.072f - c * 0.072f - n * 0.283f,
-                0.213f - c * 0.213f - n * 0.787f, 0.715f - c * 0.715f + n * 0.715f, 0.072f + c * 0.928f + n * 0.072f,
+                lr + c * (1.0f - lr) + n * s0[0], lg - c * lg + n * s0[1], lb - c * lb + n * s0[2],
+                lr - c * lr + n * s1[0], lg + c * (1.0f - lg) + n * s1[1], lb - c * lb + n * s1[2],
+                lr - c * lr + n * s2[0], lg - c * lg + n * s2[1], lb + c * (1.0f - lb) + n * s2[2],
             };
             return kvg__color_matrix_make(m, 0.0f);
         }
@@ -12214,7 +12511,8 @@ static void kvg__filter_steps_build(
     kvg__filter_step * const steps,
     kvg_u32 * const steps_count,
     kvg__color_matrix * const m_out,
-    kvg_bool * const has_m_out
+    kvg_bool * const has_m_out,
+    const koi_f32_4 luma
 )
 {
     const float scale_x = sqrtf(t->c[0] * t->c[0] + t->c[2] * t->c[2]);
@@ -12227,7 +12525,7 @@ static void kvg__filter_steps_build(
         const kvg_filter * const f = &filters[i];
         if (f->kind != kvg_filter_blur && f->kind != kvg_filter_drop_shadow)
         {
-            const kvg__color_matrix c = kvg__color_matrix_of(f);
+            const kvg__color_matrix c = kvg__color_matrix_of(f, luma);
             m = kvg__color_matrix_then(&m, &c);
             has_m = kvg_true;
             continue;
@@ -12297,7 +12595,7 @@ KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * const filters, co
     kvg_u32 steps_n;
     kvg__color_matrix m;
     kvg_bool has_m;
-    kvg__filter_steps_build(filters, filters_n, &kvg__api_get_current_scope()->transform, steps, &steps_n, &m, &has_m);
+    kvg__filter_steps_build(filters, filters_n, &kvg__api_get_current_scope()->transform, steps, &steps_n, &m, &has_m, api->luma);
 
     // color filters alone: applied as the layer ends
     if (steps_n == 0)
@@ -12430,7 +12728,7 @@ KVG_EXPORT kvg_result kvg_set_layer_backdrop_filters(const kvg_filter * const fi
     kvg_u32 steps_n;
     kvg__color_matrix m;
     kvg_bool has_m;
-    kvg__filter_steps_build(filters, filters_n, &kvg__api_get_current_scope()->transform, steps, &steps_n, &m, &has_m);
+    kvg__filter_steps_build(filters, filters_n, &kvg__api_get_current_scope()->transform, steps, &steps_n, &m, &has_m, api->luma);
     if (steps_n == 0)
     {
         // nothing filters it
@@ -12540,6 +12838,34 @@ KVG_EXPORT kvg_result kvg_set_layer_backdrop_filters(const kvg_filter * const fi
         brush, &(kvg_transform)KVG_IDENTITY, kvg_mix_normal, 1.0f, kvg_false
     ));
     return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_set_luma(const float r, const float g, const float b)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    // a frame's own: between frames
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_init);
+    KVG_ENSURE_GUARD(api, kvg_error, r >= 0.0f && g > 0.0f && b >= 0.0f && fabsf(r + g + b - 1.0f) < 1e-3f);
+    api->luma = koi_f32_4_make(r, g, b, 0.0f);
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_set_luma_preset(const kvg_luma_preset preset)
+{
+    switch (preset)
+    {
+        case kvg_luma_rec709: return kvg_set_luma(0.2126f, 0.7152f, 0.0722f);
+        case kvg_luma_display_p3: return kvg_set_luma(0.2289746f, 0.6917385f, 0.0792869f);
+        case kvg_luma_rec2020: return kvg_set_luma(0.2627f, 0.6780f, 0.0593f);
+        case kvg_luma_compositing: return kvg_set_luma(0.3f, 0.59f, 0.11f);
+        default:
+        {
+            kvg_api * const api = kvg_get_api();
+            KVG_GUARD(api);
+            KVG_SET_ERROR(api, kvg_error);
+        }
+    }
 }
 
 KVG_EXPORT kvg_result kvg_set_hit_id(const kvg_u32 id)
@@ -15969,9 +16295,10 @@ __host__ __device__ static koi_f32_4 kvg__rgb(const float r, const float g, cons
     return koi_f32_4_make(r, g, b, 0.0f);
 }
 
-__host__ __device__ static float kvg__blend_lum(const koi_f32_4 c)
+// a color's luma, by the frame's weights
+__host__ __device__ static float kvg__blend_lum(const koi_f32_4 c, const koi_f32_4 luma)
 {
-    return 0.3f * c.x + 0.59f * c.y + 0.11f * c.z;
+    return luma.x * c.x + luma.y * c.y + luma.z * c.z;
 }
 
 __host__ __device__ static float kvg__blend_sat(const koi_f32_4 c)
@@ -15979,27 +16306,29 @@ __host__ __device__ static float kvg__blend_sat(const koi_f32_4 c)
     return fmaxf(c.x, fmaxf(c.y, c.z)) - fminf(c.x, fminf(c.y, c.z));
 }
 
-__host__ __device__ static koi_f32_4 kvg__blend_clip_color(koi_f32_4 c)
+// the color fit into [0, w] keeping its luma (w: 1, or for HDR colors their
+// brightest channel, so highlights stay)
+__host__ __device__ static koi_f32_4 kvg__blend_clip_color(koi_f32_4 c, const koi_f32_4 luma, const float w)
 {
-    const float l = kvg__blend_lum(c);
+    const float l = kvg__blend_lum(c, luma);
     const float n = fminf(c.x, fminf(c.y, c.z));
     const float x = fmaxf(c.x, fmaxf(c.y, c.z));
     if (n < 0.0f && l - n > 0.0f)
     {
         c = kvg__rgb(l + (c.x - l) * l / (l - n), l + (c.y - l) * l / (l - n), l + (c.z - l) * l / (l - n));
     }
-    if (x > 1.0f && x - l > 0.0f)
+    if (x > w && x - l > 0.0f)
     {
-        const float k = (1.0f - l) / (x - l);
+        const float k = (w - l) / (x - l);
         c = kvg__rgb(l + (c.x - l) * k, l + (c.y - l) * k, l + (c.z - l) * k);
     }
     return c;
 }
 
-__host__ __device__ static koi_f32_4 kvg__blend_set_lum(const koi_f32_4 c, const float l)
+__host__ __device__ static koi_f32_4 kvg__blend_set_lum(const koi_f32_4 c, const float l, const koi_f32_4 luma, const float w)
 {
-    const float d = l - kvg__blend_lum(c);
-    return kvg__blend_clip_color(kvg__rgb(c.x + d, c.y + d, c.z + d));
+    const float d = l - kvg__blend_lum(c, luma);
+    return kvg__blend_clip_color(kvg__rgb(c.x + d, c.y + d, c.z + d), luma, w);
 }
 
 __host__ __device__ static koi_f32_4 kvg__blend_set_sat(const koi_f32_4 c, const float s)
@@ -16011,16 +16340,27 @@ __host__ __device__ static koi_f32_4 kvg__blend_set_sat(const koi_f32_4 c, const
     return kvg__rgb((c.x - lo) * k, (c.y - lo) * k, (c.z - lo) * k);
 }
 
+// The separable mixes as W3C's on [0, 1]; past 1 (HDR) continuous there,
+// never darkening a bright backdrop: screen is the brighter, dodge stops at
+// the brighter of white and the backdrop, burn and soft light leave a
+// backdrop at or past white, exclusion is the difference.
+__host__ __device__ static float kvg__blend_screen(const float cb, const float cs)
+{
+    if (cb <= 1.0f && cs <= 1.0f) return cb + cs - cb * cs;
+    return fmaxf(cb, cs);
+}
+
 __host__ __device__ static float kvg__blend_dodge(const float cb, const float cs)
 {
     if (cb <= 0.0f) return 0.0f;
-    if (cs >= 1.0f) return 1.0f;
-    return fminf(1.0f, cb / (1.0f - cs));
+    const float cap = fmaxf(1.0f, cb);
+    if (cs >= 1.0f) return cap;
+    return fminf(cap, cb / (1.0f - cs));
 }
 
 __host__ __device__ static float kvg__blend_burn(const float cb, const float cs)
 {
-    if (cb >= 1.0f) return 1.0f;
+    if (cb >= 1.0f) return cb;
     if (cs <= 0.0f) return 0.0f;
     return 1.0f - fminf(1.0f, (1.0f - cb) / cs);
 }
@@ -16028,23 +16368,32 @@ __host__ __device__ static float kvg__blend_burn(const float cb, const float cs)
 __host__ __device__ static float kvg__blend_hard_light(const float cb, const float cs)
 {
     if (cs <= 0.5f) return cb * 2.0f * cs;
-    const float s = 2.0f * cs - 1.0f;
-    return cb + s - cb * s;
+    return kvg__blend_screen(cb, 2.0f * cs - 1.0f);
 }
 
-__host__ __device__ static float kvg__blend_soft_light(const float cb, const float cs)
+__host__ __device__ static float kvg__blend_exclusion(const float cb, const float cs)
 {
+    if (cb <= 1.0f && cs <= 1.0f) return cb + cs - 2.0f * cb * cs;
+    return fabsf(cb - cs);
+}
+
+__host__ __device__ static float kvg__blend_soft_light(const float cb, const float cs_in)
+{
+    if (cb >= 1.0f) return cb;
+    const float cs = fminf(cs_in, 1.0f);
     const float d = cb <= 0.25f ? ((16.0f * cb - 12.0f) * cb + 4.0f) * cb : sqrtf(cb);
     if (cs <= 0.5f) return cb - (1.0f - 2.0f * cs) * cb * (1.0f - cb);
     return cb + (2.0f * cs - 1.0f) * (d - cb);
 }
 
-__host__ __device__ static koi_f32_4 kvg__blend_mix(const koi_f32_4 cb, const koi_f32_4 cs, const unsigned mix)
+__host__ __device__ static koi_f32_4 kvg__blend_mix(const koi_f32_4 cb, const koi_f32_4 cs, const unsigned mix, const koi_f32_4 luma)
 {
+    // the non-separable mixes' ceiling: white, or an HDR color's brightest
+    const float w = fmaxf(1.0f, fmaxf(fmaxf(fmaxf(cb.x, cb.y), fmaxf(cb.z, cs.x)), fmaxf(cs.y, cs.z)));
     switch (mix)
     {
         case kvg_mix_multiply: return kvg__rgb(cb.x * cs.x, cb.y * cs.y, cb.z * cs.z);
-        case kvg_mix_screen: return kvg__rgb(cb.x + cs.x - cb.x * cs.x, cb.y + cs.y - cb.y * cs.y, cb.z + cs.z - cb.z * cs.z);
+        case kvg_mix_screen: return kvg__rgb(kvg__blend_screen(cb.x, cs.x), kvg__blend_screen(cb.y, cs.y), kvg__blend_screen(cb.z, cs.z));
         case kvg_mix_overlay:
             return kvg__rgb(kvg__blend_hard_light(cs.x, cb.x), kvg__blend_hard_light(cs.y, cb.y), kvg__blend_hard_light(cs.z, cb.z));
         case kvg_mix_darken: return kvg__rgb(fminf(cb.x, cs.x), fminf(cb.y, cs.y), fminf(cb.z, cs.z));
@@ -16059,11 +16408,11 @@ __host__ __device__ static koi_f32_4 kvg__blend_mix(const koi_f32_4 cb, const ko
             return kvg__rgb(kvg__blend_soft_light(cb.x, cs.x), kvg__blend_soft_light(cb.y, cs.y), kvg__blend_soft_light(cb.z, cs.z));
         case kvg_mix_difference: return kvg__rgb(fabsf(cb.x - cs.x), fabsf(cb.y - cs.y), fabsf(cb.z - cs.z));
         case kvg_mix_exclusion:
-            return kvg__rgb(cb.x + cs.x - 2.0f * cb.x * cs.x, cb.y + cs.y - 2.0f * cb.y * cs.y, cb.z + cs.z - 2.0f * cb.z * cs.z);
-        case kvg_mix_hue: return kvg__blend_set_lum(kvg__blend_set_sat(cs, kvg__blend_sat(cb)), kvg__blend_lum(cb));
-        case kvg_mix_saturation: return kvg__blend_set_lum(kvg__blend_set_sat(cb, kvg__blend_sat(cs)), kvg__blend_lum(cb));
-        case kvg_mix_color: return kvg__blend_set_lum(cs, kvg__blend_lum(cb));
-        case kvg_mix_luminosity: return kvg__blend_set_lum(cb, kvg__blend_lum(cs));
+            return kvg__rgb(kvg__blend_exclusion(cb.x, cs.x), kvg__blend_exclusion(cb.y, cs.y), kvg__blend_exclusion(cb.z, cs.z));
+        case kvg_mix_hue: return kvg__blend_set_lum(kvg__blend_set_sat(cs, kvg__blend_sat(cb)), kvg__blend_lum(cb, luma), luma, w);
+        case kvg_mix_saturation: return kvg__blend_set_lum(kvg__blend_set_sat(cb, kvg__blend_sat(cs)), kvg__blend_lum(cb, luma), luma, w);
+        case kvg_mix_color: return kvg__blend_set_lum(cs, kvg__blend_lum(cb, luma), luma, w);
+        case kvg_mix_luminosity: return kvg__blend_set_lum(cb, kvg__blend_lum(cs, luma), luma, w);
         default: return cs;
     }
 }
@@ -16110,7 +16459,7 @@ __host__ __device__ static koi_f32_4 kvg__blend_unpremultiply(const koi_f32_4 c)
     return kvg__rgb(c.x * k, c.y * k, c.z * k);
 }
 
-__host__ __device__ static koi_f32_4 kvg__blend(const koi_f32_4 backdrop, const koi_f32_4 src, const unsigned mix, const unsigned compose)
+__host__ __device__ static koi_f32_4 kvg__blend(const koi_f32_4 backdrop, const koi_f32_4 src, const unsigned mix, const unsigned compose, const koi_f32_4 luma)
 {
     if (mix == kvg_mix_normal && compose == kvg_compose_src_over)
     {
@@ -16121,7 +16470,7 @@ __host__ __device__ static koi_f32_4 kvg__blend(const koi_f32_4 backdrop, const 
     koi_f32_4 cs = kvg__blend_unpremultiply(src);
     if (mix != kvg_mix_normal)
     {
-        const koi_f32_4 mixed = kvg__blend_mix(cb, cs, mix);
+        const koi_f32_4 mixed = kvg__blend_mix(cb, cs, mix, luma);
         const float ab = backdrop.w;
         cs = kvg__rgb(cs.x + (mixed.x - cs.x) * ab, cs.y + (mixed.y - cs.y) * ab, cs.z + (mixed.z - cs.z) * ab);
     }
@@ -17038,11 +17387,11 @@ __device__ static float kvg__f32_4_row(const koi_f32_4 v, const unsigned r)
 }
 
 // color with coverage a mixed over under (src-over)
-__host__ __device__ static koi_f32_4 kvg__fine_blend(const koi_f32_4 color, const float a, const koi_f32_4 under, const unsigned mix, const unsigned unorm)
+__host__ __device__ static koi_f32_4 kvg__fine_blend(const koi_f32_4 color, const float a, const koi_f32_4 under, const unsigned mix, const unsigned unorm, const koi_f32_4 luma)
 {
     koi_f32_4 src = koi_f32_4_make(color.x * a, color.y * a, color.z * a, color.w * a);
     if (unorm != 0u) src = koi_f32_4_make(fminf(src.x, 1.0f), fminf(src.y, 1.0f), fminf(src.z, 1.0f), fminf(src.w, 1.0f));
-    koi_f32_4 out = kvg__blend(under, src, mix, kvg_compose_src_over);
+    koi_f32_4 out = kvg__blend(under, src, mix, kvg_compose_src_over, luma);
     if (unorm != 0u) out = koi_f32_4_make(fminf(out.x, 1.0f), fminf(out.y, 1.0f), fminf(out.z, 1.0f), fminf(out.w, 1.0f));
     return out;
 }
@@ -17106,7 +17455,8 @@ void kvg__fine(
     const unsigned target_height,
     const unsigned target_mode,
     const unsigned target_layer,
-    const unsigned unorm
+    const unsigned unorm,
+    const koi_f32_4 luma
 )
 {
     if (atomic_load_explicit(&bump[kvg__bump_slot_failed], memory_order_relaxed) != 0u) return;
@@ -17257,7 +17607,7 @@ void kvg__fine(
                     continue;
                 }
                 const koi_f32_4 layer = koi_f32_4_make(p[r].x * opacity, p[r].y * opacity, p[r].z * opacity, p[r].w * opacity);
-                koi_f32_4 out = kvg__blend(back, layer, mix, compose);
+                koi_f32_4 out = kvg__blend(back, layer, mix, compose, luma);
                 if (unorm != 0u) out = koi_f32_4_make(fminf(out.x, 1.0f), fminf(out.y, 1.0f), fminf(out.z, 1.0f), fminf(out.w, 1.0f));
                 p[r] = kvg__f32_4_mix(back, out, k);
             }
@@ -17316,7 +17666,7 @@ void kvg__fine(
             const float sy = (float)(py + r) + 0.5f;
             const koi_f32_2 g = koi_f32_2_make(x0.x * sx + x0.y * sy + x0.z, x1.x * sx + x1.y * sy + x1.z);
             const koi_f32_4 color = kvg__paint_eval(t0.x, payload, g, paints, atlas, ramp);
-            p[r] = kvg__fine_blend(color, ar[r], p[r], mix, unorm);
+            p[r] = kvg__fine_blend(color, ar[r], p[r], mix, unorm, luma);
         }
     }
     // layers still open (the next pass of the group binds another texture):
@@ -17663,7 +18013,8 @@ __device__ static koi_f32_4 kvg__fine_pixel(
     const unsigned py,
     const unsigned target_height,
     koi_f32_4 p,
-    const unsigned unorm
+    const unsigned unorm,
+    const koi_f32_4 luma
 )
 {
     const unsigned r = py % KVG__WIDE_TILE_HEIGHT;
@@ -17748,7 +18099,7 @@ __device__ static koi_f32_4 kvg__fine_pixel(
                 continue;
             }
             const koi_f32_4 layer = koi_f32_4_make(p.x * opacity, p.y * opacity, p.z * opacity, p.w * opacity);
-            koi_f32_4 out = kvg__blend(back, layer, mix, compose);
+            koi_f32_4 out = kvg__blend(back, layer, mix, compose, luma);
             if (unorm != 0u) out = koi_f32_4_make(fminf(out.x, 1.0f), fminf(out.y, 1.0f), fminf(out.z, 1.0f), fminf(out.w, 1.0f));
             p = kvg__f32_4_mix(back, out, k);
             continue;
@@ -17774,7 +18125,7 @@ __device__ static koi_f32_4 kvg__fine_pixel(
             g = koi_f32_2_make(x0.x * sx + x0.y * sy + x0.z, x1.x * sx + x1.y * sy + x1.z);
         }
         const koi_f32_4 color = kvg__paint_eval(t0.x, payload, g, paints, atlas, ramp);
-        p = kvg__fine_blend(color, a, p, mix, unorm);
+        p = kvg__fine_blend(color, a, p, mix, unorm, luma);
     }
     // layers still open (a texture split): their pixel kept for the next
     // pass, the target shows what they began over
@@ -17807,7 +18158,8 @@ __fragment__ koi_f32_4 kvg__fine_pls_fs(
     const unsigned tiles_n,
     const unsigned target_height,
     const unsigned target_mode,
-    const unsigned unorm
+    const unsigned unorm,
+    const koi_f32_4 luma
 )
 {
     const unsigned px = (unsigned)koi_frag_coord.x;
@@ -17818,7 +18170,7 @@ __fragment__ koi_f32_4 kvg__fine_pls_fs(
     const koi_f32_4 p = kvg__fine_pixel(
         ptcl, state, blend_spill, draw_clip_indices, layer_rects, strips, alphas, coverage, paints, ramp, atlas, masks, wind_curves, wind_rows,
         ptcl[pass * tiles_n + in.tile], ptcl[passes_n * tiles_n + in.tile * KVG__PTCL_INITIAL],
-        px, py, target_height, backdrop, unorm
+        px, py, target_height, backdrop, unorm, luma
     );
     return target_mode == KVG__FINE_TARGET_MASK ? koi_f32_4_make(p.w, p.w, p.w, p.w) : p;
 }
@@ -18065,7 +18417,7 @@ static kvg__frame_info kvg__frame_info_from(
         .brush_transforms_n = (kvg_u32)encoder->brush_transforms.len,
         .brush_data_n = (kvg_u32)encoder->brush_data.len,
         .layers_n = (kvg_u32)encoder->layers_n,
-        .gradient_texels_n = (kvg_u32)(gradients->colors.len / 8u),
+        .gradient_texels_n = (kvg_u32)(gradients->colors.len / gradients->texel_bytes),
         .viewport_x = viewport.x,
         .viewport_y = viewport.y,
         .viewport_width = viewport.width,
@@ -18181,18 +18533,21 @@ static kvg_result kvg__device_paints_reserve(kvg__device * const device, const k
 static kvg_result kvg__device_ramp_reserve(kvg__device * const device, const kvg_u32 rows, kvg_bool * const remade)
 {
     *remade = device->ramp == KVG_NULL || device->ramp_rows < KVG_MAX(rows, 1u);
-    return kvg__device_row_texture(&device->ramp, &device->ramp_rows, KVG__RAMP_WIDTH, rows, KOI_FORMAT_RGBA16_FLOAT, 0u);
+    const koi_format format = device->gradient_format == kvg_gradient_format_unorm ? KOI_FORMAT_RGBA8_UNORM :
+        device->gradient_format == kvg_gradient_format_unorm_srgb ? KOI_FORMAT_RGBA8_UNORM_SRGB : KOI_FORMAT_RGBA16_FLOAT;
+    return kvg__device_row_texture(&device->ramp, &device->ramp_rows, KVG__RAMP_WIDTH, rows, format, 0u);
 }
 
 // the ramps' texels from `from` on (premultiplied halves)
 static kvg_result kvg__device_ramp_upload(
     kvg__device * const device,
-    const kvg_u32 * const colors,
+    const kvg_u8 * const colors,
     const kvg_u32 texels_n,
-    const kvg_u32 from
+    const kvg_u32 from,
+    const kvg_u32 texel_bytes
 )
 {
-    return kvg__device_row_write_at(device->ramp, KVG__RAMP_WIDTH, from, colors + (kvg_size)from * 2u, texels_n - from, 8u);
+    return kvg__device_row_write_at(device->ramp, KVG__RAMP_WIDTH, from, colors + (kvg_size)from * texel_bytes, texels_n - from, texel_bytes);
 }
 
 static kvg_result kvg__device_coverage_upload(kvg__device * const device, const kvg__brush_data * const data)
@@ -18221,11 +18576,13 @@ static kvg_result kvg__device_write_frame(
     const kvg__viewport viewport,
     windz_bundle * const winds,
     const kvg_u32 captures_words,
-    const kvg__filter_layer * const filter_layers
+    const kvg__filter_layer * const filter_layers,
+    const koi_f32_4 luma
 )
 {
     KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len);
     device->buffers.filter_layers = filter_layers;
+    device->buffers.luma = luma;
 
     kvg__frame_buffers * const b = &device->buffers;
     kvg__frame_info info = kvg__frame_info_from(encoder, gradients, viewport);
@@ -18238,7 +18595,7 @@ static kvg_result kvg__device_write_frame(
     const kvg_size coverage_words_n = kvg__coverage_tag_prefix_tag_words_n(info.draws_n);
     const kvg_size fill_styles_bytes = encoder->fill_styles.len * sizeof(kvg__style);
     const kvg_size colors_bytes = gradients->colors.len;
-    const kvg_u32 ramp_texels = (kvg_u32)(colors_bytes / 8u);
+    const kvg_u32 ramp_texels = (kvg_u32)(colors_bytes / gradients->texel_bytes);
 
     kvg_bool ramp_remade;
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->info_buffer, sizeof(kvg__frame_info), KVG_NULL));
@@ -18383,7 +18740,7 @@ static kvg_result kvg__device_write_frame(
     const kvg_size dirty_from = ramp_remade ? 0 : gradients->colors_dirty_from;
     if (dirty_from < colors_bytes)
     {
-        KVG_TRY(kvg__device_ramp_upload(device, (const kvg_u32 *)gradients->colors.items, ramp_texels, (kvg_u32)(dirty_from / 8u)));
+        KVG_TRY(kvg__device_ramp_upload(device, gradients->colors.items, ramp_texels, (kvg_u32)(dirty_from / gradients->texel_bytes), gradients->texel_bytes));
     }
     gradients->colors_dirty_from = KVG__CLEAN;
 
@@ -19095,6 +19452,7 @@ static kvg_result kvg__device_init(kvg__device * const device, const kvg_options
     device->width = options->max_dimensions.x;
     device->height = options->max_dimensions.y;
     device->filters_slices = (kvg_u32)options->max_filter_layers;
+    device->gradient_format = options->gradient_format <= kvg_gradient_format_unorm_srgb ? options->gradient_format : kvg_gradient_format_half16;
     device->mask_width = options->mask_atlas_dimensions.x;
     device->mask_height = options->mask_atlas_dimensions.y;
     device->atlas_width = options->atlas_dimensions.x;
@@ -19391,7 +19749,7 @@ static kvg_result kvg__device_fine(
                 (koi_dptr(const unsigned))b->draw_clip_indices, (koi_dptr(const koi_f32_4))b->layer_rects, b->strips,
                 device->alphas, device->coverage, device->paints, device->ramp,
                 texture != KVG_NULL ? texture : t.atlas, t.masks, device->wind_curves, device->wind_rows,
-                k, b->coarse_passes_n, (unsigned)g.tiles_n, t.height, t.mode, unorm
+                k, b->coarse_passes_n, (unsigned)g.tiles_n, t.height, t.mode, unorm, b->luma
             )
         ));
         return kvg_ok;
@@ -19429,7 +19787,7 @@ static kvg_result kvg__device_fine(
         t.mode == KVG__FINE_TARGET_LAYER ? device->target : t.texture,
         t.mode == KVG__FINE_TARGET_LAYER ? t.texture : device->atlas_empty,
         device->coarse_scratch,
-        k, b->coarse_passes_n, g.wide_width, (unsigned)g.tiles_n, t.width, t.height, t.mode, t.layer, unorm
+        k, b->coarse_passes_n, g.wide_width, (unsigned)g.tiles_n, t.width, t.height, t.mode, t.layer, unorm, b->luma
     ));
     KVG__COARSE_TRY(koi_draw(
         kvg__coarse_copy_vs,
@@ -19590,7 +19948,7 @@ static kvg_result kvg__api_write_frame(kvg_api * const api)
         &api->encoder.scheduler, &api->encoder.allocator, (kvg_u32)api->encoder.draw_tags.len, api->device.force_coarse
     );
     if (built != kvg_ok) return built;
-    return kvg__device_write_frame(&api->device, &api->encoder, &api->gradients, api->viewport, api->winds, api->capture_words, api->filter_layers);
+    return kvg__device_write_frame(&api->device, &api->encoder, &api->gradients, api->viewport, api->winds, api->capture_words, api->filter_layers, api->luma);
 }
 
 /************** FRAME DRIVER ****************/
@@ -20858,12 +21216,25 @@ static kvg_result kvg__cpu_write_draws(kvg_api * const api, kvg__cpu_frame * con
     kvg__span_draws_copy_range(&e->scheduler.span_draws, 0u, f->spans_n, f->span_draws);
     kvg__span_textures_copy_range(&e->scheduler.span_textures, 0u, f->spans_n, (koi_texture **)f->span_textures);
 
-    // the ramps (halves) as floats, the wind bundle's curves and rows as they are
-    const kvg_size ramp_n = api->gradients.colors.len / 2u;
+    // the ramps as floats (decoded as the GPU samples them), the wind
+    // bundle's curves and rows as they are
+    const kvg__gradient_cache * const g = &api->gradients;
+    const kvg_size ramp_n = g->colors.len / g->texel_bytes * 4u;
     float * const ramp = KVG__CPU_NEW(cpu, float, ramp_n);
     if (ramp == KVG_NULL) return kvg_alloc;
-    const kvg_u16 * const halves = (const kvg_u16 *)api->gradients.colors.items;
-    for (kvg_size i = 0; i < ramp_n; i++) ramp[i] = kvg__half_to_float(halves[i]);
+    if (g->format == kvg_gradient_format_half16)
+    {
+        const kvg_u16 * const halves = (const kvg_u16 *)g->colors.items;
+        for (kvg_size i = 0; i < ramp_n; i++) ramp[i] = kvg__half_to_float(halves[i]);
+    }
+    else
+    {
+        for (kvg_size i = 0; i < ramp_n; i++)
+        {
+            const float v = (float)g->colors.items[i] / 255.0f;
+            ramp[i] = g->format == kvg_gradient_format_unorm_srgb && i % 4u != 3u ? kvg__srgb_decode_ext(v) : v;
+        }
+    }
     cpu->textures.ramp = ramp;
     windz_size n, capacity;
     const windz_piece * const curves = windz_bundle_get_curves(api->winds, &n, &capacity);
@@ -21430,7 +21801,7 @@ static void kvg__cpu_fine_strips(
                 const koi_f32_4 c = solid ? solid_color : kvg__cpu_paint_eval(
                     tex, t0.x, payload, koi_f32_2_make(g0.x * pxf + g0.y * py + g0.z, g1.x * pxf + g1.y * py + g1.z)
                 );
-                kvg__cpu_set_pixel(d, r, kvg__fine_blend(c, ar[r], kvg__cpu_pixel(d, r), mix, 0u));
+                kvg__cpu_set_pixel(d, r, kvg__fine_blend(c, ar[r], kvg__cpu_pixel(d, r), mix, 0u, f->luma));
             }
         }
     }
@@ -21496,7 +21867,7 @@ static void kvg__cpu_fine_end(
             koi_f32_4 p = kvg__cpu_pixel(d, r);
             if (filter) p = kvg__color_apply(p, fr, fg, fb, koi_u32_as_f32(t0.w));
             const koi_f32_4 layer = koi_f32_4_make(p.x * opacity, p.y * opacity, p.z * opacity, p.w * opacity);
-            const koi_f32_4 out = kvg__blend(under, layer, mix, compose);
+            const koi_f32_4 out = kvg__blend(under, layer, mix, compose, f->luma);
             kvg__cpu_set_pixel(d, r, kvg__f32_4_mix(under, out, kk));
         }
     }
@@ -21810,6 +22181,7 @@ static kvg_result kvg__cpu_fine(kvg_api * const api, kvg__cpu_frame * const f)
     f->textures.paints = f->paints;
     f->textures.coverage = f->coverage_data;
     f->filter_layers = api->filter_layers;
+    f->luma = api->luma;
     f->filter_width = cpu->width;
     f->filter_height = cpu->height;
     for (kvg_u32 i = 0; i < 2u; i++) f->filter_pixels[i] = (float *)cpu->filters[i].pixels;

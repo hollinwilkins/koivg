@@ -394,7 +394,7 @@ static float * composite(const kvg__bump bump)
                 float * const q = &pixels[i * 4];
                 float * const p = &back[i * 4];
                 const koi_f32_4 under = koi_f32_4_make(p[0], p[1], p[2], p[3]);
-                koi_f32_4 out = kvg__blend(under, koi_f32_4_make(q[0] * opacity, q[1] * opacity, q[2] * opacity, q[3] * opacity), mix, compose);
+                koi_f32_4 out = kvg__blend(under, koi_f32_4_make(q[0] * opacity, q[1] * opacity, q[2] * opacity, q[3] * opacity), mix, compose, api->luma);
                 if (unorm) out = koi_f32_4_make(fminf(out.x, 1.0f), fminf(out.y, 1.0f), fminf(out.z, 1.0f), fminf(out.w, 1.0f));
                 out = kvg__f32_4_mix(under, out, k);
                 p[0] = out.x, p[1] = out.y, p[2] = out.z, p[3] = out.w;
@@ -441,7 +441,7 @@ static float * composite(const kvg__bump bump)
                     float * const p = &pixels[((size_t)(y + r) * target_w + x + i) * 4];
                     const koi_f32_4 out = kvg__fine_blend(
                         koi_f32_4_make(color[0], color[1], color[2], color[3]), a,
-                        koi_f32_4_make(p[0], p[1], p[2], p[3]), mix, unorm ? 1u : 0u
+                        koi_f32_4_make(p[0], p[1], p[2], p[3]), mix, unorm ? 1u : 0u, api->luma
                     );
                     p[0] = out.x, p[1] = out.y, p[2] = out.z, p[3] = out.w;
                 }
@@ -1694,12 +1694,14 @@ static void check_rgba(const koi_f32_4 c, const float r, const float g, const fl
 // kvg__blend's math by hand (host only)
 void test_blend_functions(void)
 {
+    // the W3C Compositing spec's weights (kvg_luma_compositing)
+    const koi_f32_4 w3c = koi_f32_4_make(0.3f, 0.59f, 0.11f, 0.0f);
     const koi_f32_4 cb = koi_f32_4_make(0.2f, 0.4f, 0.6f, 0.0f);
     const koi_f32_4 cs = koi_f32_4_make(0.9f, 0.1f, 0.5f, 0.0f);
     // hue: cs's saturation moved to cb's (0.4), then cb's luminosity (0.362)
-    const koi_f32_4 hue = kvg__blend_mix(cb, cs, kvg_mix_hue);
+    const koi_f32_4 hue = kvg__blend_mix(cb, cs, kvg_mix_hue, w3c);
     check_rgba(koi_f32_4_make(hue.x, hue.y, hue.z, 0.0f), 0.62f, 0.22f, 0.42f, 0.0f);
-    const koi_f32_4 lum = kvg__blend_mix(cb, cs, kvg_mix_luminosity);
+    const koi_f32_4 lum = kvg__blend_mix(cb, cs, kvg_mix_luminosity, w3c);
     check_rgba(koi_f32_4_make(lum.x, lum.y, lum.z, 0.0f), 0.222f, 0.422f, 0.622f, 0.0f);
 
     const koi_f32_4 red = koi_f32_4_make(1.0f, 0.0f, 0.0f, 0.0f);
@@ -1710,9 +1712,37 @@ void test_blend_functions(void)
 
     // a mix over nothing is the source
     const koi_f32_4 src = koi_f32_4_make(0.3f, 0.0f, 0.0f, 0.5f);
-    check_rgba(kvg__blend(koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f), src, kvg_mix_multiply, kvg_compose_src_over), 0.3f, 0.0f, 0.0f, 0.5f);
+    check_rgba(kvg__blend(koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f), src, kvg_mix_multiply, kvg_compose_src_over, w3c), 0.3f, 0.0f, 0.0f, 0.5f);
     // multiply over opaque white is the source over it
-    check_rgba(kvg__blend(koi_f32_4_make(1.0f, 1.0f, 1.0f, 1.0f), src, kvg_mix_multiply, kvg_compose_src_over), 0.8f, 0.5f, 0.5f, 1.0f);
+    check_rgba(kvg__blend(koi_f32_4_make(1.0f, 1.0f, 1.0f, 1.0f), src, kvg_mix_multiply, kvg_compose_src_over, w3c), 0.8f, 0.5f, 0.5f, 1.0f);
+}
+
+// past white (HDR): continuous at 1, never darkening a bright backdrop
+void test_blend_functions_hdr(void)
+{
+    const koi_f32_4 w709 = koi_f32_4_make(0.2126f, 0.7152f, 0.0722f, 0.0f);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 2.0f, kvg__blend_screen(2.0f, 0.5f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.75f, kvg__blend_screen(0.5f, 0.5f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 1.0f, kvg__blend_screen(1.0f, 1.0f));
+    // dodge: up to the brighter of white and the backdrop
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 2.0f, kvg__blend_dodge(2.0f, 0.5f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 1.0f, kvg__blend_dodge(0.8f, 0.5f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 3.0f, kvg__blend_dodge(3.0f, 1.5f));
+    // burn and soft light leave a backdrop past white
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 2.0f, kvg__blend_burn(2.0f, 0.3f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 2.0f, kvg__blend_soft_light(2.0f, 0.3f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, kvg__blend_soft_light(0.4f, 1.0f), kvg__blend_soft_light(0.4f, 3.0f));
+    // hard light past white is the screen's brighter
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 2.0f, kvg__blend_hard_light(0.5f, 1.5f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 1.5f, kvg__blend_exclusion(2.0f, 0.5f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.5f, kvg__blend_exclusion(0.5f, 0.5f));
+    // luminosity: an HDR luma isn't clipped to white
+    const koi_f32_4 lum = kvg__blend_mix(koi_f32_4_make(0.2f, 0.4f, 0.6f, 0.0f), koi_f32_4_make(3.0f, 3.0f, 3.0f, 0.0f), kvg_mix_luminosity, w709);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 3.0f, 0.2126f * lum.x + 0.7152f * lum.y + 0.0722f * lum.z);
+    TEST_ASSERT_TRUE(fmaxf(lum.x, fmaxf(lum.y, lum.z)) <= 3.0f + 1e-5f);
+    // and an SDR one is as before (clipped to white)
+    const koi_f32_4 sdr = kvg__blend_mix(koi_f32_4_make(0.2f, 0.4f, 0.6f, 0.0f), koi_f32_4_make(0.9f, 0.9f, 0.9f, 0.0f), kvg_mix_luminosity, w709);
+    TEST_ASSERT_TRUE(fmaxf(sdr.x, fmaxf(sdr.y, sdr.z)) <= 1.0f + 1e-6f);
 }
 
 // Every mix over an opaque backdrop and over a translucent one; the fast
@@ -2888,6 +2918,7 @@ int main(void)
     static char coarse_name[64];
     UNITY_BEGIN();
     RUN_TEST(test_blend_functions);
+    RUN_TEST(test_blend_functions_hdr);
 
     // the first GPU backend that starts (KOI_BACKEND picks one)
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
