@@ -2602,6 +2602,155 @@ void test_layer_filter_steps(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
 }
 
+// a layer filtered by filters, one rect of color in it (target pixels)
+static void filtered_box(const kvg_filter * const filters, const kvg_size n, const float x0, const float y0, const float x1, const float y1, const kvg_color color)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filters(filters, n));
+    fill_with(color);
+    rect_path(x0, y0, x1, y1);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+}
+
+// Morphology: a rect dilated and eroded by 3 pixels, dilated under a scale
+// (radius in the layer's units), and eroded away.
+void test_layer_filter_morphology(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    no_stroke();
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_dilate, .amount = 3.0f }, 1, 20, 20, 60, 60, rgba(1, 0, 0, 1));
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_erode, .amount = 3.0f }, 1, 100, 20, 140, 60, rgba(0, 1, 0, 1));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_scale(2.0f, 2.0f));
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_dilate, .amount = 1.5f }, 1, 90, 10, 110, 30, rgba(0, 0, 1, 1));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_erode, .amount = 3.0f }, 1, 260, 20, 264, 60, rgba(1, 1, 1, 1));
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    check_pixel(pixels, 17, 40, 1, 0, 0, 1);
+    check_pixel(pixels, 16, 40, 0, 0, 0, 0);
+    check_pixel(pixels, 40, 17, 1, 0, 0, 1);
+    check_pixel(pixels, 62, 62, 1, 0, 0, 1);
+    check_pixel(pixels, 63, 40, 0, 0, 0, 0);
+    check_pixel(pixels, 103, 40, 0, 1, 0, 1);
+    check_pixel(pixels, 102, 40, 0, 0, 0, 0);
+    check_pixel(pixels, 136, 56, 0, 1, 0, 1);
+    check_pixel(pixels, 137, 40, 0, 0, 0, 0);
+    check_pixel(pixels, 177, 40, 0, 0, 1, 1);
+    check_pixel(pixels, 176, 40, 0, 0, 0, 0);
+    check_pixel(pixels, 262, 40, 0, 0, 0, 0);
+    free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+// Color matrices: one a layer's end applies (r and g swapped, alpha
+// halved), alpha from red and color from alpha (on a slice), luminance to
+// alpha, and a NULL matrix refused.
+void test_layer_filter_color_matrix(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    no_stroke();
+    const float swap[20] = { 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0.5f, 0 };
+    const float alpha_from_red[20] = { 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0 };
+    const float red_from_alpha[20] = { 1, 0, 0, 0.5f, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0 };
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_color_matrix, .matrix = swap }, 1, 20, 20, 60, 60, rgba(1, 0, 0, 1));
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_color_matrix, .matrix = alpha_from_red }, 1, 100, 20, 140, 60, rgba(0.5f, 0.2f, 0, 1));
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_luminance_to_alpha }, 1, 180, 20, 220, 60, rgba(1, 0, 0, 1));
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_color_matrix, .matrix = red_from_alpha }, 1, 260, 20, 300, 60, rgba(0, 0, 1, 1));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_error, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_color_matrix }));
+    api->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    check_pixel(pixels, 40, 40, 0, 0.5f, 0, 0.5f);
+    check_pixel(pixels, 120, 40, 0.25f, 0.1f, 0, 0.5f);
+    check_pixel(pixels, 200, 40, 0, 0, 0, 0.2126f);
+    check_pixel(pixels, 280, 40, 0.5f, 0, 1, 1);
+    check_pixel(pixels, 80, 40, 0, 0, 0, 0);
+    free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+// Convolution: a kernel flipped as SVG's (a shift by one), a 3x3 box, one on
+// unpremultiplied color keeping alpha, a bias; an even kernel refused.
+void test_layer_filter_convolve(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    no_stroke();
+    const float shift[3] = { 1, 0, 0 };
+    const float box[9] = { 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    const float twice[1] = { 2 };
+    const float one[1] = { 1 };
+    const kvg_convolution c_shift = { .width = 3, .height = 1, .kernel = shift };
+    const kvg_convolution c_box = { .width = 3, .height = 3, .kernel = box };
+    const kvg_convolution c_twice = { .width = 1, .height = 1, .kernel = twice, .divisor = 1, .preserve_alpha = kvg_true };
+    const kvg_convolution c_bias = { .width = 1, .height = 1, .kernel = one, .bias = 0.25f };
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_convolve, .convolution = &c_shift }, 1, 20, 20, 60, 60, rgba(1, 0, 0, 1));
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_convolve, .convolution = &c_box }, 1, 100, 20, 140, 60, rgba(1, 0, 0, 1));
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_convolve, .convolution = &c_twice }, 1, 180, 20, 220, 60, rgba(0.25f, 0.1f, 0, 0.5f));
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_convolve, .convolution = &c_bias }, 1, 260, 20, 300, 60, rgba(0, 0, 1, 1));
+    const kvg_convolution even = { .width = 2, .height = 1, .kernel = box };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_error, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_convolve, .convolution = &even }));
+    api->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    check_pixel(pixels, 19, 40, 1, 0, 0, 1);
+    check_pixel(pixels, 58, 40, 1, 0, 0, 1);
+    check_pixel(pixels, 59, 40, 0, 0, 0, 0);
+    check_pixel(pixels, 120, 40, 1, 0, 0, 1);
+    check_pixel(pixels, 100, 40, 6.0f / 9.0f, 0, 0, 6.0f / 9.0f);
+    check_pixel(pixels, 99, 40, 3.0f / 9.0f, 0, 0, 3.0f / 9.0f);
+    check_pixel(pixels, 99, 19, 1.0f / 9.0f, 0, 0, 1.0f / 9.0f);
+    check_pixel(pixels, 200, 40, 0.25f, 0.1f, 0, 0.5f);
+    check_pixel(pixels, 280, 40, 0.25f, 0.25f, 1.25f, 1);
+    free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+// Lighting on flat rects (alpha 1): a distant light overhead (diffuse
+// halves, specular adds), a point light just above, a spot aimed away; at
+// an edge the surface tilts toward or away from a low light.
+void test_layer_filter_lighting(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    no_stroke();
+    const float up = 1.5707963f;
+    const kvg_lighting overhead = { .light = kvg_light_distant, .color = rgba(1, 1, 1, 1), .surface_scale = 1, .constant = 0.5f, .specular_exponent = 1, .elevation = up };
+    const kvg_lighting point = { .light = kvg_light_point, .color = rgba(0.5f, 0.5f, 0.5f, 1), .surface_scale = 1, .constant = 1, .x = 200.5f, .y = 40.5f, .z = 50 };
+    const kvg_lighting spot = {
+        .light = kvg_light_spot, .color = rgba(1, 1, 1, 1), .surface_scale = 1, .constant = 1, .x = 280, .y = 40, .z = 100,
+        .to_x = 600, .to_y = 40, .to_z = 0, .spot_exponent = 1, .cone = 0.1f
+    };
+    const kvg_lighting low = { .light = kvg_light_distant, .color = rgba(1, 1, 1, 1), .surface_scale = 10, .constant = 1, .elevation = 0.3f };
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_diffuse_lighting, .lighting = &overhead }, 1, 20, 20, 60, 60, rgba(1, 0, 0, 1));
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_specular_lighting, .lighting = &overhead }, 1, 100, 20, 140, 60, rgba(1, 0, 0, 1));
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_diffuse_lighting, .lighting = &point }, 1, 180, 20, 220, 60, rgba(1, 0, 0, 1));
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_diffuse_lighting, .lighting = &spot }, 1, 260, 20, 300, 60, rgba(1, 0, 0, 1));
+    filtered_box(&(kvg_filter){ .kind = kvg_filter_diffuse_lighting, .lighting = &low }, 1, 20, 120, 60, 160, rgba(1, 1, 1, 1));
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    check_pixel(pixels, 40, 40, 0.5f, 0, 0, 1);
+    check_pixel(pixels, 120, 40, 1.5f, 0.5f, 0.5f, 1);
+    check_pixel(pixels, 200, 40, 0.5f, 0, 0, 1);
+    check_pixel(pixels, 280, 40, 0, 0, 0, 1);
+    check_pixel(pixels, 10, 40, 0, 0, 0, 0);
+    // the light from +x at elevation 0.3: flat is sin 0.3, the left edge
+    // (rising away from the light) darker, the right edge (facing it) brighter
+    const float flat = sinf(0.3f);
+    check_pixel(pixels, 40, 140, flat, flat, flat, 1);
+    TEST_ASSERT_TRUE(pixels[((size_t)140 * target_w + 20) * 4] < flat - 0.1f);
+    TEST_ASSERT_TRUE(pixels[((size_t)140 * target_w + 59) * 4] > flat + 0.1f);
+    free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
 // Caching: a circle's fill as a mask (drawn twice, rebuilt only when the
 // strike changes), its stroke as a mask (with the stroke brush), its fill as
 // a wind; a wind stroke isn't a thing.
@@ -3028,6 +3177,10 @@ int main(void)
         RUN_TEST(test_layer_filter_with_texture);
         RUN_TEST(test_layer_color_filters);
         RUN_TEST(test_layer_filter_steps);
+        RUN_TEST(test_layer_filter_morphology);
+        RUN_TEST(test_layer_filter_color_matrix);
+        RUN_TEST(test_layer_filter_convolve);
+        RUN_TEST(test_layer_filter_lighting);
         RUN_TEST(test_cache);
         RUN_TEST(test_text);
         RUN_TEST(test_coarse_textures);

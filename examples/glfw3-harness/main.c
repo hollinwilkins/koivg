@@ -855,7 +855,7 @@ int main(int argc, char ** argv)
         .target_format = h.format,
         .overflow_policy = policy,
         // the filters scene's blurred and shadowed layers
-        .max_filter_layers = 8,
+        .max_filter_layers = 16,
         .backend = harness_cpu ? kvg_backend_cpu : kvg_backend_koi,
         // the CPU's frame work: Paris 30k's batches and strips
         .cpu_frame_capacity = harness_cpu ? (kvg_size)1024 * 1024 * 1024 : 0,

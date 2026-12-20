@@ -53,7 +53,7 @@ static test_api make_api_sized(const kvg_backend backend, const kvg_bool threade
         .path_capacity = 1024 * 1024,
         .frame_capacity = 32 * 1024 * 1024,
         .max_scopes = 16,
-        .max_filter_layers = 8,
+        .max_filter_layers = 12,
     };
     test_api t = {0};
     kvg_size size = 0;
@@ -1536,6 +1536,61 @@ static void filters_scene(const kvg_u32 frame)
 }
 
 
+// a circle and a rect over it, filtered by filters
+static void effect_layer(const kvg_filter * const filters, const kvg_size n, const float x, const float y)
+{
+    ok(kvg_push_layer());
+    ok(kvg_set_layer_filters(filters, n));
+    fill_color(0.9f, 0.5f, 0.1f, 1);
+    circle(x, y, 40);
+    fill_color(0.1f, 0.4f, 0.9f, 0.8f);
+    ok(kvg_draw_rect(x, y - 10, 50, 50));
+    ok(kvg_pop_layer());
+}
+
+// the filter effects (morphology, matrices, convolution, lighting), each
+// with color filters around it, rotated
+static void effects_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    fill_color(0.9f, 0.9f, 0.8f, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    const float alpha_from_red[20] = { 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0.3f, 0, 0.8f, 0, 0, 0.2f, 0 };
+    const float emboss[9] = { -2, -1, 0, -1, 1, 1, 0, 1, 2 };
+    const float box[15] = { 1, 1, 1, 2, 2, 2, 1, 1, 1, 0, 1, 0, 1, 0, 1 };
+    const kvg_convolution c_emboss = { .width = 3, .height = 3, .kernel = emboss, .preserve_alpha = kvg_true };
+    const kvg_convolution c_box = { .width = 5, .height = 3, .kernel = box, .bias = 0.05f };
+    const kvg_lighting sun = { .light = kvg_light_distant, .color = { .c = { 1, 0.9f, 0.8f, 1 } }, .surface_scale = 5, .constant = 1.1f, .azimuth = 3.9f, .elevation = 0.6f };
+    const kvg_lighting shine = {
+        .light = kvg_light_point, .color = { .c = { 1, 1, 1, 1 } }, .surface_scale = 5, .constant = 1, .specular_exponent = 12, .x = 420, .y = 140, .z = 90
+    };
+    const kvg_lighting spot = {
+        .light = kvg_light_spot, .color = { .c = { 1.2f, 1.1f, 1, 1 } }, .surface_scale = 5, .constant = 1, .x = 420, .y = 300, .z = 150,
+        .to_x = 400, .to_y = 400, .to_z = 0, .spot_exponent = 3, .cone = 0.6f
+    };
+    effect_layer((kvg_filter[]){ { .kind = kvg_filter_dilate, .amount = 5 }, { .kind = kvg_filter_sepia, .amount = 0.5f } }, 2, 80, 80);
+    effect_layer((kvg_filter[]){ { .kind = kvg_filter_erode, .amount = 4 } }, 1, 200, 80);
+    effect_layer((kvg_filter[]){ { .kind = kvg_filter_color_matrix, .matrix = alpha_from_red }, { .kind = kvg_filter_blur, .amount = 2 } }, 2, 320, 80);
+    effect_layer((kvg_filter[]){ { .kind = kvg_filter_luminance_to_alpha } }, 1, 80, 220);
+    ok(kvg_push_scope());
+    ok(kvg_translate(200, 220));
+    ok(kvg_rotate(0.4f));
+    effect_layer((kvg_filter[]){ { .kind = kvg_filter_convolve, .convolution = &c_emboss } }, 1, 0, 0);
+    ok(kvg_pop_scope());
+    effect_layer((kvg_filter[]){ { .kind = kvg_filter_convolve, .convolution = &c_box }, { .kind = kvg_filter_invert, .amount = 0.3f } }, 2, 320, 220);
+    effect_layer((kvg_filter[]){ { .kind = kvg_filter_blur, .amount = 3 }, { .kind = kvg_filter_diffuse_lighting, .lighting = &sun } }, 2, 80, 380);
+    ok(kvg_push_scope());
+    ok(kvg_translate(200, 380));
+    ok(kvg_scale(1.2f, 0.9f));
+    effect_layer((kvg_filter[]){ { .kind = kvg_filter_blur, .amount = 3 }, { .kind = kvg_filter_specular_lighting, .lighting = &shine } }, 2, 0, 0);
+    ok(kvg_pop_scope());
+    effect_layer((kvg_filter[]){ { .kind = kvg_filter_blur, .amount = 3 }, { .kind = kvg_filter_diffuse_lighting, .lighting = &spot } }, 2, 380, 380);
+    // a backdrop eroded and embossed
+    ok(kvg_clip_rect(40, 180, 400, 80));
+    ok(kvg_set_layer_backdrop_filters((kvg_filter[]){ { .kind = kvg_filter_erode, .amount = 3 }, { .kind = kvg_filter_convolve, .convolution = &c_emboss } }, 2));
+    ok(kvg_pop_clip());
+}
+
 static void stroke_color(const float r, const float g, const float b, const float a)
 {
     ok(kvg_set_stroke_color((kvg_color){ .c = { r, g, b, a } }));
@@ -2138,6 +2193,7 @@ void test_cpu_targets(void) { compare_with_gpu(targets_scene, 1u, 0.02); }
 void test_cpu_caches(void) { compare_with_gpu(cache_scene, 3u, 0.02); }
 void test_cpu_text(void) { compare_with_gpu(text_scene, 1u, 0.05); }
 void test_cpu_filters(void) { compare_with_gpu(filters_scene, 1u, 0.02); }
+void test_cpu_filter_effects(void) { compare_with_gpu(effects_scene, 1u, 0.02); }
 void test_cpu_textures(void) { compare_with_gpu(textures_scene, 1u, 0.02); }
 void test_cpu_dashes(void) { compare_with_gpu(dashes_scene, 1u, 0.02); }
 void test_cpu_backdrops(void) { compare_with_gpu(backdrops_scene, 1u, 0.02); }
@@ -2202,6 +2258,7 @@ int main(void)
     RUN_TEST(test_cpu_caches);
     RUN_TEST(test_cpu_text);
     RUN_TEST(test_cpu_filters);
+    RUN_TEST(test_cpu_filter_effects);
     RUN_TEST(test_cpu_textures);
     RUN_TEST(test_cpu_dashes);
     RUN_TEST(test_cpu_backdrops);

@@ -685,6 +685,84 @@ static void scene_filters(const float t)
     kvg_pop_layer();
 }
 
+// a star, a circle over it and a thin bar: what each effect tile filters
+static void effect_subject(const float cx, const float cy, const float t)
+{
+    fill_with(kvg_fill_non_zero, rgba(1.0f, 0.55f, 0.1f, 1));
+    star_path(cx - 10, cy - 10, 80, 5, 2, 0.2f * t);
+    fill_with(kvg_fill_non_zero, rgba(0.1f, 0.45f, 0.95f, 1));
+    circle_path(cx + 45, cy + 40, 42);
+    fill_with(kvg_fill_non_zero, rgba(0.15f, 0.7f, 0.3f, 1));
+    rect_path(cx - 95, cy + 100, cx + 95, cy + 106);
+}
+
+static void effect_tile(const int i, const kvg_filter * const filters, const kvg_size n, const float t)
+{
+    const float x = (float)(i % 4) * 256.0f;
+    const float y = (float)(i / 4) * 340.0f;
+    fill_with(kvg_fill_non_zero, (i / 4 + i % 4) & 1 ? rgba(0.86f, 0.87f, 0.9f, 1) : rgba(0.93f, 0.93f, 0.95f, 1));
+    rect_path(x, y, x + 256, y + 340);
+    kvg_push_layer();
+    if (n > 0) kvg_set_layer_filters(filters, n);
+    effect_subject(x + 128, y + 160, t);
+    kvg_pop_layer();
+}
+
+// the filter effects, a tile each: the subject plain; dilated; eroded (the
+// bar gone); a glow (dilated, blurred, tinted, under the subject); a color
+// matrix (channels rotated); luminance to alpha; a blur sharpened; an
+// emboss; edges; and lit (a blurred height map): a distant light, a
+// specular point light circling, a spot light sweeping
+static void scene_effects(const float t)
+{
+    const float rotate[20] = { 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0 };
+    const float tint[20] = { 0, 0, 0, 0, 0.1f, 0, 0, 0, 0, 0.9f, 0, 0, 0, 0, 1.0f, 0, 0, 0, 0.9f, 0 };
+    const float sharpen[9] = { 0, -1, 0, -1, 5, -1, 0, -1, 0 };
+    const float emboss[9] = { -2, -1, 0, -1, 1, 1, 0, 1, 2 };
+    const float edges[9] = { -1, -1, -1, -1, 8, -1, -1, -1, -1 };
+    const kvg_convolution c_sharpen = { .width = 3, .height = 3, .kernel = sharpen };
+    const kvg_convolution c_emboss = { .width = 3, .height = 3, .kernel = emboss, .preserve_alpha = kvg_true };
+    const kvg_convolution c_edges = { .width = 3, .height = 3, .kernel = edges, .divisor = 1 };
+
+    effect_tile(0, KVG_NULL, 0, t);
+    effect_tile(1, &(kvg_filter){ .kind = kvg_filter_dilate, .amount = 6 }, 1, t);
+    effect_tile(2, &(kvg_filter){ .kind = kvg_filter_erode, .amount = 4 }, 1, t);
+    const kvg_filter glow[] = {
+        { .kind = kvg_filter_dilate, .amount = 4 },
+        { .kind = kvg_filter_blur, .amount = 8 },
+        { .kind = kvg_filter_color_matrix, .matrix = tint },
+    };
+    effect_tile(3, glow, 3, t);
+    kvg_push_layer();
+    effect_subject(3 * 256 + 128, 160, t);
+    kvg_pop_layer();
+
+    effect_tile(4, &(kvg_filter){ .kind = kvg_filter_color_matrix, .matrix = rotate }, 1, t);
+    effect_tile(5, &(kvg_filter){ .kind = kvg_filter_luminance_to_alpha }, 1, t);
+    const kvg_filter sharpened[] = { { .kind = kvg_filter_blur, .amount = 2 }, { .kind = kvg_filter_convolve, .convolution = &c_sharpen } };
+    effect_tile(6, sharpened, 2, t);
+    effect_tile(7, &(kvg_filter){ .kind = kvg_filter_convolve, .convolution = &c_emboss }, 1, t);
+
+    effect_tile(8, &(kvg_filter){ .kind = kvg_filter_convolve, .convolution = &c_edges }, 1, t);
+    const kvg_lighting sun = {
+        .light = kvg_light_distant, .color = rgba(1, 1, 1, 1), .surface_scale = 6, .constant = 1.2f, .azimuth = 3.9f, .elevation = 0.6f
+    };
+    const kvg_filter lit[] = { { .kind = kvg_filter_blur, .amount = 3 }, { .kind = kvg_filter_diffuse_lighting, .lighting = &sun } };
+    effect_tile(9, lit, 2, t);
+    const kvg_lighting shine = {
+        .light = kvg_light_point, .color = rgba(1, 1, 1, 1), .surface_scale = 6, .constant = 1, .specular_exponent = 20,
+        .x = 2 * 256 + 128 + 80 * cosf(t), .y = 680 + 160 + 80 * sinf(t), .z = 120
+    };
+    const kvg_filter shiny[] = { { .kind = kvg_filter_blur, .amount = 3 }, { .kind = kvg_filter_specular_lighting, .lighting = &shine } };
+    effect_tile(10, shiny, 2, t);
+    const kvg_lighting spot = {
+        .light = kvg_light_spot, .color = rgba(1.4f, 1.3f, 1.0f, 1), .surface_scale = 6, .constant = 1, .x = 3 * 256 + 128, .y = 680 + 20, .z = 200,
+        .to_x = 3 * 256 + 128 + 90 * sinf(t), .to_y = 680 + 180, .to_z = 0, .spot_exponent = 4, .cone = 0.5f
+    };
+    const kvg_filter spotlit[] = { { .kind = kvg_filter_blur, .amount = 3 }, { .kind = kvg_filter_diffuse_lighting, .lighting = &spot } };
+    effect_tile(11, spotlit, 2, t);
+}
+
 // layers: every mix mode (a layer and a shape each), every compose mode,
 // layer opacity, color filters, path and rect clips (nested, one rotating)
 static int layers_part = 15;
@@ -784,6 +862,7 @@ const harness_scene harness_scenes[] = {
     { "textures", "external textures (8-bit and float) interleaved with an atlas image", scene_textures },
     { "coverage", "analytic coverage: rects, blurs (a ring, inverted), masks, winds", scene_coverage },
     { "filters", "layer filters: blurs (animated, nested), color filters, a drop shadow", scene_filters },
+    { "effects", "filter effects: morphology, color matrices, convolution, lighting", scene_effects },
     { "layers", "layers: every mix and compose mode, opacity, color filters, path and rect clips", scene_layers },
     { "layers-mix", "layers: the mix modes", scene_layers_mix },
     { "layers-compose", "layers: the compose modes", scene_layers_compose },

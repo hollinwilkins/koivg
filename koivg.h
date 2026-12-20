@@ -1355,8 +1355,23 @@ KVG_EXPORT kvg_result kvg_set_layer_compose(kvg_compose compose);
 // - opacity: alpha times amount (0 to 1)
 // - drop_shadow: the layer over its alpha blurred (amount its stddev),
 //   moved by offset (the layer's units) and tinted color
-// The color filters are CSS's matrices on linear, unpremultiplied color
-// (koivg is linear), clamped below at 0; consecutive ones are applied as one.
+// - dilate, erode: each channel's max or min over a square of radius
+//   amount (the layer's units), growing or shrinking shapes (SVG's
+//   feMorphology)
+// - color_matrix: matrix, 20 floats: rows r, g, b, a, each the
+//   coefficients of r, g, b, a and an offset (SVG's feColorMatrix)
+// - luminance_to_alpha: alpha the luma (kvg_set_luma's weights), color black
+// - convolve: convolution, a kernel over target pixels (SVG's
+//   feConvolveMatrix)
+// - diffuse_lighting: the layer's color times a light on its alpha as a
+//   height map (SVG's feDiffuseLighting multiplied with the layer)
+// - specular_lighting: a light's highlight on that height map added over
+//   the layer, inside its alpha (SVG's feSpecularLighting, in the layer's
+//   alpha, added to it)
+// The color filters (brightness to sepia, color_matrix and
+// luminance_to_alpha) are matrices on linear, unpremultiplied color (koivg is
+// linear), clamped below at 0 (alpha to [0, 1]); consecutive ones are
+// applied as one. A pixel the layer leaves transparent stays transparent.
 typedef enum kvg_filter_kind_enum
 {
     kvg_filter_none = 0,
@@ -1370,8 +1385,62 @@ typedef enum kvg_filter_kind_enum
     kvg_filter_saturate = 8,
     kvg_filter_sepia = 9,
     kvg_filter_drop_shadow = 10,
+    kvg_filter_dilate = 11,
+    kvg_filter_erode = 12,
+    kvg_filter_color_matrix = 13,
+    kvg_filter_luminance_to_alpha = 14,
+    kvg_filter_convolve = 15,
+    kvg_filter_diffuse_lighting = 16,
+    kvg_filter_specular_lighting = 17,
 } kvg_filter_kind_enum;
 typedef kvg_u32 kvg_filter_kind;
+
+// A kernel of width x height taps (odd, 1 to KVG_MAX_KERNEL), row-major,
+// centered on the pixel, one target pixel apart. As SVG's: the sum of
+// kernel times what's under it, flipped, over divisor (0: the kernel's sum,
+// or 1 if that's 0), plus bias; on premultiplied color, or with
+// preserve_alpha on unpremultiplied color, alpha kept.
+typedef struct kvg_convolution
+{
+    kvg_u32 width;
+    kvg_u32 height;
+    const float * kernel;
+    float divisor;
+    float bias;
+    kvg_bool preserve_alpha;
+} kvg_convolution;
+#define KVG_MAX_KERNEL 5
+
+typedef enum kvg_light_kind_enum
+{
+    kvg_light_distant = 0,
+    kvg_light_point = 1,
+    kvg_light_spot = 2,
+} kvg_light_kind_enum;
+typedef kvg_u32 kvg_light_kind;
+
+// A light on the layer's alpha as a height map (alpha times surface_scale,
+// the layer's units), as SVG's lighting filters (angles in radians):
+// - distant: from azimuth (from +x toward +y) and elevation
+// - point: at x, y, z (the layer's units, z above the surface)
+// - spot: at x, y, z pointing at to_x, to_y, to_z, its color times the cosine
+//   to that axis to the spot_exponent, none past cone (0: no cone)
+// diffuse lighting: constant (kd) times N.L; specular: constant (ks) times
+// N.H to the specular_exponent (1 to 128). SVG's defaults are surface_scale,
+// constant, specular_exponent and spot_exponent 1.
+typedef struct kvg_lighting
+{
+    kvg_light_kind light;
+    kvg_color color;
+    float surface_scale;
+    float constant;
+    float specular_exponent;
+    float azimuth, elevation;
+    float x, y, z;
+    float to_x, to_y, to_z;
+    float spot_exponent;
+    float cone;
+} kvg_lighting;
 
 typedef struct kvg_filter
 {
@@ -1380,6 +1449,10 @@ typedef struct kvg_filter
     // drop_shadow
     kvg_point offset;
     kvg_color color;
+    // color_matrix (20 floats), convolve, the lighting filters
+    const float * matrix;
+    const kvg_convolution * convolution;
+    const kvg_lighting * lighting;
 } kvg_filter;
 
 // Filters the innermost layer with filters, in order (CSS's filter list,
@@ -2326,14 +2399,10 @@ typedef enum kvg__encoder_bits_enum
 #include "hw_ds.h"
 
 // A color filter (or several applied as one) on unpremultiplied color:
-// rgb' = rows (r, g, b: 3 coefficients and an offset) times rgb, alpha' =
-// k alpha.
+// rows r, g, b, a, each the coefficients of r, g, b, a and an offset.
 typedef struct kvg__color_matrix
 {
-    float r[4];
-    float g[4];
-    float b[4];
-    float k;
+    float m[4][5];
 } kvg__color_matrix;
 
 // an open layer: its blend is set inside it and written into its begin
@@ -2530,6 +2599,13 @@ typedef struct kvg__filter_step
     kvg_color color;
     kvg_bool has_pre, has_post;
     kvg__color_matrix pre, post;
+    // convolve: the kernel flipped (row-major), 1 / its divisor, its bias
+    kvg_u32 kernel_w, kernel_h;
+    float kernel[KVG_MAX_KERNEL * KVG_MAX_KERNEL];
+    float kernel_scale, bias;
+    kvg_bool preserve_alpha;
+    // lighting, in target pixels: kvg__light_params' floats
+    float light[16];
 } kvg__filter_step;
 
 // the GPU's hits: a count, then entries (probe id, hit id, draw, distance
@@ -7033,10 +7109,15 @@ static kvg_result kvg__encoder_end_layer(kvg__encoder * const encoder)
     if (!layer.filter) return kvg__encoder_push_paint_words(encoder, 1, &layer.begin);
     kvg_u32 words[14];
     words[0] = layer.begin;
-    KVG_MEMCPY(&words[1], &layer.matrix.k, 4);
-    KVG_MEMCPY(&words[2], layer.matrix.r, 16);
-    KVG_MEMCPY(&words[6], layer.matrix.g, 16);
-    KVG_MEMCPY(&words[10], layer.matrix.b, 16);
+    // a layer's matrix keeps color out of alpha and alpha out of color
+    const float (* const m)[5] = layer.matrix.m;
+    const float rows[13] = {
+        m[3][3],
+        m[0][0], m[0][1], m[0][2], m[0][4],
+        m[1][0], m[1][1], m[1][2], m[1][4],
+        m[2][0], m[2][1], m[2][2], m[2][4],
+    };
+    KVG_MEMCPY(&words[1], rows, sizeof(rows));
     return kvg__encoder_push_paint_words(encoder, 14, words);
 }
 
@@ -12440,15 +12521,23 @@ KVG_EXPORT kvg_result kvg_set_layer_compose(const kvg_compose compose)
 
 static kvg__color_matrix kvg__color_matrix_identity(void)
 {
-    return (kvg__color_matrix){ { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 }, 1.0f };
+    return (kvg__color_matrix){ { { 1, 0, 0, 0, 0 }, { 0, 1, 0, 0, 0 }, { 0, 0, 1, 0, 0 }, { 0, 0, 0, 1, 0 } } };
 }
 
-// rows from a 3x3 (row-major) and an offset
+// rows from a 3x3 (row-major) and an offset, alpha kept
 static kvg__color_matrix kvg__color_matrix_make(const float m[9], const float offset)
 {
-    return (kvg__color_matrix){
-        { m[0], m[1], m[2], offset }, { m[3], m[4], m[5], offset }, { m[6], m[7], m[8], offset }, 1.0f
-    };
+    return (kvg__color_matrix){ {
+        { m[0], m[1], m[2], 0, offset }, { m[3], m[4], m[5], 0, offset }, { m[6], m[7], m[8], 0, offset }, { 0, 0, 0, 1, 0 }
+    } };
+}
+
+// alpha only scaled, color without it: what a layer's end applies
+static kvg_bool kvg__color_matrix_plain(const kvg__color_matrix * const c)
+{
+    const float (* const m)[5] = c->m;
+    return m[0][3] == 0.0f && m[1][3] == 0.0f && m[2][3] == 0.0f &&
+        m[3][0] == 0.0f && m[3][1] == 0.0f && m[3][2] == 0.0f && m[3][4] == 0.0f;
 }
 
 // CSS's matrices (Filter Effects, its shorthands)
@@ -12526,7 +12615,21 @@ static kvg__color_matrix kvg__color_matrix_of(const kvg_filter * const f, const 
         case kvg_filter_opacity:
         {
             kvg__color_matrix m = kvg__color_matrix_identity();
-            m.k = 1.0f - u;
+            m.m[3][3] = 1.0f - u;
+            return m;
+        }
+        case kvg_filter_color_matrix:
+        {
+            kvg__color_matrix m;
+            KVG_MEMCPY(m.m, f->matrix, sizeof(m.m));
+            return m;
+        }
+        case kvg_filter_luminance_to_alpha:
+        {
+            kvg__color_matrix m = { { { 0 } } };
+            m.m[3][0] = lr;
+            m.m[3][1] = lg;
+            m.m[3][2] = lb;
             return m;
         }
         default: return kvg__color_matrix_identity();
@@ -12536,17 +12639,88 @@ static kvg__color_matrix kvg__color_matrix_of(const kvg_filter * const f, const 
 // first then second
 static kvg__color_matrix kvg__color_matrix_then(const kvg__color_matrix * const first, const kvg__color_matrix * const second)
 {
-    const float * const f[3] = { first->r, first->g, first->b };
-    const float * const s2[3] = { second->r, second->g, second->b };
+    const float (* const f)[5] = first->m;
+    const float (* const s)[5] = second->m;
     kvg__color_matrix out;
-    float * const o[3] = { out.r, out.g, out.b };
-    for (int i = 0; i < 3; i++)
+    for (int i = 0; i < 4; i++)
     {
-        for (int j = 0; j < 3; j++) o[i][j] = s2[i][0] * f[0][j] + s2[i][1] * f[1][j] + s2[i][2] * f[2][j];
-        o[i][3] = s2[i][0] * f[0][3] + s2[i][1] * f[1][3] + s2[i][2] * f[2][3] + s2[i][3];
+        for (int j = 0; j < 5; j++)
+        {
+            float v = j == 4 ? s[i][4] : 0.0f;
+            for (int k = 0; k < 4; k++) v += s[i][k] * f[k][j];
+            out.m[i][j] = v;
+        }
     }
-    out.k = first->k * second->k;
     return out;
+}
+
+// the filters that read around a pixel: steps on a slice
+static kvg_bool kvg__filter_spatial(const kvg_filter_kind kind)
+{
+    switch (kind)
+    {
+        case kvg_filter_blur:
+        case kvg_filter_drop_shadow:
+        case kvg_filter_dilate:
+        case kvg_filter_erode:
+        case kvg_filter_convolve:
+        case kvg_filter_diffuse_lighting:
+        case kvg_filter_specular_lighting: return kvg_true;
+        default: return kvg_false;
+    }
+}
+
+static kvg_bool kvg__filter_valid(const kvg_filter * const f)
+{
+    switch (f->kind)
+    {
+        case kvg_filter_color_matrix: return f->matrix != KVG_NULL;
+        case kvg_filter_convolve:
+        {
+            const kvg_convolution * const c = f->convolution;
+            return c != KVG_NULL && c->kernel != KVG_NULL && (c->width & 1u) && (c->height & 1u) &&
+                c->width <= KVG_MAX_KERNEL && c->height <= KVG_MAX_KERNEL;
+        }
+        case kvg_filter_diffuse_lighting:
+        case kvg_filter_specular_lighting: return f->lighting != KVG_NULL && f->lighting->light <= kvg_light_spot;
+        default: return f->kind >= kvg_filter_blur && f->kind <= kvg_filter_specular_lighting;
+    }
+}
+
+// a light in target pixels (kvg__light_params' floats): color and its
+// constant; position and kind; the distant light's direction or the spot's
+// axis and its cone's cosine; the surface scale, the exponents, specular
+static void kvg__filter_light(const kvg_lighting * const l, const kvg_bool specular, const kvg_transform * const t, float out[16])
+{
+    const float * const c = t->c;
+    const float s = sqrtf(fabsf(c[0] * c[3] - c[1] * c[2]));
+    const float px = c[0] * l->x + c[2] * l->y + c[4];
+    const float py = c[1] * l->x + c[3] * l->y + c[5];
+    const float pz = s * l->z;
+    float d[3] = { 0.0f, 0.0f, 1.0f };
+    if (l->light == kvg_light_distant)
+    {
+        const float vx = cosf(l->azimuth) * cosf(l->elevation);
+        const float vy = sinf(l->azimuth) * cosf(l->elevation);
+        d[0] = c[0] * vx + c[2] * vy;
+        d[1] = c[1] * vx + c[3] * vy;
+        d[2] = s * sinf(l->elevation);
+    }
+    else if (l->light == kvg_light_spot)
+    {
+        d[0] = c[0] * l->to_x + c[2] * l->to_y + c[4] - px;
+        d[1] = c[1] * l->to_x + c[3] * l->to_y + c[5] - py;
+        d[2] = s * l->to_z - pz;
+    }
+    const float n = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (n > 0.0f) for (int i = 0; i < 3; i++) d[i] /= n;
+    const float v[16] = {
+        l->color.s.r, l->color.s.g, l->color.s.b, l->constant,
+        px, py, pz, (float)l->light,
+        d[0], d[1], d[2], l->light == kvg_light_spot && l->cone > 0.0f ? cosf(l->cone) : -2.0f,
+        l->surface_scale * s, fminf(fmaxf(l->specular_exponent, 1.0f), 128.0f), l->spot_exponent, specular ? 1.0f : 0.0f,
+    };
+    KVG_MEMCPY(out, v, sizeof(v));
 }
 
 // The steps on a slice (blurs, shadows), the color filters folded between
@@ -12571,24 +12745,56 @@ static void kvg__filter_steps_build(
     for (kvg_size i = 0; i < filters_n; i++)
     {
         const kvg_filter * const f = &filters[i];
-        if (f->kind != kvg_filter_blur && f->kind != kvg_filter_drop_shadow)
+        if (!kvg__filter_spatial(f->kind))
         {
             const kvg__color_matrix c = kvg__color_matrix_of(f, luma);
             m = kvg__color_matrix_then(&m, &c);
             has_m = kvg_true;
             continue;
         }
-        const float stddev = fmaxf(f->amount, 0.0f);
-        kvg__filter_step step = {
-            .kind = f->kind,
-            .sigma_x = stddev * scale_x,
-            .sigma_y = stddev * scale_y,
-            .color = f->color,
-        };
-        // a blur that blurs nothing does nothing
-        if (f->kind == kvg_filter_blur && step.sigma_x < 0.1f && step.sigma_y < 0.1f) continue;
-        step.radius_x = step.sigma_x < 0.1f ? 0 : (kvg_i32)fminf(ceilf(3.0f * step.sigma_x), (float)KVG__BLUR_MAX_RADIUS);
-        step.radius_y = step.sigma_y < 0.1f ? 0 : (kvg_i32)fminf(ceilf(3.0f * step.sigma_y), (float)KVG__BLUR_MAX_RADIUS);
+        kvg__filter_step step = { .kind = f->kind, .color = f->color };
+        if (f->kind == kvg_filter_dilate || f->kind == kvg_filter_erode)
+        {
+            const float r = fmaxf(f->amount, 0.0f);
+            step.radius_x = (kvg_i32)fminf(roundf(r * scale_x), (float)KVG__BLUR_MAX_RADIUS);
+            step.radius_y = (kvg_i32)fminf(roundf(r * scale_y), (float)KVG__BLUR_MAX_RADIUS);
+            if (step.radius_x == 0 && step.radius_y == 0) continue;
+        }
+        else if (f->kind == kvg_filter_convolve)
+        {
+            const kvg_convolution * const c = f->convolution;
+            step.kernel_w = c->width;
+            step.kernel_h = c->height;
+            float sum = 0.0f;
+            const kvg_u32 n = c->width * c->height;
+            for (kvg_u32 k = 0; k < n; k++)
+            {
+                step.kernel[k] = c->kernel[n - 1u - k];
+                sum += c->kernel[k];
+            }
+            const float divisor = c->divisor != 0.0f ? c->divisor : sum != 0.0f ? sum : 1.0f;
+            step.kernel_scale = 1.0f / divisor;
+            step.bias = c->bias;
+            step.preserve_alpha = c->preserve_alpha;
+            step.radius_x = (kvg_i32)(c->width / 2u);
+            step.radius_y = (kvg_i32)(c->height / 2u);
+        }
+        else if (f->kind == kvg_filter_diffuse_lighting || f->kind == kvg_filter_specular_lighting)
+        {
+            kvg__filter_light(f->lighting, f->kind == kvg_filter_specular_lighting, t, step.light);
+            step.radius_x = 1;
+            step.radius_y = 1;
+        }
+        else
+        {
+            const float stddev = fmaxf(f->amount, 0.0f);
+            step.sigma_x = stddev * scale_x;
+            step.sigma_y = stddev * scale_y;
+            // a blur that blurs nothing does nothing
+            if (f->kind == kvg_filter_blur && step.sigma_x < 0.1f && step.sigma_y < 0.1f) continue;
+            step.radius_x = step.sigma_x < 0.1f ? 0 : (kvg_i32)fminf(ceilf(3.0f * step.sigma_x), (float)KVG__BLUR_MAX_RADIUS);
+            step.radius_y = step.sigma_y < 0.1f ? 0 : (kvg_i32)fminf(ceilf(3.0f * step.sigma_y), (float)KVG__BLUR_MAX_RADIUS);
+        }
         if (f->kind == kvg_filter_drop_shadow)
         {
             step.dx = (kvg_i32)roundf(t->c[0] * f->offset.x + t->c[2] * f->offset.y);
@@ -12607,6 +12813,21 @@ static void kvg__filter_steps_build(
         m = kvg__color_matrix_identity();
         has_m = kvg_false;
         steps[steps_n++] = step;
+    }
+    // a matrix a layer's end can't apply: one tap on a slice
+    if (steps_n == 0 && has_m && !kvg__color_matrix_plain(&m))
+    {
+        steps[steps_n++] = (kvg__filter_step){
+            .kind = kvg_filter_convolve,
+            .kernel_w = 1u,
+            .kernel_h = 1u,
+            .kernel = { 1.0f },
+            .kernel_scale = 1.0f,
+            .pre = m,
+            .has_pre = kvg_true,
+        };
+        m = kvg__color_matrix_identity();
+        has_m = kvg_false;
     }
     if (steps_n > 0)
     {
@@ -12631,7 +12852,7 @@ KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * const filters, co
     KVG_ENSURE_GUARD(api, kvg_error, filters != KVG_NULL && filters_n > 0u && filters_n <= KVG_MAX_FILTERS);
     for (kvg_size i = 0; i < filters_n; i++)
     {
-        KVG_ENSURE_GUARD(api, kvg_error, filters[i].kind >= kvg_filter_blur && filters[i].kind <= kvg_filter_drop_shadow);
+        KVG_ENSURE_GUARD(api, kvg_error, kvg__filter_valid(&filters[i]));
     }
     KVG_ENSURE_GUARD(api, kvg_error, api->scopes.len > 1 && kvg__api_get_current_scope()->kind == kvg__scope_kind_layer);
     // once a layer, before it draws
@@ -12758,7 +12979,7 @@ KVG_EXPORT kvg_result kvg_set_layer_backdrop_filters(const kvg_filter * const fi
     KVG_ENSURE_GUARD(api, kvg_error, filters != KVG_NULL && filters_n > 0u && filters_n <= KVG_MAX_FILTERS);
     for (kvg_size i = 0; i < filters_n; i++)
     {
-        KVG_ENSURE_GUARD(api, kvg_error, filters[i].kind >= kvg_filter_blur && filters[i].kind <= kvg_filter_drop_shadow);
+        KVG_ENSURE_GUARD(api, kvg_error, kvg__filter_valid(&filters[i]));
     }
     const kvg_u32 kind = kvg__api_get_current_scope()->kind;
     KVG_ENSURE_GUARD(api, kvg_error, api->scopes.len > 1 && (kind == kvg__scope_kind_layer || kind == kvg__scope_kind_clip));
@@ -17324,13 +17545,15 @@ void kvg__coarse(
 
 // a draw's coverage of 4 rows of pixel column px, from its strips in a wide
 // tile; rows past the target are 0
-// a color filter's rows (r, g, b: coefficients and offset), k.x its alpha
-// scale and k.y whether there is one, on premultiplied p
+// a color filter's rows (r, g, b, a: coefficients of r, g, b, a), their
+// offsets, and k.x whether there is one, on premultiplied p
 typedef struct kvg__color_rows
 {
     koi_f32_4 r;
     koi_f32_4 g;
     koi_f32_4 b;
+    koi_f32_4 a;
+    koi_f32_4 o;
     koi_f32_4 k;
 } kvg__color_rows;
 
@@ -17356,9 +17579,133 @@ __host__ __device__ static koi_f32_4 kvg__color_apply(
     );
 }
 
+__host__ __device__ static float kvg__dot4(const koi_f32_4 a, const koi_f32_4 b)
+{
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
 __host__ __device__ static koi_f32_4 kvg__color_rows_apply(const koi_f32_4 p, const kvg__color_rows m)
 {
-    return m.k.y != 0.0f ? kvg__color_apply(p, m.r, m.g, m.b, m.k.x) : p;
+    if (m.k.x == 0.0f) return p;
+    if (!(p.w > 0.0f)) return koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    const float inv = 1.0f / p.w;
+    const koi_f32_4 c = koi_f32_4_make(p.x * inv, p.y * inv, p.z * inv, p.w);
+    const float a = fminf(fmaxf(kvg__dot4(m.a, c) + m.o.w, 0.0f), 1.0f);
+    return koi_f32_4_make(
+        fmaxf(kvg__dot4(m.r, c) + m.o.x, 0.0f) * a,
+        fmaxf(kvg__dot4(m.g, c) + m.o.y, 0.0f) * a,
+        fmaxf(kvg__dot4(m.b, c) + m.o.z, 0.0f) * a,
+        a
+    );
+}
+
+// a convolution's weights (25, row-major) and a light (kvg__filter_light's)
+typedef struct kvg__kernel
+{
+    koi_f32_4 w0, w1, w2, w3, w4, w5, w6;
+} kvg__kernel;
+
+typedef struct kvg__light_params
+{
+    koi_f32_4 color;
+    koi_f32_4 position;
+    koi_f32_4 direction;
+    koi_f32_4 k;
+} kvg__light_params;
+
+__host__ __device__ static float kvg__kernel_at(const kvg__kernel k, const int i)
+{
+    const int q = i >> 2;
+    const koi_f32_4 v = q == 0 ? k.w0 : q == 1 ? k.w1 : q == 2 ? k.w2 : q == 3 ? k.w3 : q == 4 ? k.w4 : q == 5 ? k.w5 : k.w6;
+    const int r = i & 3;
+    return r == 0 ? v.x : r == 1 ? v.y : r == 2 ? v.z : v.w;
+}
+
+__host__ __device__ static koi_f32_4 kvg__unpremultiply(const koi_f32_4 c)
+{
+    if (!(c.w > 0.0f)) return koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    const float inv = 1.0f / c.w;
+    return koi_f32_4_make(c.x * inv, c.y * inv, c.z * inv, c.w);
+}
+
+// a convolution's sum (premultiplied, or unpremultiplied keeping center's
+// alpha) scaled and biased
+__host__ __device__ static koi_f32_4 kvg__convolve_out(
+    const koi_f32_4 sum, const koi_f32_4 center, const float scale, const float bias, const unsigned preserve_alpha
+)
+{
+    if (preserve_alpha != 0u)
+    {
+        const float a = center.w;
+        return koi_f32_4_make(
+            fmaxf(sum.x * scale + bias, 0.0f) * a, fmaxf(sum.y * scale + bias, 0.0f) * a, fmaxf(sum.z * scale + bias, 0.0f) * a, a
+        );
+    }
+    const float a = fminf(fmaxf(sum.w * scale + bias, 0.0f), 1.0f);
+    return koi_f32_4_make(
+        fmaxf(sum.x * scale + bias * a, 0.0f), fmaxf(sum.y * scale + bias * a, 0.0f), fmaxf(sum.z * scale + bias * a, 0.0f), a
+    );
+}
+
+__host__ __device__ static koi_f32_4 kvg__morph(const koi_f32_4 a, const koi_f32_4 b, const unsigned erode)
+{
+    if (erode != 0u) return koi_f32_4_make(fminf(a.x, b.x), fminf(a.y, b.y), fminf(a.z, b.z), fminf(a.w, b.w));
+    return koi_f32_4_make(fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z), fmaxf(a.w, b.w));
+}
+
+// pixel x, y lit: src (premultiplied), its alpha a the height, gx and gy the
+// alpha's Sobel sums along x and y. Diffuse: src times the light; specular:
+// the highlight added inside src's alpha.
+__host__ __device__ static koi_f32_4 kvg__light_pixel(
+    const float gx, const float gy, const koi_f32_4 src, const int x, const int y, const kvg__light_params l
+)
+{
+    const float ss = l.k.x;
+    float nx = -ss * 0.25f * gx;
+    float ny = -ss * 0.25f * gy;
+    const float nn = 1.0f / sqrtf(nx * nx + ny * ny + 1.0f);
+    nx *= nn;
+    ny *= nn;
+    const float nz = nn;
+    float lx = l.direction.x;
+    float ly = l.direction.y;
+    float lz = l.direction.z;
+    if (l.position.w != 0.0f)
+    {
+        lx = l.position.x - ((float)x + 0.5f);
+        ly = l.position.y - ((float)y + 0.5f);
+        lz = l.position.z - ss * src.w;
+        const float n = sqrtf(lx * lx + ly * ly + lz * lz);
+        if (n > 0.0f)
+        {
+            lx /= n;
+            ly /= n;
+            lz /= n;
+        }
+    }
+    float f = l.color.w;
+    if (l.position.w == 2.0f)
+    {
+        const float minus = -(lx * l.direction.x + ly * l.direction.y + lz * l.direction.z);
+        f = minus < l.direction.w ? 0.0f : f * powf(fmaxf(minus, 0.0f), l.k.z);
+    }
+    if (l.k.w == 0.0f)
+    {
+        const float d = f * fmaxf(nx * lx + ny * ly + nz * lz, 0.0f);
+        return koi_f32_4_make(src.x * l.color.x * d, src.y * l.color.y * d, src.z * l.color.z * d, src.w);
+    }
+    float hx = lx;
+    float hy = ly;
+    float hz = lz + 1.0f;
+    const float hn = sqrtf(hx * hx + hy * hy + hz * hz);
+    if (hn > 0.0f)
+    {
+        hx /= hn;
+        hy /= hn;
+        hz /= hn;
+    }
+    const float s = f * powf(fmaxf(nx * hx + ny * hy + nz * hz, 0.0f), l.k.y) * src.w;
+    return koi_f32_4_make(src.x + l.color.x * s, src.y + l.color.y * s, src.z + l.color.z * s, src.w);
 }
 
 __device__ static koi_f32_4 kvg__fine_coverage_rows(
@@ -17912,6 +18259,126 @@ void kvg__shadow_y(
         over.x + color.x * a * under, over.y + color.y * a * under, over.z + color.z * a * under, over.w + color.w * a * under
     );
     koi_storage_texture2d_array_store(filters, koi_i32_2_make(x, y), (int)slice, kvg__color_rows_apply(out, post));
+}
+
+// dilate or erode: the max or min along x into scratch, then along y back
+__compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
+void kvg__morph_x(
+    koi_texture2d_array filters,
+    __texture_format__(rgba16float) koi_storage_texture2d scratch,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const int radius,
+    const unsigned erode,
+    const kvg__color_rows pre
+)
+{
+    const int x = x0 + (int)koi_global_id.x;
+    const int y = y0 + (int)koi_global_id.y;
+    if (x >= x1 || y >= y1) return;
+    koi_f32_4 v = kvg__filter_read(filters, slice, x - radius, y, x0, y0, x1, y1, pre);
+    for (int i = 1 - radius; i <= radius; i++) v = kvg__morph(v, kvg__filter_read(filters, slice, x + i, y, x0, y0, x1, y1, pre), erode);
+    koi_storage_texture2d_store(scratch, koi_i32_2_make(x, y), v);
+}
+
+__compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
+void kvg__morph_y(
+    koi_texture2d scratch,
+    __texture_format__(rgba16float) koi_storage_texture2d_array filters,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const int radius,
+    const unsigned erode,
+    const kvg__color_rows post
+)
+{
+    const int x = x0 + (int)koi_global_id.x;
+    const int y = y0 + (int)koi_global_id.y;
+    if (x >= x1 || y >= y1) return;
+    koi_f32_4 v = koi_texture2d_load(scratch, koi_i32_2_make(x, y), 0);
+    for (int i = -radius; i <= radius; i++)
+    {
+        const int sy = y + i;
+        const koi_f32_4 c = sy < y0 || sy >= y1 ? koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f) : koi_texture2d_load(scratch, koi_i32_2_make(x, sy), 0);
+        v = kvg__morph(v, c, erode);
+    }
+    koi_storage_texture2d_array_store(filters, koi_i32_2_make(x, y), (int)slice, kvg__color_rows_apply(v, post));
+}
+
+// a convolution into scratch
+__compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
+void kvg__convolve(
+    koi_texture2d_array filters,
+    __texture_format__(rgba16float) koi_storage_texture2d scratch,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const int width, const int height,
+    const float scale, const float bias, const unsigned preserve_alpha,
+    const kvg__kernel kernel,
+    const kvg__color_rows pre
+)
+{
+    const int x = x0 + (int)koi_global_id.x;
+    const int y = y0 + (int)koi_global_id.y;
+    if (x >= x1 || y >= y1) return;
+    koi_f32_4 sum = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int i = 0; i < height; i++)
+    {
+        for (int j = 0; j < width; j++)
+        {
+            const float w = kvg__kernel_at(kernel, i * width + j);
+            koi_f32_4 c = kvg__filter_read(filters, slice, x - width / 2 + j, y - height / 2 + i, x0, y0, x1, y1, pre);
+            if (preserve_alpha != 0u) c = kvg__unpremultiply(c);
+            sum = koi_f32_4_make(sum.x + c.x * w, sum.y + c.y * w, sum.z + c.z * w, sum.w + c.w * w);
+        }
+    }
+    const koi_f32_4 center = kvg__filter_read(filters, slice, x, y, x0, y0, x1, y1, pre);
+    koi_storage_texture2d_store(scratch, koi_i32_2_make(x, y), kvg__convolve_out(sum, center, scale, bias, preserve_alpha));
+}
+
+// a light on the alpha into scratch
+__compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
+void kvg__light(
+    koi_texture2d_array filters,
+    __texture_format__(rgba16float) koi_storage_texture2d scratch,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const kvg__light_params light,
+    const kvg__color_rows pre
+)
+{
+    const int x = x0 + (int)koi_global_id.x;
+    const int y = y0 + (int)koi_global_id.y;
+    if (x >= x1 || y >= y1) return;
+    const float a00 = kvg__filter_read(filters, slice, x - 1, y - 1, x0, y0, x1, y1, pre).w;
+    const float a10 = kvg__filter_read(filters, slice, x, y - 1, x0, y0, x1, y1, pre).w;
+    const float a20 = kvg__filter_read(filters, slice, x + 1, y - 1, x0, y0, x1, y1, pre).w;
+    const float a01 = kvg__filter_read(filters, slice, x - 1, y, x0, y0, x1, y1, pre).w;
+    const float a21 = kvg__filter_read(filters, slice, x + 1, y, x0, y0, x1, y1, pre).w;
+    const float a02 = kvg__filter_read(filters, slice, x - 1, y + 1, x0, y0, x1, y1, pre).w;
+    const float a12 = kvg__filter_read(filters, slice, x, y + 1, x0, y0, x1, y1, pre).w;
+    const float a22 = kvg__filter_read(filters, slice, x + 1, y + 1, x0, y0, x1, y1, pre).w;
+    const float gx = (a20 + 2.0f * a21 + a22) - (a00 + 2.0f * a01 + a02);
+    const float gy = (a02 + 2.0f * a12 + a22) - (a00 + 2.0f * a10 + a20);
+    const koi_f32_4 src = kvg__filter_read(filters, slice, x, y, x0, y0, x1, y1, pre);
+    koi_storage_texture2d_store(scratch, koi_i32_2_make(x, y), kvg__light_pixel(gx, gy, src, x, y, light));
+}
+
+// scratch back into the slice
+__compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
+void kvg__filter_back(
+    koi_texture2d scratch,
+    __texture_format__(rgba16float) koi_storage_texture2d_array filters,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const kvg__color_rows post
+)
+{
+    const int x = x0 + (int)koi_global_id.x;
+    const int y = y0 + (int)koi_global_id.y;
+    if (x >= x1 || y >= y1) return;
+    const koi_f32_4 v = koi_texture2d_load(scratch, koi_i32_2_make(x, y), 0);
+    koi_storage_texture2d_array_store(filters, koi_i32_2_make(x, y), (int)slice, kvg__color_rows_apply(v, post));
 }
 
 typedef struct kvg__coarse_copy_output
@@ -19368,12 +19835,31 @@ static void kvg__device_filters_free(kvg__device * const device)
 // a filtered layer's rect blurred in place in its slice
 static kvg__color_rows kvg__color_rows_of(const kvg__color_matrix * const m, const kvg_bool has)
 {
+    const float (* const c)[5] = m->m;
     kvg__color_rows rows;
-    rows.r = koi_f32_4_make(m->r[0], m->r[1], m->r[2], m->r[3]);
-    rows.g = koi_f32_4_make(m->g[0], m->g[1], m->g[2], m->g[3]);
-    rows.b = koi_f32_4_make(m->b[0], m->b[1], m->b[2], m->b[3]);
-    rows.k = koi_f32_4_make(m->k, has ? 1.0f : 0.0f, 0.0f, 0.0f);
+    rows.r = koi_f32_4_make(c[0][0], c[0][1], c[0][2], c[0][3]);
+    rows.g = koi_f32_4_make(c[1][0], c[1][1], c[1][2], c[1][3]);
+    rows.b = koi_f32_4_make(c[2][0], c[2][1], c[2][2], c[2][3]);
+    rows.a = koi_f32_4_make(c[3][0], c[3][1], c[3][2], c[3][3]);
+    rows.o = koi_f32_4_make(c[0][4], c[1][4], c[2][4], c[3][4]);
+    rows.k = koi_f32_4_make(has ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
     return rows;
+}
+
+static kvg__kernel kvg__kernel_of(const kvg__filter_step * const step)
+{
+    float w[28] = { 0 };
+    KVG_MEMCPY(w, step->kernel, sizeof(step->kernel));
+    kvg__kernel k;
+    KVG_MEMCPY(&k, w, sizeof(k));
+    return k;
+}
+
+static kvg__light_params kvg__light_params_of(const kvg__filter_step * const step)
+{
+    kvg__light_params l;
+    KVG_MEMCPY(&l, step->light, sizeof(l));
+    return l;
 }
 
 // a filtered layer's steps on its rect, in order, in place in its slice
@@ -19392,6 +19878,35 @@ static kvg_result kvg__device_filter(kvg__device * const device, const kvg__filt
         const float sy = step->radius_y > 0 ? step->sigma_y : 1.0f;
         const kvg__color_rows pre = kvg__color_rows_of(&step->pre, step->has_pre);
         const kvg__color_rows post = kvg__color_rows_of(&step->post, step->has_post);
+        if (step->kind == kvg_filter_dilate || step->kind == kvg_filter_erode)
+        {
+            const unsigned erode = step->kind == kvg_filter_erode ? 1u : 0u;
+            if (koi_launch(
+                kvg__morph_x, groups, slices, device->filter_scratch, f->slice, f->x0, f->y0, f->x1, f->y1, step->radius_x, erode, pre
+            ) != KOI_SUCCESS) return kvg_error;
+            if (koi_launch(
+                kvg__morph_y, groups, device->filter_scratch, slices, f->slice, f->x0, f->y0, f->x1, f->y1, step->radius_y, erode, post
+            ) != KOI_SUCCESS) return kvg_error;
+            continue;
+        }
+        if (step->kind == kvg_filter_convolve || step->kind == kvg_filter_diffuse_lighting || step->kind == kvg_filter_specular_lighting)
+        {
+            if (step->kind == kvg_filter_convolve)
+            {
+                if (koi_launch(
+                    kvg__convolve, groups, slices, device->filter_scratch, f->slice, f->x0, f->y0, f->x1, f->y1,
+                    (int)step->kernel_w, (int)step->kernel_h, step->kernel_scale, step->bias, step->preserve_alpha ? 1u : 0u,
+                    kvg__kernel_of(step), pre
+                ) != KOI_SUCCESS) return kvg_error;
+            }
+            else if (koi_launch(
+                kvg__light, groups, slices, device->filter_scratch, f->slice, f->x0, f->y0, f->x1, f->y1, kvg__light_params_of(step), pre
+            ) != KOI_SUCCESS) return kvg_error;
+            if (koi_launch(
+                kvg__filter_back, groups, device->filter_scratch, slices, f->slice, f->x0, f->y0, f->x1, f->y1, post
+            ) != KOI_SUCCESS) return kvg_error;
+            continue;
+        }
         if (step->kind == kvg_filter_blur)
         {
             if (koi_launch(
@@ -22481,6 +22996,7 @@ typedef struct kvg__cpu_filter_job
     kvg__color_rows post;
     float sigma_x;
     float sigma_y;
+    kvg__light_params light;
 } kvg__cpu_filter_job;
 
 #define KVG__CPU_FILTER_ROWS 8u
@@ -22515,6 +23031,43 @@ static void kvg__cpu_filter_x(void * const job, const kvg_u32 band)
         {
             float * const out = &j->scratch[(kvg_size)y * j->stride + (kvg_size)x * 4u];
             float total = 0.0f;
+            if (step->kind == kvg_filter_dilate || step->kind == kvg_filter_erode)
+            {
+                const unsigned erode = step->kind == kvg_filter_erode ? 1u : 0u;
+                koi_f32_4 v = kvg__cpu_filter_read(j, x - radius, y);
+                for (int i = 1 - radius; i <= radius; i++) v = kvg__morph(v, kvg__cpu_filter_read(j, x + i, y), erode);
+                kvg__cpu_filter_store(out, v);
+                continue;
+            }
+            if (step->kind == kvg_filter_convolve)
+            {
+                const int w = (int)step->kernel_w;
+                const int h = (int)step->kernel_h;
+                koi_f32_4 sum = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+                for (int i = 0; i < h; i++)
+                {
+                    for (int jj = 0; jj < w; jj++)
+                    {
+                        const float kw = step->kernel[i * w + jj];
+                        koi_f32_4 c = kvg__cpu_filter_read(j, x - w / 2 + jj, y - h / 2 + i);
+                        if (step->preserve_alpha) c = kvg__unpremultiply(c);
+                        sum = koi_f32_4_make(sum.x + c.x * kw, sum.y + c.y * kw, sum.z + c.z * kw, sum.w + c.w * kw);
+                    }
+                }
+                kvg__cpu_filter_store(out, kvg__convolve_out(
+                    sum, kvg__cpu_filter_read(j, x, y), step->kernel_scale, step->bias, step->preserve_alpha ? 1u : 0u
+                ));
+                continue;
+            }
+            if (step->kind == kvg_filter_diffuse_lighting || step->kind == kvg_filter_specular_lighting)
+            {
+                float a[9];
+                for (int i = 0; i < 9; i++) a[i] = kvg__cpu_filter_read(j, x - 1 + i % 3, y - 1 + i / 3).w;
+                const float gx = (a[2] + 2.0f * a[5] + a[8]) - (a[0] + 2.0f * a[3] + a[6]);
+                const float gy = (a[6] + 2.0f * a[7] + a[8]) - (a[0] + 2.0f * a[1] + a[2]);
+                kvg__cpu_filter_store(out, kvg__light_pixel(gx, gy, kvg__cpu_filter_read(j, x, y), x, y, j->light));
+                continue;
+            }
             if (step->kind == kvg_filter_blur)
             {
                 koi_f32_4 sum = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
@@ -22556,6 +23109,32 @@ static void kvg__cpu_filter_y(void * const job, const kvg_u32 band)
     {
         for (int x = f->x0; x < f->x1; x++)
         {
+            float * const at = &j->slice[(kvg_size)y * j->stride + (kvg_size)x * 4u];
+            if (step->kind == kvg_filter_dilate || step->kind == kvg_filter_erode)
+            {
+                const unsigned erode = step->kind == kvg_filter_erode ? 1u : 0u;
+                const float * const p = &j->scratch[(kvg_size)y * j->stride + (kvg_size)x * 4u];
+                koi_f32_4 v = koi_f32_4_make(p[0], p[1], p[2], p[3]);
+                for (int i = -radius; i <= radius; i++)
+                {
+                    const int sy = y + i;
+                    koi_f32_4 c = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+                    if (sy >= f->y0 && sy < f->y1)
+                    {
+                        const float * const q = &j->scratch[(kvg_size)sy * j->stride + (kvg_size)x * 4u];
+                        c = koi_f32_4_make(q[0], q[1], q[2], q[3]);
+                    }
+                    v = kvg__morph(v, c, erode);
+                }
+                kvg__cpu_filter_store(at, kvg__color_rows_apply(v, j->post));
+                continue;
+            }
+            if (step->kind != kvg_filter_blur && step->kind != kvg_filter_drop_shadow)
+            {
+                const float * const p = &j->scratch[(kvg_size)y * j->stride + (kvg_size)x * 4u];
+                kvg__cpu_filter_store(at, kvg__color_rows_apply(koi_f32_4_make(p[0], p[1], p[2], p[3]), j->post));
+                continue;
+            }
             koi_f32_4 sum = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
             float total = 0.0f;
             for (int i = -radius; i <= radius; i++)
@@ -22608,6 +23187,7 @@ static kvg_result kvg__cpu_filter(kvg_api * const api, const kvg__filter_layer *
         job.sigma_y = step->radius_y > 0 ? step->sigma_y : 1.0f;
         job.pre = kvg__color_rows_of(&step->pre, step->has_pre);
         job.post = kvg__color_rows_of(&step->post, step->has_post);
+        job.light = kvg__light_params_of(step);
         kvg__cpu_run(cpu, kvg__cpu_filter_x, &job, bands);
         kvg__cpu_run(cpu, kvg__cpu_filter_y, &job, bands);
     }
