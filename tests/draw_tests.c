@@ -31,6 +31,7 @@ static kvg_bool use_coarse;
 
 #define KAPPA 0.5522847498f
 static int target_w = 320;
+static kvg_u32 atlas_layers = 1;
 static int target_h = 200;
 #define MAX_DRAWS 1024
 
@@ -53,7 +54,8 @@ static kvg_options options_for(const kvg_target_format format)
         .gradient_colors_capacity = 64 * 1024,
         .max_images = 8,
         .atlas_dimensions = { .x = 256, .y = 256 },
-        .atlas_layers = 1,
+        .atlas_layers = atlas_layers,
+        .mask_atlas_dimensions = { .x = 256, .y = 256 },
     };
 }
 
@@ -264,6 +266,8 @@ static float * composite(const kvg__bump bump)
     {
         const kvg__paint paint = paints[d];
         const unsigned kind = paint.t0.x & KVG__PAINT_KIND_MASK;
+        // the atlases' draws aren't on the backing texture
+        if ((draw_tags[d] & kvg__draw_tag_target_bits) != 0u) continue;
         if (kind == KVG__PAINT_BEGIN_LAYER)
         {
             TEST_ASSERT_TRUE(depth < 64);
@@ -1791,6 +1795,257 @@ void test_end_frame_coarse_reruns(void)
     free(check_target(read_bump()));
 }
 
+// Render targets: the mask atlas and an image atlas layer drawn before the
+// backing texture (which draws the mask), each from its own pixels, cleared
+// where asked, with layers of their own; a layer and a clip open around the
+// pushes don't reach into them.
+void test_render_targets(void)
+{
+    release_api();
+    atlas_layers = 2;
+    init_api(default_format);
+    no_stroke();
+    kvg_u32 mask_id;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_mask(64, 64, &mask_id));
+    const kvg__atlas_allocation * const at = kvg__atlas_get_allocation(&api->masks, mask_id);
+    TEST_ASSERT_NOT_NULL(at);
+    const float mx = (float)at->rect.x;
+    const float my = (float)at->rect.y;
+
+    const kvg_color under = rgba(0.2f, 0.4f, 0.8f, 1.0f);
+    fill_with(under);
+    record_color(under);
+    rect_path(0.0f, 0.0f, 320.0f, 200.0f);
+    // far from what the targets draw: if it reached in, they'd be empty
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(300.0f, 180.0f, 10.0f, 10.0f));
+    skip_draw();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    skip_draw();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.5f));
+
+    const kvg_color white = rgba(1.0f, 1.0f, 1.0f, 1.0f);
+    // the targets' draws are their own streams: not recorded here
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_target(kvg_target_mask_atlas, 0));
+    no_stroke();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clear_rect(mx, my, 64.0f, 64.0f));
+    fill_with(white);
+    circle(mx + 32.0f, my + 32.0f, 24.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.5f));
+    rect_path(mx, my, mx + 16.0f, my + 16.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_target());
+
+    const kvg_color red = rgba(1.0f, 0.0f, 0.0f, 1.0f);
+    const kvg_color green = rgba(0.5f, 1.0f, 0.5f, 1.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_target(kvg_target_image_atlas, 1));
+    no_stroke();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clear_rect(0.0f, 0.0f, 256.0f, 256.0f));
+    fill_with(red);
+    rect_path(10.0f, 10.0f, 60.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_mix(kvg_mix_multiply));
+    fill_with(green);
+    circle(40.0f, 40.0f, 15.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_target());
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    skip_draw();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+    skip_draw();
+
+    // the mask, drawn on the backing texture
+    fill_with(green);
+    record_color(green);
+    kvg_transform place = KVG_IDENTITY;
+    kvg_transform_init_translate(&place, 100.0f, 50.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_mask(&(kvg_mask){ .mask_id = mask_id, .transform = &place }));
+
+    clear_target();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__api_render_targets(api));
+    const kvg__bump bump = run_until_it_fits();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_draw(&api->device, &api->options));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, read_bump().failed, backend_name);
+
+    // the mask atlas: the circle, the half square in its corner, nothing else
+    float * const masks = read_masks();
+    const int mw = (int)api->options.mask_atlas_dimensions.x;
+    TEST_ASSERT_FLOAT_WITHIN(1.5f / 255.0f, 1.0f, masks[(int)(my + 32.0f) * mw + (int)(mx + 32.0f)]);
+    TEST_ASSERT_FLOAT_WITHIN(1.5f / 255.0f, 0.5f, masks[(int)(my + 4.0f) * mw + (int)(mx + 4.0f)]);
+    TEST_ASSERT_FLOAT_WITHIN(1.5f / 255.0f, 0.0f, masks[(int)(my + 60.0f) * mw + (int)(mx + 4.0f)]);
+
+    // the image atlas's layer 1: red, the multiplied circle, cleared elsewhere
+    const kvg_size n = (kvg_size)api->options.atlas_dimensions.x * api->options.atlas_dimensions.y * 4;
+    float * const layer = malloc(n * sizeof(float));
+    if (api->options.target_format == kvg_target_format_rgba8)
+    {
+        kvg_u8 * const raw = malloc(n);
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.atlas, 0, 1, raw, 0));
+        for (kvg_size i = 0; i < n; i++) layer[i] = raw[i] / 255.0f;
+        free(raw);
+    }
+    else
+    {
+        kvg_u16 * const raw = malloc(n * sizeof(kvg_u16));
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.atlas, 0, 1, raw, 0));
+        for (kvg_size i = 0; i < n; i++) layer[i] = half_to_float(raw[i]);
+        free(raw);
+    }
+    const int aw = (int)api->options.atlas_dimensions.x;
+    const float * p = &layer[((size_t)15 * aw + 15) * 4];
+    TEST_ASSERT_FLOAT_WITHIN(2.0f / 255.0f, 1.0f, p[0]);
+    TEST_ASSERT_FLOAT_WITHIN(2.0f / 255.0f, 1.0f, p[3]);
+    p = &layer[((size_t)40 * aw + 40) * 4];
+    TEST_ASSERT_FLOAT_WITHIN(2.0f / 255.0f, 0.5f, p[0]);
+    TEST_ASSERT_FLOAT_WITHIN(2.0f / 255.0f, 0.0f, p[1]);
+    p = &layer[((size_t)200 * aw + 200) * 4];
+    TEST_ASSERT_FLOAT_WITHIN(2.0f / 255.0f, 0.0f, p[3]);
+    free(layer);
+
+    // the backing texture, the mask drawn from what the mask target drew
+    float * const pixels = check_target(bump);
+    check_pixel(pixels, 132, 82, 0.5f, 1.0f, 0.5f, 1.0f);
+    check_pixel(pixels, 20, 20, 0.2f, 0.4f, 0.8f, 1.0f);
+    free(pixels);
+    free(masks);
+    kvg__host_mask = (kvg__host_mask_copy){0};
+
+    release_api();
+    atlas_layers = 1;
+    init_api(default_format);
+}
+
+// kvg_end_frame draws a target's stream before the main one: the mask drawn
+// in the frame is the one the frame's main draw uses
+void test_end_frame_targets(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    kvg_u32 mask_id;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_mask(32, 32, &mask_id));
+    const kvg__atlas_allocation * const at = kvg__atlas_get_allocation(&api->masks, mask_id);
+    const float mx = (float)at->rect.x;
+    const float my = (float)at->rect.y;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_target(kvg_target_mask_atlas, 0));
+    no_stroke();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clear_rect(mx, my, 32.0f, 32.0f));
+    fill_with(rgba(1.0f, 1.0f, 1.0f, 1.0f));
+    rect_path(mx + 8.0f, my + 8.0f, mx + 24.0f, my + 24.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_target());
+
+    no_stroke();
+    fill_with(rgba(0.0f, 1.0f, 0.0f, 1.0f));
+    kvg_transform place = KVG_IDENTITY;
+    kvg_transform_init_translate(&place, 100.0f, 50.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_mask(&(kvg_mask){ .mask_id = mask_id, .transform = &place }));
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    check_pixel(pixels, 116, 66, 0.0f, 1.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 102, 52, 0.0f, 0.0f, 0.0f, 0.0f);
+    free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+// Caching: a circle's fill as a mask (drawn twice, rebuilt only when the
+// strike changes), its stroke as a mask (with the stroke brush), its fill as
+// a slug; a slug stroke isn't a thing.
+static void cached_circle(void)
+{
+    circle_commands(0.0f, 0.0f, 20.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+}
+
+static void draw_cached(kvg_cache_state * const state, const float x, const float y)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_cache(&(kvg_cache){ .x = x, .y = y, .state = state }));
+}
+
+void test_cache(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    kvg_cache_state fill = {0}, stroke = {0}, slug = {0};
+    const kvg_color red = rgba(1.0f, 0.0f, 0.0f, 1.0f);
+    const kvg_color green = rgba(0.0f, 1.0f, 0.0f, 1.0f);
+    for (int frame = 0; frame < 3; frame++)
+    {
+        if (frame > 0) TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+        no_stroke();
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_color(red));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(green));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 4.0f }));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+        // the third frame draws at twice the size: a new strike
+        if (frame == 2) TEST_ASSERT_EQUAL(kvg_ok, kvg_scale(2.0f, 2.0f));
+        const kvg_bool built = kvg_cache_fill(kvg_cache_mask, 1.0f, &fill);
+        TEST_ASSERT_EQUAL(frame != 1, built);
+        if (built) cached_circle();
+        if (kvg_cache_stroke(kvg_cache_mask, 1.0f, &stroke)) cached_circle();
+        if (kvg_cache_fill(kvg_cache_slug, 1.0f, &slug)) cached_circle();
+        TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
+        const float k = frame == 2 ? 0.5f : 1.0f;
+        draw_cached(&fill, 40.0f * k, 40.0f * k);
+        if (frame < 2) draw_cached(&fill, 100.0f, 40.0f);
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+        if (frame < 2)
+        {
+            draw_cached(&stroke, 160.0f, 40.0f);
+            draw_cached(&slug, 220.0f, 40.0f);
+        }
+        end_frame_cleared();
+        TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+
+        float * const pixels = read_target();
+        check_pixel(pixels, 40, 40, 1.0f, 0.0f, 0.0f, 1.0f);
+        if (frame < 2)
+        {
+            check_pixel(pixels, 100, 40, 1.0f, 0.0f, 0.0f, 1.0f);
+            check_pixel(pixels, 70, 40, 0.0f, 0.0f, 0.0f, 0.0f);
+            check_pixel(pixels, 180, 40, 0.0f, 1.0f, 0.0f, 1.0f); // on the stroke
+            check_pixel(pixels, 160, 40, 0.0f, 0.0f, 0.0f, 0.0f); // its middle
+            check_pixel(pixels, 220, 40, 1.0f, 0.0f, 0.0f, 1.0f); // the slug
+            check_pixel(pixels, 220, 70, 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        else
+        {
+            // twice the size: 40 across, from a mask of twice the strike
+            TEST_ASSERT_EQUAL_FLOAT(2.0f, fill.strike);
+            check_pixel(pixels, 40 + 36, 40, 1.0f, 0.0f, 0.0f, 1.0f);
+            check_pixel(pixels, 40 + 44, 40, 0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        free(pixels);
+    }
+    // the slug's outline as a path: stroked, not filled
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_none));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(0.0f, 1.0f, 0.0f, 1.0f)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 4.0f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_path_from_slug(&(kvg_slug){ .id = slug.id, .x = 220.0f, .y = 120.0f }));
+    end_frame_cleared();
+    {
+        float * const pixels = read_target();
+        check_pixel(pixels, 240, 120, 0.0f, 1.0f, 0.0f, 1.0f);
+        check_pixel(pixels, 220, 120, 0.0f, 0.0f, 0.0f, 0.0f);
+        free(pixels);
+    }
+
+    // a cache unused for 60 frames is evicted: built again
+    for (int frame = 0; frame < 130; frame++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    }
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    no_stroke();
+    TEST_ASSERT_TRUE(kvg_cache_fill(kvg_cache_mask, 1.0f, &fill));
+    cached_circle();
+    TEST_ASSERT_TRUE(kvg_cache_fill(kvg_cache_slug, 1.0f, &slug));
+    cached_circle();
+    TEST_ASSERT_FALSE(kvg_cache_stroke(kvg_cache_slug, 1.0f, &slug));
+    TEST_ASSERT_EQUAL(kvg_error, api->last_error);
+    api->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_release_cache(&fill));
+    TEST_ASSERT_EQUAL(kvg_cache_none, fill.kind);
+}
+
 // Coarse over several bins (KVG__BIN_TILES_X x KVG__BIN_TILES_Y wide tiles)
 // and chunks of draws: translucent shapes everywhere, hundreds piled on one
 // spot (their wide tiles' commands jump to more words, and those grow), and
@@ -1967,6 +2222,9 @@ int main(void)
         RUN_TEST(test_destructive_layer);
         RUN_TEST(test_clips);
         RUN_TEST(test_schedule_interleaves);
+        RUN_TEST(test_render_targets);
+        RUN_TEST(test_end_frame_targets);
+        RUN_TEST(test_cache);
         RUN_TEST(test_coarse_one_texture);
         RUN_TEST(test_end_frame_coarse_reruns);
         RUN_TEST(test_analytic_takes_no_alphas);
@@ -1997,6 +2255,7 @@ int main(void)
         RUN_TEST(test_destructive_layer);
         RUN_TEST(test_clips);
         RUN_TEST(test_schedule_interleaves);
+        RUN_TEST(test_render_targets);
         RUN_TEST(test_coarse_bins);
         use_coarse = kvg_false;
         koi_context_destroy(gpu);

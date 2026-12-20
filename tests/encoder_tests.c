@@ -1350,6 +1350,42 @@ void test_schedule_passes(void)
     assert_stream_invariants();
 }
 
+// targets: a layer within range, not nested; their layers close in them;
+// a frame ends outside them; their draws go to their own stream
+void test_targets(void)
+{
+    TEST_ASSERT_EQUAL(kvg_error, kvg_push_target(kvg_target_mask_atlas, 1));
+    api->last_error = kvg_ok;
+    set_fill(kvg_fill_non_zero);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_target(kvg_target_mask_atlas, 0));
+    TEST_ASSERT_EQUAL(kvg_error, kvg_push_target(kvg_target_image_atlas, 0));
+    api->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL_UINT64(0, api->encoder.layers.len);
+    set_fill(kvg_fill_non_zero);
+    triangle(0.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_error, kvg_pop_target());
+    api->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.5f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_error, kvg_end_frame());
+    api->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_target());
+
+    // the main stream has only its layer's begin; the mask's has its draws
+    TEST_ASSERT_EQUAL_UINT64(1, api->encoder.draw_tags.len);
+    TEST_ASSERT_EQUAL_UINT64(1, api->encoder.layers.len);
+    const kvg__encoder * const mask = &api->target_encoders[0];
+    TEST_ASSERT_EQUAL_UINT64(3, mask->draw_tags.len);
+    TEST_ASSERT_EQUAL_HEX32(
+        (kvg_u32)kvg_target_mask_atlas << kvg__draw_tag_target_shift,
+        *kvg__draw_tags_get(&mask->draw_tags, 1) & kvg__draw_tag_target_bits
+    );
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.5f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+}
+
 void test_brush_transforms_are_deduped(void)
 {
     const kvg_transform moved = translation(3.0f, 4.0f);
@@ -1488,6 +1524,7 @@ int main(void)
     RUN_TEST(test_clips);
     RUN_TEST(test_layers_must_balance);
     RUN_TEST(test_schedule_passes);
+    RUN_TEST(test_targets);
     RUN_TEST(test_brush_transforms_are_deduped);
     RUN_TEST(test_draw_without_fill_or_stroke_pushes_nothing);
 
