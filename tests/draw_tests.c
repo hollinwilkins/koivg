@@ -209,15 +209,29 @@ static float half_to_float(const kvg_u16 h)
     return (h & 0x8000) ? -v : v;
 }
 
+// an 8-bit target's (and atlas's) byte i as a linear value: its color
+// channels sRGB-encoded for rgba8_srgb
+static kvg_bool target_is_8bit(void)
+{
+    return api->options.target_format == kvg_target_format_rgba8 || api->options.target_format == kvg_target_format_rgba8_srgb;
+}
+
+static float byte_value(const kvg_u8 b, const size_t i)
+{
+    const float v = b / 255.0f;
+    if (api->options.target_format != kvg_target_format_rgba8_srgb || i % 4 == 3) return v;
+    return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
+}
+
 // the backing texture as floats, 4 per pixel
 static float * read_target(void)
 {
     float * const pixels = malloc((size_t)target_w * target_h * 4 * sizeof(float));
-    if (api->options.target_format == kvg_target_format_rgba8)
+    if (target_is_8bit())
     {
         kvg_u8 * const raw = malloc((size_t)target_w * target_h * 4);
         TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.target, 0, 0, raw, 0));
-        for (size_t i = 0; i < (size_t)target_w * target_h * 4; i++) pixels[i] = raw[i] / 255.0f;
+        for (size_t i = 0; i < (size_t)target_w * target_h * 4; i++) pixels[i] = byte_value(raw[i], i);
         free(raw);
     }
     else
@@ -304,7 +318,7 @@ static float * composite(const kvg__bump bump)
     host.paints = (const koi_u32_4 *)paints;
 
     // unorm targets clamp what the shader writes, and what blending makes
-    const kvg_bool unorm = api->options.target_format == kvg_target_format_rgba8;
+    const kvg_bool unorm = target_is_8bit();
     const size_t pixels_n = (size_t)target_w * target_h;
     float * pixels = calloc(pixels_n * 4, sizeof(float));
     // layers: what each began over; a clip's coverage
@@ -473,7 +487,9 @@ static float * check_target(const kvg__bump bump)
     float * const expected = composite(bump);
 
     // rgba8 rounds each blend; half floats keep 11 bits
-    const float tolerance = api->options.target_format == kvg_target_format_rgba8 ? 2.5f / 255.0f : 1.5f / 255.0f;
+    // (an sRGB step near white is about 2.3 linear 8-bit steps)
+    const float tolerance = api->options.target_format == kvg_target_format_rgba8_srgb ? 6.0f / 255.0f :
+        api->options.target_format == kvg_target_format_rgba8 ? 2.5f / 255.0f : 1.5f / 255.0f;
     kvg_u32 wrong = 0;
     for (size_t i = 0; i < (size_t)target_w * target_h * 4; i++)
     {
@@ -660,7 +676,7 @@ void test_hdr_color(void)
     record_color(rgba(1.0f, 0.0f, 1.0f, 1.0f));
     rect_path(160.0f, 40.0f, 200.0f, 80.0f);
     float * const pixels = draw_and_check();
-    check_pixel(pixels, 60, 60, api->options.target_format == kvg_target_format_rgba8 ? 1.0f : 2.0f, 0.5f, 0.25f, 1.0f);
+    check_pixel(pixels, 60, 60, target_is_8bit() ? 1.0f : 2.0f, 0.5f, 0.25f, 1.0f);
     check_pixel(pixels, 120, 60, 0.0f, 191.0f / 255.0f, 1.0f, 1.0f);
     check_pixel(pixels, 180, 60, 1.0f, 0.0f, 1.0f, 1.0f);
     free(pixels);
@@ -723,6 +739,53 @@ void test_rgba8_target(void)
     rect_path(100.0f, 80.0f, 300.0f, 120.0f);
     float * const pixels = draw_and_check();
     check_pixel(pixels, 160, 60, 1, 127.0f / 255.0f, 0, 1);
+    free(pixels);
+}
+
+static void record_painted(void);
+static void no_stroke(void);
+static float * read_atlas(void);
+
+// the sRGB 8-bit target: blending linear, stored encoded; an sRGB image
+void test_rgba8_srgb_target(void)
+{
+    release_api();
+    init_api(kvg_target_format_rgba8_srgb);
+    fill_with(rgba(1, 0.5f, 0, 1));
+    record_color(rgba(1, 0.5f, 0, 1));
+    circle(160.0f, 100.0f, 60.0f);
+    fill_with(rgba(0, 0, 1, 0.5f));
+    record_color(rgba(0, 0, 1, 0.5f));
+    rect_path(100.0f, 80.0f, 300.0f, 120.0f);
+
+    kvg_u32 id;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_image(4, 4, &id));
+    kvg_u8 png[4 * 4 * 4];
+    for (int i = 0; i < 16; i++)
+    {
+        png[i * 4] = (kvg_u8)(i * 16);
+        png[i * 4 + 1] = 188;
+        png[i * 4 + 2] = (kvg_u8)(255 - i * 16);
+        png[i * 4 + 3] = (kvg_u8)(i < 8 ? 255 : 128);
+    }
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_upload_image(id, kvg_pixel_format_rgba8_srgb, png));
+    kvg_transform place = KVG_IDENTITY;
+    kvg_transform_init_translate(&place, 20.0f, 140.0f);
+    kvg_transform_scale(&place, 10.0f, 10.0f);
+    no_stroke();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_image(&(kvg_image){ .transform = &place, .quality = kvg_quality_low, .image_id = id }));
+    record_painted();
+    rect_path(20.0f, 140.0f, 60.0f, 180.0f);
+
+    float * const atlas = read_atlas();
+    float * const pixels = draw_and_check();
+    set_atlas((atlas_copy){0});
+    free(atlas);
+    // 0.5 stored encoded (188), read back within an encoded step
+    check_pixel(pixels, 160, 60, 1, 0.5f, 0, 1);
+    // the image's 188 green: sRGB 188 is 0.503 linear
+    const float * const g = &pixels[((size_t)145 * target_w + 25) * 4];
+    TEST_ASSERT_FLOAT_WITHIN(4e-3f, powf((188.0f / 255.0f + 0.055f) / 1.055f, 2.4f), g[1]);
     free(pixels);
 }
 
@@ -854,11 +917,11 @@ static float * read_atlas(void)
 {
     const kvg_size n = (kvg_size)api->options.atlas_dimensions.x * api->options.atlas_dimensions.y * 4;
     float * const texels = malloc(n * sizeof(float));
-    if (api->options.target_format == kvg_target_format_rgba8)
+    if (target_is_8bit())
     {
         kvg_u8 * const raw = malloc(n);
         TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.atlas, 0, 0, raw, 0));
-        for (kvg_size i = 0; i < n; i++) texels[i] = raw[i] / 255.0f;
+        for (kvg_size i = 0; i < n; i++) texels[i] = byte_value(raw[i], i);
         free(raw);
     }
     else
@@ -2224,11 +2287,11 @@ void test_render_targets(void)
     // the image atlas's layer 1: red, the multiplied circle, cleared elsewhere
     const kvg_size n = (kvg_size)api->options.atlas_dimensions.x * api->options.atlas_dimensions.y * 4;
     float * const layer = malloc(n * sizeof(float));
-    if (api->options.target_format == kvg_target_format_rgba8)
+    if (target_is_8bit())
     {
         kvg_u8 * const raw = malloc(n);
         TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.atlas, 0, 1, raw, 0));
-        for (kvg_size i = 0; i < n; i++) layer[i] = raw[i] / 255.0f;
+        for (kvg_size i = 0; i < n; i++) layer[i] = byte_value(raw[i], i);
         free(raw);
     }
     else
@@ -2943,6 +3006,7 @@ int main(void)
         RUN_TEST(test_viewport);
         RUN_TEST(test_failed_frame_draws_nothing);
         RUN_TEST(test_rgba8_target);
+        RUN_TEST(test_rgba8_srgb_target);
         RUN_TEST(test_gradients);
         RUN_TEST(test_images);
         RUN_TEST(test_external_textures);

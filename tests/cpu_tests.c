@@ -1199,6 +1199,53 @@ void test_cpu_gradient_formats(void)
     test_gradient_format = kvg_gradient_format_half16;
 }
 
+static float srgb_encode(const float v)
+{
+    return v <= 0.0031308f ? 12.92f * v : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f;
+}
+
+// the target encoded into the program's pixels: sRGB into 8 bits (dithered
+// within a step), the same through an rgba8_srgb destination, linear floats
+// as they are, PQ at 203 nits for 1.0
+void test_cpu_encode(void)
+{
+    kvg_set_api(cpu_api.api);
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    fill_color(0.5f, 0.5f, 0.5f, 1);
+    ok(kvg_draw_rect(0, 0, 64, 64));
+    fill_color(1, 1, 1, 1);
+    ok(kvg_draw_rect(64, 0, 64, 64));
+    ok(kvg_end_frame());
+    const float gray = pixel_at(cpu_pixels(), 10, 10)[0];
+
+    static kvg_u8 bytes[512 * 512 * 4], bytes_srgb[512 * 512 * 4];
+    static float floats[512 * 512 * 4];
+    const kvg_cpu_texture b8 = { .pixels = bytes, .format = kvg_pixel_format_rgba8, .width = 512, .height = 512, .layers = 1 };
+    const kvg_cpu_texture bs = { .pixels = bytes_srgb, .format = kvg_pixel_format_rgba8_srgb, .width = 512, .height = 512, .layers = 1 };
+    const kvg_cpu_texture f32 = { .pixels = floats, .format = kvg_pixel_format_rgba32f, .width = 512, .height = 512, .layers = 1 };
+    ok(kvg_encode(&(kvg_texture){ .cpu = &b8 }, kvg_encoding_srgb));
+    ok(kvg_encode(&(kvg_texture){ .cpu = &bs }, kvg_encoding_linear));
+    ok(kvg_encode(&(kvg_texture){ .cpu = &f32 }, kvg_encoding_linear));
+    const float want = srgb_encode(gray) * 255.0f;
+    for (int y = 8; y < 12; y++)
+    {
+        for (int x = 8; x < 12; x++)
+        {
+            const size_t i = ((size_t)y * 512 + x) * 4;
+            TEST_ASSERT_FLOAT_WITHIN(1.0f, want, (float)bytes[i]);
+            TEST_ASSERT_EQUAL_UINT8(bytes[i], bytes_srgb[i]);
+            TEST_ASSERT_EQUAL_UINT8(255, bytes[i + 3]);
+            TEST_ASSERT_FLOAT_WITHIN(1e-6f, gray, floats[i]);
+        }
+    }
+    ok(kvg_encode(&(kvg_texture){ .cpu = &f32 }, kvg_encoding_pq));
+    const float y = 203.0f / 10000.0f, p = powf(y, 0.1593017578125f);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, powf((0.8359375f + 18.8515625f * p) / (1.0f + 18.6875f * p), 78.84375f), floats[(10 * 512 + 70) * 4]);
+    TEST_ASSERT_EQUAL(kvg_error, kvg_encode(&(kvg_texture){ 0 }, kvg_encoding_srgb));
+    cpu_api.api->last_error = kvg_ok;
+}
+
 // a triangle's coverage adds up to its area
 void test_cpu_triangle_area(void)
 {
@@ -1876,6 +1923,167 @@ static void gradients_in(const kvg_gradient_format format)
     test_gradient_format = kvg_gradient_format_half16;
 }
 
+// the GPU's encode (waited for) is the CPU's, dither and all
+void test_gpu_encode_matches_cpu(void)
+{
+    if (gpu == KVG_NULL) TEST_IGNORE_MESSAGE("no GPU");
+    koi_set_context(gpu);
+    test_api g = make_api(kvg_backend_koi);
+    test_api c = make_api(kvg_backend_cpu);
+    const size_t n = 512u * 512u * 4u;
+    kvg_u8 * const from_gpu = malloc(n);
+    kvg_u8 * const from_cpu = malloc(n);
+    TEST_ASSERT_NOT_NULL(from_gpu);
+    TEST_ASSERT_NOT_NULL(from_cpu);
+
+    kvg_set_api(g.api);
+    ok(kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    gradients_scene(0);
+    ok(kvg_end_frame());
+    koi_texture * out = KVG_NULL;
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_create(
+        koi_texture_desc(.format = KOI_FORMAT_RGBA8_UNORM, .width = 512, .height = 512, .usage = KOI_TEXTURE_USAGE_RENDER_TARGET | KOI_TEXTURE_USAGE_SAMPLED),
+        &out
+    ));
+    ok(kvg_encode(&(kvg_texture){ .texture = out }, kvg_encoding_srgb));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(out, 0, 0, from_gpu, 0));
+    koi_texture_destroy(out);
+
+    kvg_set_api(c.api);
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    gradients_scene(0);
+    ok(kvg_end_frame());
+    const kvg_cpu_texture b8 = { .pixels = from_cpu, .format = kvg_pixel_format_rgba8, .width = 512, .height = 512, .layers = 1 };
+    ok(kvg_encode(&(kvg_texture){ .cpu = &b8 }, kvg_encoding_srgb));
+
+    size_t off = 0, worst_i = 0;
+    int worst = 0;
+    for (size_t i = 0; i < n; i++)
+    {
+        const int d = abs((int)from_gpu[i] - (int)from_cpu[i]);
+        if (d > worst) { worst = d; worst_i = i; }
+        if (d > 1) off++;
+    }
+    char message[128];
+    snprintf(message, sizeof(message), "worst %d at (%u, %u), %u bytes off by more than 1", worst, (unsigned)((worst_i / 4u) % 512u), (unsigned)((worst_i / 4u) / 512u), (unsigned)off);
+    TEST_ASSERT_TRUE_MESSAGE(worst <= 3 && off < n / 1000u, message);
+    free(from_gpu);
+    free(from_cpu);
+    kvg_set_api(KVG_NULL);
+    free_api(&c);
+    free_api(&g);
+    koi_set_context(host);
+}
+
+#ifdef KOI_METAL
+#include <objc/message.h>
+#include <objc/runtime.h>
+
+static void * objc_call(void * const object, const char * const selector)
+{
+    return ((void * (*)(void *, SEL))objc_msgSend)(object, sel_registerName(selector));
+}
+
+// into the program's own command buffer (on koi's queue), committed by it:
+// the same bytes as kvg_encode's
+void test_gpu_encode_metal(void)
+{
+    if (gpu == KVG_NULL || koi_context_get_backend(gpu) != KOI_BACKEND_METAL) TEST_IGNORE_MESSAGE("no Metal");
+    koi_set_context(gpu);
+    test_api g = make_api(kvg_backend_koi);
+    const size_t n = 512u * 512u * 4u;
+    kvg_u8 * const generic = malloc(n);
+    kvg_u8 * const native = malloc(n);
+    TEST_ASSERT_NOT_NULL(generic);
+    TEST_ASSERT_NOT_NULL(native);
+    kvg_set_api(g.api);
+    ok(kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    gradients_scene(0);
+    ok(kvg_end_frame());
+    koi_texture * a = KVG_NULL;
+    koi_texture * b = KVG_NULL;
+    const koi_texture_desc * const desc = koi_texture_desc(.format = KOI_FORMAT_RGBA8_UNORM, .width = 512, .height = 512, .usage = KOI_TEXTURE_USAGE_RENDER_TARGET | KOI_TEXTURE_USAGE_SAMPLED);
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_create(desc, &a));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_create(desc, &b));
+    ok(kvg_encode(&(kvg_texture){ .texture = a }, kvg_encoding_srgb));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(a, 0, 0, generic, 0));
+
+    void * const command_buffer = objc_call(koim_context_get_queue(gpu), "commandBuffer");
+    TEST_ASSERT_NOT_NULL(command_buffer);
+    ok(kvg_encode_metal(command_buffer, koi_texture_get_koim(b).texture, 0, kvg_encoding_srgb));
+    objc_call(command_buffer, "commit");
+    objc_call(command_buffer, "waitUntilCompleted");
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(b, 0, 0, native, 0));
+    TEST_ASSERT_EQUAL_MEMORY(generic, native, n);
+
+    koi_texture_destroy(a);
+    koi_texture_destroy(b);
+    free(generic);
+    free(native);
+    kvg_set_api(KVG_NULL);
+    free_api(&g);
+    koi_set_context(host);
+}
+#endif
+
+#ifdef KOI_WEBGPU
+// into the program's own command encoder on a WebGPU context, submitted by
+// it: the same bytes as kvg_encode's
+void test_gpu_encode_webgpu(void)
+{
+    const koi_backend order[] = { KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
+    koi_context * wgpu = KVG_NULL;
+    if (getenv("KOI_BACKEND") != KVG_NULL || koi_init(order, &wgpu) != KOI_SUCCESS) TEST_IGNORE_MESSAGE("no WebGPU");
+    koi_set_context(wgpu);
+    test_api g = make_api(kvg_backend_koi);
+    const size_t n = 512u * 512u * 4u;
+    kvg_u8 * const generic = malloc(n);
+    kvg_u8 * const native = malloc(n);
+    TEST_ASSERT_NOT_NULL(generic);
+    TEST_ASSERT_NOT_NULL(native);
+    kvg_set_api(g.api);
+    ok(kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    gradients_scene(0);
+    ok(kvg_end_frame());
+    koi_texture * a = KVG_NULL;
+    koi_texture * b = KVG_NULL;
+    const koi_texture_desc * const desc = koi_texture_desc(.format = KOI_FORMAT_RGBA8_UNORM, .width = 512, .height = 512, .usage = KOI_TEXTURE_USAGE_RENDER_TARGET | KOI_TEXTURE_USAGE_SAMPLED);
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_create(desc, &a));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_create(desc, &b));
+    ok(kvg_encode(&(kvg_texture){ .texture = a }, kvg_encoding_srgb));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(a, 0, 0, generic, 0));
+
+    WGPUDevice device = koiw_context_get_device(wgpu);
+    WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(device, KVG_NULL);
+    TEST_ASSERT_NOT_NULL(encoder);
+    ok(kvg_encode_webgpu(encoder, koi_texture_get_koiw(b).texture, 0, kvg_encoding_srgb));
+    WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, KVG_NULL);
+    WGPUQueue queue = wgpuDeviceGetQueue(device);
+    wgpuQueueSubmit(queue, 1, &commands);
+    wgpuCommandBufferRelease(commands);
+    wgpuCommandEncoderRelease(encoder);
+    wgpuQueueRelease(queue);
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(b, 0, 0, native, 0));
+    TEST_ASSERT_EQUAL_MEMORY(generic, native, n);
+
+    koi_texture_destroy(a);
+    koi_texture_destroy(b);
+    free(generic);
+    free(native);
+    kvg_set_api(KVG_NULL);
+    free_api(&g);
+    koi_context_destroy(wgpu);
+    koi_set_context(host);
+}
+#endif
+
 // a scene's frames drawn by the GPU and the CPU, the last's pixels compared
 static void compare_with_gpu(void (* const scene)(kvg_u32), const kvg_u32 frames, const double worst_allowed)
 {
@@ -1979,6 +2187,7 @@ int main(void)
     RUN_TEST(test_luma_errors);
     RUN_TEST(test_cpu_gradient_spaces);
     RUN_TEST(test_cpu_gradient_formats);
+    RUN_TEST(test_cpu_encode);
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
     if (getenv("KOI_BACKEND") == KVG_NULL && koi_init(gpu_order, &gpu) == KOI_SUCCESS)
     {
@@ -2001,6 +2210,13 @@ int main(void)
     RUN_TEST(test_gpu_hits_match_cpu);
     RUN_TEST(test_cpu_gradients_half16);
     RUN_TEST(test_cpu_gradients_unorm_srgb);
+    RUN_TEST(test_gpu_encode_matches_cpu);
+#ifdef KOI_METAL
+    RUN_TEST(test_gpu_encode_metal);
+#endif
+#ifdef KOI_WEBGPU
+    RUN_TEST(test_gpu_encode_webgpu);
+#endif
     if (gpu != KVG_NULL) koi_context_destroy(gpu);
     kvg_cpu_pool_destroy(pool);
     koi_context_destroy(host);

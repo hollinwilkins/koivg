@@ -791,12 +791,15 @@ typedef enum kvg_extend_enum
     kvg_extend_reflect = 2,
 } kvg_extend_enum;
 
+// Pixels' channels: linear values (koivg's working space), or for
+// rgba8_srgb 8 bits sRGB-encoded (decoded as read; alpha is linear).
 typedef kvg_u32 kvg_pixel_format;
 typedef enum kvg_pixel_format_enum
 {
     kvg_pixel_format_rgba8 = 0,
     kvg_pixel_format_rgba16f = 1,
     kvg_pixel_format_rgba32f = 2,
+    kvg_pixel_format_rgba8_srgb = 3,
 } kvg_pixel_format_enum;
 
 typedef kvg_u32 kvg_quality;
@@ -992,12 +995,16 @@ typedef struct kvg_wind
     kvg_u64 id;
 } kvg_wind;
 
-// The backing texture's format. 0 picks the default, RGBA16F.
+// The backing texture's format (and the image atlas's). 0 picks the
+// default, RGBA16F. rgba8 stores linear values in 8 bits (dark tones band);
+// rgba8_srgb stores them sRGB-encoded (decoded as read, encoded as written,
+// blending linear). The 8-bit ones clamp to [0, 1].
 typedef enum kvg_target_format_enum
 {
     kvg_target_format_default = 0,
     kvg_target_format_rgba16f = 1,
     kvg_target_format_rgba8 = 2,
+    kvg_target_format_rgba8_srgb = 3,
 } kvg_target_format_enum;
 typedef kvg_u32 kvg_target_format;
 
@@ -1192,6 +1199,46 @@ KVG_EXPORT kvg_result kvg_end_frame();
 KVG_EXPORT koi_texture * kvg_get_target();
 // The CPU backend's target after kvg_end_frame; an error on koi.
 KVG_EXPORT kvg_result kvg_get_target_pixels(kvg_pixels * pixels);
+
+// The transfer function kvg_encode writes with: linear (as is: an F16 or
+// EDR/scRGB target, or an _SRGB format, which encodes itself), the sRGB curve
+// (8-bit UNORM swapchains, PNGs), or HDR10's PQ (1.0 is 203 nits, BT.2408's
+// reference white; the working space's primaries are kept, so they should be
+// Rec.2020's for HDR10).
+typedef kvg_u32 kvg_encoding;
+typedef enum kvg_encoding_enum
+{
+    kvg_encoding_linear = 0,
+    kvg_encoding_srgb = 1,
+    kvg_encoding_pq = 2,
+} kvg_encoding_enum;
+
+// koivg's target (its viewport, from the origin) into target, encoded: its
+// .texture (layer .layer) on the koi backend, drawn and submitted to koi's
+// queue, or its .cpu pixels on the CPU backend (written: rgba8, rgba8_srgb
+// (encoded as written), rgba16f or rgba32f). 8-bit destinations are dithered
+// (in the space they're stored in). Colors stay premultiplied. Call it after
+// kvg_end_frame.
+KVG_EXPORT kvg_result kvg_encode(const kvg_texture * target, kvg_encoding encoding);
+
+// The same into the program's own texture, recorded into its own command
+// buffer (encoder), which koivg never commits: the program commits it (and
+// presents, say). The frame's work is finished first: submitted on koi's
+// queue when that's the buffer's (Metal), else waited for (Vulkan always:
+// its buffers don't say their queue).
+#ifdef KOI_METAL
+// command_buffer: an id<MTLCommandBuffer>; texture: an id<MTLTexture>
+KVG_EXPORT kvg_result kvg_encode_metal(void * command_buffer, void * texture, kvg_u32 layer, kvg_encoding encoding);
+#endif
+#ifdef KOI_VULKAN
+KVG_EXPORT kvg_result kvg_encode_vulkan(
+    VkCommandBuffer command_buffer, VkImage image, VkImageView view, VkFormat format,
+    kvg_u32 width, kvg_u32 height, kvg_u32 layer, kvg_encoding encoding
+);
+#endif
+#ifdef KOI_WEBGPU
+KVG_EXPORT kvg_result kvg_encode_webgpu(WGPUCommandEncoder encoder, WGPUTexture texture, kvg_u32 layer, kvg_encoding encoding);
+#endif
 
 #ifdef KVG_CPU_POOL
 // A pool of threads for the CPU backend (pthreads): pass kvg_cpu_pool_start
@@ -1467,8 +1514,9 @@ KVG_EXPORT kvg_result kvg_get_stroke_brush(kvg_brush * brush);
 
 KVG_EXPORT kvg_result kvg_create_image(kvg_u32 width, kvg_u32 height, kvg_u32 * out_id);
 // Copies an image's pixels (width * height, rows tightly packed, straight
-// alpha, linear values) into its place in the image atlas, premultiplied
-// and in the atlas's format (the target's: an RGBA8 atlas clamps HDR
+// alpha, linear values; sRGB-encoded for kvg_pixel_format_rgba8_srgb, as
+// most PNGs and JPEGs are) into its place in the image atlas, premultiplied
+// and in the atlas's format (the target's: an 8-bit atlas clamps HDR
 // values). Call it when the image's content changes, not every frame.
 KVG_EXPORT kvg_result kvg_upload_image(kvg_u32 image_id, kvg_pixel_format format, const void * pixels);
 KVG_EXPORT kvg_result kvg_delete_images(kvg_size images_len, const kvg_u32 * images);
@@ -7987,7 +8035,7 @@ KVG_EXPORT kvg_result kvg_upload_image(
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_ENSURE_GUARD(api, kvg_error, format <= kvg_pixel_format_rgba32f && pixels != KVG_NULL);
+    KVG_ENSURE_GUARD(api, kvg_error, format <= kvg_pixel_format_rgba8_srgb && pixels != KVG_NULL);
 
     kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->atlas, image_id);
     KVG_ENSURE_GUARD(api, kvg_error, allocation != KVG_NULL);
@@ -15878,13 +15926,21 @@ __device__ static koi_f32_4 kvg__atlas_fetch(koi_texture2d_array atlas, const in
 static koi_f32_4 kvg__cpu_atlas_fetch(const kvg__cpu_textures * const t, const int x, const int y, const int layer)
 {
     if (t->atlas == KVG_NULL) return koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
-    const kvg_size texel_bytes = t->atlas_format == kvg_pixel_format_rgba8 ? 4u : t->atlas_format == kvg_pixel_format_rgba16f ? 8u : 16u;
+    const kvg_bool bytes = t->atlas_format == kvg_pixel_format_rgba8 || t->atlas_format == kvg_pixel_format_rgba8_srgb;
+    const kvg_size texel_bytes = bytes ? 4u : t->atlas_format == kvg_pixel_format_rgba16f ? 8u : 16u;
     const kvg_size stride = t->atlas_stride != 0u ? t->atlas_stride : (kvg_size)t->atlas_width * texel_bytes;
     const kvg_size layer_stride = t->atlas_layer_stride != 0u ? t->atlas_layer_stride : stride * (kvg_size)t->atlas_height;
     const kvg_u8 * const at = (const kvg_u8 *)t->atlas + (kvg_size)layer * layer_stride + (kvg_size)y * stride + (kvg_size)x * texel_bytes;
     if (t->atlas_format == kvg_pixel_format_rgba8)
     {
         return koi_f32_4_make((float)at[0] / 255.0f, (float)at[1] / 255.0f, (float)at[2] / 255.0f, (float)at[3] / 255.0f);
+    }
+    if (t->atlas_format == kvg_pixel_format_rgba8_srgb)
+    {
+        return koi_f32_4_make(
+            kvg__srgb_decode_ext((float)at[0] / 255.0f), kvg__srgb_decode_ext((float)at[1] / 255.0f),
+            kvg__srgb_decode_ext((float)at[2] / 255.0f), (float)at[3] / 255.0f
+        );
     }
     if (t->atlas_format == kvg_pixel_format_rgba16f)
     {
@@ -17907,6 +17963,95 @@ __fragment__ koi_f32_4 kvg__coarse_copy_fs(const kvg__coarse_copy_output in, koi
     return in.alpha_only != 0u ? koi_f32_4_make(c.w, c.w, c.w, c.w) : c;
 }
 
+/************** ENCODE ****************/
+
+// a linear value through kvg_encoding's transfer function
+__host__ __device__ static float kvg__encode_channel(const float v, const unsigned encoding)
+{
+    if (encoding == kvg_encoding_srgb)
+    {
+        const float a = fabsf(v);
+        const float e = a <= 0.0031308f ? 12.92f * a : 1.055f * powf(a, 1.0f / 2.4f) - 0.055f;
+        return v < 0.0f ? -e : e;
+    }
+    if (encoding == kvg_encoding_pq)
+    {
+        // ST 2084, 1.0 at 203 nits
+        const float y = fminf(fmaxf(v * (203.0f / 10000.0f), 0.0f), 1.0f);
+        const float p = powf(y, 0.1593017578125f);
+        return powf((0.8359375f + 18.8515625f * p) / (1.0f + 18.6875f * p), 78.84375f);
+    }
+    return v;
+}
+
+// an ordered (4x4 Bayer) dither at pixel (x, y), in steps of 1 / levels
+__host__ __device__ static float kvg__encode_dither(const unsigned x, const unsigned y, const float levels)
+{
+    const unsigned bayer[16] = { 0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u };
+    return ((float)bayer[(y & 3u) * 4u + (x & 3u)] + 0.5f) / 16.0f / levels - 0.5f / levels;
+}
+
+__host__ __device__ static float kvg__encode_srgb_decode(const float v)
+{
+    const float a = fabsf(v);
+    const float d = a <= 0.04045f ? a / 12.92f : powf((a + 0.055f) / 1.055f, 2.4f);
+    return v < 0.0f ? -d : d;
+}
+
+// encoded, dithered in the space it's stored in: a destination that
+// encodes as it's written (store_srgb) is dithered after that curve, and
+// what's written is decoded for it to encode again
+__host__ __device__ static float kvg__encode_store(const float v, const unsigned encoding, const float d, const unsigned store_srgb)
+{
+    const float e = kvg__encode_channel(v, encoding);
+    if (store_srgb == 0u) return e + d;
+    return kvg__encode_srgb_decode(kvg__encode_channel(e, kvg_encoding_srgb) + d);
+}
+
+__host__ __device__ static koi_f32_4 kvg__encode_pixel(const koi_f32_4 c, const unsigned encoding, const unsigned x, const unsigned y, const float levels, const unsigned store_srgb)
+{
+    const float d = levels > 0.0f ? kvg__encode_dither(x, y, levels) : 0.0f;
+    return koi_f32_4_make(
+        kvg__encode_store(c.x, encoding, d, store_srgb),
+        kvg__encode_store(c.y, encoding, d, store_srgb),
+        kvg__encode_store(c.z, encoding, d, store_srgb),
+        c.w
+    );
+}
+
+typedef struct kvg__encode_output
+{
+    koi_f32_4 position __position__;
+} kvg__encode_output;
+
+// a triangle over the whole destination
+__vertex__ kvg__encode_output kvg__encode_vs(void)
+{
+    kvg__encode_output out;
+    const float x = koi_vertex_index == 1u ? 3.0f : -1.0f;
+    const float y = koi_vertex_index == 2u ? -3.0f : 1.0f;
+    out.position = koi_f32_4_make(x, y, 0.0f, 1.0f);
+    return out;
+}
+
+// koivg's target at the pixel (its viewport's), encoded (dithered: levels > 0)
+__fragment__ koi_f32_4 kvg__encode_fs(
+    const kvg__encode_output in,
+    koi_texture2d source,
+    const int x0,
+    const int y0,
+    const unsigned encoding,
+    const float levels,
+    const unsigned store_srgb
+)
+{
+    (void)in;
+    const unsigned x = (unsigned)koi_frag_coord.x;
+    const unsigned y = (unsigned)koi_frag_coord.y;
+    const koi_f32_4 c = koi_texture2d_load(source, koi_i32_2_make(x0 + (int)x, y0 + (int)y), 0);
+    return kvg__encode_pixel(c, encoding, x, y, levels, store_srgb);
+}
+
 /************** GPU: FINE IN THE RENDER PASS ****************/
 
 // Fine where fragments read their target and keep pixel-local storage
@@ -19137,7 +19282,8 @@ static kvg_result kvg__device_strips(kvg__device * const device)
 
 static koi_format kvg__target_koi_format(const kvg_target_format format)
 {
-    return format == kvg_target_format_rgba8 ? KOI_FORMAT_RGBA8_UNORM : KOI_FORMAT_RGBA16_FLOAT;
+    return format == kvg_target_format_rgba8 ? KOI_FORMAT_RGBA8_UNORM :
+        format == kvg_target_format_rgba8_srgb ? KOI_FORMAT_RGBA8_UNORM_SRGB : KOI_FORMAT_RGBA16_FLOAT;
 }
 
 // the backing texture, made on first use
@@ -19361,6 +19507,7 @@ static kvg_result kvg__device_upload_image(
     if (width == 0u || height == 0u) return kvg_ok;
 
     const kvg_bool half = options->target_format == kvg_target_format_rgba16f;
+    const kvg_bool srgb = options->target_format == kvg_target_format_rgba8_srgb;
     const kvg_size texel_bytes = half ? 8u : 4u;
     kvg_u8 band[16 * 1024];
     const kvg_u32 piece = (kvg_u32)KVG_MIN((kvg_size)width, sizeof(band) / texel_bytes);
@@ -19384,6 +19531,10 @@ static kvg_result kvg__device_upload_image(
                         switch (format)
                         {
                             case kvg_pixel_format_rgba8: v[k] = (float)((const kvg_u8 *)pixels)[i + k] / 255.0f; break;
+                            case kvg_pixel_format_rgba8_srgb:
+                                v[k] = (float)((const kvg_u8 *)pixels)[i + k] / 255.0f;
+                                if (k < 3) v[k] = kvg__srgb_decode_ext(v[k]);
+                                break;
                             case kvg_pixel_format_rgba16f: v[k] = kvg__half_to_float(((const kvg_u16 *)pixels)[i + k]); break;
                             default: v[k] = ((const float *)pixels)[i + k]; break;
                         }
@@ -19398,7 +19549,13 @@ static kvg_result kvg__device_upload_image(
                     }
                     else
                     {
-                        for (int k = 0; k < 4; k++) out[k] = (kvg_u8)(KVG_FMINF(c4[k], 1.0f) * 255.0f + 0.5f);
+                        for (int k = 0; k < 4; k++)
+                        {
+                            float e = KVG_FMINF(c4[k], 1.0f);
+                            // an sRGB atlas stores color encoded (alpha linear)
+                            if (srgb && k < 3) e = kvg__srgb_encode_ext(e);
+                            out[k] = (kvg_u8)(e * 255.0f + 0.5f);
+                        }
                     }
                 }
             }
@@ -19727,7 +19884,8 @@ static kvg_result kvg__device_fine(
     kvg__pass_target t;
     KVG_TRY(kvg__device_pass_target(device, options, pass->target, &t));
     koi_texture * const texture = pass->texture;
-    const unsigned unorm = (options->target_format == kvg_target_format_rgba8 && kvg__draw_tag_target_kind(pass->target) != KVG__TARGET_FILTER) ||
+    const unsigned unorm = ((options->target_format == kvg_target_format_rgba8 || options->target_format == kvg_target_format_rgba8_srgb) &&
+        kvg__draw_tag_target_kind(pass->target) != KVG__TARGET_FILTER) ||
         t.mode == KVG__FINE_TARGET_MASK ? 1u : 0u;
     if (b->pls)
     {
@@ -20489,6 +20647,10 @@ static kvg_bool kvg__cpu_upload_image(
                 switch (format)
                 {
                     case kvg_pixel_format_rgba8: v[k] = (float)((const kvg_u8 *)pixels)[i + k] / 255.0f; break;
+                    case kvg_pixel_format_rgba8_srgb:
+                        v[k] = (float)((const kvg_u8 *)pixels)[i + k] / 255.0f;
+                        if (k < 3) v[k] = kvg__srgb_decode_ext(v[k]);
+                        break;
                     case kvg_pixel_format_rgba16f: v[k] = kvg__half_to_float(((const kvg_u16 *)pixels)[i + k]); break;
                     default: v[k] = ((const float *)pixels)[i + k]; break;
                 }
@@ -22763,6 +22925,211 @@ static kvg_result kvg__api_render(kvg_api * const api)
     }
     return kvg_ok;
 }
+
+// a destination format's dither levels (0: none, past 8 bits)
+static float kvg__encode_levels(const koi_format format)
+{
+    switch (format)
+    {
+        case KOI_FORMAT_RGBA8_UNORM:
+        case KOI_FORMAT_RGBA8_UNORM_SRGB:
+        case KOI_FORMAT_BGRA8_UNORM:
+        case KOI_FORMAT_BGRA8_UNORM_SRGB:
+            return 255.0f;
+        case KOI_FORMAT_RGB10A2_UNORM: return 1023.0f;
+        default: return 0.0f;
+    }
+}
+
+static kvg_result kvg__device_encode(kvg_api * api, koi_texture * texture, kvg_u32 layer, kvg_encoding encoding);
+
+KVG_EXPORT kvg_result kvg_encode(const kvg_texture * const target, const kvg_encoding encoding)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, target != KVG_NULL && encoding <= kvg_encoding_pq);
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_init);
+    const kvg_u32 vx = (kvg_u32)api->viewport.x;
+    const kvg_u32 vy = (kvg_u32)api->viewport.y;
+    if (api->backend == kvg_backend_cpu)
+    {
+        const kvg_cpu_texture * const out = target->cpu;
+        KVG_ENSURE_GUARD(api, kvg_error, out != KVG_NULL && out->pixels != KVG_NULL && target->layer < KVG_MAX(out->layers, 1u));
+        KVG_ENSURE_GUARD(api, kvg_error, out->format <= kvg_pixel_format_rgba8_srgb);
+        kvg__cpu * const cpu = &api->cpu;
+        kvg__cpu_resolve_clear(cpu);
+        const kvg_bool bytes = out->format == kvg_pixel_format_rgba8 || out->format == kvg_pixel_format_rgba8_srgb;
+        const kvg_size texel = bytes ? 4u : out->format == kvg_pixel_format_rgba16f ? 8u : 16u;
+        const kvg_size stride = out->stride != 0u ? out->stride : (kvg_size)out->width * texel;
+        const kvg_size layer_stride = out->layer_stride != 0u ? out->layer_stride : stride * out->height;
+        const kvg_u32 w = KVG_MIN(out->width, (kvg_u32)api->viewport.width);
+        const kvg_u32 h = KVG_MIN(out->height, (kvg_u32)api->viewport.height);
+        kvg_u8 * const base = (kvg_u8 *)out->pixels + (kvg_size)target->layer * layer_stride;
+        for (kvg_u32 y = 0; y < h; y++)
+        {
+            for (kvg_u32 x = 0; x < w; x++)
+            {
+                const float * const s = &cpu->target[((kvg_size)(vy + y) * cpu->width + vx + x) * 4u];
+                // an rgba8_srgb destination encodes as it's written, as an _SRGB texture does
+                const kvg_bool store_srgb = out->format == kvg_pixel_format_rgba8_srgb;
+                koi_f32_4 c = kvg__encode_pixel(koi_f32_4_make(s[0], s[1], s[2], s[3]), encoding, x, y, bytes ? 255.0f : 0.0f, store_srgb ? 1u : 0u);
+                if (store_srgb)
+                {
+                    c = koi_f32_4_make(kvg__encode_channel(c.x, kvg_encoding_srgb), kvg__encode_channel(c.y, kvg_encoding_srgb), kvg__encode_channel(c.z, kvg_encoding_srgb), c.w);
+                }
+                const float v[4] = { c.x, c.y, c.z, c.w };
+                kvg_u8 * const at = base + (kvg_size)y * stride + (kvg_size)x * texel;
+                if (bytes)
+                {
+                    for (int k = 0; k < 4; k++) at[k] = (kvg_u8)(fminf(fmaxf(v[k], 0.0f), 1.0f) * 255.0f + 0.5f);
+                }
+                else if (out->format == kvg_pixel_format_rgba16f) kvg__float_to_halves(v, (kvg_u16 *)at);
+                else KVG_MEMCPY(at, v, sizeof(v));
+            }
+        }
+        return kvg_ok;
+    }
+
+    KVG_ENSURE_GUARD(api, kvg_error, target->texture != KVG_NULL && api->device.active);
+    KVG_TRY_GUARD(api, kvg__device_encode(api, target->texture, target->layer, encoding));
+    KVG_ENSURE_GUARD(api, kvg_error, koi_submit() == KOI_SUCCESS);
+    return kvg_ok;
+}
+
+// the encode's draw into texture (recorded, not submitted)
+static kvg_result kvg__device_encode(kvg_api * const api, koi_texture * const texture, const kvg_u32 layer, const kvg_encoding encoding)
+{
+    kvg__device * const device = &api->device;
+    const kvg_u32 vx = (kvg_u32)api->viewport.x;
+    const kvg_u32 vy = (kvg_u32)api->viewport.y;
+    KVG_TRY(kvg__device_target_reserve(device, &api->options));
+    const koi_texture_desc d = koi_texture_get_desc(texture);
+    const kvg_u32 w = KVG_MIN((kvg_u32)d.width, (kvg_u32)api->viewport.width);
+    const kvg_u32 h = KVG_MIN((kvg_u32)d.height, (kvg_u32)api->viewport.height);
+    if (w == 0u || h == 0u) return kvg_ok;
+    const koi_result drawn = koi_draw(
+        kvg__encode_vs, kvg__encode_fs,
+        koi_draw_config(
+            .color = {{ texture, .layer = layer }},
+            .vertex_count = 3,
+            .viewport = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f }
+        ),
+        (),
+        (device->target, (int)vx, (int)vy, (unsigned)encoding, kvg__encode_levels(d.format),
+         d.format == KOI_FORMAT_RGBA8_UNORM_SRGB || d.format == KOI_FORMAT_BGRA8_UNORM_SRGB ? 1u : 0u)
+    );
+    return drawn == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+// koivg's frame done before the program's buffer runs (wait: when they may be
+// on different queues), its texture wrapped, the draw recorded into it
+static kvg_result kvg__encode_native_begin(kvg_api * const api, const kvg_encoding encoding, const kvg_bool wait)
+{
+    KVG_ENSURE_GUARD(api, kvg_error, encoding <= kvg_encoding_pq);
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_init && api->backend != kvg_backend_cpu && api->device.active);
+    KVG_ENSURE_GUARD(api, kvg_error, koi_submit() == KOI_SUCCESS);
+    if (wait) KVG_ENSURE_GUARD(api, kvg_error, koi_device_synchronize() == KOI_SUCCESS);
+    return kvg_ok;
+}
+
+#if defined(KOI_METAL) && !defined(__KOI_DEVICE__)
+#include <objc/message.h>
+#include <objc/runtime.h>
+
+static unsigned long kvg__objc_ulong(void * const object, const char * const selector)
+{
+    return ((unsigned long (*)(void *, SEL))objc_msgSend)(object, sel_registerName(selector));
+}
+
+static void * kvg__objc_object(void * const object, const char * const selector)
+{
+    return ((void * (*)(void *, SEL))objc_msgSend)(object, sel_registerName(selector));
+}
+
+KVG_EXPORT kvg_result kvg_encode_metal(void * const command_buffer, void * const texture, const kvg_u32 layer, const kvg_encoding encoding)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, command_buffer != KVG_NULL && texture != KVG_NULL);
+    // the same queue runs koi's submitted work first
+    const kvg_bool shared = kvg__objc_object(command_buffer, "commandQueue") == koim_context_get_queue(koi_get_context());
+    KVG_TRY(kvg__encode_native_begin(api, encoding, !shared));
+    const koim_texture native = {
+        .texture = texture,
+        .format = kvg__objc_ulong(texture, "pixelFormat"),
+        .width = (uint32_t)kvg__objc_ulong(texture, "width"),
+        .height = (uint32_t)kvg__objc_ulong(texture, "height"),
+        .layers = (uint32_t)kvg__objc_ulong(texture, "arrayLength"),
+        .mip_levels = (uint32_t)kvg__objc_ulong(texture, "mipmapLevelCount"),
+        .samples = (uint32_t)kvg__objc_ulong(texture, "sampleCount"),
+    };
+    koi_texture * wrapped = KVG_NULL;
+    KVG_ENSURE_GUARD(api, kvg_error, koi_texture_from_koim(&native, &wrapped) == KOI_SUCCESS);
+    kvg_result r = koim_set_command_buffer(command_buffer) == KOI_SUCCESS ? kvg_ok : kvg_error;
+    if (r == kvg_ok)
+    {
+        r = kvg__device_encode(api, wrapped, layer, encoding);
+        if (koim_set_command_buffer(KVG_NULL) != KOI_SUCCESS) r = kvg_error;
+    }
+    koi_texture_destroy(wrapped);
+    KVG_ENSURE_GUARD(api, r, r == kvg_ok);
+    return kvg_ok;
+}
+#endif
+
+#if defined(KOI_VULKAN) && !defined(__KOI_DEVICE__)
+KVG_EXPORT kvg_result kvg_encode_vulkan(
+    VkCommandBuffer command_buffer, VkImage image, VkImageView view, VkFormat format,
+    const kvg_u32 width, const kvg_u32 height, const kvg_u32 layer, const kvg_encoding encoding
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, command_buffer != VK_NULL_HANDLE && image != VK_NULL_HANDLE && view != VK_NULL_HANDLE);
+    KVG_TRY(kvg__encode_native_begin(api, encoding, kvg_true));
+    const koiv_texture native = {
+        .image = image, .view = view, .format = format, .width = width, .height = height,
+        .layers = layer + 1u, .mip_levels = 1u, .samples = VK_SAMPLE_COUNT_1_BIT,
+    };
+    koi_texture * wrapped = KVG_NULL;
+    KVG_ENSURE_GUARD(api, kvg_error, koi_texture_from_koiv(&native, &wrapped) == KOI_SUCCESS);
+    kvg_result r = koiv_set_command_buffer(command_buffer) == KOI_SUCCESS ? kvg_ok : kvg_error;
+    if (r == kvg_ok)
+    {
+        r = kvg__device_encode(api, wrapped, layer, encoding);
+        if (koiv_set_command_buffer(VK_NULL_HANDLE) != KOI_SUCCESS) r = kvg_error;
+    }
+    koi_texture_destroy(wrapped);
+    KVG_ENSURE_GUARD(api, r, r == kvg_ok);
+    return kvg_ok;
+}
+#endif
+
+#if defined(KOI_WEBGPU) && !defined(__KOI_DEVICE__)
+KVG_EXPORT kvg_result kvg_encode_webgpu(WGPUCommandEncoder encoder, WGPUTexture texture, const kvg_u32 layer, const kvg_encoding encoding)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, encoder != KVG_NULL && texture != KVG_NULL);
+    // a device has one queue: koi's submitted work runs first
+    KVG_TRY(kvg__encode_native_begin(api, encoding, kvg_false));
+    WGPUTextureView view = wgpuTextureCreateView(texture, KVG_NULL);
+    KVG_ENSURE_GUARD(api, kvg_error, view != KVG_NULL);
+    const koiw_texture native = { .texture = texture, .view = view };
+    koi_texture * wrapped = KVG_NULL;
+    kvg_result r = koi_texture_from_koiw(native, &wrapped) == KOI_SUCCESS ? kvg_ok : kvg_error;
+    if (r == kvg_ok && koiw_set_command_encoder(encoder) == KOI_SUCCESS)
+    {
+        r = kvg__device_encode(api, wrapped, layer, encoding);
+        if (koiw_set_command_encoder(KVG_NULL) != KOI_SUCCESS) r = kvg_error;
+    }
+    else r = kvg_error;
+    if (wrapped != KVG_NULL) koi_texture_destroy(wrapped);
+    wgpuTextureViewRelease(view);
+    KVG_ENSURE_GUARD(api, r, r == kvg_ok);
+    return kvg_ok;
+}
+#endif
 
 #endif
 #endif // KOIVG_IMPLEMENTATION
