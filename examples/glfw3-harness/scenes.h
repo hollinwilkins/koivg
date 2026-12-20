@@ -25,5 +25,7 @@ const harness_scene * harness_find_scene(const char * name);
 extern const harness_scene harness_tiger_scenes[];
 extern const int harness_tiger_scenes_n;
 void harness_set_svg(const char * path);
+// the SVG's drawn size, from (0, 0) (else its viewBox's, else its bounds')
+void harness_set_svg_size(float size);
 
 #endif

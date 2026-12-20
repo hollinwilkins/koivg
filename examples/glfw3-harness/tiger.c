@@ -1,8 +1,11 @@
 // The tiger scenes: an SVG of filled and stroked paths (the Ghostscript
-// tiger, given with --svg) loaded once into commands and drawn each frame.
-// Understands what the tiger uses: <path> d (M L H V C S Q T A Z, relative
-// too), fill and stroke (#rgb, #rrggbb, none) and stroke-width; paths
-// without a fill aren't filled (the tiger's group says fill="none").
+// tiger, or any like it such as Paris 30k, given with --svg) loaded once into
+// commands and drawn each frame. Understands: <path> d (M L H V C S Q T A Z,
+// relative too), fill and stroke (#rgb, #rrggbb, none), stroke-width,
+// fill-opacity and opacity (a fill's alpha), and transform="matrix(...)" on
+// paths and <g>s (baked into the points; arcs keep their radii). <g>s pass
+// on fill and transform. Its size is --svg-size's, else the viewBox's, else
+// its points' bounds.
 
 #include "scenes.h"
 
@@ -34,11 +37,18 @@ static kvg_size tiger_ops_n, tiger_ops_cap;
 static tiger_path * tiger_paths;
 static kvg_size tiger_paths_n, tiger_paths_cap;
 static float tiger_size = 200.0f;
+static float tiger_x0, tiger_y0; // the drawing's top left
+static float tiger_size_given;   // --svg-size, else 0
 static int tiger_state; // 0 unloaded, 1 loaded, -1 failed
 
 void harness_set_svg(const char * const path)
 {
     tiger_file = path;
+}
+
+void harness_set_svg_size(const float size)
+{
+    tiger_size_given = size;
 }
 
 static tiger_op * tiger_add(const int op)
@@ -245,6 +255,83 @@ static void tiger_parse_d(const char * p, const char * const end)
     }
 }
 
+static void tiger_identity(float * const m)
+{
+    m[0] = 1.0f, m[1] = 0.0f, m[2] = 0.0f, m[3] = 1.0f, m[4] = 0.0f, m[5] = 0.0f;
+}
+
+static kvg_bool tiger_is_identity(const float * const m)
+{
+    return m[0] == 1.0f && m[1] == 0.0f && m[2] == 0.0f && m[3] == 1.0f && m[4] == 0.0f && m[5] == 0.0f;
+}
+
+// m = m * matrix(...) (the attribute's other transform kinds are ignored)
+static void tiger_transform(float * const m, const char * const v, const size_t len)
+{
+    const char * const end = v + len;
+    const char * p = v;
+    while (p < end && isspace((unsigned char)*p)) p++;
+    if ((size_t)(end - p) < 7 || strncmp(p, "matrix(", 7) != 0)
+    {
+        fprintf(stderr, "glfw3-harness: svg transform \"%.*s\" ignored (only matrix)\n", (int)len, v);
+        return;
+    }
+    p += 7;
+    float t[6];
+    for (int i = 0; i < 6; i++) if (!tiger_number(&p, end, &t[i])) return;
+    const float r[6] = {
+        m[0] * t[0] + m[2] * t[1], m[1] * t[0] + m[3] * t[1],
+        m[0] * t[2] + m[2] * t[3], m[1] * t[2] + m[3] * t[3],
+        m[0] * t[4] + m[2] * t[5] + m[4], m[1] * t[4] + m[3] * t[5] + m[5],
+    };
+    memcpy(m, r, sizeof(r));
+}
+
+static void tiger_point(const float * const m, float * const x, float * const y)
+{
+    const float px = *x, py = *y;
+    *x = m[0] * px + m[2] * py + m[4];
+    *y = m[1] * px + m[3] * py + m[5];
+}
+
+// a path's ops through m (exact for lines and curves; arcs keep their radii)
+static void tiger_bake(const float * const m, const kvg_size first, const kvg_size n)
+{
+    for (kvg_size i = first; i < first + n; i++)
+    {
+        tiger_op * const o = &tiger_ops[i];
+        switch (o->op)
+        {
+            case tiger_move: case tiger_line: tiger_point(m, &o->v[0], &o->v[1]); break;
+            case tiger_quad: tiger_point(m, &o->v[0], &o->v[1]); tiger_point(m, &o->v[2], &o->v[3]); break;
+            case tiger_cubic: for (int k = 0; k < 6; k += 2) tiger_point(m, &o->v[k], &o->v[k + 1]); break;
+            case tiger_arc: tiger_point(m, &o->v[5], &o->v[6]); break;
+            default: break;
+        }
+    }
+}
+
+// no viewBox: the size and top left from the points' bounds
+static void tiger_bounds(void)
+{
+    float x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+    for (kvg_size i = 0; i < tiger_ops_n; i++)
+    {
+        const tiger_op * const o = &tiger_ops[i];
+        const int points = o->op == tiger_cubic ? 3 : o->op == tiger_quad ? 2 : o->op == tiger_close ? 0 : 1;
+        for (int k = 0; k < points; k++)
+        {
+            const float x = o->op == tiger_arc ? o->v[5] : o->v[2 * k];
+            const float y = o->op == tiger_arc ? o->v[6] : o->v[2 * k + 1];
+            x0 = fminf(x0, x), y0 = fminf(y0, y), x1 = fmaxf(x1, x), y1 = fmaxf(y1, y);
+        }
+    }
+    if (x0 > x1) return;
+    tiger_x0 = x0;
+    tiger_y0 = y0;
+    tiger_size = fmaxf(x1 - x0, y1 - y0);
+}
+
 static int tiger_load(void)
 {
     if (tiger_state != 0) return tiger_state > 0;
@@ -265,18 +352,61 @@ static int tiger_load(void)
     text[n] = 0;
 
     size_t len;
+    kvg_bool has_view_box = kvg_false;
     const char * const svg = strstr(text, "<svg");
     if (svg != NULL)
     {
         const char * const svg_end = strchr(svg, '>');
         const char * const vb = svg_end ? tiger_attr(svg, svg_end, "viewBox", &len) : NULL;
         float x, y, w, h;
-        if (vb != NULL && sscanf(vb, "%f %f %f %f", &x, &y, &w, &h) == 4) tiger_size = fmaxf(w, h);
+        if (vb != NULL && sscanf(vb, "%f %f %f %f", &x, &y, &w, &h) == 4)
+        {
+            tiger_size = fmaxf(w, h);
+            tiger_x0 = x;
+            tiger_y0 = y;
+            has_view_box = kvg_true;
+        }
     }
-    for (const char * p = strstr(text, "<path"); p != NULL; p = strstr(p + 5, "<path"))
+    // <g>s: their fill and transform, inherited
+    enum { depth_max = 32 };
+    struct { kvg_bool fill; kvg_color color; float m[6]; } groups[depth_max];
+    int depth = 0;
+    groups[0].fill = kvg_true;
+    groups[0].color = kvg_color_srgba8(0, 0, 0, 255);
+    tiger_identity(groups[0].m);
+    for (const char * p = strchr(text, '<'); p != NULL; p = strchr(p + 1, '<'))
     {
         const char * const end = strchr(p, '>');
         if (end == NULL) break;
+        if (strncmp(p, "</g", 3) == 0)
+        {
+            if (depth > 0) depth--;
+            continue;
+        }
+        const kvg_bool is_g = strncmp(p, "<g", 2) == 0 && (isspace((unsigned char)p[2]) || p[2] == '>');
+        const kvg_bool is_path = strncmp(p, "<path", 5) == 0;
+        if (!is_g && !is_path) continue;
+
+        // this element's fill, alpha and transform
+        kvg_bool fill = groups[depth].fill;
+        kvg_color color = groups[depth].color;
+        const char * v = tiger_attr(p, end, "fill", &len);
+        if (v != NULL) fill = tiger_color(v, len, &color);
+        float m[6];
+        memcpy(m, groups[depth].m, sizeof(m));
+        v = tiger_attr(p, end, "transform", &len);
+        if (v != NULL) tiger_transform(m, v, len);
+
+        if (is_g)
+        {
+            if (end[-1] == '/' || depth + 1 >= depth_max) continue;
+            depth++;
+            groups[depth].fill = fill;
+            groups[depth].color = color;
+            memcpy(groups[depth].m, m, sizeof(m));
+            continue;
+        }
+
         if (tiger_paths_n == tiger_paths_cap)
         {
             tiger_paths_cap = tiger_paths_cap ? tiger_paths_cap * 2 : 256;
@@ -284,8 +414,14 @@ static int tiger_load(void)
         }
         tiger_path * const path = &tiger_paths[tiger_paths_n++];
         memset(path, 0, sizeof(*path));
-        const char * v = tiger_attr(p, end, "fill", &len);
-        path->fill = tiger_color(v, len, &path->fill_color);
+        float alpha = 1.0f;
+        v = tiger_attr(p, end, "fill-opacity", &len);
+        if (v != NULL) alpha *= strtof(v, NULL);
+        v = tiger_attr(p, end, "opacity", &len);
+        if (v != NULL) alpha *= strtof(v, NULL);
+        color.c[3] *= alpha;
+        path->fill = fill;
+        path->fill_color = color;
         v = tiger_attr(p, end, "stroke", &len);
         path->stroke = tiger_color(v, len, &path->stroke_color);
         v = tiger_attr(p, end, "stroke-width", &len);
@@ -294,7 +430,14 @@ static int tiger_load(void)
         v = tiger_attr(p, end, "d", &len);
         if (v != NULL) tiger_parse_d(v, v + len);
         path->len = tiger_ops_n - path->first;
+        if (!tiger_is_identity(m)) tiger_bake(m, path->first, path->len);
     }
+    if (tiger_size_given > 0.0f)
+    {
+        tiger_size = tiger_size_given;
+        tiger_x0 = tiger_y0 = 0.0f;
+    }
+    else if (!has_view_box) tiger_bounds();
     free(text);
     tiger_state = tiger_paths_n > 0 ? 1 : -1;
     return tiger_state > 0;
@@ -327,7 +470,7 @@ static void tiger_draw(const float x, const float y, const float size, const flo
     kvg_translate(x + size * 0.5f, y + size * 0.5f);
     kvg_rotate(angle);
     kvg_scale_uniform(size / tiger_size);
-    kvg_translate(-tiger_size * 0.5f, -tiger_size * 0.5f);
+    kvg_translate(-tiger_x0 - tiger_size * 0.5f, -tiger_y0 - tiger_size * 0.5f);
     for (kvg_size i = 0; i < tiger_paths_n; i++)
     {
         const tiger_path * const path = &tiger_paths[i];

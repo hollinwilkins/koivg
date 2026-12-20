@@ -17,6 +17,8 @@
 //   --format rgba16f|rgba8
 //                     the backing texture (default rgba16f)
 //   --svg FILE        the SVG the tiger scenes draw (the Ghostscript tiger)
+//   --svg-size S      draw the SVG's (0, 0) to (S, S) (an SVG without a
+//                     viewBox, like Paris 30k: 1096.25)
 //   --bench N         headless: after 30 frames to warm up, time N frames
 //                     and print the median encode (kvg_begin_frame to the
 //                     scene drawn) and submit + GPU (kvg_end_frame, then
@@ -554,6 +556,10 @@ int main(int argc, char ** argv)
         else if (strcmp(argv[i], "--svg") == 0 && i + 1 < argc)
         {
             harness_set_svg(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--svg-size") == 0 && i + 1 < argc)
+        {
+            harness_set_svg_size(strtof(argv[++i], NULL));
         }
         else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc)
         {
