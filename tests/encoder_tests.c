@@ -1247,6 +1247,50 @@ void test_push_layer_takes_its_blend_at_pop(void)
     assert_stream_invariants();
 }
 
+// a plain layer around a composed one is its backdrop: kept (a begin and
+// an end, src-over at full opacity); the composed one's begin and end
+// inside it
+void test_layer_around_compose_is_kept(void)
+{
+    set_fill(kvg_fill_non_zero);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    triangle(0.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_compose(kvg_compose_src));
+    triangle(1.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+
+    TEST_ASSERT_EQUAL_UINT64(6, api->encoder.draw_tags.len);
+    const kvg_u32 src = kvg_compose_src << kvg__draw_tag_compose_shift;
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | kvg__draw_tag_coarse, draw_tag_at(0));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | kvg__draw_tag_coarse | src, draw_tag_at(2));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | kvg__draw_tag_coarse | src, draw_tag_at(4));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | kvg__draw_tag_coarse, draw_tag_at(5));
+    TEST_ASSERT_EQUAL_HEX32(0x3f800000u, paint_word(0, 0));
+    TEST_ASSERT_EQUAL_UINT32(0, paint_word(5, 0));
+    TEST_ASSERT_EQUAL_UINT64(4, api->encoder.layers_n);
+    TEST_ASSERT_EQUAL_UINT64(2, api->encoder.layer_begins_n);
+    assert_stream_invariants();
+}
+
+// a mix alone needs no backdrop layer: the plain one around it still goes
+void test_layer_around_mix_is_dropped(void)
+{
+    set_fill(kvg_fill_non_zero);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_mix(kvg_mix_multiply));
+    triangle(0.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_none | kvg__draw_tag_opacity, draw_tag_at(0));
+    TEST_ASSERT_EQUAL_UINT64(2, api->encoder.layers_n);
+    TEST_ASSERT_EQUAL_UINT64(1, api->encoder.layer_begins_n);
+    assert_stream_invariants();
+}
+
 // a layer that changes nothing leaves a placeholder and no end
 void test_trivial_layer_is_dropped(void)
 {
@@ -1525,6 +1569,8 @@ int main(void)
     RUN_TEST(test_push_layer_takes_its_blend_at_pop);
     RUN_TEST(test_trivial_layer_is_dropped);
     RUN_TEST(test_clips);
+    RUN_TEST(test_layer_around_compose_is_kept);
+    RUN_TEST(test_layer_around_mix_is_dropped);
     RUN_TEST(test_layers_must_balance);
     RUN_TEST(test_schedule_passes);
     RUN_TEST(test_targets);

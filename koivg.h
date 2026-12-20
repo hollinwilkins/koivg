@@ -2144,6 +2144,9 @@ typedef struct kvg__layer
     float opacity;
     kvg_bool clip;
     kvg_bool filter;
+    // a layer inside composed (not src-over): this one's its backdrop, so
+    // it's kept even with nothing of its own to apply
+    kvg_bool keep;
     kvg__color_matrix matrix;
 } kvg__layer;
 
@@ -6157,7 +6160,12 @@ static kvg_result kvg__encoder_end_layer(kvg__encoder * const encoder)
     KVG_ASSERT(layer.mix <= (kvg__draw_tag_mix_mask >> kvg__draw_tag_mix_shift));
     KVG_ASSERT(layer.compose <= (kvg__draw_tag_compose_mask >> kvg__draw_tag_compose_shift));
 
-    if (!layer.clip && !layer.filter && layer.mix == kvg_mix_normal && layer.compose == kvg_compose_src_over && opacity >= 1.0f)
+    // a compose acts on what's under it in the layer around it: that one
+    // stays a layer
+    kvg__layer * const parent = kvg__layers_get_last(&encoder->layers);
+    if (layer.compose != kvg_compose_src_over && parent != KVG_NULL) parent->keep = kvg_true;
+
+    if (!layer.keep && !layer.clip && !layer.filter && layer.mix == kvg_mix_normal && layer.compose == kvg_compose_src_over && opacity >= 1.0f)
     {
         // none with OPACITY keeps the begin's word
         *layer.begin_tag = kvg__draw_tag_none | kvg__draw_tag_opacity | encoder->target;

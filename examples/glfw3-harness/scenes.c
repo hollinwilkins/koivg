@@ -600,9 +600,8 @@ static void scene_layers(const float t)
     {
         const float x = 20.0f + (float)(i % 7) * 140.0f;
         const float y = 290.0f + (float)(i / 7) * 130.0f;
-        // kept (a plain layer is dropped, and a compose would reach past it)
+        // the compose's backdrop: kept, though it changes nothing itself
         kvg_push_layer();
-        kvg_set_layer_opacity(0.95f);
         fill_with(kvg_fill_non_zero, rgba(0.9f, 0.1f, 0.3f, 1));
         rect_path(x, y, x + 80, y + 80);
         kvg_push_layer();
