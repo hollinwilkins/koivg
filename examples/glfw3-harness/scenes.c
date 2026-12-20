@@ -194,7 +194,7 @@ static void scene_dashes(const float t)
 }
 
 // backdrop filters: frosted glass (a rounded clip, moving), a backdrop
-// inside a clip (its root), one in a blurred layer, one under opacity
+// inside a layer (its root), one in a blurred layer, one under opacity
 static void scene_backdrops(const float t)
 {
     for (int i = 0; i < 8; i++)
@@ -224,6 +224,7 @@ static void scene_backdrops(const float t)
     rect_path(0, 0, 1024, 1024);
     kvg_pop_clip();
 
+    kvg_push_layer();
     kvg_clip_rect(600, 80, 400, 400);
     fill_with(kvg_fill_non_zero, rgba(0.9f, 0.3f, 0.1f, 1));
     circle_path(760, 240, 100);
@@ -231,6 +232,7 @@ static void scene_backdrops(const float t)
     kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 6.0f });
     kvg_pop_clip();
     kvg_pop_clip();
+    kvg_pop_layer();
 
     kvg_push_layer();
     kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 4.0f });

@@ -594,8 +594,8 @@ void test_cpu_backdrop_blur(void)
     assert_pixel(px, 251, 141, 0, 1, 0, 1);
 }
 
-// The root: a clip around it (the green under that not in its backdrop),
-// else (a plain layer's dropped) the target. brightness(0) makes the backdrop black where it's opaque.
+// The root: a layer around it (the green under that not in its backdrop),
+// else the target. brightness(0) makes the backdrop black where it's opaque.
 static void root_scene(const kvg_bool root, const float opacity)
 {
     kvg_set_api(cpu_api.api);
@@ -603,14 +603,14 @@ static void root_scene(const kvg_bool root, const float opacity)
     ok(kvg_begin_frame());
     fill_color(0, 1, 0, 1);
     ok(kvg_draw_rect(0, 0, 512, 512));
-    ok(root ? kvg_clip_rect(0, 0, 512, 512) : kvg_push_layer());
+    if (root) ok(kvg_push_layer());
     fill_color(1, 0, 0, 1);
     ok(kvg_draw_rect(100, 100, 100, 100));
     ok(kvg_clip_rect(150, 150, 150, 100));
     ok(kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_brightness, .amount = 0.0f }));
     ok(kvg_set_layer_opacity(opacity));
     ok(kvg_pop_clip());
-    ok(root ? kvg_pop_clip() : kvg_pop_layer());
+    if (root) ok(kvg_pop_layer());
     ok(kvg_end_frame());
 }
 
@@ -746,6 +746,40 @@ void test_cpu_rect_clip_set_late(void)
     assert_pixel(px, 10, 50, 0.25f, 0, 0, 0.25f);
     assert_pixel(px, 50, 50, 0.5f, 0, 0, 0.5f);
     assert_pixel(px, 200, 50, 0, 0, 0, 0);
+}
+
+// a blend in a rect clip reads through it (a canvas's clips are state)
+void test_cpu_blend_in_rect_clip(void)
+{
+    fast_clip_begin();
+    fill_color(0.5f, 0.5f, 0.5f, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    ok(kvg_clip_rect(10, 10, 100, 100));
+    ok(kvg_push_scope());
+    ok(kvg_set_object_mix(kvg_mix_multiply));
+    fill_color(1, 0, 0, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    ok(kvg_pop_scope());
+    ok(kvg_pop_clip());
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    assert_pixel(px, 50, 50, 0.498f, 0, 0, 1);
+    assert_pixel(px, 200, 50, 0.498f, 0.498f, 0.498f, 1);
+}
+
+// a clear in a rect clip clears the target where both are
+void test_cpu_clear_in_rect_clip(void)
+{
+    fast_clip_begin();
+    red_everywhere();
+    ok(kvg_clip_rect(100, 100, 100, 100));
+    ok(kvg_clear_rect(50, 50, 100, 100));
+    ok(kvg_pop_clip());
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    assert_pixel(px, 120, 120, 0, 0, 0, 0);
+    assert_pixel(px, 60, 60, 1, 0, 0, 1);
+    assert_pixel(px, 160, 160, 1, 0, 0, 1);
 }
 
 // a triangle's coverage adds up to its area
@@ -1124,7 +1158,8 @@ static void backdrops_scene(const kvg_u32 frame)
     ok(kvg_draw_rect(0, 0, 512, 512));
     ok(kvg_pop_clip());
 
-    // a clip's a root: its own contents only
+    // a layer's a root: its own contents only (a rect clip around bounds it)
+    ok(kvg_push_layer());
     ok(kvg_clip_rect(300, 40, 200, 200));
     fill_color(0.9f, 0.3f, 0.1f, 1);
     circle(380, 120, 50);
@@ -1132,6 +1167,7 @@ static void backdrops_scene(const kvg_u32 frame)
     ok(kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 3.0f }));
     ok(kvg_pop_clip());
     ok(kvg_pop_clip());
+    ok(kvg_pop_layer());
 
     // in a blurred layer: its root's that layer's slice
     ok(kvg_push_layer());
@@ -1306,6 +1342,8 @@ int main(void)
     RUN_TEST(test_cpu_fast_clips_nest);
     RUN_TEST(test_cpu_layer_in_fast_clip);
     RUN_TEST(test_cpu_rect_clip_set_late);
+    RUN_TEST(test_cpu_blend_in_rect_clip);
+    RUN_TEST(test_cpu_clear_in_rect_clip);
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
     if (getenv("KOI_BACKEND") == KVG_NULL && koi_init(gpu_order, &gpu) == KOI_SUCCESS)
     {

@@ -1231,12 +1231,13 @@ typedef struct kvg_filter
 KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * filters, kvg_size filters_n);
 KVG_EXPORT kvg_result kvg_set_layer_filter(const kvg_filter * filter);
 
-// Filters the innermost layer's backdrop, as CSS's backdrop-filter (the
-// filters as kvg_set_layer_filters'). Its backdrop root is the innermost
-// layer around it that draws as itself (a clip, a blend, opacity below 1,
-// filters), else the target: what that has drawn when this is called, filtered, is the layer's first contents, over the layer's
-// clip's bounds (a clip layer's; else all of the root). Its clip, blend and
-// opacity apply to it as to the rest. Call it once, right after the push (a
+// Filters the innermost layer's backdrop (the filters as
+// kvg_set_layer_filters'). Its root is the innermost layer pushed around it
+// (a path, blur, mask or wind clip is one too), else the target; rect clips
+// around it only bound it, as a canvas's clips do. What the root has drawn
+// when this is called, filtered, is the layer's first contents, over the
+// layer's clip's bounds (a clip layer's; else all of the root). Its clip,
+// blend and opacity apply to it as to the rest. Call it once, right after the push (a
 // layer's or a clip's), before the layer draws; not with
 // kvg_set_layer_filters, or inside kvg_push_target. Each uses a slice as a
 // filtered layer does, and pauses rendering while it's filtered.
@@ -3161,6 +3162,20 @@ static kvg_result kvg__encoder_push_brush_transform(
     const kvg_transform * transform,
     kvg_bool * pushed
 );
+
+// A blend, a compose or a backdrop reads what's under it in the layer it's
+// in: the innermost open layer from `from` down that isn't a clip (clips are
+// state, as a canvas's) stays a layer, its backdrop; none: the target.
+static void kvg__encoder_keep_layer(kvg__encoder * const encoder, hwds_size from)
+{
+    while (from-- > 0)
+    {
+        kvg__layer * const around = kvg__layers_get(&encoder->layers, from);
+        if (around->clip) continue;
+        around->keep = kvg_true;
+        return;
+    }
+}
 
 static kvg_result kvg__encoder_push_draw(
     kvg__encoder * encoder,
@@ -6566,6 +6581,7 @@ static kvg_result kvg__encoder_push_draw(
     KVG_ASSERT(paint_n == kvg__draw_tag_paint_size(*draw_tag));
     if (mix != kvg_mix_normal)
     {
+        kvg__encoder_keep_layer(encoder, encoder->layers.len);
         const kvg_u32 draw = (kvg_u32)(encoder->draw_tags.len - 1u);
         KVG_TRY(kvg__scheduler_coarse(&encoder->scheduler, &encoder->allocator, draw, draw + 1u));
     }
@@ -6624,10 +6640,7 @@ static kvg_result kvg__encoder_end_layer(kvg__encoder * const encoder)
     KVG_ASSERT(layer.mix <= (kvg__draw_tag_mix_mask >> kvg__draw_tag_mix_shift));
     KVG_ASSERT(layer.compose <= (kvg__draw_tag_compose_mask >> kvg__draw_tag_compose_shift));
 
-    // a compose acts on what's under it in the layer around it: that one
-    // stays a layer
-    kvg__layer * const parent = kvg__layers_get_last(&encoder->layers);
-    if (layer.compose != kvg_compose_src_over && parent != KVG_NULL) parent->keep = kvg_true;
+    if (layer.compose != kvg_compose_src_over || layer.mix != kvg_mix_normal) kvg__encoder_keep_layer(encoder, encoder->layers.len);
 
     const kvg_bool plain = !layer.keep && !layer.filter && !layer.backdrop && layer.mix == kvg_mix_normal && layer.compose == kvg_compose_src_over && opacity >= 1.0f;
     if (plain && layer.rect)
@@ -10210,7 +10223,12 @@ __host__ __device__ static void kvg__draw_clip_at(
         if ((events[last] & KVG__LAYER_EVENT_BEGIN) != 0u) begin = last;
         else if (links[last] != KVG__NOT_FOUND) begin = links[links[last]];
         // a capture reads under its layer: bounded as that layer is, not by its clip
-        if ((draw_tags[i] & kvg__draw_tag_kind_mask) == kvg__draw_tag_capture && begin != KVG__NOT_FOUND) begin = links[begin];
+        if ((draw_tags[i] & kvg__draw_tag_kind_mask) == kvg__draw_tag_capture && begin != KVG__NOT_FOUND)
+        {
+            begin = links[begin];
+            // fast clips are state: they bound what's drawn, not what's read
+            while (begin != KVG__NOT_FOUND && (draw_tags[kvg__layer_event_draw_index(events[begin])] & kvg__draw_tag_fast_clip) != 0u) begin = links[begin];
+        }
     }
 
     // layers around a target's draws (its push) don't reach into it
@@ -12183,14 +12201,8 @@ KVG_EXPORT kvg_result kvg_set_layer_backdrop_filters(const kvg_filter * const fi
     layer->backdrop = kvg_true;
     // the layer is drawn even when it changes nothing else
     layer->keep = kvg_true;
-    // clips are roots: the nearest around it stays a layer
-    for (hwds_size i = api->encoder.layers.len - 1u; i-- > 0;)
-    {
-        kvg__layer * const around = kvg__layers_get(&api->encoder.layers, i);
-        if (!around->clip) continue;
-        around->keep = kvg_true;
-        break;
-    }
+    // the layer around it (past clips) is its root
+    kvg__encoder_keep_layer(&api->encoder, api->encoder.layers.len - 1u);
 
     kvg__filter_step steps[KVG_MAX_FILTERS];
     kvg_u32 steps_n;
@@ -16821,6 +16833,8 @@ void kvg__fine(
         const unsigned draw = ptcl[at + 1u];
         koi_f32_4 a = kvg__fine_coverage(strips, ptcl[at + 2u], ptcl[at + 3u], px, py, target_height, alphas, coverage, masks, wind_curves, wind_rows);
         at += 4u;
+        const kvg_bool capture = (kvg__paint_texel(paints, draw, 0u).x & KVG__PAINT_KIND_MASK) == KVG__PAINT_CAPTURE;
+        if (!capture)
         {
             const koi_f32_4 fc = kvg__fast_clip_rect(draw_clip_indices, layer_rects, draw, 0u);
             a = koi_f32_4_make(

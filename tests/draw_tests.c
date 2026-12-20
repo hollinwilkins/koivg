@@ -1870,7 +1870,7 @@ void test_clips(void)
         check_pixel(pixels, 240, 50, 0.0f, 1.0f, 0.0f, 1.0f);  // inside the blur
         check_pixel(pixels, 190, 90, 0.2f, 0.4f, 0.8f, 1.0f);  // well outside it
         check_pixel(pixels, 240, 150, 1.0f, 0.0f, 0.0f, 1.0f); // the src layer's circle
-        check_pixel(pixels, 205, 125, 0.2f, 0.4f, 0.8f, 1.0f); // clip starts transparent: src over it
+        check_pixel(pixels, 205, 125, 0.0f, 0.0f, 0.0f, 0.0f); // src replaces the target in the clip (a canvas's clips are state)
         check_pixel(pixels, 190, 150, 0.2f, 0.4f, 0.8f, 1.0f); // outside the clip
     }
     free(pixels);

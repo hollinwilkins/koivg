@@ -1490,8 +1490,9 @@ void test_layer_around_compose_is_kept(void)
     assert_stream_invariants();
 }
 
-// a mix alone needs no backdrop layer: the plain one around it still goes
-void test_layer_around_mix_is_dropped(void)
+// a mix reads what's under it in the layer around it: that one's kept, its
+// backdrop
+void test_layer_around_mix_is_kept(void)
 {
     set_fill(kvg_fill_non_zero);
     TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
@@ -1501,9 +1502,9 @@ void test_layer_around_mix_is_dropped(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
     TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
 
-    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_none | kvg__draw_tag_opacity, draw_tag_at(0));
-    TEST_ASSERT_EQUAL_UINT64(2, api->encoder.layers_n);
-    TEST_ASSERT_EQUAL_UINT64(1, api->encoder.layer_begins_n);
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | kvg__draw_tag_coarse, draw_tag_at(0));
+    TEST_ASSERT_EQUAL_UINT64(4, api->encoder.layers_n);
+    TEST_ASSERT_EQUAL_UINT64(2, api->encoder.layer_begins_n);
     assert_stream_invariants();
 }
 
@@ -1579,6 +1580,35 @@ void test_layers_must_balance(void)
 // The scheduler's passes: fast runs, and coarse ranges (a mix draw, a
 // layer that blends, a mix inside a layer joins it); adjacent coarse ranges
 // join; a trivial layer stays fast.
+// a blend, a draw's or a layer's, reads through rect clips (canvas clips are
+// state): they stay fast
+void test_blends_read_through_rect_clips(void)
+{
+    set_fill(kvg_fill_non_zero);
+    triangle(9.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(0.0f, 0.0f, 10.0f, 10.0f));   // 1
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_mix(kvg_mix_multiply));
+    triangle(0.0f);                                                     // 2
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_mix(kvg_mix_normal));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());                          // 3
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(0.0f, 0.0f, 10.0f, 10.0f));   // 4
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());                        // 5
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_mix(kvg_mix_screen));
+    triangle(1.0f);                                                     // 6
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());                         // 7
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());                          // 8
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(0.0f, 0.0f, 10.0f, 10.0f));   // 9
+    triangle(2.0f);                                                     // 10
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());                          // 11
+
+    TEST_ASSERT_EQUAL_UINT64(12, api->encoder.draw_tags.len);
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_fast_clip, draw_tag_at(1) & kvg__draw_tag_fast_clip);
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_fast_clip, draw_tag_at(4) & kvg__draw_tag_fast_clip);
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | kvg__draw_tag_coarse | (kvg_u32)kvg_mix_screen << kvg__draw_tag_mix_shift, draw_tag_at(5));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_fast_clip, draw_tag_at(9) & kvg__draw_tag_fast_clip);
+    assert_stream_invariants();
+}
+
 // a plain rect clip and its contents stay on the fast path; a backdrop's
 // clip is a layer, its capture ending its pass (its filter between), the
 // rest of the clip continuing it
@@ -1837,10 +1867,11 @@ int main(void)
     RUN_TEST(test_trivial_layer_is_dropped);
     RUN_TEST(test_clips);
     RUN_TEST(test_layer_around_compose_is_kept);
-    RUN_TEST(test_layer_around_mix_is_dropped);
+    RUN_TEST(test_layer_around_mix_is_kept);
     RUN_TEST(test_layers_must_balance);
     RUN_TEST(test_schedule_passes);
     RUN_TEST(test_rect_clips_stay_fast_and_backdrops_cut_passes);
+    RUN_TEST(test_blends_read_through_rect_clips);
     RUN_TEST(test_targets);
     RUN_TEST(test_brush_transforms_are_deduped);
     RUN_TEST(test_draw_without_fill_or_stroke_pushes_nothing);
