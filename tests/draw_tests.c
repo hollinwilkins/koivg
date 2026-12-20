@@ -248,6 +248,32 @@ static kvg_u32 coarse_index(const kvg_u32 draw)
 }
 
 // the records composited on the host
+// a clip's coverage, from its begin's strips (0 off them)
+static void clip_cover(const kvg__strip * const strips, const kvg_u32 * const firsts, const kvg_u32 * const alphas, const kvg_u32 begin, float * const cover)
+{
+    for (size_t i = 0; i < (size_t)target_w * target_h; i++) cover[i] = 0.0f;
+    for (kvg_u32 s = firsts[begin]; s < firsts[begin + 1u]; s++)
+    {
+        const kvg__strip strip = strips[s];
+        const kvg_u32 x = strip.xy & 0xffffu;
+        const kvg_u32 y = strip.xy >> 16u;
+        const kvg_bool rect = (strip.widths & KVG__STRIP_RECT) != 0u;
+        const kvg_u32 dense = rect ? 0u : kvg__strip_dense(strip);
+        const kvg_u32 width = rect ? strip.widths & 0xffffu : dense + kvg__strip_solid(strip);
+        const kvg_u32 height = rect ? (strip.widths >> 16u) & 0x7fffu : 4u;
+        for (kvg_u32 r = 0; r < height; r++)
+        {
+            if (!rect && !(kvg__strip_rows(strip) & (1u << r))) continue;
+            for (kvg_u32 i = 0; i < width; i++)
+            {
+                float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
+                if (rect) a = kvg__cpu_analytic_coverage(&host, strip.alpha, koi_f32_2_make((float)(x + i) + 0.5f, (float)(y + r) + 0.5f));
+                cover[(size_t)(y + r) * target_w + x + i] = a;
+            }
+        }
+    }
+}
+
 static float * composite(const kvg__bump bump)
 {
     const kvg__frame_buffers * const b = &api->device.buffers;
@@ -285,6 +311,11 @@ static float * composite(const kvg__bump bump)
     float * stack[64];
     int depth = 0;
     float * const cover = malloc(pixels_n * sizeof(float));
+    // mask clips: each one's coverage (times those it's in at its depth), and
+    // the layer depth it opened at
+    float * masks[64];
+    int mask_depths[64];
+    int masks_n = 0;
     kvg_size boxes_size = 0;
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_get_size(b->coarse_boxes, &boxes_size));
     kvg_u32 * const boxes = boxes_size > 0 ? read_back(b->coarse_boxes, boxes_size) : KVG_NULL;
@@ -302,6 +333,23 @@ static float * composite(const kvg__bump bump)
         const unsigned kind = paint.t0.x & KVG__PAINT_KIND_MASK;
         // the atlases' draws aren't on the backing texture
         if ((draw_tags[d] & kvg__draw_tag_target_bits) != 0u) continue;
+        const float * const mask = masks_n > 0 && mask_depths[masks_n - 1] == depth ? masks[masks_n - 1] : NULL;
+        if (kind == KVG__PAINT_BEGIN_LAYER && (paint.t0.x & KVG__PAINT_LAYER_MASK) != 0u)
+        {
+            TEST_ASSERT_TRUE(masks_n < 64);
+            float * const m = calloc(pixels_n, sizeof(float));
+            clip_cover(strips, firsts, alphas, d, m);
+            for (size_t i = 0; mask != NULL && i < pixels_n; i++) m[i] *= mask[i];
+            masks[masks_n] = m;
+            mask_depths[masks_n++] = depth;
+            continue;
+        }
+        if (kind == KVG__PAINT_END_LAYER && (paint.t0.x & KVG__PAINT_LAYER_MASK) != 0u)
+        {
+            TEST_ASSERT_TRUE(masks_n > 0);
+            free(masks[--masks_n]);
+            continue;
+        }
         if (kind == KVG__PAINT_BEGIN_LAYER)
         {
             TEST_ASSERT_TRUE(depth < 64);
@@ -315,27 +363,8 @@ static float * composite(const kvg__bump bump)
             const kvg_u32 begin = paint.t0.y;
             const kvg_u32 * const bounds = &boxes[coarse_index(begin) * KVG__COARSE_BOX_WORDS + KVG__COARSE_BOUNDS];
             const kvg_bool clip = (paint.t0.x & KVG__PAINT_LAYER_CLIP) != 0u;
-            for (size_t i = 0; i < pixels_n; i++) cover[i] = clip ? 0.0f : 1.0f;
-            for (kvg_u32 s = firsts[begin]; clip && s < firsts[begin + 1u]; s++)
-            {
-                const kvg__strip strip = strips[s];
-                const kvg_u32 x = strip.xy & 0xffffu;
-                const kvg_u32 y = strip.xy >> 16u;
-                const kvg_bool rect = (strip.widths & KVG__STRIP_RECT) != 0u;
-                const kvg_u32 dense = rect ? 0u : kvg__strip_dense(strip);
-                const kvg_u32 width = rect ? strip.widths & 0xffffu : dense + kvg__strip_solid(strip);
-                const kvg_u32 height = rect ? (strip.widths >> 16u) & 0x7fffu : 4u;
-                for (kvg_u32 r = 0; r < height; r++)
-                {
-                    if (!rect && !(kvg__strip_rows(strip) & (1u << r))) continue;
-                    for (kvg_u32 i = 0; i < width; i++)
-                    {
-                        float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
-                        if (rect) a = kvg__cpu_analytic_coverage(&host, strip.alpha, koi_f32_2_make((float)(x + i) + 0.5f, (float)(y + r) + 0.5f));
-                        cover[(size_t)(y + r) * target_w + x + i] = a;
-                    }
-                }
-            }
+            for (size_t i = 0; i < pixels_n; i++) cover[i] = 1.0f;
+            if (clip) clip_cover(strips, firsts, alphas, begin, cover);
             const unsigned mix = (paint.t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
             const unsigned compose = (paint.t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
             const float opacity = koi_u32_as_f32(paint.t0.z);
@@ -352,6 +381,9 @@ static float * composite(const kvg__bump bump)
                 }
             }
             float * const back = stack[--depth];
+            // masked as what's around it is
+            const float * const around = masks_n > 0 && mask_depths[masks_n - 1] == depth ? masks[masks_n - 1] : NULL;
+            for (size_t i = 0; around != NULL && i < pixels_n; i++) cover[i] *= around[i];
             for (size_t i = 0; i < pixels_n; i++)
             {
                 const kvg_u32 x = (kvg_u32)(i % target_w);
@@ -405,6 +437,7 @@ static float * composite(const kvg__bump bump)
                     }
                     float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
                     if (rect) a = kvg__cpu_analytic_coverage(&host, strip.alpha, koi_f32_2_make(px, py));
+                    if (mask != NULL) a *= mask[(size_t)(y + r) * target_w + x + i];
                     float * const p = &pixels[((size_t)(y + r) * target_w + x + i) * 4];
                     const koi_f32_4 out = kvg__fine_blend(
                         koi_f32_4_make(color[0], color[1], color[2], color[3]), a,
@@ -416,6 +449,7 @@ static float * composite(const kvg__bump bump)
         }
     }
     TEST_ASSERT_EQUAL_INT(0, depth);
+    TEST_ASSERT_EQUAL_INT(0, masks_n);
     free(cover);
     free(boxes);
     free(firsts);

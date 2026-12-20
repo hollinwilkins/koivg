@@ -380,7 +380,7 @@ static void assert_stream_invariants(void)
             (kind != kvg__draw_tag_none && !is_layer) || clip_begin,
             "draw kind disagrees with its coverage entry"
         );
-        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tag & (0x00fffe00u & ~(kvg_u32)(kvg__draw_tag_backdrop | kvg__draw_tag_fast_clip)), "reserved draw tag bits set");
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tag & (0x00fffe00u & ~(kvg_u32)(kvg__draw_tag_backdrop | kvg__draw_tag_fast_clip | kvg__draw_tag_mask_clip)), "reserved draw tag bits set");
         if (!is_layer) TEST_ASSERT_FALSE_MESSAGE(tag & kvg__draw_tag_clip, "CLIP on a draw that isn't a layer");
         paint_n += kvg__draw_tag_paint_size(tag);
 
@@ -1525,7 +1525,8 @@ void test_trivial_layer_is_dropped(void)
 }
 
 // clips: a path's coverage entry on the begin, analytic ones too; an empty
-// path clips everything (an empty rect). The rect ones stay fast clips.
+// path clips everything (an empty rect). The rect ones stay fast clips, the
+// path one a mask clip.
 void test_clips(void)
 {
     set_fill(kvg_fill_even_odd);
@@ -1546,12 +1547,13 @@ void test_clips(void)
 
     const kvg_u32 clip = kvg__draw_tag_coarse | kvg__draw_tag_clip;
     const kvg_u32 fast = clip | kvg__draw_tag_fast_clip;
-    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | clip, draw_tag_at(0));
+    const kvg_u32 mask = clip | kvg__draw_tag_mask_clip;
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | mask, draw_tag_at(0));
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | fast, draw_tag_at(1));
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | fast, draw_tag_at(2));
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | fast, draw_tag_at(3));
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | fast, draw_tag_at(4));
-    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | clip, draw_tag_at(5));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | mask, draw_tag_at(5));
     TEST_ASSERT_EQUAL_UINT32(2, paint_word(3, 0));
     TEST_ASSERT_EQUAL_UINT32(1, paint_word(4, 0));
     TEST_ASSERT_EQUAL_UINT32(0, paint_word(5, 0));
@@ -1580,6 +1582,28 @@ void test_layers_must_balance(void)
 // The scheduler's passes: fast runs, and coarse ranges (a mix draw, a
 // layer that blends, a mix inside a layer joins it); adjacent coarse ranges
 // join; a trivial layer stays fast.
+// mask clips nest KVG__MASK_DEPTH deep; one around more stays a layer
+void test_mask_clips_nest_to_a_limit(void)
+{
+    set_fill(kvg_fill_non_zero);
+    triangle(9.0f);
+    for (kvg_u32 i = 0; i <= KVG__MASK_DEPTH; i++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_clip());
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(0.0f, 0.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(10.0f, 0.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(10.0f, 10.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_end_clip());
+    }
+    triangle(0.0f);
+    for (kvg_u32 i = 0; i <= KVG__MASK_DEPTH; i++) TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+
+    TEST_ASSERT_EQUAL_HEX32(0, draw_tag_at(1) & kvg__draw_tag_mask_clip);
+    for (kvg_u32 i = 2; i <= KVG__MASK_DEPTH + 1u; i++) TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_mask_clip, draw_tag_at(i) & kvg__draw_tag_mask_clip);
+    assert_stream_invariants();
+}
+
 // a blend, a draw's or a layer's, reads through rect clips (canvas clips are
 // state): they stay fast
 void test_blends_read_through_rect_clips(void)
@@ -1872,6 +1896,7 @@ int main(void)
     RUN_TEST(test_schedule_passes);
     RUN_TEST(test_rect_clips_stay_fast_and_backdrops_cut_passes);
     RUN_TEST(test_blends_read_through_rect_clips);
+    RUN_TEST(test_mask_clips_nest_to_a_limit);
     RUN_TEST(test_targets);
     RUN_TEST(test_brush_transforms_are_deduped);
     RUN_TEST(test_draw_without_fill_or_stroke_pushes_nothing);

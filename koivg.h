@@ -1571,7 +1571,11 @@ typedef enum kvg__draw_tag_enum
     // its rect (its begin's coverage record) multiplies its draws' coverage
     kvg__draw_tag_fast_clip = 1u << 21u,
 
-    // bits 22-23 - reserved
+    // bit 22 - a clip that stayed plain, not a rect (its begin and end): no
+    // layer of its own, its coverage a mask on what's drawn inside it
+    kvg__draw_tag_mask_clip = 1u << 22u,
+
+    // bit 23 - reserved
 
     // bits 24-31 - blend: mix in 24-27, compose in 28-31. 0 = normal +
     // src-over, the only blend the fast path supports.
@@ -1792,6 +1796,10 @@ typedef struct kvg__paint
 #define KVG__PAINT_LAYER_FILTER (1u << 11u)
 // a begin whose layer's backdrop is filtered
 #define KVG__PAINT_LAYER_BACKDROP (1u << 12u)
+// a mask clip's begin or end (kvg__draw_tag_mask_clip)
+#define KVG__PAINT_LAYER_MASK (1u << 13u)
+// mask clips open at once, at most (deeper ones stay layers)
+#define KVG__MASK_DEPTH 8u
 // a coarse draw (the fast path skips it) and its mix (kvg_mix)
 #define KVG__PAINT_MIX_SHIFT 24u
 #define KVG__PAINT_MIX_MASK (0xfu << 24u)
@@ -2180,6 +2188,8 @@ typedef struct kvg__layer
     kvg_bool keep;
     // a clip by an axis-aligned rect: plain at its end, it's a fast clip
     kvg_bool rect;
+    // the most mask clips open at once inside it
+    kvg_u32 masks;
     // its backdrop filtered starts its contents; a clip's bounds (target pixels)
     kvg_bool backdrop;
     kvg_bounds clip_bounds;
@@ -6643,6 +6653,10 @@ static kvg_result kvg__encoder_end_layer(kvg__encoder * const encoder)
     if (layer.compose != kvg_compose_src_over || layer.mix != kvg_mix_normal) kvg__encoder_keep_layer(encoder, encoder->layers.len);
 
     const kvg_bool plain = !layer.keep && !layer.filter && !layer.backdrop && layer.mix == kvg_mix_normal && layer.compose == kvg_compose_src_over && opacity >= 1.0f;
+    // a plain clip that isn't a rect: a mask on its contents, no layer
+    const kvg_bool mask = plain && layer.clip && !layer.rect && layer.masks < KVG__MASK_DEPTH;
+    kvg__layer * const around = kvg__layers_get_last(&encoder->layers);
+    if (around != KVG_NULL) around->masks = KVG_MAX(around->masks, layer.masks + (mask ? 1u : 0u));
     if (plain && layer.rect)
     {
         // a fast clip: its begin and end stay layer events (clip bounds), with
@@ -6667,7 +6681,8 @@ static kvg_result kvg__encoder_end_layer(kvg__encoder * const encoder)
     }
 
     const kvg__draw_tag blend = (kvg__draw_tag)layer.mix << kvg__draw_tag_mix_shift |
-        (kvg__draw_tag)layer.compose << kvg__draw_tag_compose_shift;
+        (kvg__draw_tag)layer.compose << kvg__draw_tag_compose_shift |
+        (mask ? kvg__draw_tag_mask_clip : 0u);
     *layer.begin_tag |= blend;
     *layer.opacity_word = kvg__opacity_word(opacity);
 
@@ -10226,8 +10241,8 @@ __host__ __device__ static void kvg__draw_clip_at(
         if ((draw_tags[i] & kvg__draw_tag_kind_mask) == kvg__draw_tag_capture && begin != KVG__NOT_FOUND)
         {
             begin = links[begin];
-            // fast clips are state: they bound what's drawn, not what's read
-            while (begin != KVG__NOT_FOUND && (draw_tags[kvg__layer_event_draw_index(events[begin])] & kvg__draw_tag_fast_clip) != 0u) begin = links[begin];
+            // fast and mask clips are state: they bound what's drawn, not what's read
+            while (begin != KVG__NOT_FOUND && (draw_tags[kvg__layer_event_draw_index(events[begin])] & (kvg__draw_tag_fast_clip | kvg__draw_tag_mask_clip)) != 0u) begin = links[begin];
         }
     }
 
@@ -10281,6 +10296,8 @@ __host__ __device__ static koi_f32_4 kvg__fast_clip_from(
     for (; j != KVG__NOT_FOUND; j = links[j])
     {
         const unsigned draw = kvg__layer_event_draw_index(events[j]);
+        // a mask clip is state, not a layer: past it
+        if ((draw_tags[draw] & kvg__draw_tag_mask_clip) != 0u) continue;
         if ((draw_tags[draw] & kvg__draw_tag_fast_clip) == 0u) break;
         const unsigned offset = kvg__coverage_tag_prefix_tag_monoid(coverage_tag_words, coverage_monoids, draw).data_offset;
         const koi_u32_4 w = coverage_data[offset + KVG__ANALYTIC_HEADER];
@@ -15054,7 +15071,8 @@ __host__ __device__ static kvg__paint kvg__paint_decode(
             ((tag & kvg__draw_tag_mix_mask) >> kvg__draw_tag_mix_shift) << KVG__PAINT_MIX_SHIFT |
             ((tag & kvg__draw_tag_compose_mask) >> kvg__draw_tag_compose_shift) << KVG__PAINT_COMPOSE_SHIFT |
             ((tag & kvg__draw_tag_clip) != 0u ? KVG__PAINT_LAYER_CLIP : 0u) |
-            ((tag & kvg__draw_tag_backdrop) != 0u ? KVG__PAINT_LAYER_BACKDROP : 0u);
+            ((tag & kvg__draw_tag_backdrop) != 0u ? KVG__PAINT_LAYER_BACKDROP : 0u) |
+            ((tag & kvg__draw_tag_mask_clip) != 0u ? KVG__PAINT_LAYER_MASK : 0u);
         const unsigned word = draw_paints[monoid.paint_offset];
         if (kind == kvg__draw_tag_begin_layer)
         {
@@ -15823,6 +15841,9 @@ typedef char kvg__coarse_wg_check[KVG__BIN_TILES_X * KVG__BIN_TILES_Y == KVG__CO
 // depth: the layers open when the pass before (of its group) ended here,
 // their stack read back from the wide tile's suspend words
 #define KVG__CMD_RESUME 5u
+// | n << 8, then n (first strip, strips): the mask clips' coverages that
+// multiply what's drawn from here (n 0: none)
+#define KVG__CMD_MASK 6u
 
 // the layers deeper than this spill to memory, as halves. A wide tile that
 // ends a pass with layers open (a texture split) keeps all of its levels
@@ -15843,6 +15864,7 @@ typedef char kvg__coarse_wg_check[KVG__BIN_TILES_X * KVG__BIN_TILES_Y == KVG__CO
 #define KVG__COARSE_CLIP 64u
 #define KVG__COARSE_DESTRUCTIVE 128u
 #define KVG__COARSE_BACKDROP 256u
+#define KVG__COARSE_MASK 512u
 
 // Coarse draws (the draws of the coarse passes) are numbered without the
 // fast ones: c. The pass table holds each coarse pass's first draw and
@@ -16223,6 +16245,37 @@ __device__ static kvg_bool kvg__strip_covers_wide(const kvg__strip strip, const 
     return x <= x0 && x + kvg__strip_solid(strip) >= x1;
 }
 
+// the mask clips at layer depth d (the top of the stack's) as a MASK command,
+// unless fine has none and there are none
+__device__ static kvg__ptcl_cursor kvg__coarse_mask(
+    kvg__ptcl_cursor cursor,
+    unsigned * const ptcl,
+    _Atomic unsigned * const bump,
+    const unsigned dynamic_start,
+    const unsigned ptcl_capacity,
+    const unsigned * const mask_s,
+    const unsigned * const mask_n,
+    const unsigned * const mask_d,
+    const unsigned masks_n,
+    const unsigned d,
+    unsigned * const emitted
+)
+{
+    unsigned n = 0u;
+    while (n < masks_n && mask_d[masks_n - 1u - n] == d) n++;
+    if (n == 0u && *emitted == 0u) return cursor;
+    cursor = kvg__ptcl_alloc(cursor, 1u + 2u * n, ptcl, bump, dynamic_start, ptcl_capacity);
+    ptcl[cursor.offset] = KVG__CMD_MASK | n << 8u;
+    for (unsigned i = 0u; i < n; i++)
+    {
+        ptcl[cursor.offset + 1u + 2u * i] = mask_s[masks_n - 1u - i];
+        ptcl[cursor.offset + 2u + 2u * i] = mask_n[masks_n - 1u - i];
+    }
+    cursor.offset += 1u + 2u * n;
+    *emitted = n;
+    return cursor;
+}
+
 __compute__ koi_workgroup_size(KVG__COARSE_WG, 1, 1)
 void kvg__coarse(
     _Atomic unsigned * const bump,
@@ -16300,6 +16353,14 @@ void kvg__coarse(
     // the pass's group, and whether a pass ended here with layers open
     unsigned group = 0u;
     kvg_bool suspends = kvg_false;
+    // mask clips open here: their strips and the layer depth each opened at
+    // (those at the current depth mask what's drawn); how many fine has now
+    unsigned mask_s[KVG__MASK_DEPTH];
+    unsigned mask_n[KVG__MASK_DEPTH];
+    unsigned mask_d[KVG__MASK_DEPTH];
+    unsigned masks_n = 0u;
+    unsigned mask_emitted = 0u;
+    kvg_bool mask_dirty = kvg_false;
 
     const unsigned chunks = (n + KVG__CHUNK_DRAWS - 1u) / KVG__CHUNK_DRAWS;
     for (unsigned c = 0u; c < chunks; c++)
@@ -16345,6 +16406,7 @@ void kvg__coarse(
                 if ((t0.x & KVG__PAINT_LAYER_CLIP) != 0u) flags |= KVG__COARSE_CLIP;
                 if (kvg__compose_destructive((t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT)) flags |= KVG__COARSE_DESTRUCTIVE;
                 if ((t0.x & KVG__PAINT_LAYER_BACKDROP) != 0u) flags |= KVG__COARSE_BACKDROP;
+                if ((t0.x & KVG__PAINT_LAYER_MASK) != 0u) flags |= KVG__COARSE_MASK;
             }
             else
             {
@@ -16383,11 +16445,14 @@ void kvg__coarse(
                     pass = sh_passes[i];
                     ptcl[pass * tiles_n + tile] = cursor.offset;
                     pass_cursor = cursor;
+                    mask_emitted = 0u;
+                    mask_dirty = kvg_true;
                     if (sh_groups[i] != group)
                     {
                         depth = 0u;
                         render_depth = 0u;
                         clip_zero = 0u;
+                        masks_n = 0u;
                     }
                     else if (render_depth > 0u)
                     {
@@ -16434,17 +16499,45 @@ void kvg__coarse(
                         clip_zero = depth;
                         continue;
                     }
+                    if ((flags & KVG__COARSE_MASK) != 0u)
+                    {
+                        // a mask, not a layer
+                        if (masks_n < KVG__MASK_DEPTH)
+                        {
+                            mask_s[masks_n] = s;
+                            mask_n[masks_n] = count;
+                            mask_d[masks_n] = render_depth;
+                            masks_n++;
+                        }
+                        mask_dirty = kvg_true;
+                        continue;
+                    }
                     cursor = kvg__ptcl_alloc(cursor, 1u, ptcl, bump, dynamic_start, ptcl_capacity);
                     ptcl[cursor.offset] = KVG__CMD_BEGIN_LAYER;
                     cursor.offset += 1u;
                     render_depth++;
                     max_depth = KVG_MAX(max_depth, render_depth);
+                    // a layer's contents start unmasked
+                    mask_dirty = kvg_true;
                     continue;
                 }
                 if ((flags & KVG__COARSE_END) != 0u)
                 {
                     depth--;
+                    if ((flags & KVG__COARSE_MASK) != 0u)
+                    {
+                        if (masks_n > 0u) masks_n--;
+                        mask_dirty = kvg_true;
+                        continue;
+                    }
                     render_depth--;
+                    // the layer's end is masked as what's around it is (its contents
+                    // were not)
+                    mask_dirty = kvg_true;
+                    {
+                        cursor = kvg__coarse_mask(cursor, ptcl, bump, dynamic_start, ptcl_capacity, mask_s, mask_n, mask_d, masks_n, render_depth, &mask_emitted);
+                        mask_dirty = kvg_false;
+                    }
                     const unsigned bounds = sh_owners[i] * KVG__COARSE_BOX_WORDS + KVG__COARSE_BOUNDS;
                     cursor = kvg__ptcl_alloc(cursor, 6u, ptcl, bump, dynamic_start, ptcl_capacity);
                     ptcl[cursor.offset] = KVG__CMD_END_LAYER | ((flags & KVG__COARSE_CLIP) != 0u ? KVG__CMD_LAYER_CLIP : 0u);
@@ -16457,8 +16550,13 @@ void kvg__coarse(
                     continue;
                 }
                 if (count == 0u) continue;
-                // outside layers, an opaque draw over all of it hides what came before
-                if (render_depth == 0u && (flags & KVG__COARSE_OPAQUE) != 0u && count == 1u && kvg__strip_covers_wide(strips[s], tx, target_width))
+                if (mask_dirty)
+                {
+                    cursor = kvg__coarse_mask(cursor, ptcl, bump, dynamic_start, ptcl_capacity, mask_s, mask_n, mask_d, masks_n, render_depth, &mask_emitted);
+                    mask_dirty = kvg_false;
+                }
+                // outside layers and masks, an opaque draw over all of it hides what came before
+                if (render_depth == 0u && mask_emitted == 0u && (flags & KVG__COARSE_OPAQUE) != 0u && count == 1u && kvg__strip_covers_wide(strips[s], tx, target_width))
                 {
                     cursor = pass_cursor;
                 }
@@ -16726,6 +16824,8 @@ void kvg__fine(
     }
     koi_f32_4 stack[KVG__BLEND_STACK_SPLIT * 4u];
     unsigned depth = 0u;
+    // the mask clips' coverage, row by row
+    koi_f32_4 clip_mask = koi_f32_4_make(1.0f, 1.0f, 1.0f, 1.0f);
     for (;;)
     {
         const unsigned command = ptcl[at];
@@ -16733,6 +16833,18 @@ void kvg__fine(
         if (command == KVG__CMD_JUMP)
         {
             at = ptcl[at + 1u];
+            continue;
+        }
+        if ((command & 0xffu) == KVG__CMD_MASK)
+        {
+            const unsigned n = command >> 8u;
+            clip_mask = koi_f32_4_make(1.0f, 1.0f, 1.0f, 1.0f);
+            for (unsigned i = 0u; i < n; i++)
+            {
+                const koi_f32_4 m = kvg__fine_coverage(strips, ptcl[at + 1u + 2u * i], ptcl[at + 2u + 2u * i], px, py, target_height, alphas, coverage, masks, wind_curves, wind_rows);
+                clip_mask = koi_f32_4_make(clip_mask.x * m.x, clip_mask.y * m.y, clip_mask.z * m.z, clip_mask.w * m.w);
+            }
+            at += 1u + 2u * n;
             continue;
         }
         if (command == KVG__CMD_BEGIN_LAYER)
@@ -16785,11 +16897,11 @@ void kvg__fine(
             }
             at += 6u;
             {
-                // the fast clips it's in
+                // the fast clips and mask clips it's in
                 const koi_f32_4 fc = kvg__fast_clip_rect(draw_clip_indices, layer_rects, end, 1u);
                 c = koi_f32_4_make(
-                    c.x * kvg__fast_clip_cover(fc, (float)px, (float)py), c.y * kvg__fast_clip_cover(fc, (float)px, (float)(py + 1u)),
-                    c.z * kvg__fast_clip_cover(fc, (float)px, (float)(py + 2u)), c.w * kvg__fast_clip_cover(fc, (float)px, (float)(py + 3u))
+                    c.x * clip_mask.x * kvg__fast_clip_cover(fc, (float)px, (float)py), c.y * clip_mask.y * kvg__fast_clip_cover(fc, (float)px, (float)(py + 1u)),
+                    c.z * clip_mask.z * kvg__fast_clip_cover(fc, (float)px, (float)(py + 2u)), c.w * clip_mask.w * kvg__fast_clip_cover(fc, (float)px, (float)(py + 3u))
                 );
             }
             const koi_u32_4 t0 = kvg__paint_texel(paints, end, 0u);
@@ -16838,8 +16950,8 @@ void kvg__fine(
         {
             const koi_f32_4 fc = kvg__fast_clip_rect(draw_clip_indices, layer_rects, draw, 0u);
             a = koi_f32_4_make(
-                a.x * kvg__fast_clip_cover(fc, (float)px, (float)py), a.y * kvg__fast_clip_cover(fc, (float)px, (float)(py + 1u)),
-                a.z * kvg__fast_clip_cover(fc, (float)px, (float)(py + 2u)), a.w * kvg__fast_clip_cover(fc, (float)px, (float)(py + 3u))
+                a.x * clip_mask.x * kvg__fast_clip_cover(fc, (float)px, (float)py), a.y * clip_mask.y * kvg__fast_clip_cover(fc, (float)px, (float)(py + 1u)),
+                a.z * clip_mask.z * kvg__fast_clip_cover(fc, (float)px, (float)(py + 2u)), a.w * clip_mask.w * kvg__fast_clip_cover(fc, (float)px, (float)(py + 3u))
             );
         }
         if (a.x == 0.0f && a.y == 0.0f && a.z == 0.0f && a.w == 0.0f) continue;
@@ -17238,6 +17350,8 @@ __device__ static koi_f32_4 kvg__fine_pixel(
     const unsigned column = px % KVG__WIDE_TILE_WIDTH;
     const koi_f32_4 clear = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
     unsigned depth = 0u;
+    // the mask clips' coverage
+    float clip_mask = 1.0f;
     for (;;)
     {
         const unsigned command = ptcl[at];
@@ -17245,6 +17359,19 @@ __device__ static koi_f32_4 kvg__fine_pixel(
         if (command == KVG__CMD_JUMP)
         {
             at = ptcl[at + 1u];
+            continue;
+        }
+        if ((command & 0xffu) == KVG__CMD_MASK)
+        {
+            const unsigned n = command >> 8u;
+            clip_mask = 1.0f;
+            for (unsigned i = 0u; i < n; i++)
+            {
+                clip_mask *= kvg__f32_4_row(kvg__fine_coverage_rows(
+                    strips, ptcl[at + 1u + 2u * i], ptcl[at + 2u + 2u * i], px, y0, target_height, alphas, coverage, masks, wind_curves, wind_rows, r, r + 1u
+                ), r);
+            }
+            at += 1u + 2u * n;
             continue;
         }
         if (command == KVG__CMD_BEGIN_LAYER)
@@ -17277,7 +17404,7 @@ __device__ static koi_f32_4 kvg__fine_pixel(
                 ), r);
             }
             at += 6u;
-            k *= kvg__fast_clip_cover(kvg__fast_clip_rect(draw_clip_indices, layer_rects, end, 1u), (float)px, (float)py);
+            k *= clip_mask * kvg__fast_clip_cover(kvg__fast_clip_rect(draw_clip_indices, layer_rects, end, 1u), (float)px, (float)py);
             const koi_u32_4 t0 = kvg__paint_texel(paints, end, 0u);
             const unsigned mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
             const unsigned compose = (t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
@@ -17308,7 +17435,7 @@ __device__ static koi_f32_4 kvg__fine_pixel(
         const unsigned draw = ptcl[at + 1u];
         const float a = kvg__f32_4_row(kvg__fine_coverage_rows(
             strips, ptcl[at + 2u], ptcl[at + 3u], px, y0, target_height, alphas, coverage, masks, wind_curves, wind_rows, r, r + 1u
-        ), r) * kvg__fast_clip_cover(kvg__fast_clip_rect(draw_clip_indices, layer_rects, draw, 0u), (float)px, (float)py);
+        ), r) * clip_mask * kvg__fast_clip_cover(kvg__fast_clip_rect(draw_clip_indices, layer_rects, draw, 0u), (float)px, (float)py);
         at += 4u;
         if (a == 0.0f) continue;
         const koi_u32_4 t0 = kvg__paint_texel(paints, draw, 0u);
@@ -20466,7 +20593,10 @@ static void kvg__cpu_bin_draws(kvg__cpu_binning * const bin, const kvg_u32 first
                 for (kvg_u32 wx = v.x0; wx < v.x1; wx++)
                 {
                     kvg__cpu_command c = { kind == KVG__PAINT_BEGIN_LAYER ? kvg__cpu_command_begin : kvg__cpu_command_end, d, 0u, 0u };
-                    if (kind == KVG__PAINT_END_LAYER) c.count = kvg__cpu_draw_strips_in(f, owner, wx, wy, &c.first);
+                    if (kind == KVG__PAINT_END_LAYER || (f->paints[(kvg_size)d * KVG__PAINT_TEXELS].x & KVG__PAINT_LAYER_MASK) != 0u)
+                    {
+                        c.count = kvg__cpu_draw_strips_in(f, owner, wx, wy, &c.first);
+                    }
                     kvg__cpu_bin(bin, wy * f->wide_columns + wx, c);
                 }
             }
@@ -20558,7 +20688,8 @@ static kvg_result kvg__cpu_coarse(kvg_api * const api, kvg__cpu_frame * const f)
             if (kind == kvg__draw_tag_end_layer && top > 0u) top--;
             f->fast_clips[d] = fast_stack[top];
             if (kind != kvg__draw_tag_begin_layer) continue;
-            koi_f32_4 r = KVG__FAST_CLIP_NONE;
+            // a mask clip passes the fast clips around it through
+            koi_f32_4 r = (tag & kvg__draw_tag_mask_clip) != 0u ? fast_stack[top] : KVG__FAST_CLIP_NONE;
             if ((tag & kvg__draw_tag_fast_clip) != 0u)
             {
                 r = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
@@ -20732,7 +20863,7 @@ static const kvg_cpu_texture * kvg__cpu_span_texture(const kvg__cpu_frame * cons
 // a draw's strips over a wide tile's columns
 static void kvg__cpu_fine_strips(
     const kvg__cpu_frame * const f, kvg__cpu_wide_pixels * const px, const kvg__cpu_command command,
-    const kvg_u32 x0, const kvg_u32 y0, const kvg_u32 w, const kvg_u32 h
+    const kvg_u32 x0, const kvg_u32 y0, const kvg_u32 w, const kvg_u32 h, const kvg__f4 * const mask
 )
 {
     const kvg_u32 draw = command.draw;
@@ -20772,7 +20903,7 @@ static void kvg__cpu_fine_strips(
     const kvg_bool opaque = solid && mix == kvg_mix_normal && solid_color.w == 1.0f;
     // its fast clips: the columns they reach, each row's share
     const koi_f32_4 fc = f->fast_clips[draw];
-    const kvg_bool clipped = fc.x > -1e29f || fc.y > -1e29f || fc.z < 1e29f || fc.w < 1e29f;
+    const kvg_bool clipped = fc.x > -1e29f || fc.y > -1e29f || fc.z < 1e29f || fc.w < 1e29f || mask != KVG_NULL;
     kvg_u32 cx0 = x0, cx1 = x0 + w;
     if (clipped)
     {
@@ -20798,9 +20929,11 @@ static void kvg__cpu_fine_strips(
             if (clipped)
             {
                 float kr[4];
+                float mr[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+                if (mask != KVG_NULL) KVG_MEMCPY(mr, &mask[x - x0], sizeof(mr));
                 for (kvg_u32 r = 0; r < 4u; r++)
                 {
-                    kr[r] = kvg__fast_clip_cover(fc, (float)x, (float)(y0 + r));
+                    kr[r] = kvg__fast_clip_cover(fc, (float)x, (float)(y0 + r)) * mr[r];
                     inside = inside && (r >= h || kr[r] == 1.0f);
                 }
                 k = kvg__f4_make(kr[0], kr[1], kr[2], kr[3]);
@@ -20841,9 +20974,26 @@ static void kvg__cpu_fine_strips(
 
 // a layer's end: its pixels (color filtered, with its opacity) blended onto
 // what it began over, in proportion to its clip's coverage inside its bounds
+// a clip's coverage of column `column` (4 rows), from its strips in a command
+static kvg__f4 kvg__cpu_clip_coverage(const kvg__cpu_frame * const f, const kvg__cpu_command command, const kvg_u32 column, const kvg_u32 y0, const kvg_u32 h)
+{
+    for (kvg_u32 i = command.first; i < command.first + command.count; i++)
+    {
+        // a pixel takes its strip's (the first that reaches it)
+        const kvg__strip strip = f->strips[i];
+        const kvg_bool reaches = (strip.widths & KVG__STRIP_RECT) != 0u ?
+            column >= (strip.xy & 0xffffu) && column < (strip.xy & 0xffffu) + (strip.widths & 0xffffu) :
+            column >= (strip.xy & 0xffffu) && column < (strip.xy & 0xffffu) + kvg__strip_dense(strip) + kvg__strip_solid(strip);
+        if (reaches) return kvg__cpu_strip_coverage(f, strip, column, y0, h);
+    }
+    return kvg__f4_splat(0.0f);
+}
+
+// (mask: the mask clips' coverage, a column each, or KVG_NULL)
 static void kvg__cpu_fine_end(
     const kvg__cpu_frame * const f, kvg__cpu_wide_pixels * const px, const kvg__cpu_wide_pixels * const back,
-    const kvg__cpu_command command, const kvg_u32 x0, const kvg_u32 y0, const kvg_u32 w, const kvg_u32 h
+    const kvg__cpu_command command, const kvg_u32 x0, const kvg_u32 y0, const kvg_u32 w, const kvg_u32 h,
+    const kvg__f4 * const mask
 )
 {
     const kvg_u32 end = command.draw;
@@ -20862,24 +21012,8 @@ static void kvg__cpu_fine_end(
         const kvg_u32 column = x0 + x;
         kvg__f4 * const d = px->c[x];
         const kvg__f4 * const b = back->c[x];
-        kvg__f4 k = kvg__f4_splat(1.0f);
-        if (clip)
-        {
-            k = kvg__f4_splat(0.0f);
-            for (kvg_u32 i = command.first; i < command.first + command.count; i++)
-            {
-                // a pixel takes its strip's (the first that reaches it)
-                const kvg__strip strip = f->strips[i];
-                const kvg_bool reaches = (strip.widths & KVG__STRIP_RECT) != 0u ?
-                    column >= (strip.xy & 0xffffu) && column < (strip.xy & 0xffffu) + (strip.widths & 0xffffu) :
-                    column >= (strip.xy & 0xffffu) && column < (strip.xy & 0xffffu) + kvg__strip_dense(strip) + kvg__strip_solid(strip);
-                if (reaches)
-                {
-                    k = kvg__cpu_strip_coverage(f, strip, column, y0, h);
-                    break;
-                }
-            }
-        }
+        kvg__f4 k = clip ? kvg__cpu_clip_coverage(f, command, column, y0, h) : kvg__f4_splat(1.0f);
+        if (mask != KVG_NULL) k = kvg__f4_mul(k, mask[x]);
         float kr[4];
         KVG_MEMCPY(kr, &k, sizeof(kr));
         // the fast clips it's in
@@ -20913,6 +21047,10 @@ typedef struct kvg__cpu_wide_state
     kvg_u32 next;
     kvg_u32 depth;
     kvg__cpu_wide_pixels * levels;
+    // its mask clips: each one's layer depth and coverage (a column each)
+    kvg_u32 masks_n;
+    kvg_u32 mask_depths[KVG__MASK_DEPTH];
+    kvg__f4 * mask_levels;
 } kvg__cpu_wide_state;
 
 // a capture: the pixels under its layer, in its rect, into its slice
@@ -20947,10 +21085,12 @@ static void kvg__cpu_fine_capture(
 // draw `limit`, pausing (state) when it's a capture
 static void kvg__cpu_fine_wide(
     kvg__cpu * const cpu, const kvg__cpu_frame * const f, const kvg__cpu_surface surface,
-    kvg__cpu_wide_pixels * const stack, const kvg_u32 wide, const kvg_u32 limit, kvg__cpu_wide_state * const state
+    kvg__cpu_wide_pixels * const stack, kvg__f4 * const mask_levels, const kvg_u32 wide, const kvg_u32 limit, kvg__cpu_wide_state * const state
 )
 {
     kvg__cpu_wide_pixels px;
+    kvg_u32 masks_n = 0u;
+    kvg_u32 mask_depths[KVG__MASK_DEPTH];
     const kvg_u32 x0 = (wide % f->wide_columns) * KVG__WIDE_TILE_WIDTH;
     const kvg_u32 y0 = (wide / f->wide_columns) * KVG__TILE_HEIGHT;
     const kvg_u32 w = KVG_MIN(KVG__WIDE_TILE_WIDTH, surface.width - x0);
@@ -20967,6 +21107,12 @@ static void kvg__cpu_fine_wide(
         n = state->next;
         depth = state->depth;
         clear = kvg_false;
+        masks_n = state->masks_n;
+        if (masks_n > 0u)
+        {
+            KVG_MEMCPY(mask_depths, state->mask_depths, masks_n * sizeof(kvg_u32));
+            KVG_MEMCPY(mask_levels, state->mask_levels, (kvg_size)masks_n * KVG__WIDE_TILE_WIDTH * sizeof(kvg__f4));
+        }
         if (depth > 0u)
         {
             KVG_MEMCPY(stack, state->levels, (kvg_size)depth * sizeof(kvg__cpu_wide_pixels));
@@ -21026,6 +21172,27 @@ static void kvg__cpu_fine_wide(
     for (; n < commands_n && commands[n].draw <= limit; n++)
     {
         const kvg__cpu_command c = commands[n];
+        // the mask clips at this depth (a layer's contents start unmasked)
+        const kvg__f4 * const mask = masks_n > 0u && mask_depths[masks_n - 1u] == depth ? mask_levels + (kvg_size)(masks_n - 1u) * KVG__WIDE_TILE_WIDTH : KVG_NULL;
+        const kvg_bool mask_clip = c.kind != kvg__cpu_command_strips && c.kind != kvg__cpu_command_capture &&
+            (f->paints[(kvg_size)c.draw * KVG__PAINT_TEXELS].x & KVG__PAINT_LAYER_MASK) != 0u;
+        if (mask_clip && c.kind == kvg__cpu_command_begin)
+        {
+            // a mask: its coverage times the one it's in
+            kvg__f4 * const level = mask_levels + (kvg_size)KVG_MIN(masks_n, KVG__MASK_DEPTH - 1u) * KVG__WIDE_TILE_WIDTH;
+            for (kvg_u32 x = 0; x < w; x++)
+            {
+                const kvg__f4 k = kvg__cpu_clip_coverage(f, c, x0 + x, y0, h);
+                level[x] = mask != KVG_NULL ? kvg__f4_mul(k, mask[x]) : k;
+            }
+            if (masks_n < KVG__MASK_DEPTH) mask_depths[masks_n++] = depth;
+            continue;
+        }
+        if (mask_clip)
+        {
+            if (masks_n > 0u) masks_n--;
+            continue;
+        }
         if (c.kind == kvg__cpu_command_begin)
         {
             stack[depth++] = px;
@@ -21037,7 +21204,9 @@ static void kvg__cpu_fine_wide(
         }
         if (c.kind == kvg__cpu_command_end)
         {
-            kvg__cpu_fine_end(f, &px, &stack[--depth], c, x0, y0, w, h);
+            depth--;
+            const kvg__f4 * const around = masks_n > 0u && mask_depths[masks_n - 1u] == depth ? mask_levels + (kvg_size)(masks_n - 1u) * KVG__WIDE_TILE_WIDTH : KVG_NULL;
+            kvg__cpu_fine_end(f, &px, &stack[depth], c, x0, y0, w, h, around);
             continue;
         }
         if (c.kind == kvg__cpu_command_capture)
@@ -21046,7 +21215,7 @@ static void kvg__cpu_fine_wide(
             if (depth > 0u) kvg__cpu_fine_capture(f, &stack[depth - 1u], c, x0, y0, w, h);
             continue;
         }
-        kvg__cpu_fine_strips(f, &px, c, x0, y0, w, h);
+        kvg__cpu_fine_strips(f, &px, c, x0, y0, w, h, mask);
     }
 
     if (state != KVG_NULL)
@@ -21054,6 +21223,18 @@ static void kvg__cpu_fine_wide(
         state->started = kvg_true;
         state->next = n;
         state->depth = depth;
+        state->masks_n = masks_n;
+        if (n < commands_n && masks_n > 0u)
+        {
+            if (state->mask_levels == KVG_NULL) state->mask_levels = KVG__CPU_NEW(cpu, kvg__f4, (kvg_size)KVG__MASK_DEPTH * KVG__WIDE_TILE_WIDTH);
+            if (state->mask_levels == KVG_NULL)
+            {
+                cpu->failed = kvg_true;
+                return;
+            }
+            KVG_MEMCPY(state->mask_depths, mask_depths, masks_n * sizeof(kvg_u32));
+            KVG_MEMCPY(state->mask_levels, mask_levels, (kvg_size)masks_n * KVG__WIDE_TILE_WIDTH * sizeof(kvg__f4));
+        }
         // its layers wait for the next pass; with none, its pixels go out
         if (n < commands_n && depth > 0u)
         {
@@ -21123,10 +21304,12 @@ static void kvg__cpu_fine_band(void * const job, const kvg_u32 band)
     kvg__cpu_fine_job * const j = (kvg__cpu_fine_job *)job;
     const kvg__cpu_frame * const f = j->f;
     kvg__cpu_wide_pixels * stack = KVG_NULL;
+    kvg__f4 * mask_levels = KVG_NULL;
     if (f->max_depth > 0u)
     {
         stack = KVG__CPU_NEW(j->cpu, kvg__cpu_wide_pixels, f->max_depth);
-        if (stack == KVG_NULL)
+        mask_levels = KVG__CPU_NEW(j->cpu, kvg__f4, (kvg_size)KVG__MASK_DEPTH * KVG__WIDE_TILE_WIDTH);
+        if (stack == KVG_NULL || mask_levels == KVG_NULL)
         {
             j->failed = kvg_true;
             return;
@@ -21150,7 +21333,7 @@ static void kvg__cpu_fine_band(void * const job, const kvg_u32 band)
             const kvg_u32 next = state->started ? state->next : 0u;
             if (next >= commands_n || f->commands[f->wide_offsets[i] + next].draw > j->limit) continue;
         }
-        kvg__cpu_fine_wide(j->cpu, f, j->surface, stack, i, j->limit, state);
+        kvg__cpu_fine_wide(j->cpu, f, j->surface, stack, mask_levels, i, j->limit, state);
     }
 }
 

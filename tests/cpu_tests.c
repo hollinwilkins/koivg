@@ -413,6 +413,7 @@ static koi_context * gpu;
 
 static void circle(float cx, float cy, float r);
 static void fill_color(float r, float g, float b, float a);
+static void circle_commands(float cx, float cy, float r);
 
 // external textures: an 8-bit 2-layer array (layer 1) and a float one, as
 // koi textures on the GPU and kvg_cpu_texture on the CPU
@@ -780,6 +781,81 @@ void test_cpu_clear_in_rect_clip(void)
     assert_pixel(px, 120, 120, 0, 0, 0, 0);
     assert_pixel(px, 60, 60, 1, 0, 0, 1);
     assert_pixel(px, 160, 160, 1, 0, 0, 1);
+}
+
+static void circle_clip(const float cx, const float cy, const float r)
+{
+    ok(kvg_begin_clip());
+    circle_commands(cx, cy, r);
+    ok(kvg_end_clip());
+}
+
+// a path clip is a mask (a canvas's clips are state): a blend in it reads
+// the target
+void test_cpu_blend_in_path_clip(void)
+{
+    fast_clip_begin();
+    fill_color(0.5f, 0.5f, 0.5f, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    circle_clip(150, 150, 60);
+    ok(kvg_push_scope());
+    ok(kvg_set_object_mix(kvg_mix_multiply));
+    fill_color(1, 0, 0, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    ok(kvg_pop_scope());
+    ok(kvg_pop_clip());
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    assert_pixel(px, 150, 150, 0.498f, 0, 0, 1);
+    assert_pixel(px, 300, 150, 0.498f, 0.498f, 0.498f, 1);
+}
+
+// a clear in a path clip clears the target inside it
+void test_cpu_clear_in_path_clip(void)
+{
+    fast_clip_begin();
+    red_everywhere();
+    circle_clip(150, 150, 60);
+    ok(kvg_clear_rect(100, 100, 100, 100));
+    ok(kvg_pop_clip());
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    assert_pixel(px, 150, 150, 0, 0, 0, 0);
+    assert_pixel(px, 104, 104, 1, 0, 0, 1);
+    assert_pixel(px, 250, 150, 1, 0, 0, 1);
+}
+
+// a backdrop in a path clip reads past it: brightness(0) blacks the target
+void test_cpu_backdrop_in_path_clip(void)
+{
+    fast_clip_begin();
+    fill_color(0, 1, 0, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    circle_clip(200, 200, 100);
+    ok(kvg_clip_rect(150, 150, 100, 100));
+    ok(kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_brightness, .amount = 0.0f }));
+    ok(kvg_pop_clip());
+    ok(kvg_pop_clip());
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    assert_pixel(px, 200, 200, 0, 0, 0, 1);
+    assert_pixel(px, 120, 200, 0, 1, 0, 1);
+}
+
+// a layer in a path clip is clipped once, as it ends
+void test_cpu_layer_in_path_clip(void)
+{
+    fast_clip_begin();
+    circle_clip(150, 150, 60);
+    ok(kvg_push_layer());
+    ok(kvg_set_layer_opacity(0.5f));
+    red_everywhere();
+    ok(kvg_pop_layer());
+    ok(kvg_pop_clip());
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    assert_pixel(px, 150, 150, 0.5f, 0, 0, 0.5f);
+    assert_pixel(px, 250, 150, 0, 0, 0, 0);
 }
 
 // a triangle's coverage adds up to its area
@@ -1259,6 +1335,69 @@ static void fast_clips_scene(const kvg_u32 frame)
 }
 
 
+// mask clips: a path clip around a multiply and a clear, around a layer,
+// rect and path clips in each other, a blur clip, a backdrop in a path clip
+static void mask_clips_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    for (int i = 0; i < 8; i++)
+    {
+        fill_color(i & 1 ? 0.8f : 0.3f, (float)i / 8.0f, i & 2 ? 0.7f : 0.2f, 1);
+        ok(kvg_draw_rect((float)i * 64.0f, 0, 64, 512));
+    }
+
+    ok(kvg_begin_clip());
+    circle_commands(110, 110, 80);
+    ok(kvg_end_clip());
+    ok(kvg_push_scope());
+    ok(kvg_set_object_mix(kvg_mix_multiply));
+    fill_color(1, 0.6f, 0.2f, 1);
+    ok(kvg_draw_rect(0, 0, 220, 220));
+    ok(kvg_pop_scope());
+    ok(kvg_clear_rect(90, 40, 60, 40));
+    ok(kvg_pop_clip());
+
+    ok(kvg_begin_clip());
+    circle_commands(330, 110, 80);
+    ok(kvg_end_clip());
+    ok(kvg_push_layer());
+    ok(kvg_set_layer_opacity(0.6f));
+    fill_color(0.1f, 0.2f, 0.9f, 1);
+    ok(kvg_draw_rect(240, 20, 200, 200));
+    fill_color(0.9f, 0.9f, 0.1f, 1);
+    circle(360, 90, 40);
+    ok(kvg_pop_layer());
+    ok(kvg_pop_clip());
+
+    ok(kvg_clip_rect(30.5f, 250.25f, 180, 120));
+    ok(kvg_begin_clip());
+    circle_commands(120, 310, 90);
+    ok(kvg_end_clip());
+    ok(kvg_clip_rect(60.75f, 200, 80, 200));
+    fill_color(0.9f, 0.2f, 0.5f, 1);
+    ok(kvg_draw_rect(0, 200, 300, 300));
+    ok(kvg_pop_clip());
+    ok(kvg_pop_clip());
+    ok(kvg_pop_clip());
+
+    const kvg_blur blur = { .rect = { { 260.0f, 260.0f }, { 380.0f, 340.0f } }, .radius = 10.0f, .stddev = 6.0f };
+    ok(kvg_clip_blur(&blur));
+    fill_color(0.1f, 0.8f, 0.3f, 1);
+    circle(320, 300, 70);
+    ok(kvg_pop_clip());
+
+    ok(kvg_begin_clip());
+    circle_commands(420, 420, 80);
+    ok(kvg_end_clip());
+    ok(kvg_clip_rect(370, 370, 100, 100));
+    ok(kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 5.0f }));
+    fill_color(1, 1, 1, 0.2f);
+    ok(kvg_draw_rect(370, 370, 100, 100));
+    ok(kvg_pop_clip());
+    ok(kvg_pop_clip());
+}
+
+
 // a scene's frames drawn by the GPU and the CPU, the last's pixels compared
 static void compare_with_gpu(void (* const scene)(kvg_u32), const kvg_u32 frames, const double worst_allowed)
 {
@@ -1317,6 +1456,7 @@ void test_cpu_textures(void) { compare_with_gpu(textures_scene, 1u, 0.02); }
 void test_cpu_dashes(void) { compare_with_gpu(dashes_scene, 1u, 0.02); }
 void test_cpu_backdrops(void) { compare_with_gpu(backdrops_scene, 1u, 0.02); }
 void test_cpu_fast_clips(void) { compare_with_gpu(fast_clips_scene, 1u, 0.02); }
+void test_cpu_mask_clips(void) { compare_with_gpu(mask_clips_scene, 1u, 0.02); }
 
 int main(void)
 {
@@ -1344,6 +1484,10 @@ int main(void)
     RUN_TEST(test_cpu_rect_clip_set_late);
     RUN_TEST(test_cpu_blend_in_rect_clip);
     RUN_TEST(test_cpu_clear_in_rect_clip);
+    RUN_TEST(test_cpu_blend_in_path_clip);
+    RUN_TEST(test_cpu_clear_in_path_clip);
+    RUN_TEST(test_cpu_backdrop_in_path_clip);
+    RUN_TEST(test_cpu_layer_in_path_clip);
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
     if (getenv("KOI_BACKEND") == KVG_NULL && koi_init(gpu_order, &gpu) == KOI_SUCCESS)
     {
@@ -1362,6 +1506,7 @@ int main(void)
     RUN_TEST(test_cpu_dashes);
     RUN_TEST(test_cpu_backdrops);
     RUN_TEST(test_cpu_fast_clips);
+    RUN_TEST(test_cpu_mask_clips);
     if (gpu != KVG_NULL) koi_context_destroy(gpu);
     kvg_cpu_pool_destroy(pool);
     koi_context_destroy(host);
