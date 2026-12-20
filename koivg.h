@@ -2019,6 +2019,9 @@ typedef struct kvg__pass
     // the target's draw tag bits; a coarse pass's index among them in draw order
     kvg_u32 target;
     kvg_u32 k;
+    // a coarse pass that continues the one before it in draw order: a range
+    // split where its texture changes, its layers open across the split
+    kvg_bool continues;
 } kvg__pass;
 
 #define HWDS_SEGMENT_LIST_DECLARATION
@@ -2382,6 +2385,10 @@ typedef struct kvg__device
     kvg_u32 atlas_height;
     // tests: every draw drawn by coarse rendering (a pass per span)
     kvg_bool force_coarse;
+    // fine runs in the render pass, reading the target in place, its stack
+    // in pixel-local storage (koi_limits.color_attachment_read and
+    // pixel_local); tests may turn it off
+    kvg_bool pls;
     // gradient ramps: rgba16float
     koi_texture2d ramp;
     kvg_u32 ramp_rows;
@@ -5226,6 +5233,52 @@ static kvg_result kvg__scheduler_range_texture(
     return kvg_ok;
 }
 
+// The texture draws [first, last) start with, and the first draw after
+// first that uses a different one (last if none).
+static void kvg__scheduler_range_cut(
+    const kvg__scheduler * const scheduler,
+    const kvg_u32 first,
+    const kvg_u32 last,
+    koi_texture ** const texture,
+    kvg_u32 * const cut
+)
+{
+    *texture = KVG_NULL;
+    *cut = last;
+    kvg_bool found = kvg_false;
+    kvg__span_uses_segment_iter uses;
+    kvg__span_textures_segment_iter textures;
+    kvg__span_uses_segment_iter_init(&uses, &scheduler->span_uses);
+    kvg__span_textures_segment_iter_init(&textures, &scheduler->span_textures);
+    hwds_size uses_n = 0, textures_n = 0, u = 0, t = 0;
+    kvg__draw_range * use_items = KVG_NULL;
+    koi_texture ** texture_items = KVG_NULL;
+    for (;;)
+    {
+        if (u == uses_n)
+        {
+            u = 0;
+            if (!kvg__span_uses_segment_iter_next(&uses, &uses_n, &use_items)) return;
+        }
+        if (t == textures_n)
+        {
+            t = 0;
+            if (!kvg__span_textures_segment_iter_next(&textures, &textures_n, &texture_items)) return;
+        }
+        const kvg__draw_range use = use_items[u++];
+        koi_texture * const span_texture = texture_items[t++];
+        if (use.first >= last) return;
+        if (use.last <= first) continue;
+        if (found && span_texture != *texture)
+        {
+            *cut = use.first > first ? use.first : first;
+            return;
+        }
+        *texture = span_texture;
+        found = kvg_true;
+    }
+}
+
 // the target's draw tag bits at the run index, advanced to draw
 static kvg_u32 kvg__scheduler_target(const kvg__scheduler * const scheduler, hwds_size * const run, const kvg_u32 draw)
 {
@@ -5310,23 +5363,32 @@ static kvg_result kvg__scheduler_build(
         {
             // a coarse range around a target's push: a pass per target in it
             const kvg_u32 end = kvg__scheduler_target_end(scheduler, run, at, range->last);
-            // a user's error, not a failure: returned, not raised
-            koi_texture * texture;
-            const kvg_result one_texture = kvg__scheduler_range_texture(scheduler, at, end, &texture);
-            if (one_texture != kvg_ok) return one_texture;
-            kvg__pass * const last = kvg__passes_get_last(segments);
-            kvg_bool joined = kvg_false;
-            if (last != KVG_NULL && last->coarse && last->target == target)
+            // a pass per texture it binds, in order: the later ones continue
+            // the first (its layers stay open across them)
+            for (kvg_u32 from = at; from < end;)
             {
-                // the joined range must still bind one texture
-                koi_texture * both;
-                if (kvg__scheduler_range_texture(scheduler, last->first, end, &both) == kvg_ok)
+                koi_texture * texture;
+                kvg_u32 cut;
+                kvg__scheduler_range_cut(scheduler, from, end, &texture, &cut);
+                kvg__pass * const last = kvg__passes_get_last(segments);
+                kvg_bool joined = kvg_false;
+                if (from == at && last != KVG_NULL && last->coarse && last->target == target)
                 {
-                    last->texture = both;
-                    joined = kvg_true;
+                    // the joined range must still bind one texture
+                    koi_texture * both;
+                    if (kvg__scheduler_range_texture(scheduler, last->first, cut, &both) == kvg_ok)
+                    {
+                        last->texture = both;
+                        joined = kvg_true;
+                    }
                 }
+                if (!joined)
+                {
+                    KVG_TRY(kvg__scheduler_append(segments, allocator, from, kvg_true, texture, target));
+                    kvg__passes_get_last(segments)->continues = from != at;
+                }
+                from = cut;
             }
-            if (!joined) KVG_TRY(kvg__scheduler_append(segments, allocator, at, kvg_true, texture, target));
             at = end;
             if (at == range->last) r++;
             continue;
@@ -5357,6 +5419,7 @@ static kvg_result kvg__scheduler_build(
         order[i].last = i + 1u < n ? kvg__passes_get(segments, i + 1u)->first : draws_n;
         order[i].k = order[i].coarse ? k++ : 0u;
     }
+
     // execution order (stable)
     for (hwds_size i = 1; i < n; i++)
     {
@@ -13054,9 +13117,18 @@ typedef char kvg__coarse_wg_check[KVG__BIN_TILES_X * KVG__BIN_TILES_Y == KVG__CO
 // the layer's bounds (x0 | y0 << 16, x1 | y1 << 16 pixels)
 #define KVG__CMD_END_LAYER 4u
 #define KVG__CMD_LAYER_CLIP (1u << 8u)
+// depth: the layers open when the pass before (of its group) ended here,
+// their stack read back from the wide tile's suspend words
+#define KVG__CMD_RESUME 5u
 
-// the layers deeper than this spill to memory, as halves
+// the layers deeper than this spill to memory, as halves. A wide tile that
+// ends a pass with layers open (a texture split) keeps all of its levels
+// there instead: the pixel at its depth and the stack above level 0 (level
+// 0 is the target's pixel, which goes out as the pass's result).
 #define KVG__BLEND_STACK_SPLIT 4u
+// fine in the render pass keeps this many levels in pixel-local storage
+// (half4s: with an rgba16float target, 56 of Metal's 64 bytes a pixel)
+#define KVG__PLS_LEVELS 6u
 #define KVG__WIDE_TILE_PIXELS (KVG__WIDE_TILE_WIDTH * KVG__WIDE_TILE_HEIGHT)
 
 #define KVG__COARSE_RECT 1u
@@ -13070,18 +13142,20 @@ typedef char kvg__coarse_wg_check[KVG__BIN_TILES_X * KVG__BIN_TILES_Y == KVG__CO
 
 // Coarse draws (the draws of the coarse passes) are numbered without the
 // fast ones: c. The pass table holds each coarse pass's first draw and
-// first c, then (draws_n, coarse draws).
+// first c, then (draws_n, coarse draws), then each pass's group: the first
+// pass of those it continues (a range split where its texture changes).
 //
 // A coarse draw's words in the coarse boxes: its strips' box and the box
 // coarse visits it in (wide tiles, ~x0 ~y0 x1 y1: atomic maxes from zero),
 // a begin's bounds (pixels x0 y0 x1 y1), then its pass, its owner (the c
-// an end is visited as: its begin's) and its draw.
+// an end is visited as: its begin's), its draw and its pass's group.
 #define KVG__COARSE_BOX_WORDS 16u
 #define KVG__COARSE_VISIT 4u
 #define KVG__COARSE_BOUNDS 8u
 #define KVG__COARSE_PASS 12u
 #define KVG__COARSE_OWNER 13u
 #define KVG__COARSE_DRAW 14u
+#define KVG__COARSE_GROUP 15u
 
 #define KVG__COARSE_INPUT_STAGES (kvg__bump_stage_flatten | kvg__bump_stage_tile | kvg__bump_stage_strip)
 
@@ -13225,6 +13299,7 @@ void kvg__coarse_visit_init(
     const koi_u32_4 t0 = kvg__paint_texel(paints, draw, 0u);
     const unsigned kind = t0.x & KVG__PAINT_KIND_MASK;
     boxes[at + KVG__COARSE_PASS] = k;
+    boxes[at + KVG__COARSE_GROUP] = passes[(passes_n + 1u) * 2u + k];
     boxes[at + KVG__COARSE_OWNER] = kind == KVG__PAINT_END_LAYER ? kvg__coarse_index(passes, passes_n, t0.y) : c;
     boxes[at + KVG__COARSE_DRAW] = draw;
     if (kind == KVG__PAINT_BEGIN_LAYER)
@@ -13276,7 +13351,7 @@ void kvg__coarse_visit_up(
     const unsigned y1 = atomic_load_explicit(&boxes[at + KVG__COARSE_VISIT + 3u], memory_order_relaxed);
 
     // the layer around it: a begin's parent; else the one open after the
-    // last layer event before it (layers are whole inside a coarse pass)
+    // last layer event before it (layers are whole inside a pass's group)
     const unsigned e = draw_monoids[draw].layer_index;
     unsigned j = KVG__NOT_FOUND;
     if (kind == KVG__PAINT_BEGIN_LAYER) j = links[e];
@@ -13291,8 +13366,8 @@ void kvg__coarse_visit_up(
         const unsigned up_c = kvg__coarse_index(passes, passes_n, kvg__layer_event_draw_index(events[j]));
         // a layer outside the pass (around a target's push) isn't this draw's
         if (up_c == KVG__NOT_FOUND) break;
-        const unsigned up_pass = atomic_load_explicit(&boxes[up_c * KVG__COARSE_BOX_WORDS + KVG__COARSE_PASS], memory_order_relaxed);
-        if (up_pass != atomic_load_explicit(&boxes[at + KVG__COARSE_PASS], memory_order_relaxed)) break;
+        const unsigned up_group = atomic_load_explicit(&boxes[up_c * KVG__COARSE_BOX_WORDS + KVG__COARSE_GROUP], memory_order_relaxed);
+        if (up_group != atomic_load_explicit(&boxes[at + KVG__COARSE_GROUP], memory_order_relaxed)) break;
         const unsigned up = up_c * KVG__COARSE_BOX_WORDS + KVG__COARSE_VISIT;
         koi_atomic_fetch_max_explicit(&boxes[up], nx0, memory_order_relaxed);
         koi_atomic_fetch_max_explicit(&boxes[up + 1u], ny0, memory_order_relaxed);
@@ -13464,7 +13539,8 @@ void kvg__coarse(
     const unsigned wide_height,
     const unsigned target_width,
     const unsigned ptcl_capacity,
-    const unsigned blend_capacity
+    const unsigned blend_capacity,
+    const unsigned pls
 )
 {
     __workgroup__ unsigned sh_failed;
@@ -13478,6 +13554,7 @@ void kvg__coarse(
     __workgroup__ unsigned sh_tables[KVG__CHUNK_DRAWS];
     __workgroup__ unsigned sh_flags[KVG__CHUNK_DRAWS];
     __workgroup__ unsigned sh_passes[KVG__CHUNK_DRAWS];
+    __workgroup__ unsigned sh_groups[KVG__CHUNK_DRAWS];
 
     const unsigned l = koi_local_index;
     const unsigned bins_x = koi_num_workgroups.x;
@@ -13520,6 +13597,9 @@ void kvg__coarse(
     unsigned render_depth = 0u;
     unsigned max_depth = 0u;
     unsigned clip_zero = 0u;
+    // the pass's group, and whether a pass ended here with layers open
+    unsigned group = 0u;
+    kvg_bool suspends = kvg_false;
 
     const unsigned chunks = (n + KVG__CHUNK_DRAWS - 1u) / KVG__CHUNK_DRAWS;
     for (unsigned c = 0u; c < chunks; c++)
@@ -13552,6 +13632,7 @@ void kvg__coarse(
             const kvg__wide_box box = kvg__coarse_box(boxes, owner);
             const unsigned table_at = offsets[owner];
             sh_passes[slot] = boxes[ci * KVG__COARSE_BOX_WORDS + KVG__COARSE_PASS];
+            sh_groups[slot] = boxes[ci * KVG__COARSE_BOX_WORDS + KVG__COARSE_GROUP];
             unsigned flags = 0u;
             if (box.x1 != 0u)
             {
@@ -13601,9 +13682,22 @@ void kvg__coarse(
                     pass = sh_passes[i];
                     ptcl[pass * tiles_n + tile] = cursor.offset;
                     pass_cursor = cursor;
-                    depth = 0u;
-                    render_depth = 0u;
-                    clip_zero = 0u;
+                    if (sh_groups[i] != group)
+                    {
+                        depth = 0u;
+                        render_depth = 0u;
+                        clip_zero = 0u;
+                    }
+                    else if (render_depth > 0u)
+                    {
+                        // its layers carry on from the pass before
+                        cursor = kvg__ptcl_alloc(cursor, 2u, ptcl, bump, dynamic_start, ptcl_capacity);
+                        ptcl[cursor.offset] = KVG__CMD_RESUME;
+                        ptcl[cursor.offset + 1u] = render_depth;
+                        cursor.offset += 2u;
+                        suspends = kvg_true;
+                    }
+                    group = sh_groups[i];
                 }
 
                 // the strips in this wide tile (a clip's, for a layer)
@@ -13681,17 +13775,23 @@ void kvg__coarse(
     {
         ptcl[cursor.offset] = KVG__CMD_END;
         for (unsigned k = pass + 1u; k < passes_n; k++) ptcl[k * tiles_n + tile] = cursor.offset;
-        // the blend stack's layers past the registers (fine draws one pass at
-        // a time: the deepest pass's)
+        // the blend stack's levels past the registers or pixel-local storage
+        // (fine draws one pass at a time: the deepest pass's); a tile that
+        // suspends keeps its pixel at its depth too, and in a kernel (whose
+        // registers end with the pass) every level from 1. The header is
+        // where level 0 would be (wrapping).
         unsigned spill = 0u;
-        if (max_depth > KVG__BLEND_STACK_SPLIT)
+        const unsigned first_level = pls != 0u ? KVG__PLS_LEVELS : suspends ? 1u : KVG__BLEND_STACK_SPLIT;
+        const unsigned last_level = suspends ? max_depth + 1u : max_depth;
+        if (last_level > first_level)
         {
-            const unsigned words = (max_depth - KVG__BLEND_STACK_SPLIT) * KVG__WIDE_TILE_PIXELS * 2u;
+            const unsigned words = (last_level - first_level) * KVG__WIDE_TILE_PIXELS * 2u;
             spill = atomic_fetch_add_explicit(&bump[kvg__bump_slot_blend], words, memory_order_relaxed);
             if (spill + words > blend_capacity)
             {
                 atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_blend, memory_order_relaxed);
             }
+            spill -= first_level * KVG__WIDE_TILE_PIXELS * 2u;
         }
         ptcl[header] = spill;
     }
@@ -13699,7 +13799,7 @@ void kvg__coarse(
 
 // a draw's coverage of 4 rows of pixel column px, from its strips in a wide
 // tile; rows past the target are 0
-__device__ static koi_f32_4 kvg__fine_coverage(
+__device__ static koi_f32_4 kvg__fine_coverage_rows(
     const kvg__strip * const strips,
     const unsigned first,
     const unsigned count,
@@ -13710,7 +13810,9 @@ __device__ static koi_f32_4 kvg__fine_coverage(
     koi_utexture2d coverage,
     koi_texture2d masks,
     koi_utexture2d wind_curves,
-    koi_utexture2d wind_rows
+    koi_utexture2d wind_rows,
+    const unsigned r0,
+    const unsigned r1
 )
 {
     float a[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -13724,7 +13826,7 @@ __device__ static koi_f32_4 kvg__fine_coverage(
             const unsigned width = strip.widths & 0xffffu;
             const unsigned height = (strip.widths >> 16u) & 0x7fffu;
             if (px < x || px >= x + width) continue;
-            for (unsigned r = 0u; r < 4u; r++)
+            for (unsigned r = r0; r < r1; r++)
             {
                 const unsigned row = py + r;
                 if (row < y || row >= y + height || row >= target_height) continue;
@@ -13747,13 +13849,35 @@ __device__ static koi_f32_4 kvg__fine_coverage(
         }
         const unsigned dx = px - x;
         const unsigned column = dx < dense ? kvg__alpha_column(alphas, strip.alpha + dx) : 0xffffffffu;
-        for (unsigned r = lo; r < hi; r++)
+        for (unsigned r = KVG_MAX(lo, r0); r < KVG_MIN(hi, r1); r++)
         {
             if (py + r < target_height) a[r] = (float)((column >> (8u * r)) & 0xffu) / 255.0f;
         }
         break;
     }
     return koi_f32_4_make(a[0], a[1], a[2], a[3]);
+}
+
+__device__ static koi_f32_4 kvg__fine_coverage(
+    const kvg__strip * const strips,
+    const unsigned first,
+    const unsigned count,
+    const unsigned px,
+    const unsigned py,
+    const unsigned target_height,
+    koi_utexture2d alphas,
+    koi_utexture2d coverage,
+    koi_texture2d masks,
+    koi_utexture2d wind_curves,
+    koi_utexture2d wind_rows
+)
+{
+    return kvg__fine_coverage_rows(strips, first, count, px, py, target_height, alphas, coverage, masks, wind_curves, wind_rows, 0u, 4u);
+}
+
+__device__ static float kvg__f32_4_row(const koi_f32_4 v, const unsigned r)
+{
+    return r == 0u ? v.x : r == 1u ? v.y : r == 2u ? v.z : v.w;
 }
 
 // color with coverage a mixed over under (src-over)
@@ -13776,7 +13900,22 @@ __host__ __device__ static koi_f32_4 kvg__fine_blend(const koi_f32_4 color, cons
 // rest in the wide tile's spill words as halves
 __device__ static unsigned kvg__fine_spill_at(const unsigned spill, const unsigned level, const unsigned column, const unsigned row)
 {
-    return spill + (((level - KVG__BLEND_STACK_SPLIT) * KVG__WIDE_TILE_WIDTH + column) * 4u + row) * 2u;
+    return spill + ((level * KVG__WIDE_TILE_WIDTH + column) * 4u + row) * 2u;
+}
+
+__device__ static void kvg__fine_spill_store(unsigned * const blend_spill, const unsigned w, const koi_f32_4 v)
+{
+    const koi_float16x4 h = koi_float16x4_pack(v);
+    blend_spill[w] = h.bits[0];
+    blend_spill[w + 1u] = h.bits[1];
+}
+
+__device__ static koi_f32_4 kvg__fine_spill_load(const unsigned * const blend_spill, const unsigned w)
+{
+    koi_float16x4 h;
+    h.bits[0] = blend_spill[w];
+    h.bits[1] = blend_spill[w + 1u];
+    return koi_float16x4_unpack(h);
 }
 
 // A workgroup per wide tile, a thread per pixel column: the target's pixels,
@@ -13866,15 +14005,28 @@ void kvg__fine(
                 }
                 else
                 {
-                    const koi_float16x4 h = koi_float16x4_pack(p[r]);
-                    const unsigned w = kvg__fine_spill_at(spill, depth, column, r);
-                    blend_spill[w] = h.bits[0];
-                    blend_spill[w + 1u] = h.bits[1];
+                    kvg__fine_spill_store(blend_spill, kvg__fine_spill_at(spill, depth, column, r), p[r]);
                 }
                 p[r] = clear;
             }
             depth++;
             at += 1u;
+            continue;
+        }
+        if (command == KVG__CMD_RESUME)
+        {
+            // the target's pixel is level 0; the rest as the pass before left them
+            depth = ptcl[at + 1u];
+            at += 2u;
+            for (unsigned r = 0u; r < 4u; r++)
+            {
+                stack[r] = p[r];
+                for (unsigned level = 1u; level < depth && level < KVG__BLEND_STACK_SPLIT; level++)
+                {
+                    stack[level * 4u + r] = kvg__fine_spill_load(blend_spill, kvg__fine_spill_at(spill, level, column, r));
+                }
+                p[r] = kvg__fine_spill_load(blend_spill, kvg__fine_spill_at(spill, depth, column, r));
+            }
             continue;
         }
         if ((command & 0xffu) == KVG__CMD_END_LAYER)
@@ -13906,11 +14058,7 @@ void kvg__fine(
                 }
                 else
                 {
-                    const unsigned w = kvg__fine_spill_at(spill, depth, column, r);
-                    koi_float16x4 h;
-                    h.bits[0] = blend_spill[w];
-                    h.bits[1] = blend_spill[w + 1u];
-                    back = koi_float16x4_unpack(h);
+                    back = kvg__fine_spill_load(blend_spill, kvg__fine_spill_at(spill, depth, column, r));
                 }
                 const unsigned row = py + r;
                 const float k = in_x && row >= (b0 >> 16u) && row < (b1 >> 16u) ? cr[r] : 0.0f;
@@ -13952,6 +14100,20 @@ void kvg__fine(
             const koi_f32_2 g = koi_f32_2_make(x0.x * sx + x0.y * sy + x0.z, x1.x * sx + x1.y * sy + x1.z);
             const koi_f32_4 color = kvg__paint_eval(t0.x, payload, g, paints, atlas, ramp);
             p[r] = kvg__fine_blend(color, ar[r], p[r], mix, unorm);
+        }
+    }
+    // layers still open (the next pass of the group binds another texture):
+    // they wait in the suspend words, and the target gets level 0
+    if (depth > 0u)
+    {
+        for (unsigned r = 0u; r < 4u; r++)
+        {
+            kvg__fine_spill_store(blend_spill, kvg__fine_spill_at(spill, depth, column, r), p[r]);
+            for (unsigned level = 1u; level < depth && level < KVG__BLEND_STACK_SPLIT; level++)
+            {
+                kvg__fine_spill_store(blend_spill, kvg__fine_spill_at(spill, level, column, r), stack[level * 4u + r]);
+            }
+            p[r] = stack[r];
         }
     }
     for (unsigned r = 0u; r < 4u; r++)
@@ -14073,6 +14235,241 @@ __fragment__ koi_f32_4 kvg__coarse_copy_fs(const kvg__coarse_copy_output in, koi
 {
     const koi_f32_4 c = koi_texture2d_load(scratch, koi_i32_2_make((int)koi_frag_coord.x, (int)koi_frag_coord.y), 0);
     return in.alpha_only != 0u ? koi_f32_4_make(c.w, c.w, c.w, c.w) : c;
+}
+
+/************** GPU: FINE IN THE RENDER PASS ****************/
+
+// Fine where fragments read their target and keep pixel-local storage
+// (Metal on Apple GPUs, Vulkan with local read): a quad per touched wide
+// tile, a fragment per pixel running the tile's commands for the pass over
+// the pixel's own value, writing the result in place. The blend stack lives
+// in pixel-local storage (KVG__PLS_LEVELS of it, then the blend spill as
+// pixel-private memory), which lasts the render pass: no scratch texture,
+// no copy, the target stays in tile memory, and a texture split's next pass
+// takes up the open layers where the last left them.
+
+typedef struct kvg__fine_pls_state
+{
+    koi_float16x4 stack[KVG__PLS_LEVELS];
+} kvg__fine_pls_state;
+
+typedef struct kvg__fine_pls_output
+{
+    koi_f32_4 position __position__;
+    unsigned tile __flat__;
+} kvg__fine_pls_output;
+
+__vertex__ kvg__fine_pls_output kvg__fine_pls_vs(
+    const unsigned * const bump,
+    const unsigned * const ptcl,
+    const unsigned pass,
+    const unsigned tiles_n,
+    const unsigned wide_width,
+    const unsigned target_width,
+    const unsigned target_height
+)
+{
+    const unsigned tile = koi_instance_index;
+    const unsigned tx = tile % wide_width;
+    const unsigned ty = tile / wide_width;
+    const kvg_bool touched = bump[kvg__bump_slot_failed] == 0u && ptcl[ptcl[pass * tiles_n + tile]] != KVG__CMD_END &&
+        tx * KVG__WIDE_TILE_WIDTH < target_width && ty * KVG__WIDE_TILE_HEIGHT < target_height;
+    const kvg_bool right = (koi_vertex_index & 1u) != 0u;
+    const kvg_bool bottom = koi_vertex_index >= 2u;
+    float px = (float)(right ? KVG_MIN((tx + 1u) * KVG__WIDE_TILE_WIDTH, target_width) : tx * KVG__WIDE_TILE_WIDTH);
+    float py = (float)(bottom ? KVG_MIN((ty + 1u) * KVG__WIDE_TILE_HEIGHT, target_height) : ty * KVG__WIDE_TILE_HEIGHT);
+    if (!touched)
+    {
+        px = 0.0f;
+        py = 0.0f;
+    }
+    kvg__fine_pls_output out;
+    out.tile = tile;
+    out.position = koi_f32_4_make(
+        px / (float)target_width * 2.0f - 1.0f,
+        1.0f - py / (float)target_height * 2.0f,
+        0.0f,
+        1.0f
+    );
+    return out;
+}
+
+__device__ static koi_f32_4 kvg__fine_pls_load(
+    const kvg__fine_pls_state * const state,
+    const unsigned * const blend_spill,
+    const unsigned spill,
+    const unsigned level,
+    const unsigned column,
+    const unsigned r
+)
+{
+    if (level < KVG__PLS_LEVELS) return koi_float16x4_unpack(state->stack[level]);
+    return kvg__fine_spill_load(blend_spill, kvg__fine_spill_at(spill, level, column, r));
+}
+
+__device__ static void kvg__fine_pls_store(
+    kvg__fine_pls_state * const state,
+    unsigned * const blend_spill,
+    const unsigned spill,
+    const unsigned level,
+    const unsigned column,
+    const unsigned r,
+    const koi_f32_4 v
+)
+{
+    if (level < KVG__PLS_LEVELS) state->stack[level] = koi_float16x4_pack(v);
+    else kvg__fine_spill_store(blend_spill, kvg__fine_spill_at(spill, level, column, r), v);
+}
+
+// kvg__fine's commands for one pixel (px, py) from p, its value
+__device__ static koi_f32_4 kvg__fine_pixel(
+    const unsigned * const ptcl,
+    kvg__fine_pls_state * const state,
+    unsigned * const blend_spill,
+    const kvg__strip * const strips,
+    koi_utexture2d alphas,
+    koi_utexture2d coverage,
+    koi_utexture2d paints,
+    koi_texture2d ramp,
+    koi_texture2d_array atlas,
+    koi_texture2d masks,
+    koi_utexture2d wind_curves,
+    koi_utexture2d wind_rows,
+    unsigned at,
+    const unsigned spill,
+    const unsigned px,
+    const unsigned py,
+    const unsigned target_height,
+    koi_f32_4 p,
+    const unsigned unorm
+)
+{
+    const unsigned r = py % KVG__WIDE_TILE_HEIGHT;
+    const unsigned y0 = py - r;
+    const unsigned column = px % KVG__WIDE_TILE_WIDTH;
+    const koi_f32_4 clear = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    unsigned depth = 0u;
+    for (;;)
+    {
+        const unsigned command = ptcl[at];
+        if (command == KVG__CMD_END) break;
+        if (command == KVG__CMD_JUMP)
+        {
+            at = ptcl[at + 1u];
+            continue;
+        }
+        if (command == KVG__CMD_BEGIN_LAYER)
+        {
+            kvg__fine_pls_store(state, blend_spill, spill, depth, column, r, p);
+            p = clear;
+            depth++;
+            at += 1u;
+            continue;
+        }
+        if (command == KVG__CMD_RESUME)
+        {
+            // the pass before left the layers' levels and its pixel in place
+            depth = ptcl[at + 1u];
+            at += 2u;
+            p = kvg__fine_pls_load(state, blend_spill, spill, depth, column, r);
+            continue;
+        }
+        if ((command & 0xffu) == KVG__CMD_END_LAYER)
+        {
+            depth--;
+            const unsigned end = ptcl[at + 1u];
+            const unsigned b0 = ptcl[at + 4u];
+            const unsigned b1 = ptcl[at + 5u];
+            float k = 1.0f;
+            if ((command & KVG__CMD_LAYER_CLIP) != 0u)
+            {
+                k = kvg__f32_4_row(kvg__fine_coverage_rows(
+                    strips, ptcl[at + 2u], ptcl[at + 3u], px, y0, target_height, alphas, coverage, masks, wind_curves, wind_rows, r, r + 1u
+                ), r);
+            }
+            at += 6u;
+            const koi_u32_4 t0 = kvg__paint_texel(paints, end, 0u);
+            const unsigned mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
+            const unsigned compose = (t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
+            const float opacity = koi_u32_as_f32(t0.z);
+            const koi_f32_4 back = kvg__fine_pls_load(state, blend_spill, spill, depth, column, r);
+            const kvg_bool inside = px >= (b0 & 0xffffu) && px < (b1 & 0xffffu) && py >= (b0 >> 16u) && py < (b1 >> 16u);
+            if (!inside || k == 0.0f)
+            {
+                p = back;
+                continue;
+            }
+            const koi_f32_4 layer = koi_f32_4_make(p.x * opacity, p.y * opacity, p.z * opacity, p.w * opacity);
+            koi_f32_4 out = kvg__blend(back, layer, mix, compose);
+            if (unorm != 0u) out = koi_f32_4_make(fminf(out.x, 1.0f), fminf(out.y, 1.0f), fminf(out.z, 1.0f), fminf(out.w, 1.0f));
+            p = kvg__f32_4_mix(back, out, k);
+            continue;
+        }
+        const unsigned draw = ptcl[at + 1u];
+        const float a = kvg__f32_4_row(kvg__fine_coverage_rows(
+            strips, ptcl[at + 2u], ptcl[at + 3u], px, y0, target_height, alphas, coverage, masks, wind_curves, wind_rows, r, r + 1u
+        ), r);
+        at += 4u;
+        if (a == 0.0f) continue;
+        const koi_u32_4 t0 = kvg__paint_texel(paints, draw, 0u);
+        const kvg_bool rgba8 = (t0.x & (KVG__PAINT_KIND_MASK | KVG__PAINT_HDR)) == KVG__PAINT_SOLID;
+        const unsigned payload = rgba8 ? t0.y : draw;
+        const unsigned mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
+        koi_f32_2 g = koi_f32_2_make(0.0f, 0.0f);
+        if ((t0.x & KVG__PAINT_KIND_MASK) != KVG__PAINT_SOLID)
+        {
+            const koi_f32_4 x0 = kvg__u32_4_as_f32_4(kvg__paint_texel(paints, draw, 2u));
+            const koi_f32_4 x1 = kvg__u32_4_as_f32_4(kvg__paint_texel(paints, draw, 3u));
+            const float sx = (float)px + 0.5f;
+            const float sy = (float)py + 0.5f;
+            g = koi_f32_2_make(x0.x * sx + x0.y * sy + x0.z, x1.x * sx + x1.y * sy + x1.z);
+        }
+        const koi_f32_4 color = kvg__paint_eval(t0.x, payload, g, paints, atlas, ramp);
+        p = kvg__fine_blend(color, a, p, mix, unorm);
+    }
+    // layers still open (a texture split): their pixel kept for the next
+    // pass, the target shows what they began over
+    if (depth > 0u)
+    {
+        kvg__fine_pls_store(state, blend_spill, spill, depth, column, r, p);
+        p = kvg__fine_pls_load(state, blend_spill, spill, 0u, column, r);
+    }
+    return p;
+}
+
+__fragment__ koi_f32_4 kvg__fine_pls_fs(
+    const kvg__fine_pls_output in,
+    __pixel_local__ kvg__fine_pls_state * const state,
+    const unsigned * const ptcl,
+    __pixel_private__ unsigned * const blend_spill,
+    const kvg__strip * const strips,
+    koi_utexture2d alphas,
+    koi_utexture2d coverage,
+    koi_utexture2d paints,
+    koi_texture2d ramp,
+    koi_texture2d_array atlas,
+    koi_texture2d masks,
+    koi_utexture2d wind_curves,
+    koi_utexture2d wind_rows,
+    const unsigned pass,
+    const unsigned passes_n,
+    const unsigned tiles_n,
+    const unsigned target_height,
+    const unsigned target_mode,
+    const unsigned unorm
+)
+{
+    const unsigned px = (unsigned)koi_frag_coord.x;
+    const unsigned py = (unsigned)koi_frag_coord.y;
+    // a mask is coverage: alpha in every channel
+    const koi_f32_4 v = koi_color_attachment_read(0u);
+    const koi_f32_4 backdrop = target_mode == KVG__FINE_TARGET_MASK ? koi_f32_4_make(v.x, v.x, v.x, v.x) : v;
+    const koi_f32_4 p = kvg__fine_pixel(
+        ptcl, state, blend_spill, strips, alphas, coverage, paints, ramp, atlas, masks, wind_curves, wind_rows,
+        ptcl[pass * tiles_n + in.tile], ptcl[passes_n * tiles_n + in.tile * KVG__PTCL_INITIAL],
+        px, py, target_height, backdrop, unorm
+    );
+    return target_mode == KVG__FINE_TARGET_MASK ? koi_f32_4_make(p.w, p.w, p.w, p.w) : p;
 }
 
 
@@ -14443,7 +14840,7 @@ static kvg_result kvg__device_write_frame(
 
         // the coarse passes' first draws and first coarse draws
         const kvg__passes * const passes = &encoder->scheduler.passes;
-        kvg_u32 * const table = (kvg_u32 *)mems_allocator_alloc(&encoder->allocator, KVG_ALIGNOF(kvg_u32), (passes->len + 1u) * 2u * sizeof(kvg_u32));
+        kvg_u32 * const table = (kvg_u32 *)mems_allocator_alloc(&encoder->allocator, KVG_ALIGNOF(kvg_u32), ((passes->len + 1u) * 2u + passes->len) * sizeof(kvg_u32));
         if (table == KVG_NULL) return kvg_alloc;
         kvg_u32 k = 0u;
         for (hwds_size i = 0; i < passes->len; i++)
@@ -14464,8 +14861,17 @@ static kvg_result kvg__device_write_frame(
         }
         table[k * 2u] = info.draws_n;
         table[k * 2u + 1u] = c;
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_passes, (k + 1u) * 2u * sizeof(kvg_u32), KVG_NULL));
-        KVG_TRY(kvg__gpu_buffer_write(b->coarse_passes, 0, table, (k + 1u) * 2u * sizeof(kvg_u32)));
+        // then each pass's group: the first of the passes it continues
+        kvg_u32 * const groups = table + (k + 1u) * 2u;
+        for (hwds_size i = 0; i < passes->len; i++)
+        {
+            const kvg__pass * const pass = kvg__passes_get(passes, i);
+            if (pass->coarse) groups[pass->k] = pass->continues ? 1u : 0u;
+        }
+        for (kvg_u32 j = 0; j < k; j++) groups[j] = groups[j] != 0u && j > 0u ? groups[j - 1u] : j;
+        const kvg_size table_bytes = ((k + 1u) * 2u + k) * sizeof(kvg_u32);
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_passes, table_bytes, KVG_NULL));
+        KVG_TRY(kvg__gpu_buffer_write(b->coarse_passes, 0, table, table_bytes));
         b->coarse_passes_n = k;
         b->coarse_n = c;
         b->grid_width = device->width;
@@ -14994,6 +15400,9 @@ static kvg_result kvg__device_init(kvg__device * const device, const kvg_options
     device->atlas_height = options->atlas_dimensions.y;
     const koi_backend backend = koi_context_get_backend(KVG_NULL);
     if (backend == KOI_BACKEND_NONE || backend == KOI_BACKEND_CPU) return kvg_ok;
+    koi_limits limits;
+    device->pls = koi_context_get_limits(KVG_NULL, &limits) == KOI_SUCCESS &&
+        limits.color_attachment_read != 0u && limits.pixel_local != 0u && limits.max_pixel_local_bytes >= sizeof(kvg__fine_pls_state);
     if (backend == KOI_BACKEND_GLES20) return kvg_error;
     if (options->overflow_policy > kvg_overflow_policy_rerun) return kvg_error;
     if (koi_format_supported(kvg__target_koi_format(options->target_format)) != KOI_SUCCESS) return kvg_error;
@@ -15222,7 +15631,8 @@ static kvg_result kvg__device_coarse_prepare(kvg__device * const device)
         bump, b->strips, b->coarse_boxes, b->coarse_offsets, b->coarse_table, b->coarse_bitmaps, device->paints, b->ptcl,
         n, passes_n, g.wide_width, g.wide_height, g.wide_width * KVG__WIDE_TILE_WIDTH,
         (unsigned)KVG_MIN(ptcl_bytes / sizeof(kvg_u32), (kvg_size)0xffffffffu),
-        (unsigned)KVG_MIN(blend_bytes / sizeof(kvg_u32), (kvg_size)0xffffffffu)
+        (unsigned)KVG_MIN(blend_bytes / sizeof(kvg_u32), (kvg_size)0xffffffffu),
+        device->pls ? 1u : 0u
     ));
     return kvg_ok;
 }
@@ -15241,6 +15651,32 @@ static kvg_result kvg__device_fine(
     kvg__pass_target t;
     KVG_TRY(kvg__device_pass_target(device, options, pass->target, &t));
     koi_texture * const texture = pass->texture;
+    const unsigned unorm = (options->target_format == kvg_target_format_rgba8 && kvg__draw_tag_target_kind(pass->target) != KVG__TARGET_FILTER) ||
+        t.mode == KVG__FINE_TARGET_MASK ? 1u : 0u;
+    if (device->pls)
+    {
+        const kvg__coarse_grid g = kvg__coarse_grid_of(device);
+        KVG__COARSE_TRY(koi_draw(
+            kvg__fine_pls_vs, kvg__fine_pls_fs,
+            koi_draw_config(
+                .color = {{ t.texture, .layer = t.layer }},
+                .vertex_count = 4,
+                .instance_count = (uint32_t)g.tiles_n,
+                .primitive = KOI_PRIMITIVE_TRIANGLE_STRIP
+            ),
+            (
+                (koi_dptr(const unsigned))b->bump, (koi_dptr(const unsigned))b->ptcl,
+                k, (unsigned)g.tiles_n, g.wide_width, t.width, t.height
+            ),
+            (
+                KOI_PIXEL_LOCAL, (koi_dptr(const unsigned))b->ptcl, b->coarse_blend, b->strips,
+                device->alphas, device->coverage, device->paints, device->ramp,
+                texture != KVG_NULL ? texture : t.atlas, t.masks, device->wind_curves, device->wind_rows,
+                k, b->coarse_passes_n, (unsigned)g.tiles_n, t.height, t.mode, unorm
+            )
+        ));
+        return kvg_ok;
+    }
     if (device->coarse_scratch != KVG_NULL && (device->coarse_scratch_width < b->grid_width || device->coarse_scratch_height < b->grid_height))
     {
         koi_texture_destroy(device->coarse_scratch);
@@ -15273,9 +15709,7 @@ static kvg_result kvg__device_fine(
         t.mode == KVG__FINE_TARGET_LAYER ? device->target : t.texture,
         t.mode == KVG__FINE_TARGET_LAYER ? t.texture : device->atlas_empty,
         device->coarse_scratch,
-        k, b->coarse_passes_n, g.wide_width, (unsigned)g.tiles_n, t.width, t.height, t.mode, t.layer,
-        (options->target_format == kvg_target_format_rgba8 && kvg__draw_tag_target_kind(pass->target) != KVG__TARGET_FILTER) ||
-            t.mode == KVG__FINE_TARGET_MASK ? 1u : 0u
+        k, b->coarse_passes_n, g.wide_width, (unsigned)g.tiles_n, t.width, t.height, t.mode, t.layer, unorm
     ));
     KVG__COARSE_TRY(koi_draw(
         kvg__coarse_copy_vs,
@@ -15402,6 +15836,7 @@ static void kvg__device_release(kvg__device * const device)
     device->coarse_scratch = KVG_NULL;
     device->ramp_rows = 0;
     kvg__device_filters_free(device);
+
 }
 
 static kvg_result kvg__api_write_frame(kvg_api * const api)

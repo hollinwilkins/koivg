@@ -32,6 +32,8 @@ static kvg_api * api;
 static kvg_target_format default_format = kvg_target_format_default;
 // draw_and_check draws with coarse rendering, not the fast path
 static kvg_bool use_coarse;
+// coarse's fine as a kernel even where it could run in the render pass
+static kvg_bool use_compute_fine;
 
 #define KAPPA 0.5522847498f
 static int target_w = 320;
@@ -74,6 +76,7 @@ static void init_api(const kvg_target_format format)
     TEST_ASSERT_EQUAL(kvg_ok, kvg_api_init(&api, &options, required_size, api_buffer, &required_size));
     kvg_set_api(api);
     api->device.force_coarse = use_coarse;
+    if (use_compute_fine) api->device.pls = kvg_false;
     TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
     colors_n = 0;
 }
@@ -1876,8 +1879,23 @@ void test_schedule_interleaves(void)
     }
 }
 
-// a coarse pass binds one external texture: a layer may use one, not two
-void test_coarse_one_texture(void)
+// coarse passes that continue the one before (a texture split)
+static kvg_u32 continuing_passes(void)
+{
+    const kvg__passes * const passes = &api->encoder.scheduler.passes;
+    kvg_u32 n = 0;
+    for (hwds_size i = 0; i < passes->len; i++)
+    {
+        const kvg__pass * const pass = kvg__passes_get(passes, i);
+        if (pass->coarse && pass->continues) n++;
+    }
+    return n;
+}
+
+// A coarse pass binds one external texture: a layer using two is split
+// into passes, its stack suspended between them (deeper than the registers
+// too).
+void test_coarse_textures(void)
 {
     float texels[2 * 2 * 4] = { 1, 0, 0, 1,  0, 1, 0, 1,  0, 0, 1, 1,  1, 1, 1, 1 };
     kvg__host_atlas_copy copy_a, copy_b;
@@ -1902,18 +1920,84 @@ void test_coarse_one_texture(void)
     float * const pixels = draw_and_check();
     free(pixels);
 
+    // two textures inside one layer: a pass each, the layer open across them
     TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
     TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
     colors_n = 0;
     no_stroke();
+    fill_with(rgba(0.3f, 0.3f, 0.3f, 1.0f));
+    record_color(rgba(0.3f, 0.3f, 0.3f, 1.0f));
+    rect_path(0.0f, 0.0f, 320.0f, 200.0f);
     TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    skip_draw();
     fill_texture(&brush_a, copy_a);
     rect_path(20.0f, 20.0f, 100.0f, 100.0f);
     fill_texture(&brush_b, copy_b);
     rect_path(40.0f, 40.0f, 120.0f, 120.0f);
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.5f));
     TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
-    TEST_ASSERT_EQUAL(kvg_error, kvg__api_write_frame(api));
+    skip_draw();
+    float * const split = draw_and_check();
+    free(split);
+    TEST_ASSERT_EQUAL_UINT32(1, continuing_passes());
+
+    // three layers open across the split
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    colors_n = 0;
+    no_stroke();
+    fill_with(rgba(0.3f, 0.2f, 0.1f, 1.0f));
+    record_color(rgba(0.3f, 0.2f, 0.1f, 1.0f));
+    rect_path(0.0f, 0.0f, 320.0f, 200.0f);
+    for (int k = 0; k < 3; k++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+        skip_draw();
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.8f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_mix(k == 1 ? kvg_mix_screen : kvg_mix_normal));
+        fill_texture(&brush_a, copy_a);
+        rect_path(10.0f + 20.0f * (float)k, 10.0f + 15.0f * (float)k, 250.0f - 20.0f * (float)k, 180.0f - 15.0f * (float)k);
+    }
+    fill_texture(&brush_b, copy_b);
+    rect_path(60.0f, 50.0f, 200.0f, 150.0f);
+    for (int k = 0; k < 3; k++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+        skip_draw();
+    }
+    float * const three = draw_and_check();
+    free(three);
+    TEST_ASSERT_EQUAL_UINT32(1, continuing_passes());
+
+    // switches deeper than the registers and pixel-local storage hold,
+    // nested layers each blending
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    colors_n = 0;
+    no_stroke();
+    fill_with(rgba(0.1f, 0.2f, 0.4f, 1.0f));
+    record_color(rgba(0.1f, 0.2f, 0.4f, 1.0f));
+    rect_path(0.0f, 0.0f, 320.0f, 200.0f);
+    for (int k = 0; k < 8; k++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+        skip_draw();
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.9f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_mix(k % 2 == 0 ? kvg_mix_multiply : kvg_mix_screen));
+        fill_texture(k % 2 == 0 ? &brush_a : &brush_b, k % 2 == 0 ? copy_a : copy_b);
+        rect_path(10.0f + 12.0f * (float)k, 10.0f + 8.0f * (float)k, 300.0f - 12.0f * (float)k, 190.0f - 8.0f * (float)k);
+    }
+    for (int k = 0; k < 8; k++)
+    {
+        fill_texture(k % 2 == 0 ? &brush_b : &brush_a, k % 2 == 0 ? copy_b : copy_a);
+        rect_path(100.0f + 10.0f * (float)k, 60.0f, 140.0f + 10.0f * (float)k, 140.0f);
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+        skip_draw();
+    }
+    float * const deep = draw_and_check();
+    free(deep);
+    // A B A B A B A B, then B A B A B A B A: fourteen switches
+    TEST_ASSERT_EQUAL_UINT32(14, continuing_passes());
     koi_texture_destroy(ta);
     koi_texture_destroy(tb);
 }
@@ -2204,6 +2288,37 @@ void test_layer_filter_blur(void)
     TEST_ASSERT_TRUE(edge > 0.4f && edge < 0.6f);
     TEST_ASSERT_TRUE(pixels[((size_t)140 * target_w + 14) * 4 + 3] > 0.0f);
     free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+// a blurred layer and an external texture inside one layer: two textures
+// in one coarse range, split into passes
+void test_layer_filter_with_texture(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    float texels[4] = { 0, 1, 0, 1 };
+    kvg__host_atlas_copy copy;
+    koi_texture * const green = external_texture(KOI_FORMAT_RGBA16_FLOAT, 1, 1, texels, &copy);
+    no_stroke();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.5f));
+    kvg_transform place = KVG_IDENTITY;
+    kvg_transform_scale(&place, 320.0f, 200.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_texture(&(kvg_texture){ .transform = &place, .texture = green }));
+    rect_path(10.0f, 10.0f, 50.0f, 50.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 2.0f }));
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    rect_path(100.0f, 10.0f, 160.0f, 70.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    check_pixel(pixels, 30, 30, 0.0f, 0.5f, 0.0f, 0.5f);
+    check_pixel(pixels, 130, 40, 0.5f, 0.0f, 0.0f, 0.5f);
+    free(pixels);
+    koi_texture_destroy(green);
     TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
 }
 
@@ -2554,6 +2669,32 @@ void test_end_frame_empty(void)
 
 /************** main ****************/
 
+static void run_coarse_tests(void)
+{
+    RUN_TEST(test_draw_order_and_blending);
+    RUN_TEST(test_scene);
+    RUN_TEST(test_hdr_color);
+    RUN_TEST(test_viewport);
+    RUN_TEST(test_rgba8_target);
+    RUN_TEST(test_gradients);
+    RUN_TEST(test_images);
+    RUN_TEST(test_external_textures);
+    RUN_TEST(test_external_texture_array_layer);
+    RUN_TEST(test_rects);
+    RUN_TEST(test_shape_helpers);
+    RUN_TEST(test_blurs);
+    RUN_TEST(test_masks);
+    RUN_TEST(test_winds);
+    RUN_TEST(test_wind_star);
+    RUN_TEST(test_mix_modes);
+    RUN_TEST(test_layers);
+    RUN_TEST(test_destructive_layer);
+    RUN_TEST(test_clips);
+    RUN_TEST(test_schedule_interleaves);
+    RUN_TEST(test_render_targets);
+    RUN_TEST(test_coarse_bins);
+}
+
 int main(void)
 {
     static char coarse_name[64];
@@ -2601,42 +2742,36 @@ int main(void)
         RUN_TEST(test_render_targets);
         RUN_TEST(test_end_frame_targets);
         RUN_TEST(test_layer_filter_blur);
+        RUN_TEST(test_layer_filter_with_texture);
         RUN_TEST(test_cache);
         RUN_TEST(test_text);
-        RUN_TEST(test_coarse_one_texture);
+        RUN_TEST(test_coarse_textures);
         RUN_TEST(test_end_frame_coarse_reruns);
         RUN_TEST(test_analytic_takes_no_alphas);
         RUN_TEST(test_end_frame_reruns);
         RUN_TEST(test_end_frame_next_frame);
         RUN_TEST(test_end_frame_empty);
 
-        // the same frames with coarse rendering
+        // the same frames with coarse rendering: fine in the render pass where
+        // the backend reads attachments, and again as a kernel and a copy
         use_coarse = kvg_true;
-        snprintf(coarse_name, sizeof(coarse_name), "%s (coarse)", backend_name);
+        koi_limits limits;
+        const kvg_bool pls = koi_context_get_limits(KVG_NULL, &limits) == KOI_SUCCESS &&
+            limits.color_attachment_read != 0u && limits.pixel_local != 0u;
+        const char * const name = backend_name;
+        snprintf(coarse_name, sizeof(coarse_name), "%s (coarse%s)", name, pls ? ", in the render pass" : "");
+        printf("pixel-local storage: %u bytes\n", pls ? limits.max_pixel_local_bytes : 0u);
         backend_name = coarse_name;
         printf("GPU backend: %s\n", backend_name);
-        RUN_TEST(test_draw_order_and_blending);
-        RUN_TEST(test_scene);
-        RUN_TEST(test_hdr_color);
-        RUN_TEST(test_viewport);
-        RUN_TEST(test_rgba8_target);
-        RUN_TEST(test_gradients);
-        RUN_TEST(test_images);
-        RUN_TEST(test_external_textures);
-        RUN_TEST(test_external_texture_array_layer);
-        RUN_TEST(test_rects);
-        RUN_TEST(test_shape_helpers);
-        RUN_TEST(test_blurs);
-        RUN_TEST(test_masks);
-        RUN_TEST(test_winds);
-        RUN_TEST(test_wind_star);
-        RUN_TEST(test_mix_modes);
-        RUN_TEST(test_layers);
-        RUN_TEST(test_destructive_layer);
-        RUN_TEST(test_clips);
-        RUN_TEST(test_schedule_interleaves);
-        RUN_TEST(test_render_targets);
-        RUN_TEST(test_coarse_bins);
+        run_coarse_tests();
+        if (pls)
+        {
+            use_compute_fine = kvg_true;
+            snprintf(coarse_name, sizeof(coarse_name), "%s (coarse, kernel)", name);
+            printf("GPU backend: %s\n", backend_name);
+            run_coarse_tests();
+            use_compute_fine = kvg_false;
+        }
         use_coarse = kvg_false;
         koi_context_destroy(gpu);
     }
