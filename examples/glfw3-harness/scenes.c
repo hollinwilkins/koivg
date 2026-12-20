@@ -503,7 +503,7 @@ static void scene_filters(const float t)
     kvg_set_fill(kvg_fill_non_zero);
 
     kvg_push_layer();
-    kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 12.0f });
+    kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 12.0f });
     kvg_set_layer_opacity(0.6f);
     kvg_set_fill_color(rgba(0.0f, 0.0f, 0.0f, 1.0f));
     kvg_draw_rect(110.0f, 120.0f, 320.0f, 200.0f);
@@ -512,7 +512,7 @@ static void scene_filters(const float t)
     kvg_draw_rect(100.0f, 100.0f, 320.0f, 200.0f);
 
     kvg_push_layer();
-    kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 1.0f + 6.0f * (0.5f + 0.5f * sinf(t)) });
+    kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 1.0f + 6.0f * (0.5f + 0.5f * sinf(t)) });
     for (int i = 0; i < 4; i++)
     {
         kvg_set_fill_color(rgba(0.2f + 0.2f * (float)i, 0.3f, 0.9f - 0.2f * (float)i, 1.0f));
@@ -520,12 +520,41 @@ static void scene_filters(const float t)
     }
     kvg_pop_layer();
 
+    // color filters on the same circles, and a card with a drop shadow
+    const kvg_filter colors[6] = {
+        { .kind = kvg_filter_grayscale, .amount = 1.0f },
+        { .kind = kvg_filter_sepia, .amount = 1.0f },
+        { .kind = kvg_filter_invert, .amount = 1.0f },
+        { .kind = kvg_filter_hue_rotate, .amount = t },
+        { .kind = kvg_filter_saturate, .amount = 2.5f },
+        { .kind = kvg_filter_contrast, .amount = 0.4f },
+    };
+    for (int i = 0; i < 6; i++)
+    {
+        kvg_push_layer();
+        kvg_set_layer_filter(&colors[i]);
+        kvg_set_fill_color(rgba(1.0f, 0.5f, 0.1f, 1.0f));
+        circle_path(110.0f + 140.0f * (float)i, 560.0f, 50.0f);
+        kvg_set_fill_color(rgba(0.1f, 0.6f, 1.0f, 1.0f));
+        circle_path(140.0f + 140.0f * (float)i, 590.0f, 30.0f);
+        kvg_pop_layer();
+    }
     kvg_push_layer();
-    kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 3.0f });
+    kvg_set_layer_filter(&(kvg_filter){
+        .kind = kvg_filter_drop_shadow, .amount = 10.0f, .offset = { 12.0f, 16.0f }, .color = rgba(0.0f, 0.0f, 0.2f, 0.6f)
+    });
+    kvg_set_fill_color(rgba(1.0f, 0.95f, 0.85f, 1.0f));
+    kvg_draw_rect(380.0f, 720.0f, 300.0f, 180.0f);
+    kvg_set_fill_color(rgba(0.9f, 0.3f, 0.2f, 1.0f));
+    circle_path(530.0f, 810.0f, 60.0f);
+    kvg_pop_layer();
+
+    kvg_push_layer();
+    kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 3.0f });
     kvg_set_fill_color(rgba(1.0f, 0.5f, 0.1f, 1.0f));
     circle_path(700.0f, 250.0f, 120.0f);
     kvg_push_layer();
-    kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 10.0f });
+    kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 10.0f });
     kvg_set_fill_color(rgba(0.1f, 0.6f, 1.0f, 1.0f));
     circle_path(760.0f, 300.0f, 70.0f);
     kvg_pop_layer();
@@ -543,7 +572,7 @@ const harness_scene harness_scenes[] = {
     { "gradients", "linear, radial and sweep gradients in each extend mode", scene_gradients },
     { "textures", "external textures (8-bit and float) interleaved with an atlas image", scene_textures },
     { "coverage", "analytic coverage: rects, blurs (a ring, inverted), masks, winds", scene_coverage },
-    { "filters", "blurred layers: a shadow, an animated blur, nested blurs", scene_filters },
+    { "filters", "layer filters: blurs (animated, nested), color filters, a drop shadow", scene_filters },
 };
 
 const int harness_scenes_n = (int)(sizeof(harness_scenes) / sizeof(harness_scenes[0]));

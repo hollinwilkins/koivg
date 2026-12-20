@@ -475,6 +475,8 @@ int main(int argc, char ** argv)
         .max_dimensions = { .x = HARNESS_SIZE, .y = HARNESS_SIZE },
         .target_format = h.format,
         .overflow_policy = policy,
+        // the filters scene's blurred and shadowed layers
+        .max_filter_layers = 8,
     };
     kvg_api * api = NULL;
     if (kvg_api_init_alloc(&api, &options, &mems_system_allocator) != kvg_ok)

@@ -313,6 +313,18 @@ static float * composite(const kvg__bump bump)
             const unsigned mix = (paint.t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
             const unsigned compose = (paint.t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
             const float opacity = koi_u32_as_f32(paint.t0.z);
+            if ((paint.t0.x & KVG__PAINT_LAYER_FILTER) != 0u)
+            {
+                const koi_f32_4 fr = kvg__u32_4_as_f32_4(paint.t1);
+                const koi_f32_4 fg = kvg__u32_4_as_f32_4(paint.t2);
+                const koi_f32_4 fb = kvg__u32_4_as_f32_4(paint.t3);
+                for (size_t i = 0; i < pixels_n; i++)
+                {
+                    float * const q = &pixels[i * 4];
+                    const koi_f32_4 f = kvg__color_apply(koi_f32_4_make(q[0], q[1], q[2], q[3]), fr, fg, fb, koi_u32_as_f32(paint.t0.w));
+                    q[0] = f.x, q[1] = f.y, q[2] = f.z, q[3] = f.w;
+                }
+            }
             float * const back = stack[--depth];
             for (size_t i = 0; i < pixels_n; i++)
             {
@@ -2211,7 +2223,7 @@ void test_layer_filter_blur(void)
 {
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
     no_stroke();
-    const kvg_filter blur4 = { .kind = kvg_filter_blur, .stddev = 4.0f };
+    const kvg_filter blur4 = { .kind = kvg_filter_blur, .amount = 4.0f };
 
     TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&blur4));
@@ -2229,16 +2241,16 @@ void test_layer_filter_blur(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
     TEST_ASSERT_EQUAL(kvg_ok, kvg_scale(2.0f, 2.0f));
     TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 1.5f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 1.5f }));
     fill_with(rgba(0.0f, 0.0f, 1.0f, 1.0f));
     rect_path(90.0f, 10.0f, 110.0f, 30.0f);
     TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
     TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
 
     TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 2.0f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 2.0f }));
     TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 2.0f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 2.0f }));
     fill_with(rgba(1.0f, 1.0f, 1.0f, 1.0f));
     rect_path(20.0f, 120.0f, 60.0f, 160.0f);
     TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
@@ -2307,7 +2319,7 @@ void test_layer_filter_with_texture(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_texture(&(kvg_texture){ .transform = &place, .texture = green }));
     rect_path(10.0f, 10.0f, 50.0f, 50.0f);
     TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 2.0f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 2.0f }));
     fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
     rect_path(100.0f, 10.0f, 160.0f, 70.0f);
     TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
@@ -2319,6 +2331,120 @@ void test_layer_filter_with_texture(void)
     check_pixel(pixels, 130, 40, 0.5f, 0.0f, 0.0f, 0.5f);
     free(pixels);
     koi_texture_destroy(green);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+// a layer filtered by filters, one rect of color in it
+static void filtered_rect(const kvg_filter * const filters, const kvg_size n, const float x, const kvg_color color)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    skip_draw();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filters(filters, n));
+    fill_with(color);
+    record_color(color);
+    rect_path(x, 20.0f, x + 30.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    skip_draw();
+}
+
+// Color filters (CSS's matrices on unpremultiplied, linear color), applied
+// as their layers end, alone and chained.
+void test_layer_color_filters(void)
+{
+    no_stroke();
+    const float pi = 3.14159265f;
+    filtered_rect(&(kvg_filter){ .kind = kvg_filter_grayscale, .amount = 1.0f }, 1, 0.0f, rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    filtered_rect(&(kvg_filter){ .kind = kvg_filter_invert, .amount = 1.0f }, 1, 35.0f, rgba(0.2f, 0.4f, 0.6f, 1.0f));
+    const kvg_filter chain[2] = { { .kind = kvg_filter_brightness, .amount = 0.5f }, { .kind = kvg_filter_contrast, .amount = 2.0f } };
+    filtered_rect(chain, 2, 70.0f, rgba(0.8f, 0.6f, 1.0f, 1.0f));
+    filtered_rect(&(kvg_filter){ .kind = kvg_filter_opacity, .amount = 0.5f }, 1, 105.0f, rgba(1.0f, 0.0f, 0.0f, 0.5f));
+    filtered_rect(&(kvg_filter){ .kind = kvg_filter_sepia, .amount = 1.0f }, 1, 140.0f, rgba(1.0f, 1.0f, 1.0f, 1.0f));
+    filtered_rect(&(kvg_filter){ .kind = kvg_filter_hue_rotate, .amount = pi }, 1, 175.0f, rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    filtered_rect(&(kvg_filter){ .kind = kvg_filter_saturate, .amount = 0.0f }, 1, 210.0f, rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    // half the way to gray, then the layer's own opacity
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    skip_draw();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_grayscale, .amount = 0.5f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.5f));
+    fill_with(rgba(0.0f, 1.0f, 0.0f, 1.0f));
+    record_color(rgba(0.0f, 1.0f, 0.0f, 1.0f));
+    rect_path(245.0f, 20.0f, 275.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    skip_draw();
+
+    float * const pixels = draw_and_check();
+    check_pixel(pixels, 15, 40, 0.2126f, 0.2126f, 0.2126f, 1.0f);
+    check_pixel(pixels, 50, 40, 0.8f, 0.6f, 0.4f, 1.0f);
+    check_pixel(pixels, 85, 40, 0.3f, 0.1f, 0.5f, 1.0f);
+    check_pixel(pixels, 120, 40, 0.25f, 0.0f, 0.0f, 0.25f);
+    check_pixel(pixels, 155, 40, 1.351f, 1.203f, 0.937f, 1.0f);
+    check_pixel(pixels, 190, 40, 0.0f, 0.426f, 0.426f, 1.0f);
+    check_pixel(pixels, 225, 40, 0.213f, 0.213f, 0.213f, 1.0f);
+    // green half grayed: (0.3576, 0.8576, 0.3576), at half opacity
+    check_pixel(pixels, 260, 40, 0.1788f, 0.4288f, 0.1788f, 0.5f);
+    free(pixels);
+}
+
+// Filters on a slice: a chain around a blur (grayscale, blur, invert), a
+// drop shadow (sharp, then blurred), each against a discrete gaussian.
+void test_layer_filter_steps(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    no_stroke();
+    const kvg_filter chain[3] = {
+        { .kind = kvg_filter_grayscale, .amount = 1.0f },
+        { .kind = kvg_filter_blur, .amount = 2.0f },
+        { .kind = kvg_filter_invert, .amount = 1.0f },
+    };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filters(chain, 3));
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    rect_path(20.0f, 20.0f, 60.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+
+    const kvg_color shade = rgba(0.0f, 0.0f, 1.0f, 0.5f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){
+        .kind = kvg_filter_drop_shadow, .amount = 0.0f, .offset = { 10.0f, 8.0f }, .color = shade
+    }));
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    rect_path(100.0f, 20.0f, 140.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){
+        .kind = kvg_filter_drop_shadow, .amount = 3.0f, .offset = { 10.0f, 8.0f }, .color = shade
+    }));
+    fill_with(rgba(0.0f, 1.0f, 0.0f, 1.0f));
+    rect_path(200.0f, 20.0f, 240.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    // the chain: gray 0.2126 blurred, inverted (premultiplied by its alpha)
+    const int xs[] = { 15, 19, 20, 22, 40, 58, 60, 64 };
+    for (size_t i = 0; i < sizeof(xs) / sizeof(xs[0]); i++)
+    {
+        const float a = blurred_step(xs[i], 20, 60, 2.0f) * blurred_step(40, 20, 60, 2.0f);
+        const float v = a > 0.0f ? 0.7874f * a : 0.0f;
+        check_pixel(pixels, xs[i], 40, v, v, v, a);
+    }
+    // sharp: the layer, its shadow out from under it, nothing past
+    check_pixel(pixels, 120, 40, 1.0f, 0.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 145, 64, 0.0f, 0.0f, 0.5f, 0.5f);
+    check_pixel(pixels, 105, 25, 1.0f, 0.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 152, 40, 0.0f, 0.0f, 0.0f, 0.0f);
+    check_pixel(pixels, 105, 66, 0.0f, 0.0f, 0.0f, 0.0f);
+    // blurred: the shadow (moved 10, 8) where the layer isn't
+    const int sx[] = { 240, 244, 248, 252 };
+    for (size_t i = 0; i < sizeof(sx) / sizeof(sx[0]); i++)
+    {
+        const float a = 0.5f * blurred_step(sx[i], 210, 250, 3.0f) * blurred_step(50, 28, 68, 3.0f);
+        check_pixel(pixels, sx[i], 50, 0.0f, 0.0f, a, a);
+    }
+    check_pixel(pixels, 220, 40, 0.0f, 1.0f, 0.0f, 1.0f);
+    free(pixels);
     TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
 }
 
@@ -2671,6 +2797,7 @@ void test_end_frame_empty(void)
 
 static void run_coarse_tests(void)
 {
+    RUN_TEST(test_layer_color_filters);
     RUN_TEST(test_draw_order_and_blending);
     RUN_TEST(test_scene);
     RUN_TEST(test_hdr_color);
@@ -2743,6 +2870,8 @@ int main(void)
         RUN_TEST(test_end_frame_targets);
         RUN_TEST(test_layer_filter_blur);
         RUN_TEST(test_layer_filter_with_texture);
+        RUN_TEST(test_layer_color_filters);
+        RUN_TEST(test_layer_filter_steps);
         RUN_TEST(test_cache);
         RUN_TEST(test_text);
         RUN_TEST(test_coarse_textures);

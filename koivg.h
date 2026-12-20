@@ -1100,26 +1100,53 @@ KVG_EXPORT kvg_result kvg_set_layer_mix(kvg_mix mix);
 KVG_EXPORT kvg_result kvg_set_layer_compose(kvg_compose compose);
 
 // A filter applied to a layer's own contents (not what's behind it) before
-// it's blended. blur: a gaussian with stddev in the layer's units.
+// it's blended, as CSS's filter functions (amount):
+// - blur: a gaussian, amount its stddev in the layer's units
+// - brightness: color times amount (0 black, 1 unchanged)
+// - contrast: (color - 0.5) times amount plus 0.5
+// - grayscale, sepia, invert: that much toward it (0 to 1)
+// - saturate: saturation times amount (0 gray, 1 unchanged)
+// - hue_rotate: hues turned by amount radians
+// - opacity: alpha times amount (0 to 1)
+// - drop_shadow: the layer over its alpha blurred (amount its stddev),
+//   moved by offset (the layer's units) and tinted color
+// The color filters are CSS's matrices on linear, unpremultiplied color
+// (koivg is linear), clamped below at 0; consecutive ones are applied as one.
 typedef enum kvg_filter_kind_enum
 {
     kvg_filter_none = 0,
     kvg_filter_blur = 1,
+    kvg_filter_brightness = 2,
+    kvg_filter_contrast = 3,
+    kvg_filter_grayscale = 4,
+    kvg_filter_hue_rotate = 5,
+    kvg_filter_invert = 6,
+    kvg_filter_opacity = 7,
+    kvg_filter_saturate = 8,
+    kvg_filter_sepia = 9,
+    kvg_filter_drop_shadow = 10,
 } kvg_filter_kind_enum;
 typedef kvg_u32 kvg_filter_kind;
 
 typedef struct kvg_filter
 {
     kvg_filter_kind kind;
-    float stddev;
+    float amount;
+    // drop_shadow
+    kvg_point offset;
+    kvg_color color;
 } kvg_filter;
 
-// Filters the innermost layer: call it right after kvg_push_layer, before
-// the layer draws anything. The layer's contents render into a slice of a
-// target-sized texture (kvg_options.max_filter_layers a frame), are
-// filtered there, and are drawn back with the layer's blend and opacity.
-// Not inside kvg_push_target.
+// Filters the innermost layer with filters, in order (CSS's filter list,
+// at most KVG_MAX_FILTERS): call it once, right after kvg_push_layer, before
+// the layer draws anything. Color filters alone apply as the layer ends.
+// With a blur or drop shadow, the layer's contents render into a slice of a target-sized
+// texture (kvg_options.max_filter_layers a frame), are filtered there, and
+// are drawn back with the layer's blend and opacity; not inside
+// kvg_push_target.
+KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * filters, kvg_size filters_n);
 KVG_EXPORT kvg_result kvg_set_layer_filter(const kvg_filter * filter);
+#define KVG_MAX_FILTERS 16
 
 KVG_EXPORT kvg_result kvg_begin_path();
 KVG_EXPORT kvg_result kvg_end_path();
@@ -1433,7 +1460,10 @@ typedef enum kvg__draw_tag_enum
     kvg__draw_tag_target_layer_mask = 0xffu << 11u,
     kvg__draw_tag_target_bits = (0x3u << 9u) | (0xffu << 11u),
 
-    // bits 19-23 - reserved
+    // bit 19 - an end whose layer has a color filter (13 more paint words)
+    kvg__draw_tag_filter = 1u << 19u,
+
+    // bits 20-23 - reserved
 
     // bits 24-31 - blend: mix in 24-27, compose in 28-31. 0 = normal +
     // src-over, the only blend the fast path supports.
@@ -1461,9 +1491,10 @@ __host__ __device__ static kvg_u32 kvg__draw_tag_paint_size(const kvg__draw_tag 
 
     switch (kind)
     {
-        // a layer begin's opacity; an end's begin draw index
-        case kvg__draw_tag_begin_layer:
-        case kvg__draw_tag_end_layer: return 1;
+        // a layer begin's opacity; an end's begin draw index, then its color
+        // filter's k and rows
+        case kvg__draw_tag_begin_layer: return 1;
+        case kvg__draw_tag_end_layer: return (tag & kvg__draw_tag_filter) != 0u ? 14 : 1;
         case kvg__draw_tag_none: return opacity;
         case kvg__draw_tag_solid: return ((tag & kvg__draw_tag_hdr) ? 2 : 1) + opacity;
         default: return 1 + opacity;
@@ -1610,6 +1641,8 @@ typedef struct kvg__paint
 #define KVG__PAINT_COMPOSE_SHIFT 16u
 #define KVG__PAINT_COMPOSE_MASK (0xfu << 16u)
 #define KVG__PAINT_LAYER_CLIP (1u << 8u)
+// an end's color filter: t0.w its alpha scale (f32 bits), t1 to t3 its rows
+#define KVG__PAINT_LAYER_FILTER (1u << 11u)
 // a coarse draw (the fast path skips it) and its mix (kvg_mix)
 #define KVG__PAINT_MIX_SHIFT 24u
 #define KVG__PAINT_MIX_MASK (0xfu << 24u)
@@ -1970,8 +2003,19 @@ typedef enum kvg__encoder_bits_enum
 #define HWDS_ITEM koi_texture *
 #include "hw_ds.h"
 
+// A color filter (or several applied as one) on unpremultiplied color:
+// rgb' = rows (r, g, b: 3 coefficients and an offset) times rgb, alpha' =
+// k alpha.
+typedef struct kvg__color_matrix
+{
+    float r[4];
+    float g[4];
+    float b[4];
+    float k;
+} kvg__color_matrix;
+
 // an open layer: its blend is set inside it and written into its begin
-// when it ends
+// when it ends; color filters applied as it ends
 typedef struct kvg__layer
 {
     kvg__draw_tag * begin_tag;
@@ -1981,6 +2025,8 @@ typedef struct kvg__layer
     kvg_compose compose;
     float opacity;
     kvg_bool clip;
+    kvg_bool filter;
+    kvg__color_matrix matrix;
 } kvg__layer;
 
 #define HWDS_SEGMENT_LIST_DECLARATION
@@ -2100,6 +2146,20 @@ typedef kvg_u32 kvg__path_builder_state;
 // A filtered layer: its slice of a filter texture, nesting depth (from
 // 1), the scopes open when it was filtered, its filter in target pixels,
 // and the target pixels it covers once filtered (x0 >= x1: nothing).
+// A filtered layer's step on its slice, in order: a blur or a drop shadow
+// (target pixels), with the color filters before it (pre, for the first
+// step) and after it (post).
+typedef struct kvg__filter_step
+{
+    kvg_filter_kind kind;
+    float sigma_x, sigma_y;
+    kvg_i32 radius_x, radius_y;
+    kvg_i32 dx, dy;
+    kvg_color color;
+    kvg_bool has_pre, has_post;
+    kvg__color_matrix pre, post;
+} kvg__filter_step;
+
 typedef struct kvg__filter_layer
 {
     // which filter texture (depth & 1: a depth draws its deeper layers back
@@ -2108,9 +2168,10 @@ typedef struct kvg__filter_layer
     kvg_u32 slice;
     kvg_u32 depth;
     kvg_size scopes_len;
-    kvg_filter_kind kind;
-    float sigma_x, sigma_y;
-    kvg_i32 radius_x, radius_y;
+    kvg__filter_step steps[KVG_MAX_FILTERS];
+    kvg_u32 steps_n;
+    // how far the steps reach past its contents
+    kvg_i32 reach_x, reach_y;
     kvg_i32 x0, y0, x1, y1;
 } kvg__filter_layer;
 
@@ -2371,6 +2432,8 @@ typedef struct kvg__device
     // horizontal pass
     koi_texture2d_array filters[2];
     koi_texture2d filter_scratch;
+    // a drop shadow's copy of the layer
+    koi_texture2d filter_scratch2;
     kvg_u32 filters_slices;
     // what fine draws, rgba16float, the size of the largest target drawn into
     koi_texture2d coarse_scratch;
@@ -5574,7 +5637,7 @@ static kvg_result kvg__encoder_end_layer(kvg__encoder * const encoder)
     KVG_ASSERT(layer.mix <= (kvg__draw_tag_mix_mask >> kvg__draw_tag_mix_shift));
     KVG_ASSERT(layer.compose <= (kvg__draw_tag_compose_mask >> kvg__draw_tag_compose_shift));
 
-    if (!layer.clip && layer.mix == kvg_mix_normal && layer.compose == kvg_compose_src_over && opacity >= 1.0f)
+    if (!layer.clip && !layer.filter && layer.mix == kvg_mix_normal && layer.compose == kvg_compose_src_over && opacity >= 1.0f)
     {
         // none with OPACITY keeps the begin's word
         *layer.begin_tag = kvg__draw_tag_none | kvg__draw_tag_opacity | encoder->target;
@@ -5593,10 +5656,18 @@ static kvg_result kvg__encoder_end_layer(kvg__encoder * const encoder)
     *coverage_tag = kvg__coverage_tag_none;
     kvg__draw_tag * const draw_tag = kvg__draw_tags_append_alloc(&encoder->draw_tags, &encoder->allocator);
     if (draw_tag == KVG_NULL) return kvg_alloc;
-    *draw_tag = kvg__draw_tag_end_layer | kvg__draw_tag_coarse | (layer.clip ? kvg__draw_tag_clip : 0u) | blend | encoder->target;
+    *draw_tag = kvg__draw_tag_end_layer | kvg__draw_tag_coarse | (layer.clip ? kvg__draw_tag_clip : 0u) | blend | encoder->target |
+        (layer.filter ? kvg__draw_tag_filter : 0u);
     encoder->layers_n++;
     KVG_TRY(kvg__scheduler_coarse(&encoder->scheduler, &encoder->allocator, layer.begin, (kvg_u32)encoder->draw_tags.len));
-    return kvg__encoder_push_paint_words(encoder, 1, &layer.begin);
+    if (!layer.filter) return kvg__encoder_push_paint_words(encoder, 1, &layer.begin);
+    kvg_u32 words[14];
+    words[0] = layer.begin;
+    KVG_MEMCPY(&words[1], &layer.matrix.k, 4);
+    KVG_MEMCPY(&words[2], layer.matrix.r, 16);
+    KVG_MEMCPY(&words[6], layer.matrix.g, 16);
+    KVG_MEMCPY(&words[10], layer.matrix.b, 16);
+    return kvg__encoder_push_paint_words(encoder, 14, words);
 }
 
 // a clip's coverage entry (a fill of the path pushed after it) and its begin
@@ -10283,27 +10354,193 @@ KVG_EXPORT kvg_result kvg_set_layer_compose(const kvg_compose compose)
     return kvg_set_layer_blend(layer->mix, compose);
 }
 
+static kvg__color_matrix kvg__color_matrix_identity(void)
+{
+    return (kvg__color_matrix){ { 1, 0, 0, 0 }, { 0, 1, 0, 0 }, { 0, 0, 1, 0 }, 1.0f };
+}
+
+// rows from a 3x3 (row-major) and an offset
+static kvg__color_matrix kvg__color_matrix_make(const float m[9], const float offset)
+{
+    return (kvg__color_matrix){
+        { m[0], m[1], m[2], offset }, { m[3], m[4], m[5], offset }, { m[6], m[7], m[8], offset }, 1.0f
+    };
+}
+
+// CSS's matrices (Filter Effects, its shorthands)
+static kvg__color_matrix kvg__color_matrix_of(const kvg_filter * const f)
+{
+    const float a = f->amount;
+    const float u = 1.0f - fminf(fmaxf(a, 0.0f), 1.0f);
+    switch (f->kind)
+    {
+        case kvg_filter_brightness:
+        {
+            const float m[9] = { fmaxf(a, 0.0f), 0, 0, 0, fmaxf(a, 0.0f), 0, 0, 0, fmaxf(a, 0.0f) };
+            return kvg__color_matrix_make(m, 0.0f);
+        }
+        case kvg_filter_contrast:
+        {
+            const float c = fmaxf(a, 0.0f);
+            const float m[9] = { c, 0, 0, 0, c, 0, 0, 0, c };
+            return kvg__color_matrix_make(m, 0.5f - 0.5f * c);
+        }
+        case kvg_filter_invert:
+        {
+            const float v = 1.0f - u;
+            const float m[9] = { 1.0f - 2.0f * v, 0, 0, 0, 1.0f - 2.0f * v, 0, 0, 0, 1.0f - 2.0f * v };
+            return kvg__color_matrix_make(m, v);
+        }
+        case kvg_filter_grayscale:
+        {
+            const float m[9] = {
+                0.2126f + 0.7874f * u, 0.7152f - 0.7152f * u, 0.0722f - 0.0722f * u,
+                0.2126f - 0.2126f * u, 0.7152f + 0.2848f * u, 0.0722f - 0.0722f * u,
+                0.2126f - 0.2126f * u, 0.7152f - 0.7152f * u, 0.0722f + 0.9278f * u,
+            };
+            return kvg__color_matrix_make(m, 0.0f);
+        }
+        case kvg_filter_sepia:
+        {
+            const float m[9] = {
+                0.393f + 0.607f * u, 0.769f - 0.769f * u, 0.189f - 0.189f * u,
+                0.349f - 0.349f * u, 0.686f + 0.314f * u, 0.168f - 0.168f * u,
+                0.272f - 0.272f * u, 0.534f - 0.534f * u, 0.131f + 0.869f * u,
+            };
+            return kvg__color_matrix_make(m, 0.0f);
+        }
+        case kvg_filter_saturate:
+        {
+            const float v = fmaxf(a, 0.0f);
+            const float m[9] = {
+                0.213f + 0.787f * v, 0.715f - 0.715f * v, 0.072f - 0.072f * v,
+                0.213f - 0.213f * v, 0.715f + 0.285f * v, 0.072f - 0.072f * v,
+                0.213f - 0.213f * v, 0.715f - 0.715f * v, 0.072f + 0.928f * v,
+            };
+            return kvg__color_matrix_make(m, 0.0f);
+        }
+        case kvg_filter_hue_rotate:
+        {
+            const float c = cosf(a);
+            const float n = sinf(a);
+            const float m[9] = {
+                0.213f + c * 0.787f - n * 0.213f, 0.715f - c * 0.715f - n * 0.715f, 0.072f - c * 0.072f + n * 0.928f,
+                0.213f - c * 0.213f + n * 0.143f, 0.715f + c * 0.285f + n * 0.140f, 0.072f - c * 0.072f - n * 0.283f,
+                0.213f - c * 0.213f - n * 0.787f, 0.715f - c * 0.715f + n * 0.715f, 0.072f + c * 0.928f + n * 0.072f,
+            };
+            return kvg__color_matrix_make(m, 0.0f);
+        }
+        case kvg_filter_opacity:
+        {
+            kvg__color_matrix m = kvg__color_matrix_identity();
+            m.k = 1.0f - u;
+            return m;
+        }
+        default: return kvg__color_matrix_identity();
+    }
+}
+
+// first then second
+static kvg__color_matrix kvg__color_matrix_then(const kvg__color_matrix * const first, const kvg__color_matrix * const second)
+{
+    const float * const f[3] = { first->r, first->g, first->b };
+    const float * const s2[3] = { second->r, second->g, second->b };
+    kvg__color_matrix out;
+    float * const o[3] = { out.r, out.g, out.b };
+    for (int i = 0; i < 3; i++)
+    {
+        for (int j = 0; j < 3; j++) o[i][j] = s2[i][0] * f[0][j] + s2[i][1] * f[1][j] + s2[i][2] * f[2][j];
+        o[i][3] = s2[i][0] * f[0][3] + s2[i][1] * f[1][3] + s2[i][2] * f[2][3] + s2[i][3];
+    }
+    out.k = first->k * second->k;
+    return out;
+}
+
 KVG_EXPORT kvg_result kvg_set_layer_filter(const kvg_filter * const filter)
+{
+    return kvg_set_layer_filters(filter, 1u);
+}
+
+KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * const filters, const kvg_size filters_n)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
-    KVG_ENSURE_GUARD(api, kvg_error, filter != KVG_NULL && filter->kind == kvg_filter_blur);
+    KVG_ENSURE_GUARD(api, kvg_error, filters != KVG_NULL && filters_n > 0u && filters_n <= KVG_MAX_FILTERS);
+    for (kvg_size i = 0; i < filters_n; i++)
+    {
+        KVG_ENSURE_GUARD(api, kvg_error, filters[i].kind >= kvg_filter_blur && filters[i].kind <= kvg_filter_drop_shadow);
+    }
     KVG_ENSURE_GUARD(api, kvg_error, api->scopes.len > 1 && kvg__api_get_current_scope()->kind == kvg__scope_kind_layer);
-    // once a layer, before it draws, and not in a target
+    // once a layer, before it draws
     KVG_ENSURE_GUARD(api, kvg_error, kvg__api_current_filter(api) == KVG_NULL);
-    const kvg__layer * const layer = kvg__encoder_top_layer(&api->encoder);
-    KVG_ENSURE_GUARD(api, kvg_error, layer != KVG_NULL && !layer->clip && layer->begin + 1u == api->encoder.draw_tags.len);
+    kvg__layer * const layer = kvg__encoder_top_layer(&api->encoder);
+    KVG_ENSURE_GUARD(api, kvg_error, layer != KVG_NULL && !layer->clip && !layer->filter && layer->begin + 1u == api->encoder.draw_tags.len);
+
+    // the steps on a slice (blurs, shadows), the color filters folded
+    // between them; along the target's axes
+    const kvg_transform * const t = &kvg__api_get_current_scope()->transform;
+    const float scale_x = sqrtf(t->c[0] * t->c[0] + t->c[2] * t->c[2]);
+    const float scale_y = sqrtf(t->c[1] * t->c[1] + t->c[3] * t->c[3]);
+    kvg__filter_step steps[KVG_MAX_FILTERS];
+    kvg_u32 steps_n = 0;
+    kvg__color_matrix m = kvg__color_matrix_identity();
+    kvg_bool has_m = kvg_false;
+    for (kvg_size i = 0; i < filters_n; i++)
+    {
+        const kvg_filter * const f = &filters[i];
+        if (f->kind != kvg_filter_blur && f->kind != kvg_filter_drop_shadow)
+        {
+            const kvg__color_matrix c = kvg__color_matrix_of(f);
+            m = kvg__color_matrix_then(&m, &c);
+            has_m = kvg_true;
+            continue;
+        }
+        const float stddev = fmaxf(f->amount, 0.0f);
+        kvg__filter_step step = {
+            .kind = f->kind,
+            .sigma_x = stddev * scale_x,
+            .sigma_y = stddev * scale_y,
+            .color = f->color,
+        };
+        // a blur that blurs nothing does nothing
+        if (f->kind == kvg_filter_blur && step.sigma_x < 0.1f && step.sigma_y < 0.1f) continue;
+        step.radius_x = step.sigma_x < 0.1f ? 0 : (kvg_i32)fminf(ceilf(3.0f * step.sigma_x), (float)KVG__BLUR_MAX_RADIUS);
+        step.radius_y = step.sigma_y < 0.1f ? 0 : (kvg_i32)fminf(ceilf(3.0f * step.sigma_y), (float)KVG__BLUR_MAX_RADIUS);
+        if (f->kind == kvg_filter_drop_shadow)
+        {
+            step.dx = (kvg_i32)roundf(t->c[0] * f->offset.x + t->c[2] * f->offset.y);
+            step.dy = (kvg_i32)roundf(t->c[1] * f->offset.x + t->c[3] * f->offset.y);
+        }
+        if (steps_n == 0)
+        {
+            step.pre = m;
+            step.has_pre = has_m;
+        }
+        else
+        {
+            steps[steps_n - 1u].post = m;
+            steps[steps_n - 1u].has_post = has_m;
+        }
+        m = kvg__color_matrix_identity();
+        has_m = kvg_false;
+        steps[steps_n++] = step;
+    }
+
+    // color filters alone: applied as the layer ends
+    if (steps_n == 0)
+    {
+        layer->filter = has_m;
+        layer->matrix = m;
+        return kvg_ok;
+    }
+    steps[steps_n - 1u].post = m;
+    steps[steps_n - 1u].has_post = has_m;
+
     KVG_ENSURE_GUARD(api, kvg_error, api->target_kind == kvg_target_main);
     KVG_ENSURE_GUARD(api, kvg_error, api->filter_depth < KVG__MAX_FILTER_DEPTH);
     KVG_ENSURE_GUARD(api, kvg_error, api->filter_layers_n < api->options.max_filter_layers);
     KVG_ENSURE_GUARD(api, kvg_error, api->device.active);
-
-    // the stddev along the target's axes
-    const kvg_transform * const t = &kvg__api_get_current_scope()->transform;
-    const float stddev = fmaxf(filter->stddev, 0.0f);
-    const float sigma_x = stddev * sqrtf(t->c[0] * t->c[0] + t->c[2] * t->c[2]);
-    const float sigma_y = stddev * sqrtf(t->c[1] * t->c[1] + t->c[3] * t->c[3]);
 
     const kvg_u32 index = api->filter_layers_n++;
     const kvg_u32 texture = (api->filter_depth + 1u) & 1u;
@@ -10313,12 +10550,14 @@ KVG_EXPORT kvg_result kvg_set_layer_filter(const kvg_filter * const filter)
         .slice = api->filter_slices[texture]++,
         .depth = api->filter_depth + 1u,
         .scopes_len = api->scopes.len,
-        .kind = filter->kind,
-        .sigma_x = sigma_x,
-        .sigma_y = sigma_y,
-        .radius_x = (kvg_i32)fminf(ceilf(3.0f * sigma_x), (float)KVG__BLUR_MAX_RADIUS),
-        .radius_y = (kvg_i32)fminf(ceilf(3.0f * sigma_y), (float)KVG__BLUR_MAX_RADIUS),
+        .steps_n = steps_n,
     };
+    for (kvg_u32 i = 0; i < steps_n; i++)
+    {
+        f->steps[i] = steps[i];
+        f->reach_x += steps[i].radius_x + (steps[i].dx < 0 ? -steps[i].dx : steps[i].dx);
+        f->reach_y += steps[i].radius_y + (steps[i].dy < 0 ? -steps[i].dy : steps[i].dy);
+    }
     api->filter_stack[api->filter_depth++] = index;
 
     // its draws into its slice, in its depth's encoder: layers and clips
@@ -10348,10 +10587,10 @@ static kvg_result kvg__api_end_filter(kvg_api * const api, kvg__filter_layer * c
     const float vy0 = (float)api->viewport.y;
     const float vx1 = vx0 + (float)api->viewport.width;
     const float vy1 = vy0 + (float)api->viewport.height;
-    f->x0 = (kvg_i32)fmaxf(floorf(bounds.min.x) - (float)f->radius_x, vx0);
-    f->y0 = (kvg_i32)fmaxf(floorf(bounds.min.y) - (float)f->radius_y, vy0);
-    f->x1 = (kvg_i32)fminf(ceilf(bounds.max.x) + (float)f->radius_x, vx1);
-    f->y1 = (kvg_i32)fminf(ceilf(bounds.max.y) + (float)f->radius_y, vy1);
+    f->x0 = (kvg_i32)fmaxf(floorf(bounds.min.x) - (float)f->reach_x, vx0);
+    f->y0 = (kvg_i32)fmaxf(floorf(bounds.min.y) - (float)f->reach_y, vy0);
+    f->x1 = (kvg_i32)fminf(ceilf(bounds.max.x) + (float)f->reach_x, vx1);
+    f->y1 = (kvg_i32)fminf(ceilf(bounds.max.y) + (float)f->reach_y, vy1);
     if (f->x0 >= f->x1 || f->y0 >= f->y1) return kvg_ok;
 
     KVG_TRY_GUARD(api, kvg__device_filters_reserve(&api->device, f->texture));
@@ -12470,6 +12709,15 @@ __host__ __device__ static kvg__paint kvg__paint_decode(
         else
         {
             out.t0 = koi_u32_4_make(KVG__PAINT_END_LAYER | layer, word, draw_paints[draw_monoids[word].paint_offset], 0u);
+            if ((tag & kvg__draw_tag_filter) != 0u)
+            {
+                const unsigned at = monoid.paint_offset + 1u;
+                out.t0.x |= KVG__PAINT_LAYER_FILTER;
+                out.t0.w = draw_paints[at];
+                out.t1 = koi_u32_4_make(draw_paints[at + 1u], draw_paints[at + 2u], draw_paints[at + 3u], draw_paints[at + 4u]);
+                out.t2 = koi_u32_4_make(draw_paints[at + 5u], draw_paints[at + 6u], draw_paints[at + 7u], draw_paints[at + 8u]);
+                out.t3 = koi_u32_4_make(draw_paints[at + 9u], draw_paints[at + 10u], draw_paints[at + 11u], draw_paints[at + 12u]);
+            }
         }
         return out;
     }
@@ -13799,6 +14047,43 @@ void kvg__coarse(
 
 // a draw's coverage of 4 rows of pixel column px, from its strips in a wide
 // tile; rows past the target are 0
+// a color filter's rows (r, g, b: coefficients and offset), k.x its alpha
+// scale and k.y whether there is one, on premultiplied p
+typedef struct kvg__color_rows
+{
+    koi_f32_4 r;
+    koi_f32_4 g;
+    koi_f32_4 b;
+    koi_f32_4 k;
+} kvg__color_rows;
+
+__host__ __device__ static koi_f32_4 kvg__color_apply(
+    const koi_f32_4 p,
+    const koi_f32_4 r,
+    const koi_f32_4 g,
+    const koi_f32_4 b,
+    const float k
+)
+{
+    if (!(p.w > 0.0f)) return koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    const float inv = 1.0f / p.w;
+    const float cr = p.x * inv;
+    const float cg = p.y * inv;
+    const float cb = p.z * inv;
+    const float a = fminf(fmaxf(p.w * k, 0.0f), 1.0f);
+    return koi_f32_4_make(
+        fmaxf(r.x * cr + r.y * cg + r.z * cb + r.w, 0.0f) * a,
+        fmaxf(g.x * cr + g.y * cg + g.z * cb + g.w, 0.0f) * a,
+        fmaxf(b.x * cr + b.y * cg + b.z * cb + b.w, 0.0f) * a,
+        a
+    );
+}
+
+__host__ __device__ static koi_f32_4 kvg__color_rows_apply(const koi_f32_4 p, const kvg__color_rows m)
+{
+    return m.k.y != 0.0f ? kvg__color_apply(p, m.r, m.g, m.b, m.k.x) : p;
+}
+
 __device__ static koi_f32_4 kvg__fine_coverage_rows(
     const kvg__strip * const strips,
     const unsigned first,
@@ -14047,6 +14332,13 @@ void kvg__fine(
             const unsigned mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
             const unsigned compose = (t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
             const float opacity = koi_u32_as_f32(t0.z);
+            if ((t0.x & KVG__PAINT_LAYER_FILTER) != 0u)
+            {
+                const koi_f32_4 fr = kvg__u32_4_as_f32_4(kvg__paint_texel(paints, end, 1u));
+                const koi_f32_4 fg = kvg__u32_4_as_f32_4(kvg__paint_texel(paints, end, 2u));
+                const koi_f32_4 fb = kvg__u32_4_as_f32_4(kvg__paint_texel(paints, end, 3u));
+                for (unsigned r = 0u; r < 4u; r++) p[r] = kvg__color_apply(p[r], fr, fg, fb, koi_u32_as_f32(t0.w));
+            }
             const float cr[4] = { c.x, c.y, c.z, c.w };
             const kvg_bool in_x = px >= (b0 & 0xffffu) && px < (b1 & 0xffffu);
             for (unsigned r = 0u; r < 4u; r++)
@@ -14126,10 +14418,28 @@ void kvg__fine(
 
 #define KVG__BLUR_WG 16u
 
-// A separable gaussian over a filtered layer's rect [x0, x1) x [y0, y1):
-// along x from its slice into scratch, then along y from scratch back into
-// the slice. Its contents are at least radius inside the rect, so taps
-// outside it are transparent.
+// A filtered layer's steps over its rect [x0, x1) x [y0, y1): a separable
+// gaussian along x from its slice into scratch, then along y back into the
+// slice; a drop shadow likewise over its alpha (moved by dx, dy), keeping
+// the layer itself in scratch2 to go over it. Its contents are at least
+// the steps' reach inside the rect, so taps outside it are transparent. A
+// step's color filters: pre on what it reads, post on what it writes.
+
+__device__ static float kvg__blur_weight(const float k, const int i)
+{
+    return expf(k * (float)(i * i));
+}
+
+__device__ static koi_f32_4 kvg__filter_read(
+    koi_texture2d_array filters, const unsigned slice,
+    const int x, const int y, const int x0, const int y0, const int x1, const int y1,
+    const kvg__color_rows pre
+)
+{
+    if (x < x0 || x >= x1 || y < y0 || y >= y1) return koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    return kvg__color_rows_apply(koi_texture2d_array_load(filters, koi_i32_2_make(x, y), (int)slice, 0), pre);
+}
+
 __compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
 void kvg__blur_x(
     koi_texture2d_array filters,
@@ -14137,7 +14447,8 @@ void kvg__blur_x(
     const unsigned slice,
     const int x0, const int y0, const int x1, const int y1,
     const float sigma,
-    const int radius
+    const int radius,
+    const kvg__color_rows pre
 )
 {
     const int x = x0 + (int)koi_global_id.x;
@@ -14148,11 +14459,9 @@ void kvg__blur_x(
     float total = 0.0f;
     for (int i = -radius; i <= radius; i++)
     {
-        const float w = expf(k * (float)(i * i));
+        const float w = kvg__blur_weight(k, i);
         total += w;
-        const int sx = x + i;
-        if (sx < x0 || sx >= x1) continue;
-        const koi_f32_4 c = koi_texture2d_array_load(filters, koi_i32_2_make(sx, y), (int)slice, 0);
+        const koi_f32_4 c = kvg__filter_read(filters, slice, x + i, y, x0, y0, x1, y1, pre);
         sum = koi_f32_4_make(sum.x + c.x * w, sum.y + c.y * w, sum.z + c.z * w, sum.w + c.w * w);
     }
     const float n = 1.0f / total;
@@ -14166,7 +14475,8 @@ void kvg__blur_y(
     const unsigned slice,
     const int x0, const int y0, const int x1, const int y1,
     const float sigma,
-    const int radius
+    const int radius,
+    const kvg__color_rows post
 )
 {
     const int x = x0 + (int)koi_global_id.x;
@@ -14177,7 +14487,7 @@ void kvg__blur_y(
     float total = 0.0f;
     for (int i = -radius; i <= radius; i++)
     {
-        const float w = expf(k * (float)(i * i));
+        const float w = kvg__blur_weight(k, i);
         total += w;
         const int sy = y + i;
         if (sy < y0 || sy >= y1) continue;
@@ -14185,7 +14495,75 @@ void kvg__blur_y(
         sum = koi_f32_4_make(sum.x + c.x * w, sum.y + c.y * w, sum.z + c.z * w, sum.w + c.w * w);
     }
     const float n = 1.0f / total;
-    koi_storage_texture2d_array_store(filters, koi_i32_2_make(x, y), (int)slice, koi_f32_4_make(sum.x * n, sum.y * n, sum.z * n, sum.w * n));
+    const koi_f32_4 out = kvg__color_rows_apply(koi_f32_4_make(sum.x * n, sum.y * n, sum.z * n, sum.w * n), post);
+    koi_storage_texture2d_array_store(filters, koi_i32_2_make(x, y), (int)slice, out);
+}
+
+__compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
+void kvg__shadow_x(
+    koi_texture2d_array filters,
+    __texture_format__(rgba16float) koi_storage_texture2d scratch,
+    __texture_format__(rgba16float) koi_storage_texture2d scratch2,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const float sigma,
+    const int radius,
+    const int dx,
+    const int dy,
+    const kvg__color_rows pre
+)
+{
+    const int x = x0 + (int)koi_global_id.x;
+    const int y = y0 + (int)koi_global_id.y;
+    if (x >= x1 || y >= y1) return;
+    koi_storage_texture2d_store(scratch2, koi_i32_2_make(x, y), kvg__filter_read(filters, slice, x, y, x0, y0, x1, y1, pre));
+    const float k = -0.5f / (sigma * sigma);
+    float sum = 0.0f;
+    float total = 0.0f;
+    for (int i = -radius; i <= radius; i++)
+    {
+        const float w = kvg__blur_weight(k, i);
+        total += w;
+        sum += kvg__filter_read(filters, slice, x - dx + i, y - dy, x0, y0, x1, y1, pre).w * w;
+    }
+    koi_storage_texture2d_store(scratch, koi_i32_2_make(x, y), koi_f32_4_make(0.0f, 0.0f, 0.0f, sum / total));
+}
+
+__compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
+void kvg__shadow_y(
+    koi_texture2d scratch,
+    koi_texture2d scratch2,
+    __texture_format__(rgba16float) koi_storage_texture2d_array filters,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const float sigma,
+    const int radius,
+    const koi_f32_4 color,
+    const kvg__color_rows post
+)
+{
+    const int x = x0 + (int)koi_global_id.x;
+    const int y = y0 + (int)koi_global_id.y;
+    if (x >= x1 || y >= y1) return;
+    const float k = -0.5f / (sigma * sigma);
+    float sum = 0.0f;
+    float total = 0.0f;
+    for (int i = -radius; i <= radius; i++)
+    {
+        const float w = kvg__blur_weight(k, i);
+        total += w;
+        const int sy = y + i;
+        if (sy < y0 || sy >= y1) continue;
+        sum += koi_texture2d_load(scratch, koi_i32_2_make(x, sy), 0).w * w;
+    }
+    // the layer over its shadow (color premultiplied)
+    const float a = sum / total;
+    const koi_f32_4 over = koi_texture2d_load(scratch2, koi_i32_2_make(x, y), 0);
+    const float under = 1.0f - over.w;
+    const koi_f32_4 out = koi_f32_4_make(
+        over.x + color.x * a * under, over.y + color.y * a * under, over.z + color.z * a * under, over.w + color.w * a * under
+    );
+    koi_storage_texture2d_array_store(filters, koi_i32_2_make(x, y), (int)slice, kvg__color_rows_apply(out, post));
 }
 
 typedef struct kvg__coarse_copy_output
@@ -14392,6 +14770,16 @@ __device__ static koi_f32_4 kvg__fine_pixel(
             const unsigned mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
             const unsigned compose = (t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
             const float opacity = koi_u32_as_f32(t0.z);
+            if ((t0.x & KVG__PAINT_LAYER_FILTER) != 0u)
+            {
+                p = kvg__color_apply(
+                    p,
+                    kvg__u32_4_as_f32_4(kvg__paint_texel(paints, end, 1u)),
+                    kvg__u32_4_as_f32_4(kvg__paint_texel(paints, end, 2u)),
+                    kvg__u32_4_as_f32_4(kvg__paint_texel(paints, end, 3u)),
+                    koi_u32_as_f32(t0.w)
+                );
+            }
             const koi_f32_4 back = kvg__fine_pls_load(state, blend_spill, spill, depth, column, r);
             const kvg_bool inside = px >= (b0 & 0xffffu) && px < (b1 & 0xffffu) && py >= (b0 >> 16u) && py < (b1 >> 16u);
             if (!inside || k == 0.0f)
@@ -15179,8 +15567,22 @@ static kvg_result kvg__device_filters_reserve(kvg__device * const device, const 
     return kvg_ok;
 }
 
+static kvg_result kvg__device_filter_scratch2_reserve(kvg__device * const device)
+{
+    if (device->filter_scratch2 != KVG_NULL) return kvg_ok;
+    return koi_texture_create(
+        koi_texture_desc(
+            .format = KOI_FORMAT_RGBA16_FLOAT, .width = device->width, .height = device->height,
+            .usage = KOI_TEXTURE_USAGE_SAMPLED | KOI_TEXTURE_USAGE_STORAGE
+        ),
+        &device->filter_scratch2
+    ) == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
 static void kvg__device_filters_free(kvg__device * const device)
 {
+    if (device->filter_scratch2 != KVG_NULL) koi_texture_destroy(device->filter_scratch2);
+    device->filter_scratch2 = KVG_NULL;
     for (kvg_u32 i = 0; i < 2u; i++)
     {
         if (device->filters[i] != KVG_NULL) koi_texture_destroy(device->filters[i]);
@@ -15191,25 +15593,54 @@ static void kvg__device_filters_free(kvg__device * const device)
 }
 
 // a filtered layer's rect blurred in place in its slice
-static kvg_result kvg__device_blur(kvg__device * const device, const kvg__filter_layer * const f)
+static kvg__color_rows kvg__color_rows_of(const kvg__color_matrix * const m, const kvg_bool has)
+{
+    kvg__color_rows rows;
+    rows.r = koi_f32_4_make(m->r[0], m->r[1], m->r[2], m->r[3]);
+    rows.g = koi_f32_4_make(m->g[0], m->g[1], m->g[2], m->g[3]);
+    rows.b = koi_f32_4_make(m->b[0], m->b[1], m->b[2], m->b[3]);
+    rows.k = koi_f32_4_make(m->k, has ? 1.0f : 0.0f, 0.0f, 0.0f);
+    return rows;
+}
+
+// a filtered layer's steps on its rect, in order, in place in its slice
+static kvg_result kvg__device_filter(kvg__device * const device, const kvg__filter_layer * const f)
 {
     if (f->x0 >= f->x1 || f->y0 >= f->y1) return kvg_ok;
     const kvg_u32 w = (kvg_u32)(f->x1 - f->x0);
     const kvg_u32 h = (kvg_u32)(f->y1 - f->y0);
     const koi_dim3 groups = koi_dim3_make((w + KVG__BLUR_WG - 1u) / KVG__BLUR_WG, (h + KVG__BLUR_WG - 1u) / KVG__BLUR_WG, 1);
-    if (f->sigma_x >= 0.1f && koi_launch(
-        kvg__blur_x, groups,
-        device->filters[f->texture], device->filter_scratch, f->slice, f->x0, f->y0, f->x1, f->y1, f->sigma_x, f->radius_x
-    ) != KOI_SUCCESS) return kvg_error;
-    else if (f->sigma_x < 0.1f && koi_launch(
-        kvg__blur_x, groups,
-        device->filters[f->texture], device->filter_scratch, f->slice, f->x0, f->y0, f->x1, f->y1, 1.0f, 0
-    ) != KOI_SUCCESS) return kvg_error;
-    if (koi_launch(
-        kvg__blur_y, groups,
-        device->filter_scratch, device->filters[f->texture], f->slice, f->x0, f->y0, f->x1, f->y1,
-        f->sigma_y >= 0.1f ? f->sigma_y : 1.0f, f->sigma_y >= 0.1f ? f->radius_y : 0
-    ) != KOI_SUCCESS) return kvg_error;
+    koi_texture * const slices = device->filters[f->texture];
+    for (kvg_u32 i = 0; i < f->steps_n; i++)
+    {
+        const kvg__filter_step * const step = &f->steps[i];
+        // a stddev that blurs nothing: one tap
+        const float sx = step->radius_x > 0 ? step->sigma_x : 1.0f;
+        const float sy = step->radius_y > 0 ? step->sigma_y : 1.0f;
+        const kvg__color_rows pre = kvg__color_rows_of(&step->pre, step->has_pre);
+        const kvg__color_rows post = kvg__color_rows_of(&step->post, step->has_post);
+        if (step->kind == kvg_filter_blur)
+        {
+            if (koi_launch(
+                kvg__blur_x, groups, slices, device->filter_scratch, f->slice, f->x0, f->y0, f->x1, f->y1, sx, step->radius_x, pre
+            ) != KOI_SUCCESS) return kvg_error;
+            if (koi_launch(
+                kvg__blur_y, groups, device->filter_scratch, slices, f->slice, f->x0, f->y0, f->x1, f->y1, sy, step->radius_y, post
+            ) != KOI_SUCCESS) return kvg_error;
+            continue;
+        }
+        KVG_TRY(kvg__device_filter_scratch2_reserve(device));
+        const kvg_color c = step->color;
+        const koi_f32_4 color = koi_f32_4_make(c.s.r * c.s.a, c.s.g * c.s.a, c.s.b * c.s.a, c.s.a);
+        if (koi_launch(
+            kvg__shadow_x, groups, slices, device->filter_scratch, device->filter_scratch2, f->slice,
+            f->x0, f->y0, f->x1, f->y1, sx, step->radius_x, step->dx, step->dy, pre
+        ) != KOI_SUCCESS) return kvg_error;
+        if (koi_launch(
+            kvg__shadow_y, groups, device->filter_scratch, device->filter_scratch2, slices, f->slice,
+            f->x0, f->y0, f->x1, f->y1, sy, step->radius_y, color, post
+        ) != KOI_SUCCESS) return kvg_error;
+    }
     return kvg_ok;
 }
 
@@ -16010,7 +16441,7 @@ static kvg_result kvg__api_render_targets(kvg_api * const api)
         }
         for (kvg_u32 i = 0; i < api->filter_layers_n; i++)
         {
-            if (api->filter_layers[i].depth == depth) KVG_TRY(kvg__device_blur(&api->device, &api->filter_layers[i]));
+            if (api->filter_layers[i].depth == depth) KVG_TRY(kvg__device_filter(&api->device, &api->filter_layers[i]));
         }
     }
     return kvg_ok;
