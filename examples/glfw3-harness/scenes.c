@@ -494,6 +494,44 @@ static void scene_coverage(const float t)
     }
 }
 
+// blurred layers: a soft shadow under a card, text-like bars blurred more
+// with time, and a blurred group inside a blurred group
+static void scene_filters(const float t)
+{
+    const kvg_stroke none = { .width = 0.0f };
+    kvg_set_stroke(&none);
+    kvg_set_fill(kvg_fill_non_zero);
+
+    kvg_push_layer();
+    kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 12.0f });
+    kvg_set_layer_opacity(0.6f);
+    kvg_set_fill_color(rgba(0.0f, 0.0f, 0.0f, 1.0f));
+    kvg_draw_rect(110.0f, 120.0f, 320.0f, 200.0f);
+    kvg_pop_layer();
+    kvg_set_fill_color(rgba(0.95f, 0.95f, 0.98f, 1.0f));
+    kvg_draw_rect(100.0f, 100.0f, 320.0f, 200.0f);
+
+    kvg_push_layer();
+    kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 1.0f + 6.0f * (0.5f + 0.5f * sinf(t)) });
+    for (int i = 0; i < 4; i++)
+    {
+        kvg_set_fill_color(rgba(0.2f + 0.2f * (float)i, 0.3f, 0.9f - 0.2f * (float)i, 1.0f));
+        kvg_draw_rect(130.0f, 130.0f + 40.0f * (float)i, 160.0f + 40.0f * (float)i, 20.0f);
+    }
+    kvg_pop_layer();
+
+    kvg_push_layer();
+    kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 3.0f });
+    kvg_set_fill_color(rgba(1.0f, 0.5f, 0.1f, 1.0f));
+    circle_path(700.0f, 250.0f, 120.0f);
+    kvg_push_layer();
+    kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 10.0f });
+    kvg_set_fill_color(rgba(0.1f, 0.6f, 1.0f, 1.0f));
+    circle_path(760.0f, 300.0f, 70.0f);
+    kvg_pop_layer();
+    kvg_pop_layer();
+}
+
 const harness_scene harness_scenes[] = {
     { "blend", "translucent rectangles in draw order", scene_blend },
     { "stars", "nonzero and even-odd stars (spinning)", scene_stars },
@@ -505,6 +543,7 @@ const harness_scene harness_scenes[] = {
     { "gradients", "linear, radial and sweep gradients in each extend mode", scene_gradients },
     { "textures", "external textures (8-bit and float) interleaved with an atlas image", scene_textures },
     { "coverage", "analytic coverage: rects, blurs (a ring, inverted), masks, winds", scene_coverage },
+    { "filters", "blurred layers: a shadow, an animated blur, nested blurs", scene_filters },
 };
 
 const int harness_scenes_n = (int)(sizeof(harness_scenes) / sizeof(harness_scenes[0]));

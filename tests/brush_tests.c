@@ -194,6 +194,29 @@ static void next_frame(void)
 
 /************** linear ****************/
 
+static void check_color(const kvg_color c, const float r, const float g, const float b, const float a)
+{
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, r, c.s.r);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, g, c.s.g);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, b, c.s.b);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, a, c.s.a);
+}
+
+// linear and sRGB inputs (alpha never encoded), 8-bit, and hues that wrap
+void test_color_constructors(void)
+{
+    check_color(kvg_color_rgba(0.1f, 0.2f, 0.3f, 0.4f), 0.1f, 0.2f, 0.3f, 0.4f);
+    check_color(kvg_color_srgba(0.5f, 1.0f, 0.04f, 0.5f), 0.21404f, 1.0f, 0.04f / 12.92f, 0.5f);
+    check_color(kvg_color_rgba8(255, 0, 51, 128), 1.0f, 0.0f, 0.2f, 128.0f / 255.0f);
+    check_color(kvg_color_srgba8(128, 255, 0, 255), 0.21586f, 1.0f, 0.0f, 1.0f);
+    check_color(kvg_color_hsla(0.0f, 1.0f, 0.5f, 1.0f), 1.0f, 0.0f, 0.0f, 1.0f);
+    check_color(kvg_color_hsla(120.0f, 1.0f, 0.5f, 1.0f), 0.0f, 1.0f, 0.0f, 1.0f);
+    check_color(kvg_color_hsla(-120.0f, 1.0f, 0.5f, 1.0f), 0.0f, 0.0f, 1.0f, 1.0f);
+    check_color(kvg_color_hsla(420.0f, 1.0f, 0.5f, 0.25f), 1.0f, 1.0f, 0.0f, 0.25f);
+    check_color(kvg_color_hsla(30.0f, 0.0f, 0.25f, 1.0f), 0.25f, 0.25f, 0.25f, 1.0f);
+    check_color(kvg_color_shsla(0.0f, 1.0f, 0.75f, 1.0f), 1.0f, 0.21404f, 0.21404f, 1.0f);
+}
+
 void test_linear_gradient_brush(void)
 {
     const kvg_brush brush = linear(STOPS(red_blue), line(2.0f, 0.0f, 12.0f, 0.0f), KVG_NULL);
@@ -803,6 +826,7 @@ int main(void)
 {
     UNITY_BEGIN();
 
+    RUN_TEST(test_color_constructors);
     RUN_TEST(test_linear_gradient_brush);
     RUN_TEST(test_linear_gradient_draw_points_at_its_data);
     RUN_TEST(test_brush_space_ignores_the_scope_transform);

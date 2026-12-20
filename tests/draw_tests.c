@@ -60,6 +60,7 @@ static kvg_options options_for(const kvg_target_format format)
         .atlas_dimensions = { .x = 256, .y = 256 },
         .atlas_layers = atlas_layers,
         .mask_atlas_dimensions = { .x = 256, .y = 256 },
+        .max_filter_layers = 8,
     };
 }
 
@@ -1094,6 +1095,63 @@ static kvg_u32 rect_strips(void)
 // turn (still axis-aligned: rect strips), with a gradient, interleaved with
 // paths so draw order crosses both kinds; a rotated and a stroked one are
 // paths.
+// Shapes centered at the pen (reverse ones cut holes under nonzero) and
+// SVG arcs (a half disc over the chord, and radii too small scaled up).
+void test_shape_helpers(void)
+{
+    no_stroke();
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    record_color(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(60.0f, 60.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_circle(40.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_circle_reverse(20.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+
+    fill_with(rgba(0.0f, 1.0f, 0.0f, 1.0f));
+    record_color(rgba(0.0f, 1.0f, 0.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(170.0f, 60.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rectangle(80.0f, 60.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_square_reverse(20.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+
+    fill_with(rgba(0.0f, 0.0f, 1.0f, 1.0f));
+    record_color(rgba(0.0f, 0.0f, 1.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(265.0f, 60.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_ellipse(40.0f, 20.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+
+    fill_with(rgba(1.0f, 1.0f, 0.0f, 1.0f));
+    record_color(rgba(1.0f, 1.0f, 0.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(20.0f, 160.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_arc_to(100.0f, 160.0f, 40.0f, 40.0f, 0.0f, kvg_false, kvg_true));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(120.0f, 140.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_arc_to(200.0f, 140.0f, 1.0f, 1.0f, 0.0f, kvg_false, kvg_false));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+
+    float * const pixels = draw_and_check();
+    check_pixel(pixels, 60, 60, 0.0f, 0.0f, 0.0f, 0.0f);     // the circle's hole
+    check_pixel(pixels, 90, 60, 1.0f, 0.0f, 0.0f, 1.0f);     // its ring
+    check_pixel(pixels, 60, 28, 1.0f, 0.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 103, 60, 0.0f, 0.0f, 0.0f, 0.0f);    // past the edge
+    check_pixel(pixels, 170, 60, 0.0f, 0.0f, 0.0f, 0.0f);    // the square's hole
+    check_pixel(pixels, 140, 60, 0.0f, 1.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 170, 35, 0.0f, 1.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 265, 60, 0.0f, 0.0f, 1.0f, 1.0f);    // the ellipse
+    check_pixel(pixels, 300, 60, 0.0f, 0.0f, 1.0f, 1.0f);
+    check_pixel(pixels, 265, 85, 0.0f, 0.0f, 0.0f, 0.0f);
+    check_pixel(pixels, 60, 135, 1.0f, 1.0f, 0.0f, 1.0f);    // sweep: over the chord
+    check_pixel(pixels, 60, 170, 0.0f, 0.0f, 0.0f, 0.0f);
+    check_pixel(pixels, 160, 165, 1.0f, 1.0f, 0.0f, 1.0f);   // no sweep, radii scaled: under it
+    check_pixel(pixels, 160, 130, 0.0f, 0.0f, 0.0f, 0.0f);
+    free(pixels);
+}
+
 void test_rects(void)
 {
     no_stroke();
@@ -2048,6 +2106,107 @@ void test_end_frame_targets(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
 }
 
+// a discrete gaussian (sigma, 3 sigma taps) of [lo, hi)'s pixels at p
+static float blurred_step(const int p, const int lo, const int hi, const float sigma)
+{
+    const int radius = (int)ceilf(3.0f * sigma);
+    float sum = 0.0f, total = 0.0f;
+    for (int i = -radius; i <= radius; i++)
+    {
+        const float w = expf(-0.5f * (float)(i * i) / (sigma * sigma));
+        total += w;
+        if (p + i >= lo && p + i < hi) sum += w;
+    }
+    return sum / total;
+}
+
+// Blurred layers: a rect's blur against a discrete gaussian, one at half
+// opacity (the layer's), one under a scale (stddev in the layer's units),
+// one nested in another, an empty one, and one in a clip.
+void test_layer_filter_blur(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    no_stroke();
+    const kvg_filter blur4 = { .kind = kvg_filter_blur, .stddev = 4.0f };
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&blur4));
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    rect_path(20.0f, 20.0f, 60.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&blur4));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(0.5f));
+    fill_with(rgba(0.0f, 1.0f, 0.0f, 1.0f));
+    rect_path(100.0f, 20.0f, 140.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_scale(2.0f, 2.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 1.5f }));
+    fill_with(rgba(0.0f, 0.0f, 1.0f, 1.0f));
+    rect_path(90.0f, 10.0f, 110.0f, 30.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 2.0f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .stddev = 2.0f }));
+    fill_with(rgba(1.0f, 1.0f, 1.0f, 1.0f));
+    rect_path(20.0f, 120.0f, 60.0f, 160.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&blur4));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+
+    // a clip outside clips the blurred result
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(200.0f, 100.0f, 40.0f, 40.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&blur4));
+    fill_with(rgba(1.0f, 1.0f, 0.0f, 1.0f));
+    rect_path(180.0f, 80.0f, 260.0f, 160.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    const int xs[] = { 14, 18, 20, 21, 24, 40, 58, 61, 66 };
+    for (size_t i = 0; i < sizeof(xs) / sizeof(xs[0]); i++)
+    {
+        for (size_t j = 0; j < sizeof(xs) / sizeof(xs[0]); j++)
+        {
+            const float a = blurred_step(xs[i], 20, 60, 4.0f) * blurred_step(xs[j], 20, 60, 4.0f);
+            check_pixel(pixels, xs[i], xs[j], a, 0.0f, 0.0f, a);
+            const float h = 0.5f * a;
+            check_pixel(pixels, xs[i] + 80, xs[j], 0.0f, h, 0.0f, h);
+        }
+    }
+    // scaled: a 40 pixel square blurred by 3 pixels
+    const int ys[] = { 14, 19, 20, 22, 40, 59, 60, 65 };
+    for (size_t i = 0; i < sizeof(ys) / sizeof(ys[0]); i++)
+    {
+        const float a = blurred_step(ys[i] + 160, 180, 220, 3.0f) * blurred_step(ys[i], 20, 60, 3.0f);
+        check_pixel(pixels, ys[i] + 160, ys[i], 0.0f, 0.0f, a, a);
+    }
+    check_pixel(pixels, 220, 120, 1.0f, 1.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 196, 120, 0.0f, 0.0f, 0.0f, 0.0f);
+    check_pixel(pixels, 242, 120, 0.0f, 0.0f, 0.0f, 0.0f);
+    // nested: blurred twice, past both reaches nothing
+    check_pixel(pixels, 40, 140, 1.0f, 1.0f, 1.0f, 1.0f);
+    check_pixel(pixels, 40, 107, 0.0f, 0.0f, 0.0f, 0.0f);
+    const float edge = pixels[((size_t)140 * target_w + 20) * 4 + 3];
+    TEST_ASSERT_TRUE(edge > 0.4f && edge < 0.6f);
+    TEST_ASSERT_TRUE(pixels[((size_t)140 * target_w + 14) * 4 + 3] > 0.0f);
+    free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
 // Caching: a circle's fill as a mask (drawn twice, rebuilt only when the
 // strike changes), its stroke as a mask (with the stroke brush), its fill as
 // a wind; a wind stroke isn't a thing.
@@ -2429,6 +2588,7 @@ int main(void)
         RUN_TEST(test_external_textures);
         RUN_TEST(test_external_texture_array_layer);
         RUN_TEST(test_rects);
+        RUN_TEST(test_shape_helpers);
         RUN_TEST(test_blurs);
         RUN_TEST(test_masks);
         RUN_TEST(test_winds);
@@ -2440,6 +2600,7 @@ int main(void)
         RUN_TEST(test_schedule_interleaves);
         RUN_TEST(test_render_targets);
         RUN_TEST(test_end_frame_targets);
+        RUN_TEST(test_layer_filter_blur);
         RUN_TEST(test_cache);
         RUN_TEST(test_text);
         RUN_TEST(test_coarse_one_texture);
@@ -2464,6 +2625,7 @@ int main(void)
         RUN_TEST(test_external_textures);
         RUN_TEST(test_external_texture_array_layer);
         RUN_TEST(test_rects);
+        RUN_TEST(test_shape_helpers);
         RUN_TEST(test_blurs);
         RUN_TEST(test_masks);
         RUN_TEST(test_winds);

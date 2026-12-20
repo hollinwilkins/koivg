@@ -1011,6 +1011,9 @@ typedef struct kvg_options
     kvg_size max_wind_shapes;
     kvg_size max_wind_curves;
     kvg_size max_wind_rows;
+    // filtered layers a frame (kvg_set_layer_filter), each a target-sized
+    // RGBA16F slice; at most KVG__MAX_FILTER_LAYERS
+    kvg_size max_filter_layers;
 } kvg_options;
 
 typedef struct kvg_memory
@@ -1096,6 +1099,28 @@ KVG_EXPORT kvg_result kvg_set_layer_blend(kvg_mix mix, kvg_compose compose);
 KVG_EXPORT kvg_result kvg_set_layer_mix(kvg_mix mix);
 KVG_EXPORT kvg_result kvg_set_layer_compose(kvg_compose compose);
 
+// A filter applied to a layer's own contents (not what's behind it) before
+// it's blended. blur: a gaussian with stddev in the layer's units.
+typedef enum kvg_filter_kind_enum
+{
+    kvg_filter_none = 0,
+    kvg_filter_blur = 1,
+} kvg_filter_kind_enum;
+typedef kvg_u32 kvg_filter_kind;
+
+typedef struct kvg_filter
+{
+    kvg_filter_kind kind;
+    float stddev;
+} kvg_filter;
+
+// Filters the innermost layer: call it right after kvg_push_layer, before
+// the layer draws anything. The layer's contents render into a slice of a
+// target-sized texture (kvg_options.max_filter_layers a frame), are
+// filtered there, and are drawn back with the layer's blend and opacity.
+// Not inside kvg_push_target.
+KVG_EXPORT kvg_result kvg_set_layer_filter(const kvg_filter * filter);
+
 KVG_EXPORT kvg_result kvg_begin_path();
 KVG_EXPORT kvg_result kvg_end_path();
 KVG_EXPORT kvg_result kvg_draw_rect(float x, float y, float width, float height);
@@ -1156,7 +1181,24 @@ KVG_EXPORT kvg_result kvg_move_to(float x0, float y0);
 KVG_EXPORT kvg_result kvg_line_to(float x1, float y1);
 KVG_EXPORT kvg_result kvg_quad_to(float x1, float y1, float x2, float y2);
 KVG_EXPORT kvg_result kvg_cubic_to(float x1, float y1, float x2, float y2, float x3, float y3);
+// An SVG elliptical arc from the pen to (x1, y1): radii, x_rotation in
+// radians, large (more than half the ellipse) and sweep (clockwise in y-down
+// space). Zero radii or a zero-length arc draw a line.
+KVG_EXPORT kvg_result kvg_arc_to(float x1, float y1, float radius_x, float radius_y, float x_rotation, kvg_bool large, kvg_bool sweep);
 KVG_EXPORT kvg_result kvg_close();
+
+// Closed subpaths centered at the pen; the pen stays at the center. The
+// _reverse versions wind the other way (holes under nonzero). Unlike
+// kvg_draw_rect, these are path commands: call them between kvg_begin_path
+// (or kvg_begin_clip, or a cache's build) and its end.
+KVG_EXPORT kvg_result kvg_draw_rectangle(float width, float height);
+KVG_EXPORT kvg_result kvg_draw_square(float width);
+KVG_EXPORT kvg_result kvg_draw_ellipse(float radius_x, float radius_y);
+KVG_EXPORT kvg_result kvg_draw_circle(float radius);
+KVG_EXPORT kvg_result kvg_draw_rectangle_reverse(float width, float height);
+KVG_EXPORT kvg_result kvg_draw_square_reverse(float width);
+KVG_EXPORT kvg_result kvg_draw_ellipse_reverse(float radius_x, float radius_y);
+KVG_EXPORT kvg_result kvg_draw_circle_reverse(float radius);
 
 KVG_EXPORT kvg_result kvg_set_fill(kvg_fill_kind kind);
 KVG_EXPORT kvg_result kvg_set_fill_color(kvg_color color);
@@ -1204,6 +1246,15 @@ KVG_EXPORT kvg_result kvg_reset_masks();
 // The api's wind bundle: build shapes into it with a windz_api (windz.h);
 // kvg_draw_wind draws them. A frame that draws winds uploads the bundle.
 KVG_EXPORT windz_bundle * kvg_get_wind_bundle();
+
+// Colors are linear RGB. The s variants take sRGB-encoded channels (alpha
+// stays linear); hue is in degrees, saturation and lightness 0 to 1.
+KVG_EXPORT kvg_color kvg_color_rgba(float r, float g, float b, float a);
+KVG_EXPORT kvg_color kvg_color_srgba(float r, float g, float b, float a);
+KVG_EXPORT kvg_color kvg_color_rgba8(kvg_u8 r, kvg_u8 g, kvg_u8 b, kvg_u8 a);
+KVG_EXPORT kvg_color kvg_color_srgba8(kvg_u8 r, kvg_u8 g, kvg_u8 b, kvg_u8 a);
+KVG_EXPORT kvg_color kvg_color_hsla(float h, float s, float l, float a);
+KVG_EXPORT kvg_color kvg_color_shsla(float h, float s, float l, float a);
 
 KVG_EXPORT kvg_u32 kvg_color_equal(kvg_color a, kvg_color b);
 KVG_EXPORT kvg_bool kvg_color_is_hdr(kvg_color color);
@@ -1392,6 +1443,15 @@ typedef enum kvg__draw_tag_enum
     kvg__draw_tag_compose_mask = 0xfu << 28u,
     kvg__draw_tag_blend_mask = 0xffu << 24u,
 } kvg__draw_tag_enum;
+
+// the target kind of a filtered layer's draws (its slice in the target bits'
+// layer): the target's pixels, in a slice of the filter texture
+#define KVG__TARGET_FILTER 3u
+#define KVG__MAX_FILTER_LAYERS 32u
+// a filtered layer's target layer bits: its slice, its texture in bit 7
+#define KVG__FILTER_TEXTURE_BIT 0x80u
+// filtered layers open inside each other at most
+#define KVG__MAX_FILTER_DEPTH 4u
 typedef kvg_u32 kvg__draw_tag;
 
 __host__ __device__ static kvg_u32 kvg__draw_tag_paint_size(const kvg__draw_tag tag)
@@ -2022,6 +2082,8 @@ typedef struct kvg__encoder
     // it was pushed
     kvg__draw_tag target;
     kvg_size target_layers;
+    // what its draws may touch (target pixels), for a filtered layer's extent
+    kvg_bounds bounds;
 } kvg__encoder;
 
 typedef enum kvg__path_builder_state_enum
@@ -2031,6 +2093,23 @@ typedef enum kvg__path_builder_state_enum
     kvg__path_builder_state_draw = 2,
 } kvg__path_builder_state_enum;
 typedef kvg_u32 kvg__path_builder_state;
+
+// A filtered layer: its slice of a filter texture, nesting depth (from
+// 1), the scopes open when it was filtered, its filter in target pixels,
+// and the target pixels it covers once filtered (x0 >= x1: nothing).
+typedef struct kvg__filter_layer
+{
+    // which filter texture (depth & 1: a depth draws its deeper layers back
+    // from the other one), and the slice in it
+    kvg_u32 texture;
+    kvg_u32 slice;
+    kvg_u32 depth;
+    kvg_size scopes_len;
+    kvg_filter_kind kind;
+    float sigma_x, sigma_y;
+    kvg_i32 radius_x, radius_y;
+    kvg_i32 x0, y0, x1, y1;
+} kvg__filter_layer;
 
 typedef struct kvg__path_builder
 {
@@ -2284,6 +2363,12 @@ typedef struct kvg__device
     // the frame's analytic coverage records
     koi_utexture2d coverage;
     kvg_u32 coverage_rows;
+    // filtered layers' slices (rgba16float, the target's size,
+    // options.max_filter_layers of them) by depth parity, and the blur's
+    // horizontal pass
+    koi_texture2d_array filters[2];
+    koi_texture2d filter_scratch;
+    kvg_u32 filters_slices;
     // what fine draws, rgba16float, the size of the largest target drawn into
     koi_texture2d coarse_scratch;
     kvg_u32 coarse_scratch_width;
@@ -2354,8 +2439,16 @@ struct kvg_api
     // the encoder draws go to; between kvg_push_target and kvg_pop_target
     // the target's (swapped with the main one, kept in target_encoders)
     kvg__encoder encoder;
-    kvg__encoder target_encoders[2];
+    // the mask and image atlases', then each filter depth's (1 to
+    // KVG__MAX_FILTER_DEPTH): a filtered layer's draws go to its depth's
+    kvg__encoder target_encoders[2 + KVG__MAX_FILTER_DEPTH];
     kvg_target_kind target_kind;
+    // the frame's filtered layers, and the open ones (innermost last)
+    kvg__filter_layer filter_layers[KVG__MAX_FILTER_LAYERS];
+    kvg_u32 filter_layers_n;
+    kvg_u32 filter_slices[2];
+    kvg_u32 filter_stack[KVG__MAX_FILTER_DEPTH];
+    kvg_u32 filter_depth;
     // the cache the path being drawn builds, and its strike
     kvg_cache_state * cache;
     // cached masks (options.max_masks entries): evicted unused for 60 frames
@@ -2630,6 +2723,9 @@ static kvg_result kvg__device_upload_image(
 );
 static kvg_result kvg__device_masks_reserve(kvg__device * device, const kvg_options * options);
 static kvg_result kvg__device_upload_winds(kvg__device * device, windz_bundle * bundle);
+static kvg_result kvg__device_filters_reserve(kvg__device * device, kvg_u32 texture);
+// a blur reaches 3 stddevs, at most this many pixels
+#define KVG__BLUR_MAX_RADIUS 256
 static kvg_result kvg__api_render(kvg_api * api);
 static void kvg__mask_cache_maintain(kvg_api * api, kvg_size keep_epochs);
 
@@ -2959,6 +3055,54 @@ KVG_EXPORT kvg_color kvg_color_premultiply(const kvg_color color)
     premul.c[3] = color.c[3];
 
     return premul;
+}
+
+KVG_EXPORT kvg_color kvg_color_rgba(const float r, const float g, const float b, const float a)
+{
+    return (kvg_color){ .c = { r, g, b, a } };
+}
+
+static float kvg__srgb_to_linear(const float v)
+{
+    return v <= 0.04045f ? v / 12.92f : KVG_POWF((v + 0.055f) / 1.055f, 2.4f);
+}
+
+KVG_EXPORT kvg_color kvg_color_srgba(const float r, const float g, const float b, const float a)
+{
+    return kvg_color_rgba(kvg__srgb_to_linear(r), kvg__srgb_to_linear(g), kvg__srgb_to_linear(b), a);
+}
+
+KVG_EXPORT kvg_color kvg_color_rgba8(const kvg_u8 r, const kvg_u8 g, const kvg_u8 b, const kvg_u8 a)
+{
+    return kvg_color_rgba((float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f, (float)a / 255.0f);
+}
+
+KVG_EXPORT kvg_color kvg_color_srgba8(const kvg_u8 r, const kvg_u8 g, const kvg_u8 b, const kvg_u8 a)
+{
+    return kvg_color_srgba((float)r / 255.0f, (float)g / 255.0f, (float)b / 255.0f, (float)a / 255.0f);
+}
+
+KVG_EXPORT kvg_color kvg_color_hsla(float h, const float s, const float l, const float a)
+{
+    h = KVG_FMODF(h, 360.0f);
+    if (h < 0.0f) h += 360.0f;
+    const float c = (1.0f - KVG_FABSF(2.0f * l - 1.0f)) * s;
+    const float x = c * (1.0f - KVG_FABSF(KVG_FMODF(h / 60.0f, 2.0f) - 1.0f));
+    const float m = l - c * 0.5f;
+    float r, g, b;
+    if (h < 60.0f) { r = c; g = x; b = 0.0f; }
+    else if (h < 120.0f) { r = x; g = c; b = 0.0f; }
+    else if (h < 180.0f) { r = 0.0f; g = c; b = x; }
+    else if (h < 240.0f) { r = 0.0f; g = x; b = c; }
+    else if (h < 300.0f) { r = x; g = 0.0f; b = c; }
+    else { r = c; g = 0.0f; b = x; }
+    return kvg_color_rgba(r + m, g + m, b + m, a);
+}
+
+KVG_EXPORT kvg_color kvg_color_shsla(const float h, const float s, const float l, const float a)
+{
+    const kvg_color c = kvg_color_hsla(h, s, l, a);
+    return kvg_color_srgba(c.s.r, c.s.g, c.s.b, a);
 }
 
 KVG_EXPORT kvg_color kvg_color_lerp(const kvg_color a, const kvg_color b, const float t)
@@ -3534,9 +3678,11 @@ KVG_EXPORT kvg_result kvg_begin_frame()
         &api->encoder,
         &api->frame_allocator
     );
-    kvg__encoder_init(&api->target_encoders[0], &api->frame_allocator);
-    kvg__encoder_init(&api->target_encoders[1], &api->frame_allocator);
+    for (kvg_u32 i = 0; i < 2u + KVG__MAX_FILTER_DEPTH; i++) kvg__encoder_init(&api->target_encoders[i], &api->frame_allocator);
     api->target_kind = kvg_target_main;
+    api->filter_layers_n = 0;
+    api->filter_slices[0] = api->filter_slices[1] = 0;
+    api->filter_depth = 0;
 
     // ramps unused for 60 frames are evicted, checked every 60 frames
     if (api->epoch % 60 == 0)
@@ -3589,7 +3735,7 @@ KVG_EXPORT kvg_result kvg_end_frame()
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
     // every layer, clip and target popped
-    KVG_ENSURE_GUARD(api, kvg_error, api->encoder.layers.len == 0 && api->target_kind == kvg_target_main);
+    KVG_ENSURE_GUARD(api, kvg_error, api->encoder.layers.len == 0 && api->target_kind == kvg_target_main && api->filter_depth == 0);
 
     kvg__api_set_state(kvg__api_state_init);
     if (!api->device.active) return kvg_ok;
@@ -3790,7 +3936,8 @@ KVG_EXPORT kvg_result kvg_rotate(const float rot)
 // onto the target: the viewport's offset on the backing texture
 static void kvg__api_to_target(const kvg_api * const api, kvg_transform * const transform)
 {
-    if (api->encoder.target != 0u) return;
+    const kvg_u32 kind = (api->encoder.target & kvg__draw_tag_target_mask) >> kvg__draw_tag_target_shift;
+    if (kind != kvg_target_main && kind != KVG__TARGET_FILTER) return;
     kvg_transform_then_translate(transform, (float)api->viewport.x, (float)api->viewport.y);
 }
 
@@ -3812,6 +3959,37 @@ KVG_EXPORT kvg_result kvg_begin_path()
     kvg__api_set_draw_state(kvg__api_state_draw_path);
 
     return kvg_ok;
+}
+
+// the path's points' bounds, padded for a stroke, onto the target
+static void kvg__encoder_extend_path_bounds(
+    kvg__encoder * const encoder,
+    kvg__points * const points,
+    const kvg_transform * const transform,
+    const kvg__scope * const scope
+)
+{
+    kvg_bounds local = { { INFINITY, INFINITY }, { -INFINITY, -INFINITY } };
+    kvg__points_segment_iter iter;
+    kvg__points_segment_iter_init(&iter, points);
+    hwds_size len;
+    kvg_point * items;
+    while (kvg__points_segment_iter_next(&iter, &len, &items))
+    {
+        for (hwds_size i = 0; i < len; i++) kvg_bounds_extend_point_in_place(&local, items[i]);
+    }
+    if (!(local.min.x <= local.max.x)) return;
+    if (kvg__scope_has_stroke(scope))
+    {
+        const float join = scope->stroke.join == kvg_join_miter ? fmaxf(scope->stroke.miter_limit, 1.0f) : 1.0f;
+        const float pad = 0.5f * scope->stroke.width * fmaxf(join, 1.415f);
+        kvg_bounds_inflate_in_place(&local, (kvg_point){ pad, pad });
+    }
+    kvg_bounds_transform_in_place(&local, transform);
+    // a pixel each side for antialiasing
+    kvg_bounds_inflate_in_place(&local, (kvg_point){ 1.0f, 1.0f });
+    kvg_bounds_extend_point_in_place(&encoder->bounds, local.min);
+    kvg_bounds_extend_point_in_place(&encoder->bounds, local.max);
 }
 
 static kvg_result kvg__api_end_path(kvg_api * const api)
@@ -3855,6 +4033,7 @@ static kvg_result kvg__api_end_path(kvg_api * const api)
     ));
 
     KVG_TRY_GUARD(api, kvg__path_builder_finish(&api->path_builder));
+    kvg__encoder_extend_path_bounds(&api->encoder, &api->path_builder.points, &transform, scope);
 
     KVG_TRY_GUARD(api, kvg__encoder_push_path(
         &api->encoder,
@@ -3984,6 +4163,172 @@ KVG_EXPORT kvg_result kvg_close()
     }
 
     return kvg_ok;
+}
+
+// the pen: the last point, or after a close the subpath's start
+static kvg_point kvg__api_pen(kvg_api * const api)
+{
+    const kvg__path_builder * const builder = &api->path_builder;
+    if (builder->state == kvg__path_builder_state_init && builder->start_point != KVG_NULL) return *builder->start_point;
+    const kvg_point * const last = kvg__points_get_last(&builder->points);
+    return last != KVG_NULL ? *last : (kvg_point){ 0.0f, 0.0f };
+}
+
+static kvg_point kvg__ellipse_point(const float rx, const float ry, const float x_rotation, const float angle)
+{
+    float s, c;
+    KVG_SINCOSF(angle, &s, &c);
+    return kvg_point_rotate((kvg_point){ rx * c, ry * s }, x_rotation);
+}
+
+// as scriblz: the SVG endpoint arc as its center form, then cubics of at
+// most a quarter turn each, enough for KVG__ARC_TOLERANCE
+#define KVG__ARC_TOLERANCE 0.1f
+
+KVG_EXPORT kvg_result kvg_arc_to(
+    const float x1, const float y1,
+    const float radius_x, const float radius_y,
+    const float x_rotation,
+    const kvg_bool large,
+    const kvg_bool sweep
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    const kvg_point from = kvg__api_pen(api);
+    const kvg_point to = { x1, y1 };
+    float rx = KVG_FABSF(radius_x);
+    float ry = KVG_FABSF(radius_y);
+    if (rx <= 1e-5f || ry <= 1e-5f || kvg_point_equal(from, to)) return kvg_line_to(x1, y1);
+
+    float sin_phi, cos_phi;
+    KVG_SINCOSF(KVG_FMODF(x_rotation, 2.0f * (float)KVG_PI), &sin_phi, &cos_phi);
+    const kvg_point hd = { (from.x - to.x) * 0.5f, (from.y - to.y) * 0.5f };
+    const kvg_point hs = { (from.x + to.x) * 0.5f, (from.y + to.y) * 0.5f };
+    const kvg_point p = { cos_phi * hd.x + sin_phi * hd.y, -sin_phi * hd.x + cos_phi * hd.y };
+
+    // radii too small to reach: scaled up until they do
+    const float rf = (p.x * p.x) / (rx * rx) + (p.y * p.y) / (ry * ry);
+    if (rf > 1.0f)
+    {
+        rx *= KVG_SQRTF(rf);
+        ry *= KVG_SQRTF(rf);
+    }
+    const float rxry = rx * ry;
+    const float rxpy = rx * p.y;
+    const float rypx = ry * p.x;
+    const float sum_of_sq = rxpy * rxpy + rypx * rypx;
+    const float coe = (large == sweep ? -1.0f : 1.0f) * KVG_SQRTF(KVG_FABSF((rxry * rxry - sum_of_sq) / sum_of_sq));
+    const float tcx = coe * rxpy / ry;
+    const float tcy = -coe * rypx / rx;
+    const kvg_point center = { cos_phi * tcx - sin_phi * tcy + hs.x, sin_phi * tcx + cos_phi * tcy + hs.y };
+
+    const float start = KVG_ATAN2F((p.y - tcy) / ry, (p.x - tcx) / rx);
+    float sweep_angle = KVG_FMODF(KVG_ATAN2F((-p.y - tcy) / ry, (-p.x - tcx) / rx) - start, 2.0f * (float)KVG_PI);
+    if (sweep && sweep_angle < 0.0f) sweep_angle += 2.0f * (float)KVG_PI;
+    else if (!sweep && sweep_angle > 0.0f) sweep_angle -= 2.0f * (float)KVG_PI;
+
+    const float scaled_err = KVG_FMAXF(rx, ry) / KVG__ARC_TOLERANCE;
+    const float n_err = KVG_FMAXF(3.999999f, KVG_POWF(1.1163f * scaled_err, 1.0f / 6.0f));
+    const kvg_size n = (kvg_size)KVG_FMAXF(KVG_CEILF(n_err * KVG_FABSF(sweep_angle) * (1.0f / (2.0f * (float)KVG_PI))), 1.0f);
+    const float step = sweep_angle / (float)n;
+    const float arm = (4.0f / 3.0f) * KVG_TANF(KVG_FABSF(0.25f * step)) * KVG_COPYSIGNF(1.0f, sweep_angle);
+
+    float angle0 = start;
+    kvg_point p0 = kvg__ellipse_point(rx, ry, x_rotation, angle0);
+    for (kvg_size i = 0; i < n; i++)
+    {
+        const float angle1 = angle0 + step;
+        const kvg_point d0 = kvg__ellipse_point(rx, ry, x_rotation, angle0 + (float)KVG_PI_2);
+        const kvg_point p3 = kvg__ellipse_point(rx, ry, x_rotation, angle1);
+        const kvg_point d1 = kvg__ellipse_point(rx, ry, x_rotation, angle1 + (float)KVG_PI_2);
+        // the last cubic ends exactly on the target
+        const kvg_point end = i + 1u == n ? to : (kvg_point){ center.x + p3.x, center.y + p3.y };
+        KVG_TRY(kvg_cubic_to(
+            center.x + p0.x + d0.x * arm, center.y + p0.y + d0.y * arm,
+            center.x + p3.x - d1.x * arm, center.y + p3.y - d1.y * arm,
+            end.x, end.y
+        ));
+        angle0 = angle1;
+        p0 = p3;
+    }
+    return kvg_ok;
+}
+
+static kvg_result kvg__draw_rectangle(const float width, const float height, const kvg_bool reverse)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    const kvg_point center = kvg__api_pen(api);
+    const float x0 = center.x - width * 0.5f;
+    const float y0 = center.y - height * 0.5f;
+    KVG_TRY(kvg_move_to(x0, y0));
+    if (reverse)
+    {
+        KVG_TRY(kvg_line_to(x0, y0 + height));
+        KVG_TRY(kvg_line_to(x0 + width, y0 + height));
+        KVG_TRY(kvg_line_to(x0 + width, y0));
+    }
+    else
+    {
+        KVG_TRY(kvg_line_to(x0 + width, y0));
+        KVG_TRY(kvg_line_to(x0 + width, y0 + height));
+        KVG_TRY(kvg_line_to(x0, y0 + height));
+    }
+    KVG_TRY(kvg_close());
+    return kvg_move_to(center.x, center.y);
+}
+
+static kvg_result kvg__draw_ellipse(const float radius_x, const float radius_y, const kvg_bool reverse)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    const kvg_point center = kvg__api_pen(api);
+    KVG_TRY(kvg_move_to(center.x + radius_x, center.y));
+    KVG_TRY(kvg_arc_to(center.x - radius_x, center.y, radius_x, radius_y, 0.0f, kvg_true, !reverse));
+    KVG_TRY(kvg_arc_to(center.x + radius_x, center.y, radius_x, radius_y, 0.0f, kvg_true, !reverse));
+    KVG_TRY(kvg_close());
+    return kvg_move_to(center.x, center.y);
+}
+
+KVG_EXPORT kvg_result kvg_draw_rectangle(const float width, const float height)
+{
+    return kvg__draw_rectangle(width, height, kvg_false);
+}
+
+KVG_EXPORT kvg_result kvg_draw_square(const float width)
+{
+    return kvg__draw_rectangle(width, width, kvg_false);
+}
+
+KVG_EXPORT kvg_result kvg_draw_ellipse(const float radius_x, const float radius_y)
+{
+    return kvg__draw_ellipse(radius_x, radius_y, kvg_false);
+}
+
+KVG_EXPORT kvg_result kvg_draw_circle(const float radius)
+{
+    return kvg__draw_ellipse(radius, radius, kvg_false);
+}
+
+KVG_EXPORT kvg_result kvg_draw_rectangle_reverse(const float width, const float height)
+{
+    return kvg__draw_rectangle(width, height, kvg_true);
+}
+
+KVG_EXPORT kvg_result kvg_draw_square_reverse(const float width)
+{
+    return kvg__draw_rectangle(width, width, kvg_true);
+}
+
+KVG_EXPORT kvg_result kvg_draw_ellipse_reverse(const float radius_x, const float radius_y)
+{
+    return kvg__draw_ellipse(radius_x, radius_y, kvg_true);
+}
+
+KVG_EXPORT kvg_result kvg_draw_circle_reverse(const float radius)
+{
+    return kvg__draw_ellipse(radius, radius, kvg_true);
 }
 
 KVG_EXPORT kvg_result kvg_set_fill(const kvg_fill_kind kind)
@@ -4182,6 +4527,9 @@ KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * const texture)
 #ifndef KVG_OPTIONS_DEFAULT_MASK_ATLAS_HEIGHT
 #   define KVG_OPTIONS_DEFAULT_MASK_ATLAS_HEIGHT 1024
 #endif
+#ifndef KVG_OPTIONS_DEFAULT_MAX_FILTER_LAYERS
+#   define KVG_OPTIONS_DEFAULT_MAX_FILTER_LAYERS 4
+#endif
 #ifndef KVG_OPTIONS_DEFAULT_MAX_WIND_SHAPES
 #   define KVG_OPTIONS_DEFAULT_MAX_WIND_SHAPES 1024
 #endif
@@ -4219,6 +4567,8 @@ KVG_EXPORT void kvg_options_init(kvg_options * options)
     options->mask_atlas_dimensions.y = options->mask_atlas_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_MASK_ATLAS_HEIGHT : options->mask_atlas_dimensions.y;
     options->max_wind_shapes = options->max_wind_shapes == 0 ? KVG_OPTIONS_DEFAULT_MAX_WIND_SHAPES : options->max_wind_shapes;
     options->max_wind_curves = options->max_wind_curves == 0 ? KVG_OPTIONS_DEFAULT_MAX_WIND_CURVES : options->max_wind_curves;
+    options->max_filter_layers = options->max_filter_layers == 0 ? KVG_OPTIONS_DEFAULT_MAX_FILTER_LAYERS : options->max_filter_layers;
+    if (options->max_filter_layers > KVG__MAX_FILTER_LAYERS) options->max_filter_layers = KVG__MAX_FILTER_LAYERS;
     options->max_wind_rows = options->max_wind_rows == 0 ? KVG_OPTIONS_DEFAULT_MAX_WIND_ROWS : options->max_wind_rows;
 
     options->is_initialized = kvg_true;
@@ -4586,6 +4936,7 @@ static kvg_result kvg__encoder_init(
 {
     *encoder = (kvg__encoder){
         .allocator = *allocator,
+        .bounds = { { INFINITY, INFINITY }, { -INFINITY, -INFINITY } },
     };
 
     return kvg_ok;
@@ -4900,7 +5251,8 @@ static kvg_u32 kvg__target_rank(const kvg_u32 target)
     const kvg_u32 layer = (target & kvg__draw_tag_target_layer_mask) >> kvg__draw_tag_target_layer_shift;
     if (kind == kvg_target_mask_atlas) return layer;
     if (kind == kvg_target_image_atlas) return 0x100u + layer;
-    return 0x200u;
+    if (kind == KVG__TARGET_FILTER) return 0x200u + layer;
+    return 0x300u;
 }
 
 static kvg_result kvg__scheduler_append(
@@ -8463,7 +8815,7 @@ __device__ static kvg__bbox kvg__viewport_bbox(const kvg__frame_info info)
 // a target's bounds (kvg_target_kind): the viewport, or an atlas layer
 __device__ static kvg__bbox kvg__target_bbox(const kvg__frame_info info, const unsigned target)
 {
-    if (target == kvg_target_main) return kvg__viewport_bbox(info);
+    if (target == kvg_target_main || target == KVG__TARGET_FILTER) return kvg__viewport_bbox(info);
     kvg__bbox b;
     b.x0 = 0;
     b.y0 = 0;
@@ -8479,7 +8831,7 @@ __host__ __device__ static unsigned kvg__draw_tag_target_kind(const unsigned tag
 
 // draw_clip_indices past every layer_clips index: a draw in no layer,
 // bounded by its target (KVG__NOT_FOUND - target)
-#define KVG__CLIP_TARGET_FIRST (KVG__NOT_FOUND - 2u)
+#define KVG__CLIP_TARGET_FIRST (KVG__NOT_FOUND - KVG__TARGET_FILTER)
 
 __host__ __device__ static kvg__bbox kvg__bbox_intersect(const kvg__bbox a, const kvg__bbox b)
 {
@@ -9186,6 +9538,10 @@ static kvg_result kvg__encoder_push_analytic(
     encoder->analytic_n++;
 
     if (clip) return kvg__encoder_begin_layer(encoder, kvg_true);
+    float b[4];
+    KVG_MEMCPY(b, &record[0], sizeof(b));
+    kvg_bounds_extend_point_in_place(&encoder->bounds, (kvg_point){ b[0], b[1] });
+    kvg_bounds_extend_point_in_place(&encoder->bounds, (kvg_point){ b[2], b[3] });
     return kvg__encoder_push_draw(encoder, brush, brush_transform, mix, opacity < 1.0f ? opacity : 1.0f);
 }
 
@@ -9783,10 +10139,17 @@ KVG_EXPORT kvg_result kvg_push_layer()
     return kvg_ok;
 }
 
+static kvg_result kvg__api_end_filter(kvg_api * api, kvg__filter_layer * filter);
+static kvg__filter_layer * kvg__api_current_filter(kvg_api * api);
+static void kvg__api_swap_encoder_at(kvg_api * api, kvg_u32 index);
+static kvg_result kvg__api_target_run(kvg_api * api);
+
 static kvg_result kvg__api_pop_layer_kind(kvg_api * const api, const kvg_u32 kind)
 {
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
     KVG_ENSURE_GUARD(api, kvg_error, api->scopes.len > 1 && kvg__api_get_current_scope()->kind == kind);
+    kvg__filter_layer * const filter = kind == kvg__scope_kind_layer ? kvg__api_current_filter(api) : KVG_NULL;
+    if (filter != KVG_NULL) KVG_TRY(kvg__api_end_filter(api, filter));
     KVG_TRY_GUARD(api, kvg__encoder_end_layer(&api->encoder));
     api->scopes.len--;
     return kvg_ok;
@@ -9799,8 +10162,21 @@ KVG_EXPORT kvg_result kvg_pop_layer()
     return kvg__api_pop_layer_kind(api, kvg__scope_kind_layer);
 }
 
+// the filtered layer the current scope is, or NULL
+static kvg__filter_layer * kvg__api_current_filter(kvg_api * const api)
+{
+    if (api->filter_depth == 0) return KVG_NULL;
+    kvg__filter_layer * const f = &api->filter_layers[api->filter_stack[api->filter_depth - 1u]];
+    return f->scopes_len == api->scopes.len ? f : KVG_NULL;
+}
+
 static kvg__layer * kvg__api_layer(kvg_api * const api)
 {
+    // a filtered layer's begin stays in the encoder it was pushed in
+    if (kvg__api_current_filter(api) != KVG_NULL)
+    {
+        return kvg__encoder_top_layer(&api->target_encoders[1u + api->filter_depth]);
+    }
     return kvg__encoder_top_layer(&api->encoder);
 }
 
@@ -9842,6 +10218,94 @@ KVG_EXPORT kvg_result kvg_set_layer_compose(const kvg_compose compose)
     kvg__layer * const layer = kvg__api_layer(api);
     KVG_ENSURE_GUARD(api, kvg_error, layer != KVG_NULL);
     return kvg_set_layer_blend(layer->mix, compose);
+}
+
+KVG_EXPORT kvg_result kvg_set_layer_filter(const kvg_filter * const filter)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ENSURE_GUARD(api, kvg_error, filter != KVG_NULL && filter->kind == kvg_filter_blur);
+    KVG_ENSURE_GUARD(api, kvg_error, api->scopes.len > 1 && kvg__api_get_current_scope()->kind == kvg__scope_kind_layer);
+    // once a layer, before it draws, and not in a target
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__api_current_filter(api) == KVG_NULL);
+    const kvg__layer * const layer = kvg__encoder_top_layer(&api->encoder);
+    KVG_ENSURE_GUARD(api, kvg_error, layer != KVG_NULL && !layer->clip && layer->begin + 1u == api->encoder.draw_tags.len);
+    KVG_ENSURE_GUARD(api, kvg_error, api->target_kind == kvg_target_main);
+    KVG_ENSURE_GUARD(api, kvg_error, api->filter_depth < KVG__MAX_FILTER_DEPTH);
+    KVG_ENSURE_GUARD(api, kvg_error, api->filter_layers_n < api->options.max_filter_layers);
+    KVG_ENSURE_GUARD(api, kvg_error, api->device.active);
+
+    // the stddev along the target's axes
+    const kvg_transform * const t = &kvg__api_get_current_scope()->transform;
+    const float stddev = fmaxf(filter->stddev, 0.0f);
+    const float sigma_x = stddev * sqrtf(t->c[0] * t->c[0] + t->c[2] * t->c[2]);
+    const float sigma_y = stddev * sqrtf(t->c[1] * t->c[1] + t->c[3] * t->c[3]);
+
+    const kvg_u32 index = api->filter_layers_n++;
+    const kvg_u32 texture = (api->filter_depth + 1u) & 1u;
+    kvg__filter_layer * const f = &api->filter_layers[index];
+    *f = (kvg__filter_layer){
+        .texture = texture,
+        .slice = api->filter_slices[texture]++,
+        .depth = api->filter_depth + 1u,
+        .scopes_len = api->scopes.len,
+        .kind = filter->kind,
+        .sigma_x = sigma_x,
+        .sigma_y = sigma_y,
+        .radius_x = (kvg_i32)fminf(ceilf(3.0f * sigma_x), (float)KVG__BLUR_MAX_RADIUS),
+        .radius_y = (kvg_i32)fminf(ceilf(3.0f * sigma_y), (float)KVG__BLUR_MAX_RADIUS),
+    };
+    api->filter_stack[api->filter_depth++] = index;
+
+    // its draws into its slice, in its depth's encoder: layers and clips
+    // open outside apply to the filtered result, not its contents
+    kvg__api_swap_encoder_at(api, 1u + f->depth);
+    api->encoder.target = (kvg__draw_tag)KVG__TARGET_FILTER << kvg__draw_tag_target_shift |
+        (kvg__draw_tag)(f->slice | (f->texture != 0u ? KVG__FILTER_TEXTURE_BIT : 0u)) << kvg__draw_tag_target_layer_shift;
+    api->encoder.target_layers = api->encoder.layers.len;
+    api->encoder.bounds = (kvg_bounds){ { INFINITY, INFINITY }, { -INFINITY, -INFINITY } };
+    KVG_TRY_GUARD(api, kvg__api_target_run(api));
+    return kvg_ok;
+}
+
+// A filtered layer's contents ended: what it covers once filtered, and
+// the draw of its slice back into the encoder it was pushed in (inside the
+// layer's begin, so it gets the layer's blend).
+static kvg_result kvg__api_end_filter(kvg_api * const api, kvg__filter_layer * const f)
+{
+    KVG_ENSURE_GUARD(api, kvg_error, api->encoder.layers.len == api->encoder.target_layers);
+    const kvg_bounds bounds = api->encoder.bounds;
+    kvg__api_swap_encoder_at(api, 1u + f->depth);
+    api->filter_depth--;
+
+    f->x0 = f->y0 = f->x1 = f->y1 = 0;
+    if (!(bounds.min.x < bounds.max.x) || !(bounds.min.y < bounds.max.y)) return kvg_ok;
+    const float vx0 = (float)api->viewport.x;
+    const float vy0 = (float)api->viewport.y;
+    const float vx1 = vx0 + (float)api->viewport.width;
+    const float vy1 = vy0 + (float)api->viewport.height;
+    f->x0 = (kvg_i32)fmaxf(floorf(bounds.min.x) - (float)f->radius_x, vx0);
+    f->y0 = (kvg_i32)fmaxf(floorf(bounds.min.y) - (float)f->radius_y, vy0);
+    f->x1 = (kvg_i32)fminf(ceilf(bounds.max.x) + (float)f->radius_x, vx1);
+    f->y1 = (kvg_i32)fminf(ceilf(bounds.max.y) + (float)f->radius_y, vy1);
+    if (f->x0 >= f->x1 || f->y0 >= f->y1) return kvg_ok;
+
+    KVG_TRY_GUARD(api, kvg__device_filters_reserve(&api->device, f->texture));
+    kvg_brush brush;
+    KVG_TRY_GUARD(api, kvg_create_texture_brush(
+        &(kvg_texture){ .texture = api->device.filters[f->texture], .layer = f->slice, .quality = kvg_quality_low },
+        &brush
+    ));
+    const kvg_bounds rect = { { (float)f->x0, (float)f->y0 }, { (float)f->x1, (float)f->y1 } };
+    koi_u32_4 record[KVG__ANALYTIC_HEADER + 1u];
+    kvg__analytic_header(record, &rect, &(kvg_transform)KVG_IDENTITY, kvg__coverage_tag_rectangle);
+    record[KVG__ANALYTIC_HEADER] = kvg__f32_4_bits(rect.min.x, rect.min.y, rect.max.x, rect.max.y);
+    KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
+        &api->encoder, kvg__coverage_tag_rectangle, record, KVG__ANALYTIC_HEADER + 1u,
+        brush, &(kvg_transform)KVG_IDENTITY, kvg_mix_normal, 1.0f, kvg_false
+    ));
+    return kvg_ok;
 }
 
 // a clip path's builder, without a scope
@@ -9912,9 +10376,9 @@ static kvg_result kvg__api_target_run(kvg_api * const api)
 
 // The main encoder swapped with a target's (kind: kvg_target_mask_atlas or
 // kvg_target_image_atlas); the brush tables are shared, so they go along.
-static void kvg__api_swap_encoder(kvg_api * const api, const kvg_target_kind kind)
+static void kvg__api_swap_encoder_at(kvg_api * const api, const kvg_u32 index)
 {
-    kvg__encoder * const other = &api->target_encoders[kind - 1u];
+    kvg__encoder * const other = &api->target_encoders[index];
     const kvg__brush_records records = api->encoder.brush_records;
     const kvg__brush_data data = api->encoder.brush_data;
     const kvg__encoder swapped = api->encoder;
@@ -9922,6 +10386,11 @@ static void kvg__api_swap_encoder(kvg_api * const api, const kvg_target_kind kin
     *other = swapped;
     api->encoder.brush_records = records;
     api->encoder.brush_data = data;
+}
+
+static void kvg__api_swap_encoder(kvg_api * const api, const kvg_target_kind kind)
+{
+    kvg__api_swap_encoder_at(api, kind - 1u);
 }
 
 static kvg_result kvg__api_push_target(kvg_api * const api, const kvg_target_kind target, const kvg_u32 layer)
@@ -13491,6 +13960,72 @@ void kvg__fine(
     }
 }
 
+/************** GPU: FILTERS ****************/
+
+#define KVG__BLUR_WG 16u
+
+// A separable gaussian over a filtered layer's rect [x0, x1) x [y0, y1):
+// along x from its slice into scratch, then along y from scratch back into
+// the slice. Its contents are at least radius inside the rect, so taps
+// outside it are transparent.
+__compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
+void kvg__blur_x(
+    koi_texture2d_array filters,
+    __texture_format__(rgba16float) koi_storage_texture2d scratch,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const float sigma,
+    const int radius
+)
+{
+    const int x = x0 + (int)koi_global_id.x;
+    const int y = y0 + (int)koi_global_id.y;
+    if (x >= x1 || y >= y1) return;
+    const float k = -0.5f / (sigma * sigma);
+    koi_f32_4 sum = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    float total = 0.0f;
+    for (int i = -radius; i <= radius; i++)
+    {
+        const float w = expf(k * (float)(i * i));
+        total += w;
+        const int sx = x + i;
+        if (sx < x0 || sx >= x1) continue;
+        const koi_f32_4 c = koi_texture2d_array_load(filters, koi_i32_2_make(sx, y), (int)slice, 0);
+        sum = koi_f32_4_make(sum.x + c.x * w, sum.y + c.y * w, sum.z + c.z * w, sum.w + c.w * w);
+    }
+    const float n = 1.0f / total;
+    koi_storage_texture2d_store(scratch, koi_i32_2_make(x, y), koi_f32_4_make(sum.x * n, sum.y * n, sum.z * n, sum.w * n));
+}
+
+__compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
+void kvg__blur_y(
+    koi_texture2d scratch,
+    __texture_format__(rgba16float) koi_storage_texture2d_array filters,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const float sigma,
+    const int radius
+)
+{
+    const int x = x0 + (int)koi_global_id.x;
+    const int y = y0 + (int)koi_global_id.y;
+    if (x >= x1 || y >= y1) return;
+    const float k = -0.5f / (sigma * sigma);
+    koi_f32_4 sum = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    float total = 0.0f;
+    for (int i = -radius; i <= radius; i++)
+    {
+        const float w = expf(k * (float)(i * i));
+        total += w;
+        const int sy = y + i;
+        if (sy < y0 || sy >= y1) continue;
+        const koi_f32_4 c = koi_texture2d_load(scratch, koi_i32_2_make(x, sy), 0);
+        sum = koi_f32_4_make(sum.x + c.x * w, sum.y + c.y * w, sum.z + c.z * w, sum.w + c.w * w);
+    }
+    const float n = 1.0f / total;
+    koi_storage_texture2d_array_store(filters, koi_i32_2_make(x, y), (int)slice, koi_f32_4_make(sum.x * n, sum.y * n, sum.z * n, sum.w * n));
+}
+
 typedef struct kvg__coarse_copy_output
 {
     koi_f32_4 position __position__;
@@ -14215,6 +14750,63 @@ static kvg_result kvg__device_atlas_reserve(kvg__device * const device, const kv
     return result == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
+// the filter slices and the blur's scratch, the target's size
+// filter texture `texture` and the blur's scratch, the target's size
+static kvg_result kvg__device_filters_reserve(kvg__device * const device, const kvg_u32 texture)
+{
+    if (device->filter_scratch == KVG_NULL && koi_texture_create(
+        koi_texture_desc(
+            .format = KOI_FORMAT_RGBA16_FLOAT, .width = device->width, .height = device->height,
+            .usage = KOI_TEXTURE_USAGE_SAMPLED | KOI_TEXTURE_USAGE_STORAGE
+        ),
+        &device->filter_scratch
+    ) != KOI_SUCCESS) return kvg_error;
+    if (device->filters[texture] != KVG_NULL) return kvg_ok;
+    if (koi_texture_create(
+        koi_texture_desc(
+            .format = KOI_FORMAT_RGBA16_FLOAT, .width = device->width, .height = device->height,
+            .depth_or_layers = device->filters_slices,
+            .usage = KOI_TEXTURE_USAGE_SAMPLED | KOI_TEXTURE_USAGE_STORAGE | KOI_TEXTURE_USAGE_RENDER_TARGET
+        ),
+        &device->filters[texture]
+    ) != KOI_SUCCESS) return kvg_error;
+    return kvg_ok;
+}
+
+static void kvg__device_filters_free(kvg__device * const device)
+{
+    for (kvg_u32 i = 0; i < 2u; i++)
+    {
+        if (device->filters[i] != KVG_NULL) koi_texture_destroy(device->filters[i]);
+        device->filters[i] = KVG_NULL;
+    }
+    if (device->filter_scratch != KVG_NULL) koi_texture_destroy(device->filter_scratch);
+    device->filter_scratch = KVG_NULL;
+}
+
+// a filtered layer's rect blurred in place in its slice
+static kvg_result kvg__device_blur(kvg__device * const device, const kvg__filter_layer * const f)
+{
+    if (f->x0 >= f->x1 || f->y0 >= f->y1) return kvg_ok;
+    const kvg_u32 w = (kvg_u32)(f->x1 - f->x0);
+    const kvg_u32 h = (kvg_u32)(f->y1 - f->y0);
+    const koi_dim3 groups = koi_dim3_make((w + KVG__BLUR_WG - 1u) / KVG__BLUR_WG, (h + KVG__BLUR_WG - 1u) / KVG__BLUR_WG, 1);
+    if (f->sigma_x >= 0.1f && koi_launch(
+        kvg__blur_x, groups,
+        device->filters[f->texture], device->filter_scratch, f->slice, f->x0, f->y0, f->x1, f->y1, f->sigma_x, f->radius_x
+    ) != KOI_SUCCESS) return kvg_error;
+    else if (f->sigma_x < 0.1f && koi_launch(
+        kvg__blur_x, groups,
+        device->filters[f->texture], device->filter_scratch, f->slice, f->x0, f->y0, f->x1, f->y1, 1.0f, 0
+    ) != KOI_SUCCESS) return kvg_error;
+    if (koi_launch(
+        kvg__blur_y, groups,
+        device->filter_scratch, device->filters[f->texture], f->slice, f->x0, f->y0, f->x1, f->y1,
+        f->sigma_y >= 0.1f ? f->sigma_y : 1.0f, f->sigma_y >= 0.1f ? f->radius_y : 0
+    ) != KOI_SUCCESS) return kvg_error;
+    return kvg_ok;
+}
+
 static kvg_result kvg__device_masks_reserve(kvg__device * const device, const kvg_options * const options)
 {
     if (device->masks != KVG_NULL) return kvg_ok;
@@ -14395,6 +14987,7 @@ static kvg_result kvg__device_init(kvg__device * const device, const kvg_options
     device->overflow_policy = options->overflow_policy;
     device->width = options->max_dimensions.x;
     device->height = options->max_dimensions.y;
+    device->filters_slices = (kvg_u32)options->max_filter_layers;
     device->mask_width = options->mask_atlas_dimensions.x;
     device->mask_height = options->mask_atlas_dimensions.y;
     device->atlas_width = options->atlas_dimensions.x;
@@ -14449,6 +15042,14 @@ static kvg_result kvg__device_pass_target(
         out->height = device->mask_height;
         out->mode = KVG__FINE_TARGET_MASK;
         out->masks = device->masks_empty;
+    }
+    else if (kind == KVG__TARGET_FILTER)
+    {
+        const kvg_u32 texture = (out->layer & KVG__FILTER_TEXTURE_BIT) != 0u ? 1u : 0u;
+        KVG_TRY(kvg__device_filters_reserve(device, texture));
+        out->texture = device->filters[texture];
+        out->layer &= ~KVG__FILTER_TEXTURE_BIT;
+        out->mode = KVG__FINE_TARGET_LAYER;
     }
     else if (kind == kvg_target_image_atlas)
     {
@@ -14673,7 +15274,8 @@ static kvg_result kvg__device_fine(
         t.mode == KVG__FINE_TARGET_LAYER ? t.texture : device->atlas_empty,
         device->coarse_scratch,
         k, b->coarse_passes_n, g.wide_width, (unsigned)g.tiles_n, t.width, t.height, t.mode, t.layer,
-        options->target_format == kvg_target_format_rgba8 || t.mode == KVG__FINE_TARGET_MASK ? 1u : 0u
+        (options->target_format == kvg_target_format_rgba8 && kvg__draw_tag_target_kind(pass->target) != KVG__TARGET_FILTER) ||
+            t.mode == KVG__FINE_TARGET_MASK ? 1u : 0u
     ));
     KVG__COARSE_TRY(koi_draw(
         kvg__coarse_copy_vs,
@@ -14799,6 +15401,7 @@ static void kvg__device_release(kvg__device * const device)
     if (device->coarse_scratch != KVG_NULL) koi_texture_destroy(device->coarse_scratch);
     device->coarse_scratch = KVG_NULL;
     device->ramp_rows = 0;
+    kvg__device_filters_free(device);
 }
 
 static kvg_result kvg__api_write_frame(kvg_api * const api)
@@ -14949,6 +15552,31 @@ static kvg_result kvg__api_render_targets(kvg_api * const api)
         const kvg_result result = kvg__api_render_stream(api, kvg_true);
         kvg__api_swap_encoder(api, kind);
         if (result != kvg_ok) return result;
+    }
+
+    // filtered layers, deepest first: each depth's contents into their
+    // slices (cleared), then filtered; a depth's draws include the layers
+    // one deeper drawn back
+    if (api->filter_layers_n == 0) return kvg_ok;
+    for (kvg_u32 i = 0; i < 2u; i++)
+    {
+        if (api->filter_slices[i] == 0) continue;
+        KVG_TRY(kvg__device_filters_reserve(&api->device, i));
+        if (koi_texture_clear(api->device.filters[i], KVG_NULL) != KOI_SUCCESS) return kvg_error;
+    }
+    for (kvg_u32 depth = KVG__MAX_FILTER_DEPTH; depth >= 1u; depth--)
+    {
+        if (api->target_encoders[1u + depth].draw_tags.len > 0)
+        {
+            kvg__api_swap_encoder_at(api, 1u + depth);
+            const kvg_result result = kvg__api_render_stream(api, kvg_true);
+            kvg__api_swap_encoder_at(api, 1u + depth);
+            if (result != kvg_ok) return result;
+        }
+        for (kvg_u32 i = 0; i < api->filter_layers_n; i++)
+        {
+            if (api->filter_layers[i].depth == depth) KVG_TRY(kvg__device_blur(&api->device, &api->filter_layers[i]));
+        }
     }
     return kvg_ok;
 }
