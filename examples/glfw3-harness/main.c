@@ -25,6 +25,11 @@
 //   --profile N       with --bench: then GPU-time N frames (koi_profile_begin)
 //                     and print each kernel's and render pass's time a
 //                     frame, slowest first
+//   --radix           tiles sorted by one radix sort instead of per draw
+//   --hybrid BIN      the per-draw sort's buckets BIN and up packed and merge
+//                     sorted (default 9: segments past 256 tiles; 0: none)
+//   --no-subgroups    the per-draw sort's workgroup kernels, not its 32-wide
+//                     subgroup ones
 //   --coarse          every draw by coarse rendering
 //   --kernel-fine     coarse's fine as a kernel and a copy, even where it
 //                     could run in the render pass
@@ -511,7 +516,8 @@ int main(int argc, char ** argv)
     const harness_scene * scenes[MAX_SCENES];
     int scenes_n = 0;
     kvg_overflow_policy policy = kvg_overflow_policy_default;
-    kvg_bool coarse = kvg_false, kernel_fine = kvg_false;
+    kvg_bool coarse = kvg_false, kernel_fine = kvg_false, radix = kvg_false, no_subgroups = kvg_false;
+    int hybrid_bin = -1;
     for (int i = 1; i < argc; i++)
     {
         if (strcmp(argv[i], "--list") == 0)
@@ -557,6 +563,18 @@ int main(int argc, char ** argv)
         else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc)
         {
             h.profile = strtol(argv[++i], NULL, 10);
+        }
+        else if (strcmp(argv[i], "--no-subgroups") == 0)
+        {
+            no_subgroups = kvg_true;
+        }
+        else if (strcmp(argv[i], "--hybrid") == 0 && i + 1 < argc)
+        {
+            hybrid_bin = atoi(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--radix") == 0)
+        {
+            radix = kvg_true;
         }
         else if (strcmp(argv[i], "--coarse") == 0)
         {
@@ -656,9 +674,15 @@ int main(int argc, char ** argv)
     kvg_set_api(api);
     api->device.force_coarse = coarse;
     if (kernel_fine) api->device.pls = kvg_false;
-    printf("glfw3-harness: %s, %s target, %s%s%s\n", koi_backend_name(backend),
+    api->device.radix_sort = radix;
+    if (no_subgroups) api->device.segsort_subgroups = kvg_false;
+    if (hybrid_bin >= 0) api->device.segsort_hybrid_bin = (kvg_u32)hybrid_bin;
+    printf("glfw3-harness: %s, %s target, %s%s%s, tiles sorted %s", koi_backend_name(backend),
         h.format == kvg_target_format_rgba8 ? "rgba8" : "rgba16f", h.headless ? "headless" : "windowed",
-        coarse ? ", all coarse" : "", api->device.pls ? ", fine in the render pass" : "");
+        coarse ? ", all coarse" : "", api->device.pls ? ", fine in the render pass" : "",
+        api->device.radix_sort ? "by radix" : api->device.segsort_subgroups ? "per draw (subgroups" : "per draw (workgroups");
+    if (!api->device.radix_sort && api->device.segsort_hybrid_bin != 0u) printf(", hybrid from bucket %u", (unsigned)api->device.segsort_hybrid_bin);
+    printf("%s\n", api->device.radix_sort ? "" : ")");
 
     int status = 0;
     if (!h.headless) blitter_init(&h.blit, h.format == kvg_target_format_rgba16f);

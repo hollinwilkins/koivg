@@ -36,7 +36,7 @@ void setUp(void)
 {
     const kvg_options options = {
         .max_dimensions = { .x = 512, .y = 384 },
-        .path_capacity = 64 * 1024,
+        .path_capacity = 512 * 1024,
         .frame_capacity = 16 * 1024 * 1024,
         .max_scopes = 16,
         .gradients_capacity = 8,
@@ -383,14 +383,22 @@ static int compare_sorted(const void * const a, const void * const b)
     return ta->index < tb->index ? -1 : (ta->index > tb->index ? 1 : 0);
 }
 
+// kvg__device_segsort runs once per tile stage (which zeroes the grouping's
+// bucket cursors); the tests sort a frame again in another mode
+static void reset_sort(kvg__device * const device)
+{
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memset(
+        device->buffers.segsort_counts + KVG__SEGSORT_BINS, 0, KVG__SEGSORT_BINS * sizeof(kvg_u32)
+    ));
+}
+
 // sorts the soup on the device and checks it against a stable host sort of
-// the unsorted tiles by (coverage, y, x)
+// the unsorted tiles by (coverage, y, x): the segmented sort (with 32-wide
+// subgroup kernels where there are, and with workgroup ones), then the radix
+// sort (which sorts the soup in place, so last)
 static void check_sorted(const tiled_frame * const f)
 {
     kvg__device * const device = &api->device;
-    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_sort_tiles(device));
-    kvg__tile * const actual = read_back(device->buffers.sorted_tiles, f->tiles_n * sizeof(kvg__tile));
-
     sort_key = kvg__tile_sort_key_for(device->buffers.info);
     indexed_tile * const indexed = malloc((f->tiles_n > 0 ? f->tiles_n : 1) * sizeof(indexed_tile));
     for (kvg_u32 i = 0; i < f->tiles_n; i++) indexed[i] = (indexed_tile){ f->tiles[i], i };
@@ -399,9 +407,43 @@ static void check_sorted(const tiled_frame * const f)
     for (kvg_u32 i = 0; i < f->tiles_n; i++) expected[i] = indexed[i].tile;
     free(indexed);
 
-    if (f->tiles_n > 0) TEST_ASSERT_EQUAL_MEMORY_MESSAGE(expected, actual, f->tiles_n * sizeof(kvg__tile), backend_name);
+    const kvg_bool subgroups = device->segsort_subgroups;
+    const kvg_u32 hybrid_bin = device->segsort_hybrid_bin;
+    // per draw (subgroups, workgroups), hybrid from bucket 9 and from 1
+    // (everything longer than one key merge sorted), then radix
+    static const kvg_u32 hybrid_bins[] = { 0u, 0u, 9u, 1u };
+    for (int pass = 0; pass < 5; pass++)
+    {
+        if (pass == 0 && !subgroups) continue;
+        char message[96];
+        if (pass < 4)
+        {
+            device->segsort_subgroups = pass == 0 ? kvg_true : pass == 1 ? kvg_false : subgroups;
+            device->segsort_hybrid_bin = hybrid_bins[pass];
+            // every mode sorts into tiles_scratch: none sees another's result
+            if (device->buffers.tiles_scratch != KVG_NULL && f->tiles_n > 0)
+            {
+                TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memset(device->buffers.tiles_scratch, 0xff, f->tiles_n * sizeof(kvg__tile)));
+            }
+            reset_sort(device);
+            TEST_ASSERT_EQUAL(kvg_ok, kvg__device_segsort(device));
+            snprintf(
+                message, sizeof(message), "%s: segmented sort, %s, hybrid bin %u", backend_name,
+                device->segsort_subgroups ? "subgroups" : "workgroups", hybrid_bins[pass]
+            );
+        }
+        else
+        {
+            TEST_ASSERT_EQUAL(kvg_ok, kvg__device_sort_tiles(device));
+            snprintf(message, sizeof(message), "%s: radix sort", backend_name);
+        }
+        kvg__tile * const actual = read_back(device->buffers.sorted_tiles, f->tiles_n * sizeof(kvg__tile));
+        if (f->tiles_n > 0) TEST_ASSERT_EQUAL_MEMORY_MESSAGE(expected, actual, f->tiles_n * sizeof(kvg__tile), message);
+        free(actual);
+    }
+    device->segsort_subgroups = subgroups;
+    device->segsort_hybrid_bin = hybrid_bin;
     free(expected);
-    free(actual);
 }
 
 static void check_frame(const tiled_frame * const f)
@@ -764,7 +806,7 @@ void test_overflow(void)
     {
         TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(b->tiles, sentinel, f.tiles_n * sizeof(kvg__tile)));
         scan_and_flatten();
-        TEST_ASSERT_EQUAL(kvg_ok, kvg__tile_launch(b->lines, b->info_buffer, b->draw_clip_indices, b->layer_clips, b->tiles, b->bump, b->tile_dispatch, lines_capacity, capacities[c]));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg__device_tile_with(device, lines_capacity, capacities[c]));
         const kvg__bump bump = read_bump();
         TEST_ASSERT_EQUAL_UINT32_MESSAGE(f.tiles_n, bump.tiles, backend_name);
         TEST_ASSERT_EQUAL_UINT32_MESSAGE(capacities[c] < f.tiles_n ? kvg__bump_stage_tile : 0u, bump.failed, backend_name);
@@ -787,6 +829,40 @@ void test_overflow(void)
     free_frame(&f);
 }
 
+// a frame whose tiles overflowed the buffer is still sorted before its rerun:
+// its segments reach past every buffer, so the sort must do nothing
+void test_overflowed_frame_sorts_nothing(void)
+{
+    fill_only();
+    circle(256.0f, 192.0f, 180.0f);
+    kvg__device * const device = &api->device;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__api_write_frame(api));
+    scan_and_flatten();
+    kvg__bump bump = read_bump();
+    if (bump.failed & kvg__bump_stage_flatten)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, KVG__GPU_BUFFER_RESERVE(device->buffers.lines, bump.lines * sizeof(kvg__line), KVG_NULL));
+        scan_and_flatten();
+    }
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_tile(device));
+    bump = read_bump();
+    kvg_size capacity;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_tiles_capacity(device, &capacity));
+    TEST_ASSERT_TRUE_MESSAGE(bump.tiles > 4u * capacity, "the frame overflows its tiles several times over");
+    TEST_ASSERT_TRUE(bump.failed & kvg__bump_stage_tile);
+
+    static const kvg_u32 hybrid_bins[] = { 0u, 9u, 1u };
+    for (int mode = 0; mode < 3; mode++)
+    {
+        device->segsort_hybrid_bin = hybrid_bins[mode];
+        reset_sort(device);
+        TEST_ASSERT_EQUAL(kvg_ok, kvg__device_segsort(device));
+        kvg_u32 * const offsets = read_back(device->buffers.segsort_bin_offsets, KVG__SEGSORT_BINS * sizeof(kvg_u32));
+        for (kvg_u32 i = 0; i < KVG__SEGSORT_BINS; i++) TEST_ASSERT_EQUAL_UINT32_MESSAGE(0u, offsets[i], backend_name);
+        free(offsets);
+    }
+}
+
 // when flatten fails, tiling does nothing
 void test_failed_flatten_tiles_nothing(void)
 {
@@ -801,10 +877,47 @@ void test_failed_flatten_tiles_nothing(void)
         b->transforms, b->styles, b->segments, b->lines, b->bump, b->coverage_bboxes,
         b->info.path_tags_n, b->info.draws_n, b->info.stroke_base, f.lines_n / 2
     ));
-    TEST_ASSERT_EQUAL(kvg_ok, kvg__tile_launch(b->lines, b->info_buffer, b->draw_clip_indices, b->layer_clips, b->tiles, b->bump, b->tile_dispatch, f.lines_n / 2, f.tiles_n));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_tile_with(&api->device, f.lines_n / 2, f.tiles_n));
     const kvg__bump bump = read_bump();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(kvg__bump_stage_flatten, bump.failed, backend_name);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, bump.tiles, backend_name);
+    free_frame(&f);
+}
+
+// draws of every segment length the segmented sort buckets (1 to 2048
+// tiles), and one past 2048 (merged in 2048-tile runs)
+void test_segment_buckets(void)
+{
+    fill_only();
+    for (int i = 0; i < 14; i++)
+    {
+        const float r = 0.5f * (float)(1 << (i / 2)) + (float)(i % 2);
+        circle(40.0f + 34.0f * (float)(i % 7), 40.0f + 60.0f * (float)(i / 7), r < 16.0f ? r : 16.0f);
+    }
+    // one draw of many small squares: thousands of tiles
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    for (int y = 0; y < 25; y++)
+    {
+        for (int x = 0; x < 40; x++)
+        {
+            const float x0 = 10.0f + 12.0f * (float)x;
+            const float y0 = 150.0f + 9.0f * (float)y;
+            TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(x0, y0));
+            TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(x0 + 5.0f, y0));
+            TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(x0 + 5.0f, y0 + 3.0f));
+            TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(x0, y0 + 3.0f));
+            TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+        }
+    }
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+    tiled_frame f = tile_frame();
+    kvg_u32 * const per = calloc(64, sizeof(kvg_u32));
+    for (kvg_u32 i = 0; i < f.tiles_n; i++) if (f.tiles[i].coverage_index < 64) per[f.tiles[i].coverage_index]++;
+    kvg_u32 largest = 0;
+    for (int d = 0; d < 64; d++) largest = per[d] > largest ? per[d] : largest;
+    free(per);
+    TEST_ASSERT_TRUE_MESSAGE(largest > 4096u, "a draw past two merge runs");
+    check_frame(&f);
     free_frame(&f);
 }
 
@@ -822,8 +935,10 @@ static void run_all(void)
     RUN_TEST(test_viewport);
     RUN_TEST(test_viewport_at_the_texture_corner);
     RUN_TEST(test_overflow);
+    RUN_TEST(test_overflowed_frame_sorts_nothing);
     RUN_TEST(test_failed_flatten_tiles_nothing);
     RUN_TEST(test_tiles_stay_in_their_clip);
+    RUN_TEST(test_segment_buckets);
 }
 
 int main(void)

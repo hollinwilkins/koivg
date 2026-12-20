@@ -1586,6 +1586,31 @@ typedef enum kvg__bump_slot_enum
     kvg__bump_slot_n,
 } kvg__bump_slot_enum;
 
+// the segmented tile sort's spill: a 2048-key tile of a segment, and the
+// tiles' count and longest segment (see GPU: SEGMENTED TILE SORT)
+typedef struct kvg__segsort_tile_info
+{
+    kvg_u32 seg_start;
+    kvg_u32 seg_size;
+    kvg_u32 offset;
+} kvg__segsort_tile_info;
+
+typedef struct kvg__segsort_tile_meta
+{
+    kvg_u32 tile_count;
+    kvg_u32 max_size;
+} kvg__segsort_tile_meta;
+
+// the hybrid sort's large segments, packed one after another: a segment's
+// first packed key, its first tile, the merge passes it needs and length
+typedef struct kvg__segsort_large
+{
+    kvg_u32 packed;
+    kvg_u32 start;
+    kvg_u32 passes;
+    kvg_u32 size;
+} kvg__segsort_large;
+
 typedef struct kvg__tile
 {
     kvg_u32 coverage_index;
@@ -2352,6 +2377,26 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg__bbox) coverage_bboxes;
     koi_dptr(koi_dispatch_indirect_args) tile_dispatch;
     koi_dptr(kvg__tile) tiles;
+    // tiles grouped by draw: each line's tile count, each draw's count (then
+    // its next free tile), and its first tile (draws_n + 1: then the total;
+    // [1, draws_n] are the draws' ends)
+    koi_dptr(kvg_u32) line_tiles;
+    koi_dptr(kvg_u32) draw_tiles;
+    koi_dptr(kvg_u32) draw_tile_offsets;
+    koi_dptr(kvg_u32) draw_tiles_reduced;
+    // the segmented sort (see GPU: SEGMENTED TILE SORT)
+    koi_dptr(kvg_u32) segsort_keys;
+    koi_dptr(kvg_u32) segsort_values;
+    koi_dptr(kvg_u32) segsort_keys_swap;
+    koi_dptr(kvg_u32) segsort_values_swap;
+    koi_dptr(kvg_u32) segsort_counts;
+    koi_dptr(kvg_u32) segsort_bin_offsets;
+    koi_dptr(kvg_u32) segsort_bin_indices;
+    koi_dptr(koi_dispatch_indirect_args) segsort_dispatch;
+    koi_dptr(kvg__segsort_tile_info) segsort_tiles;
+    koi_dptr(kvg_u32) segsort_tile_meta;
+    koi_dptr(kvg_u32) segsort_segs;
+    koi_dptr(kvg__segsort_large) segsort_large;
     koi_dptr(kvg__tile) tiles_scratch;
     koi_dptr(kvg_u32) sort_histograms;
     koi_dptr(kvg_u32) sort_offsets;
@@ -2448,6 +2493,15 @@ typedef struct kvg__device
     kvg_u32 atlas_height;
     // tests: every draw drawn by coarse rendering (a pass per span)
     kvg_bool force_coarse;
+    // tiles sorted by draw segment (wb_segsort) or by one radix sort over
+    // all of them; tests and benchmarks may pick the radix sort. subgroups:
+    // the segmented sort's register kernels (32-wide subgroups)
+    kvg_bool radix_sort;
+    kvg_bool segsort_subgroups;
+    // the hybrid segmented sort: segments in this bucket and up are packed
+    // and merge sorted (moderngpu's segmented sort; default 9: past 256
+    // keys); 0: every bucket's own kernel and the spill
+    kvg_u32 segsort_hybrid_bin;
     // fine runs in the render pass, reading the target in place, its stack
     // in pixel-local storage (koi_limits.color_attachment_read and
     // pixel_local); tests may turn it off
@@ -11543,13 +11597,34 @@ __host__ __device__ static unsigned kvg__tile_walk(
     return n;
 }
 
+// the segmented sort's (see GPU: SEGMENTED TILE SORT): segments longer than
+// the spill's tile (2^(KVG__SEGSORT_SPILL_BIN - 1) keys) are sorted in tiles
+// of that and merged
+#define KVG__SEGSORT_WG 256u
+#define KVG__SEGSORT_SPILL_BIN 12u
+#define KVG__SEGSORT_BINS (KVG__SEGSORT_SPILL_BIN + 1u)
+#define KVG__SEGSORT_TILE (1u << (KVG__SEGSORT_SPILL_BIN - 1u))
+#define KVG__SEGSORT_MERGE_WG 256u
+#define KVG__SEGSORT_HYBRID_BIN 9u
+
+// a segment's bucket: the power of two it fits (length 1: 0), the spill
+// past 2048
+__host__ __device__ static unsigned kvg__segsort_bucket(const unsigned len)
+{
+    unsigned b = 0u;
+    while (b < KVG__SEGSORT_SPILL_BIN && (1u << b) < len) b++;
+    return b;
+}
+
 __compute__ koi_workgroup_size(1, 1, 1)
 void kvg__tile_setup(
     _Atomic unsigned * const bump,
     unsigned * const dispatch,
+    unsigned * const segsort_counts,
     const unsigned lines_capacity
 )
 {
+    for (unsigned i = 0u; i < 2u * KVG__SEGSORT_BINS; i++) segsort_counts[i] = 0u;
     const unsigned failed = atomic_load_explicit(&bump[kvg__bump_slot_failed], memory_order_relaxed);
     const unsigned lines = atomic_load_explicit(&bump[kvg__bump_slot_lines], memory_order_relaxed);
     const unsigned lines_n = (failed & kvg__bump_stage_flatten) != 0u ? 0u :
@@ -11566,6 +11641,74 @@ void kvg__tile_setup(
     dispatch[2] = 1u;
 }
 
+// Tiles are grouped by draw: each line's tiles counted (per line and per
+// draw), the draws' counts scanned into their first tiles, then each line
+// writes its tiles at its draw's next free one. Within a draw they're in no
+// order; the sort orders them.
+__compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
+void kvg__tile_count(
+    const kvg__line * const lines,
+    const kvg__frame_info * const info,
+    const unsigned * const draw_clip_indices,
+    const kvg__bbox * const layer_clips,
+    kvg__tile * const tiles,
+    _Atomic unsigned * const bump,
+    unsigned * const line_tiles,
+    _Atomic unsigned * const draw_tiles,
+    const unsigned lines_capacity
+)
+{
+    const unsigned line_i = koi_global_id.x;
+    const unsigned lines_wanted = atomic_load_explicit(&bump[kvg__bump_slot_lines], memory_order_relaxed);
+    const unsigned lines_n = lines_wanted < lines_capacity ? lines_wanted : lines_capacity;
+    if (line_i >= lines_n) return;
+    const kvg__line line = lines[line_i];
+    const kvg__tile_bounds tb = kvg__tile_bounds_from_clip(
+        kvg__draw_clip_bounds(info[0], draw_clip_indices, layer_clips, line.coverage_index)
+    );
+    const unsigned n = kvg__tile_walk(line, line_i, tb, tiles, 0u, 0u, kvg_false);
+    line_tiles[line_i] = n;
+    if (n != 0u) atomic_fetch_add_explicit(&draw_tiles[line.coverage_index], n, memory_order_relaxed);
+}
+
+// the draws' first tiles (offsets, scanned) as their next free ones, and
+// the total; tiles past the capacity aren't written. And the draws counted
+// per segmented sort bucket (in the workgroup, then globally)
+__compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
+void kvg__tile_place(
+    const kvg__frame_info * const info,
+    const unsigned * const offsets,
+    unsigned * const draw_tiles,
+    _Atomic unsigned * const bump,
+    _Atomic unsigned * const segsort_counts,
+    const unsigned tiles_capacity
+)
+{
+    __workgroup__ _Atomic unsigned local[KVG__SEGSORT_BINS];
+    const unsigned l = koi_local_index;
+    if (l < KVG__SEGSORT_BINS) atomic_store_explicit(&local[l], 0u, memory_order_relaxed);
+    koi_workgroup_barrier();
+    const unsigned draw = koi_global_id.x;
+    const unsigned draws_n = info[0].draws_n;
+    const unsigned len = draw < draws_n ? offsets[draw + 1u] - offsets[draw] : 0u;
+    if (len > 0u) atomic_fetch_add_explicit(&local[kvg__segsort_bucket(len)], 1u, memory_order_relaxed);
+    koi_workgroup_barrier();
+    if (l < KVG__SEGSORT_BINS)
+    {
+        const unsigned c = atomic_load_explicit(&local[l], memory_order_relaxed);
+        if (c != 0u) atomic_fetch_add_explicit(&segsort_counts[l], c, memory_order_relaxed);
+    }
+    if (draw > draws_n) return;
+    draw_tiles[draw] = offsets[draw];
+    if (draw != draws_n) return;
+    const unsigned total = offsets[draws_n];
+    atomic_store_explicit(&bump[kvg__bump_slot_tiles], total, memory_order_relaxed);
+    if (total > tiles_capacity)
+    {
+        atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_tile, memory_order_relaxed);
+    }
+}
+
 __compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
 void kvg__tile_lines(
     const kvg__line * const lines,
@@ -11574,6 +11717,8 @@ void kvg__tile_lines(
     const kvg__bbox * const layer_clips,
     kvg__tile * const tiles,
     _Atomic unsigned * const bump,
+    const unsigned * const line_tiles,
+    _Atomic unsigned * const draw_tiles,
     const unsigned lines_capacity,
     const unsigned tiles_capacity
 )
@@ -11582,21 +11727,52 @@ void kvg__tile_lines(
     const unsigned lines_wanted = atomic_load_explicit(&bump[kvg__bump_slot_lines], memory_order_relaxed);
     const unsigned lines_n = lines_wanted < lines_capacity ? lines_wanted : lines_capacity;
     if (line_i >= lines_n) return;
-
+    const unsigned n = line_tiles[line_i];
+    if (n == 0u) return;
     const kvg__line line = lines[line_i];
     const kvg__tile_bounds tb = kvg__tile_bounds_from_clip(
         kvg__draw_clip_bounds(info[0], draw_clip_indices, layer_clips, line.coverage_index)
     );
-
-    const unsigned n = kvg__tile_walk(line, line_i, tb, tiles, 0u, 0u, kvg_false);
-    if (n == 0u) return;
-
-    const unsigned base = atomic_fetch_add_explicit(&bump[kvg__bump_slot_tiles], n, memory_order_relaxed);
-    if (base + n > tiles_capacity || base + n < base)
-    {
-        atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_tile, memory_order_relaxed);
-    }
+    const unsigned base = atomic_fetch_add_explicit(&draw_tiles[line.coverage_index], n, memory_order_relaxed);
     kvg__tile_walk(line, line_i, tb, tiles, base, tiles_capacity, kvg_true);
+}
+
+// an analytic entry's one tile, at its pixels' top left (x0 >= x1: none)
+__device__ static kvg__bbox kvg__tile_analytic_pixels(
+    const kvg__frame_info * const info,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const koi_u32_4 * const coverage_data,
+    const unsigned * const draw_clip_indices,
+    const kvg__bbox * const layer_clips,
+    const unsigned draw
+)
+{
+    kvg__bbox none;
+    none.x0 = 0;
+    none.y0 = 0;
+    none.x1 = 0;
+    none.y1 = 0;
+    if (!kvg__coverage_is_analytic(kvg__tag_byte(coverage_tag_words, draw) & kvg__coverage_tag_kind_mask)) return none;
+    const unsigned offset = kvg__coverage_tag_prefix_tag_monoid(coverage_tag_words, coverage_monoids, draw).data_offset;
+    return kvg__analytic_pixels(coverage_data, offset, kvg__draw_clip_bounds(info[0], draw_clip_indices, layer_clips, draw));
+}
+
+__compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
+void kvg__tile_analytic_count(
+    const kvg__frame_info * const info,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const koi_u32_4 * const coverage_data,
+    const unsigned * const draw_clip_indices,
+    const kvg__bbox * const layer_clips,
+    unsigned * const draw_tiles
+)
+{
+    const unsigned draw = koi_global_id.x;
+    if (draw >= info[0].draws_n) return;
+    const kvg__bbox px = kvg__tile_analytic_pixels(info, coverage_tag_words, coverage_monoids, coverage_data, draw_clip_indices, layer_clips, draw);
+    if (px.x0 < px.x1 && px.y0 < px.y1) draw_tiles[draw] = 1u;
 }
 
 __compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
@@ -11608,70 +11784,19 @@ void kvg__tile_analytic(
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     kvg__tile * const tiles,
-    _Atomic unsigned * const bump,
+    const unsigned * const draw_tiles,
     const unsigned tiles_capacity
 )
 {
     const unsigned draw = koi_global_id.x;
     if (draw >= info[0].draws_n) return;
-    if (!kvg__coverage_is_analytic(kvg__tag_byte(coverage_tag_words, draw) & kvg__coverage_tag_kind_mask)) return;
-
-    const unsigned offset = kvg__coverage_tag_prefix_tag_monoid(coverage_tag_words, coverage_monoids, draw).data_offset;
-    const kvg__bbox px = kvg__analytic_pixels(
-        coverage_data, offset, kvg__draw_clip_bounds(info[0], draw_clip_indices, layer_clips, draw)
-    );
-    if (px.x0 >= px.x1 || px.y0 >= px.y1) return;
-
-    const unsigned i = atomic_fetch_add_explicit(&bump[kvg__bump_slot_tiles], 1u, memory_order_relaxed);
-    if (i >= tiles_capacity)
-    {
-        atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_tile, memory_order_relaxed);
-        return;
-    }
+    const kvg__bbox px = kvg__tile_analytic_pixels(info, coverage_tag_words, coverage_monoids, coverage_data, draw_clip_indices, layer_clips, draw);
+    if (px.x0 >= px.x1 || px.y0 >= px.y1 || draw_tiles[draw] >= tiles_capacity) return;
     kvg__tile tile;
     tile.coverage_index = draw;
     tile.xy = (unsigned)px.x0 / KVG__TILE_WIDTH | (((unsigned)px.y0 / KVG__TILE_HEIGHT) << 16u);
     tile.line = KVG__TILE_ANALYTIC;
-    tiles[i] = tile;
-}
-
-static kvg_result kvg__tile_launch(
-    koi_dptr(kvg__line) lines,
-    koi_dptr(kvg__frame_info) info,
-    koi_dptr(kvg_u32) draw_clip_indices,
-    koi_dptr(kvg__bbox) layer_clips,
-    koi_dptr(kvg__tile) tiles,
-    koi_dptr(kvg__bump) bump,
-    koi_dptr(koi_dispatch_indirect_args) dispatch,
-    const kvg_size lines_capacity,
-    const kvg_size tiles_capacity
-)
-{
-    const unsigned lines_cap = (unsigned)(lines_capacity < 0xffffffffu ? lines_capacity : 0xffffffffu);
-    const unsigned tiles_cap = (unsigned)(tiles_capacity < 0xffffffffu ? tiles_capacity : 0xffffffffu);
-
-    koi_result result = koi_launch(
-        kvg__tile_setup,
-        koi_dim3_make(1, 1, 1),
-        (koi_dptr(void))bump,
-        (koi_dptr(void))dispatch,
-        lines_cap
-    );
-    if (result != KOI_SUCCESS) return kvg_error;
-
-    result = koi_launch_indirect(
-        kvg__tile_lines,
-        dispatch,
-        lines,
-        info,
-        draw_clip_indices,
-        layer_clips,
-        tiles,
-        (koi_dptr(void))bump,
-        lines_cap,
-        tiles_cap
-    );
-    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
+    tiles[draw_tiles[draw]] = tile;
 }
 
 /************** GPU: TILE SORT ****************/
@@ -11749,6 +11874,545 @@ static kvg__tile_sort_key kvg__tile_sort_key_for(const kvg__frame_info info)
         .bits = kvg__bits_below(info.draws_n) + y_bits + x_bits,
         .param = x_bits | (y_bits << 8u),
     };
+}
+
+/************** GPU: SEGMENTED TILE SORT ****************/
+
+// Tiles are grouped by draw (each draw's a segment, draw_tile_offsets + 1
+// their ends), so only each draw's need sorting, by position (a tile's xy:
+// y in the high half, so row then column). After wb_segsort (Hou et al.'s
+// segmented sort): segments binned by length into power-of-two buckets
+// (counted by kvg__tile_place, grouped by kvg__segsort_group). Short ones
+// are sorted by each bucket's fastest kernel (koivg_segsort.h, generated by
+// tools/segsort). From device->segsort_hybrid_bin up (default: past 256
+// tiles) they're packed and merge sorted (the hybrid, below); with it 0,
+// every bucket has its kernel and past 2048 tiles a spill sorts tiles of
+// KVG__SEGSORT_TILE and merges them. The kernels read keys from the tiles
+// and write the sorted tiles (tiles_scratch) directly. A frame whose
+// flatten or tiles overflowed sorts nothing.
+
+#include "koivg_segsort.h"
+
+__host__ __device__ static unsigned kvg__segsort_segment_len(const unsigned * const ends, const unsigned i)
+{
+    return ends[i] - (i == 0u ? 0u : ends[i - 1u]);
+}
+
+// the draws into their buckets (bin_indices, bucket by bucket), counted in
+// the workgroup then reserved with one global atomic per bucket; workgroup 0
+// also writes the buckets' ends, each sort kernel's dispatch and clears the
+// spill's tile meta. A frame whose flatten or tiles overflowed sorts nothing
+// (it's rerun): its ends count tiles past the buffers
+__compute__ koi_workgroup_size(KVG__SEGSORT_WG, 1, 1)
+void kvg__segsort_group(
+    const kvg__frame_info * const info,
+    const unsigned * const ends,
+    const unsigned * const bump,
+    _Atomic unsigned * const counts,
+    unsigned * const bin_indices,
+    unsigned * const bin_offsets,
+    koi_dispatch_indirect_args * const dispatch,
+    unsigned * const tile_meta,
+    const unsigned subgroups
+)
+{
+    __workgroup__ _Atomic unsigned local[KVG__SEGSORT_BINS];
+    __workgroup__ unsigned base[KVG__SEGSORT_BINS];
+    const unsigned l = koi_local_index;
+    if (l < KVG__SEGSORT_BINS) atomic_store_explicit(&local[l], 0u, memory_order_relaxed);
+    koi_workgroup_barrier();
+    const unsigned i = koi_global_id.x;
+    const kvg_bool failed = (bump[kvg__bump_slot_failed] & (kvg__bump_stage_flatten | kvg__bump_stage_tile)) != 0u;
+    const unsigned len = !failed && i < info[0].draws_n ? kvg__segsort_segment_len(ends, i) : 0u;
+    const unsigned bin = kvg__segsort_bucket(len);
+    const unsigned rank = len > 0u ? atomic_fetch_add_explicit(&local[bin], 1u, memory_order_relaxed) : 0u;
+    koi_workgroup_barrier();
+    if (l < KVG__SEGSORT_BINS)
+    {
+        unsigned start = 0u;
+        for (unsigned j = 0u; j < l && !failed; j++) start += atomic_load_explicit(&counts[j], memory_order_relaxed);
+        const unsigned c = atomic_load_explicit(&local[l], memory_order_relaxed);
+        base[l] = start + (c != 0u ? atomic_fetch_add_explicit(&counts[KVG__SEGSORT_BINS + l], c, memory_order_relaxed) : 0u);
+        if (koi_workgroup_id.x == 0u)
+        {
+            const unsigned count = failed ? 0u : atomic_load_explicit(&counts[l], memory_order_relaxed);
+            bin_offsets[l] = start + count;
+            if (l < KVG__SEGSORT_SPILL_BIN)
+            {
+                const unsigned per = KVG_MAX(KVG__SEGSORT_WG / kvg__segsort_bin_m(l, subgroups != 0u), 1u);
+                const unsigned groups = (count + per - 1u) / per;
+                koi_dispatch_indirect_args d;
+                d.x = groups > 65535u ? 65535u : groups;
+                d.y = groups > 65535u ? (groups + 65534u) / 65535u : (groups > 0u ? 1u : 0u);
+                d.z = groups > 0u ? 1u : 0u;
+                dispatch[l] = d;
+            }
+            if (l == 0u)
+            {
+                tile_meta[0] = 0u;
+                tile_meta[1] = 0u;
+            }
+        }
+    }
+    koi_workgroup_barrier();
+    if (len > 0u) bin_indices[base[bin] + rank] = i;
+}
+
+// the spill's segments as 2048-key tiles
+__compute__ koi_workgroup_size(KVG__SEGSORT_WG, 1, 1)
+void kvg__segsort_spill_tiles(
+    const unsigned * const ends,
+    const unsigned * const bin_offsets,
+    const unsigned * const bin_indices,
+    kvg__segsort_tile_info * const tiles,
+    _Atomic unsigned * const tile_meta,
+    const unsigned tiles_capacity
+)
+{
+    const unsigned base = bin_offsets[KVG__SEGSORT_SPILL_BIN - 1u];
+    const unsigned i = koi_global_id.x;
+    if (i >= bin_offsets[KVG__SEGSORT_SPILL_BIN] - base) return;
+    const unsigned seg = bin_indices[base + i];
+    const unsigned start = seg == 0u ? 0u : ends[seg - 1u];
+    const unsigned size = ends[seg] - start;
+    const unsigned n = (size + KVG__SEGSORT_TILE - 1u) / KVG__SEGSORT_TILE;
+    const unsigned at = atomic_fetch_add_explicit(&tile_meta[0], n, memory_order_relaxed);
+    koi_atomic_fetch_max_explicit(&tile_meta[1], size, memory_order_relaxed);
+    for (unsigned t = 0u; t < n && at + t < tiles_capacity; t++)
+    {
+        kvg__segsort_tile_info info;
+        info.seg_start = start;
+        info.seg_size = size;
+        info.offset = t * KVG__SEGSORT_TILE;
+        tiles[at + t] = info;
+    }
+}
+
+// the tile sort's dispatch and each merge pass's
+__compute__ koi_workgroup_size(1, 1, 1)
+void kvg__segsort_spill_schedule(
+    unsigned * const tile_meta,
+    koi_dispatch_indirect_args * const dispatch,
+    const unsigned passes_n,
+    const unsigned tiles_capacity
+)
+{
+    const unsigned tiles = tile_meta[0] < tiles_capacity ? tile_meta[0] : tiles_capacity;
+    tile_meta[0] = tiles;
+    unsigned passes = 0u;
+    for (unsigned w = KVG__SEGSORT_TILE; w < tile_meta[1]; w <<= 1u) passes++;
+    koi_dispatch_indirect_args d;
+    d.x = tiles > 65535u ? 65535u : tiles;
+    d.y = tiles > 65535u ? (tiles + 65534u) / 65535u : (tiles > 0u ? 1u : 0u);
+    d.z = tiles > 0u ? 1u : 0u;
+    dispatch[0] = d;
+    for (unsigned i = 0u; i < passes_n; i++)
+    {
+        koi_dispatch_indirect_args none;
+        none.x = 0u;
+        none.y = 0u;
+        none.z = 0u;
+        dispatch[1u + i] = i < passes && tiles > 0u ? d : none;
+    }
+}
+
+__device__ static kvg_bool kvg__segsort_less(const unsigned ak, const unsigned av, const unsigned bk, const unsigned bv)
+{
+    return ak < bk || (ak == bk && av < bv);
+}
+
+// one merge pass of the spill: each tile's share of merging runs of
+// input_tile_size into runs of twice that (merge path). A segment's last pass
+// writes its sorted tiles; past that it's skipped
+__compute__ koi_workgroup_size(KVG__SEGSORT_MERGE_WG, 1, 1)
+void kvg__segsort_merge(
+    const unsigned * const keys_in,
+    const unsigned * const values_in,
+    unsigned * const keys_out,
+    unsigned * const values_out,
+    const kvg__segsort_tile_info * const tiles,
+    const unsigned * const tile_meta,
+    const kvg__tile * const source,
+    kvg__tile * const sorted,
+    const unsigned input_tile_size
+)
+{
+    const unsigned t = koi_workgroup_id.x + koi_workgroup_id.y * koi_num_workgroups.x;
+    if (t >= tile_meta[0]) return;
+    const unsigned per = KVG__SEGSORT_TILE / KVG__SEGSORT_MERGE_WG;
+    const kvg__segsort_tile_info info = tiles[t];
+    if (input_tile_size >= info.seg_size) return;
+    const kvg_bool last = 2u * input_tile_size >= info.seg_size;
+    const unsigned w2 = 2u * input_tile_size;
+    const unsigned pair_base = (info.offset / w2) * w2;
+    const unsigned a_start = info.seg_start + pair_base;
+    const unsigned a_end = info.seg_start + KVG_MIN(pair_base + input_tile_size, info.seg_size);
+    const unsigned b_start = a_end;
+    const unsigned b_end = info.seg_start + KVG_MIN(pair_base + w2, info.seg_size);
+    const unsigned a_len = a_end - a_start;
+    const unsigned b_len = b_end - b_start;
+    const unsigned out_lo = info.offset - pair_base;
+    const unsigned out_hi = KVG_MIN(out_lo + KVG__SEGSORT_TILE, a_len + b_len);
+    const unsigned diag = out_lo + koi_local_index * per;
+    if (diag >= out_hi) return;
+
+    unsigned lo = diag > b_len ? diag - b_len : 0u;
+    unsigned hi = KVG_MIN(diag, a_len);
+    while (lo < hi)
+    {
+        const unsigned mid = (lo + hi) >> 1u;
+        const unsigned b = diag - 1u - mid;
+        if (!kvg__segsort_less(keys_in[b_start + b], values_in[b_start + b], keys_in[a_start + mid], values_in[a_start + mid])) lo = mid + 1u;
+        else hi = mid;
+    }
+    unsigned ap = lo;
+    unsigned bp = diag - lo;
+    for (unsigned i = 0u; i < per; i++)
+    {
+        const unsigned d = diag + i;
+        if (d >= out_hi) break;
+        const kvg_bool take_a = bp >= b_len || (ap < a_len &&
+            kvg__segsort_less(keys_in[a_start + ap], values_in[a_start + ap], keys_in[b_start + bp], values_in[b_start + bp]));
+        const unsigned dst = info.seg_start + pair_base + d;
+        const unsigned src = take_a ? a_start + ap : b_start + bp;
+        if (take_a) ap++;
+        else bp++;
+        if (last)
+        {
+            sorted[dst] = source[values_in[src]];
+        }
+        else
+        {
+            keys_out[dst] = keys_in[src];
+            values_out[dst] = values_in[src];
+        }
+    }
+}
+
+// The hybrid: segments of the large buckets packed one after another (in
+// their bucket order) and sorted like moderngpu's segmented sort: blocks of
+// KVG__SEGSORT_BLOCK packed keys (crossing segments) sorted in a workgroup by
+// (segment, xy, tile index), then merge passes joining each segment's sorted
+// pieces (one per block it spans) pairwise, counted from its first block, so
+// a segment over n blocks takes ceil(log2 n) passes and finished ones are
+// skipped. A segment's keys go to the sorted tiles once it's whole.
+#define KVG__SEGSORT_BLOCK 1024u
+#define KVG__SEGSORT_PER (KVG__SEGSORT_BLOCK / KVG__SEGSORT_WG)
+
+// (segment, xy, tile index) a before b
+__device__ static kvg_bool kvg__segsort_before(
+    const unsigned as, const unsigned ak, const unsigned av,
+    const unsigned bs, const unsigned bk, const unsigned bv
+)
+{
+    return as < bs || (as == bs && (ak < bk || (ak == bk && av < bv)));
+}
+
+// the large segments' packed offsets (one workgroup scans them all), the
+// passes each needs, and the block sort's and merge passes' dispatches
+__compute__ koi_workgroup_size(KVG__SEGSORT_WG, 1, 1)
+void kvg__segsort_large_scan(
+    const unsigned * const ends,
+    const unsigned * const bin_offsets,
+    const unsigned * const bin_indices,
+    kvg__segsort_large * const large,
+    unsigned * const meta,
+    koi_dispatch_indirect_args * const dispatch,
+    const unsigned large_bin,
+    const unsigned passes_n,
+    const unsigned capacity
+)
+{
+    __workgroup__ unsigned scan[KVG__SEGSORT_WG];
+    const unsigned l = koi_local_index;
+    const unsigned base = bin_offsets[large_bin - 1u];
+    const unsigned n = bin_offsets[KVG__SEGSORT_SPILL_BIN] - base;
+    unsigned carry = 0u;
+    unsigned most = 0u;
+    for (unsigned first = 0u; first < n; first += KVG__SEGSORT_WG)
+    {
+        const unsigned k = first + l;
+        unsigned start = 0u;
+        unsigned size = 0u;
+        if (k < n)
+        {
+            const unsigned seg = bin_indices[base + k];
+            start = seg == 0u ? 0u : ends[seg - 1u];
+            size = ends[seg] - start;
+        }
+        scan[l] = size;
+        koi_workgroup_barrier();
+        for (unsigned d = 1u; d < KVG__SEGSORT_WG; d <<= 1u)
+        {
+            const unsigned add = l >= d ? scan[l - d] : 0u;
+            koi_workgroup_barrier();
+            scan[l] += add;
+            koi_workgroup_barrier();
+        }
+        if (k < n)
+        {
+            const unsigned packed = carry + scan[l] - size;
+            const unsigned blocks = (packed + size - 1u) / KVG__SEGSORT_BLOCK - packed / KVG__SEGSORT_BLOCK;
+            unsigned passes = 0u;
+            while ((blocks >> passes) != 0u) passes++;
+            most = KVG_MAX(most, passes);
+            kvg__segsort_large r;
+            r.packed = packed;
+            r.start = start;
+            r.passes = passes;
+            r.size = size;
+            large[k] = r;
+        }
+        carry += scan[KVG__SEGSORT_WG - 1u];
+        koi_workgroup_barrier();
+    }
+    scan[l] = most;
+    koi_workgroup_barrier();
+    for (unsigned d = KVG__SEGSORT_WG / 2u; d > 0u; d >>= 1u)
+    {
+        if (l < d) scan[l] = KVG_MAX(scan[l], scan[l + d]);
+        koi_workgroup_barrier();
+    }
+    if (l != 0u) return;
+    // never more keys than the buffers hold (the frame's then wrong anyway)
+    if (carry > capacity) carry = 0u;
+    meta[0] = carry;
+    meta[1] = carry == 0u ? 0u : n;
+    const unsigned groups = (carry + KVG__SEGSORT_BLOCK - 1u) / KVG__SEGSORT_BLOCK;
+    koi_dispatch_indirect_args d;
+    d.x = groups > 65535u ? 65535u : groups;
+    d.y = groups > 65535u ? (groups + 65534u) / 65535u : (groups > 0u ? 1u : 0u);
+    d.z = groups > 0u ? 1u : 0u;
+    dispatch[0] = d;
+    for (unsigned i = 0u; i < passes_n; i++)
+    {
+        koi_dispatch_indirect_args none;
+        none.x = 0u;
+        none.y = 0u;
+        none.z = 0u;
+        dispatch[1u + i] = i < scan[0] ? d : none;
+    }
+}
+
+// the large segment holding packed key p
+__device__ static unsigned kvg__segsort_large_find(const kvg__segsort_large * const large, const unsigned n, const unsigned p)
+{
+    unsigned lo = 0u;
+    unsigned hi = n;
+    while (hi - lo > 1u)
+    {
+        const unsigned mid = (lo + hi) >> 1u;
+        if (large[mid].packed <= p) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+__compute__ koi_workgroup_size(KVG__SEGSORT_WG, 1, 1)
+void kvg__segsort_block(
+    const kvg__tile * const source,
+    kvg__tile * const sorted,
+    const kvg__segsort_large * const large,
+    const unsigned * const meta,
+    unsigned * const segs,
+    unsigned * const keys,
+    unsigned * const values
+)
+{
+    __workgroup__ unsigned ss[KVG__SEGSORT_BLOCK];
+    __workgroup__ unsigned sk[KVG__SEGSORT_BLOCK];
+    __workgroup__ unsigned sv[KVG__SEGSORT_BLOCK];
+    const unsigned t = koi_workgroup_id.x + koi_workgroup_id.y * koi_num_workgroups.x;
+    const unsigned total = meta[0];
+    const unsigned n = meta[1];
+    if (t * KVG__SEGSORT_BLOCK >= total) return;
+    const unsigned l = koi_local_index;
+    for (unsigned j = 0u; j < KVG__SEGSORT_BLOCK / KVG__SEGSORT_WG; j++)
+    {
+        const unsigned i = l + j * KVG__SEGSORT_WG;
+        const unsigned p = t * KVG__SEGSORT_BLOCK + i;
+        if (p < total)
+        {
+            const unsigned seg = kvg__segsort_large_find(large, n, p);
+            const unsigned v = large[seg].start + p - large[seg].packed;
+            ss[i] = seg;
+            sk[i] = source[v].xy;
+            sv[i] = v;
+        }
+        else
+        {
+            ss[i] = 0xffffffffu;
+            sk[i] = 0xffffffffu;
+            sv[i] = 0xffffffffu;
+        }
+    }
+    // each thread's 4 keys sorted in registers, then runs of 4 merged in
+    // pairs (merge path in workgroup memory) up to the whole block
+    unsigned rs[KVG__SEGSORT_PER];
+    unsigned rk[KVG__SEGSORT_PER];
+    unsigned rv[KVG__SEGSORT_PER];
+    const unsigned own = l * KVG__SEGSORT_PER;
+    koi_workgroup_barrier();
+    for (unsigned j = 0u; j < KVG__SEGSORT_PER; j++)
+    {
+        rs[j] = ss[own + j];
+        rk[j] = sk[own + j];
+        rv[j] = sv[own + j];
+    }
+    for (unsigned c = 0u; c < 5u; c++)
+    {
+        // network (0 1) (2 3) (0 2) (1 3) (1 2)
+        const unsigned x = c == 0u ? 0u : c == 1u ? 2u : c == 2u ? 0u : 1u;
+        const unsigned y = c == 0u ? 1u : c == 1u ? 3u : c == 2u ? 2u : c == 3u ? 3u : 2u;
+        if (kvg__segsort_before(rs[y], rk[y], rv[y], rs[x], rk[x], rv[x]))
+        {
+            const unsigned ts = rs[x], tk = rk[x], tv = rv[x];
+            rs[x] = rs[y]; rk[x] = rk[y]; rv[x] = rv[y];
+            rs[y] = ts; rk[y] = tk; rv[y] = tv;
+        }
+    }
+    for (unsigned w = KVG__SEGSORT_PER; w < KVG__SEGSORT_BLOCK; w <<= 1u)
+    {
+        koi_workgroup_barrier();
+        for (unsigned j = 0u; j < KVG__SEGSORT_PER; j++)
+        {
+            ss[own + j] = rs[j];
+            sk[own + j] = rk[j];
+            sv[own + j] = rv[j];
+        }
+        koi_workgroup_barrier();
+        const unsigned a0 = (own / (2u * w)) * (2u * w);
+        const unsigned b0 = a0 + w;
+        const unsigned diag = own - a0;
+        unsigned lo = diag > w ? diag - w : 0u;
+        unsigned hi = KVG_MIN(diag, w);
+        while (lo < hi)
+        {
+            const unsigned mid = (lo + hi) >> 1u;
+            const unsigned a = a0 + mid;
+            const unsigned b = b0 + diag - 1u - mid;
+            if (!kvg__segsort_before(ss[b], sk[b], sv[b], ss[a], sk[a], sv[a])) lo = mid + 1u;
+            else hi = mid;
+        }
+        unsigned ap = a0 + lo;
+        unsigned bp = b0 + diag - lo;
+        for (unsigned j = 0u; j < KVG__SEGSORT_PER; j++)
+        {
+            const kvg_bool take_a = bp >= b0 + w ||
+                (ap < b0 && !kvg__segsort_before(ss[bp], sk[bp], sv[bp], ss[ap], sk[ap], sv[ap]));
+            const unsigned src = take_a ? ap : bp;
+            if (take_a) ap++;
+            else bp++;
+            rs[j] = ss[src];
+            rk[j] = sk[src];
+            rv[j] = sv[src];
+        }
+    }
+    koi_workgroup_barrier();
+    for (unsigned j = 0u; j < KVG__SEGSORT_PER; j++)
+    {
+        ss[own + j] = rs[j];
+        sk[own + j] = rk[j];
+        sv[own + j] = rv[j];
+    }
+    koi_workgroup_barrier();
+    for (unsigned j = 0u; j < KVG__SEGSORT_BLOCK / KVG__SEGSORT_WG; j++)
+    {
+        const unsigned i = l + j * KVG__SEGSORT_WG;
+        const unsigned p = t * KVG__SEGSORT_BLOCK + i;
+        if (p >= total) break;
+        const unsigned seg = ss[i];
+        segs[p] = seg;
+        keys[p] = sk[i];
+        values[p] = sv[i];
+        const kvg__segsort_large r = large[seg];
+        if (r.passes == 0u) sorted[r.start + p - r.packed] = source[sv[i]];
+    }
+}
+
+// one merge pass over the packed keys: each active segment's runs of
+// KVG__SEGSORT_BLOCK << pass blocks (from its first block) merged in pairs
+// (merge path), a workgroup per block, a thread per few keys. Keys stay in
+// their segment's place, so segs (the block sort's) names each place's
+__compute__ koi_workgroup_size(KVG__SEGSORT_WG, 1, 1)
+void kvg__segsort_block_merge(
+    const unsigned * const segs,
+    const unsigned * const keys_in,
+    const unsigned * const values_in,
+    unsigned * const keys_out,
+    unsigned * const values_out,
+    const kvg__segsort_large * const large,
+    const unsigned * const meta,
+    const kvg__tile * const source,
+    kvg__tile * const sorted,
+    const unsigned pass
+)
+{
+    const unsigned t = koi_workgroup_id.x + koi_workgroup_id.y * koi_num_workgroups.x;
+    const unsigned total = meta[0];
+    if (t * KVG__SEGSORT_BLOCK >= total) return;
+    const unsigned per = KVG__SEGSORT_BLOCK / KVG__SEGSORT_WG;
+    const unsigned w = KVG__SEGSORT_BLOCK << pass;
+    unsigned seg = 0xffffffffu;
+    kvg__segsort_large r;
+    unsigned first = 0u, a_start = 0u, a_end = 0u, b_end = 0u, ap = 0u, bp = 0u;
+    for (unsigned i = 0u; i < per; i++)
+    {
+        const unsigned d = t * KVG__SEGSORT_BLOCK + koi_local_index * per + i;
+        if (d >= total) break;
+        const unsigned s = segs[d];
+        if (s != seg)
+        {
+            seg = s;
+            r = large[s];
+            if (r.passes <= pass) continue;
+            // positions relative to the segment's first block
+            first = (r.packed / KVG__SEGSORT_BLOCK) * KVG__SEGSORT_BLOCK;
+            const unsigned lo_u = r.packed - first;
+            const unsigned hi_u = lo_u + r.size;
+            const unsigned u = d - first;
+            const unsigned base = (u / (2u * w)) * (2u * w);
+            a_start = first + KVG_MAX(base, lo_u);
+            a_end = first + KVG_MIN(base + w, hi_u);
+            const unsigned b_start = KVG_MAX(a_end, first + lo_u);
+            b_end = first + KVG_MIN(base + 2u * w, hi_u);
+            const unsigned a_len = a_end - a_start;
+            const unsigned b_len = b_end > b_start ? b_end - b_start : 0u;
+            const unsigned diag = d - a_start;
+            unsigned lo = diag > b_len ? diag - b_len : 0u;
+            unsigned hi = KVG_MIN(diag, a_len);
+            while (lo < hi)
+            {
+                const unsigned mid = (lo + hi) >> 1u;
+                const unsigned b = b_start + diag - 1u - mid;
+                const unsigned a = a_start + mid;
+                const kvg_bool b_less = keys_in[b] < keys_in[a] || (keys_in[b] == keys_in[a] && values_in[b] < values_in[a]);
+                if (!b_less) lo = mid + 1u;
+                else hi = mid;
+            }
+            ap = a_start + lo;
+            bp = b_start + diag - lo;
+        }
+        if (r.passes <= pass) continue;
+        kvg_bool take_a = bp >= b_end;
+        if (!take_a && ap < a_end)
+        {
+            take_a = keys_in[ap] < keys_in[bp] || (keys_in[ap] == keys_in[bp] && values_in[ap] < values_in[bp]);
+        }
+        const unsigned src = take_a ? ap : bp;
+        if (take_a) ap++;
+        else bp++;
+        const unsigned v = values_in[src];
+        if (r.passes == pass + 1u)
+        {
+            sorted[r.start + d - r.packed] = source[v];
+        }
+        else
+        {
+            keys_out[d] = keys_in[src];
+            values_out[d] = v;
+        }
+    }
 }
 
 /************** GPU: STRIPS ****************/
@@ -15332,43 +15996,65 @@ static kvg_result kvg__device_tiles_capacity(const kvg__device * const device, k
     return kvg_ok;
 }
 
+static kvg_result kvg__device_tile_with(kvg__device * const device, const kvg_size lines_capacity, const kvg_size tiles_capacity)
+{
+    kvg__frame_buffers * const b = &device->buffers;
+    const unsigned lines_cap = (unsigned)(lines_capacity < 0xffffffffu ? lines_capacity : 0xffffffffu);
+    const unsigned tiles_cap = (unsigned)(tiles_capacity < 0xffffffffu ? tiles_capacity : 0xffffffffu);
+    const kvg_u32 draws_n = b->info.draws_n;
+    if (draws_n == 0u) return kvg_ok;
+    const kvg_u32 n = draws_n + 1u;
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->line_tiles, KVG_MAX(lines_capacity, (kvg_size)1) * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_tiles, n * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_tile_offsets, n * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_tiles_reduced, kvg__u32_sum_prefix_groups_n(n) * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_counts, 2u * KVG__SEGSORT_BINS * sizeof(kvg_u32), KVG_NULL));
+    const kvg_u32 draw_groups = (n + KVG__TILE_WG - 1u) / KVG__TILE_WG;
+    if (draw_groups > KOI_ALGO_MAX_GROUPS) return kvg_error;
+
+    // each draw's tiles counted, scanned into its first tile, then written
+    if (koi_memset(b->draw_tiles, 0, n * sizeof(kvg_u32)) != KOI_SUCCESS) return kvg_error;
+    if (koi_launch(
+        kvg__tile_setup, koi_dim3_make(1, 1, 1), (koi_dptr(void))b->bump, (koi_dptr(void))b->tile_dispatch, b->segsort_counts, lines_cap
+    ) != KOI_SUCCESS)
+    {
+        return kvg_error;
+    }
+    if (koi_launch_indirect(
+        kvg__tile_count, b->tile_dispatch,
+        b->lines, b->info_buffer, b->draw_clip_indices, b->layer_clips, b->tiles, (koi_dptr(void))b->bump,
+        b->line_tiles, (koi_dptr(void))b->draw_tiles, lines_cap
+    ) != KOI_SUCCESS) return kvg_error;
+    if (b->analytic_n > 0u && koi_launch(
+        kvg__tile_analytic_count, koi_dim3_make(draw_groups, 1, 1),
+        b->info_buffer, b->coverage_tags, b->coverage_monoids, b->coverage_data, b->draw_clip_indices, b->layer_clips, b->draw_tiles
+    ) != KOI_SUCCESS) return kvg_error;
+    if (kvg__u32_sum_prefix_sum(b->draw_tiles, b->draw_tiles_reduced, b->draw_tile_offsets, n) != KOI_SUCCESS) return kvg_error;
+    if (koi_launch(
+        kvg__tile_place, koi_dim3_make(draw_groups, 1, 1),
+        b->info_buffer, (koi_dptr(const unsigned))b->draw_tile_offsets, b->draw_tiles, (koi_dptr(void))b->bump,
+        (koi_dptr(void))b->segsort_counts, tiles_cap
+    ) != KOI_SUCCESS) return kvg_error;
+    if (koi_launch_indirect(
+        kvg__tile_lines, b->tile_dispatch,
+        b->lines, b->info_buffer, b->draw_clip_indices, b->layer_clips, b->tiles, (koi_dptr(void))b->bump,
+        (koi_dptr(const unsigned))b->line_tiles, (koi_dptr(void))b->draw_tiles, lines_cap, tiles_cap
+    ) != KOI_SUCCESS) return kvg_error;
+    if (b->analytic_n > 0u && koi_launch(
+        kvg__tile_analytic, koi_dim3_make(draw_groups, 1, 1),
+        b->info_buffer, b->coverage_tags, b->coverage_monoids, b->coverage_data, b->draw_clip_indices, b->layer_clips,
+        b->tiles, (koi_dptr(const unsigned))b->draw_tiles, tiles_cap
+    ) != KOI_SUCCESS) return kvg_error;
+    return kvg_ok;
+}
+
 static kvg_result kvg__device_tile(kvg__device * const device)
 {
-    const kvg__frame_buffers * const b = &device->buffers;
     kvg_size lines_capacity;
     kvg_size tiles_capacity;
     KVG_TRY(kvg__device_lines_capacity(device, &lines_capacity));
     KVG_TRY(kvg__device_tiles_capacity(device, &tiles_capacity));
-
-    KVG_TRY(kvg__tile_launch(
-        b->lines,
-        b->info_buffer,
-        b->draw_clip_indices,
-        b->layer_clips,
-        b->tiles,
-        b->bump,
-        b->tile_dispatch,
-        lines_capacity,
-        tiles_capacity
-    ));
-    if (b->analytic_n == 0u || b->info.draws_n == 0u) return kvg_ok;
-
-    const kvg_u32 groups = (b->info.draws_n + KVG__TILE_WG - 1u) / KVG__TILE_WG;
-    if (groups > KOI_ALGO_MAX_GROUPS) return kvg_error;
-    const koi_result result = koi_launch(
-        kvg__tile_analytic,
-        koi_dim3_make(groups, 1, 1),
-        b->info_buffer,
-        b->coverage_tags,
-        b->coverage_monoids,
-        b->coverage_data,
-        b->draw_clip_indices,
-        b->layer_clips,
-        b->tiles,
-        (koi_dptr(void))b->bump,
-        (unsigned)(tiles_capacity < 0xffffffffu ? tiles_capacity : 0xffffffffu)
-    );
-    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
+    return kvg__device_tile_with(device, lines_capacity, tiles_capacity);
 }
 
 static kvg_result kvg__device_clip(kvg__device * const device)
@@ -15397,6 +16083,141 @@ static kvg_result kvg__device_clip(kvg__device * const device)
         b->info.draws_n,
         b->info.layers_n
     );
+}
+
+// the tiles sorted per draw (see GPU: SEGMENTED TILE SORT), into
+// tiles_scratch; once per tile stage (it zeroes the buckets' cursors)
+static kvg_result kvg__device_segsort(kvg__device * const device)
+{
+    kvg__frame_buffers * const b = &device->buffers;
+    kvg_size capacity;
+    KVG_TRY(kvg__device_tiles_capacity(device, &capacity));
+    if (capacity > 0xffffffffu) capacity = 0xffffffffu;
+    const kvg_u32 cap = (kvg_u32)KVG_MAX(capacity, (kvg_size)1);
+    const kvg_u32 draws_n = b->info.draws_n;
+    b->sorted_tiles = b->tiles;
+    if (draws_n == 0u) return kvg_ok;
+    const kvg_u32 hybrid_bin = KVG_MIN(device->segsort_hybrid_bin, KVG__SEGSORT_SPILL_BIN);
+    const kvg_u32 sorted_bins = hybrid_bin != 0u ? hybrid_bin : KVG__SEGSORT_SPILL_BIN;
+    // the spill's merge passes (enough for one segment of every tile), or
+    // the hybrid's (enough for every block)
+    kvg_u32 passes = 0u;
+    if (hybrid_bin != 0u)
+    {
+        const kvg_u32 blocks = (cap + KVG__SEGSORT_BLOCK - 1u) / KVG__SEGSORT_BLOCK;
+        while (((blocks - 1u) >> passes) != 0u) passes++;
+    }
+    else
+    {
+        for (kvg_u32 w = KVG__SEGSORT_TILE; w < cap && passes < 30u; w <<= 1u) passes++;
+    }
+    const kvg_u32 spill_tiles = cap / KVG__SEGSORT_TILE + draws_n + 1u;
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tiles_scratch, (kvg_size)cap * sizeof(kvg__tile), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_bin_offsets, KVG__SEGSORT_BINS * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_bin_indices, (kvg_size)draws_n * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_dispatch, (KVG__SEGSORT_SPILL_BIN + 1u + passes) * sizeof(koi_dispatch_indirect_args), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_tile_meta, 2u * sizeof(kvg_u32), KVG_NULL));
+    if (hybrid_bin != 0u)
+    {
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_large, (kvg_size)draws_n * sizeof(kvg__segsort_large), KVG_NULL));
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_segs, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_keys, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_values, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
+    }
+    else if (passes > 0u)
+    {
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_tiles, (kvg_size)spill_tiles * sizeof(kvg__segsort_tile_info), KVG_NULL));
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_keys, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_values, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
+    }
+    if (passes > 0u)
+    {
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_keys_swap, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_values_swap, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
+    }
+
+    const kvg_u32 draw_groups = (draws_n + KVG__SEGSORT_WG - 1u) / KVG__SEGSORT_WG;
+    if (draw_groups > KOI_ALGO_MAX_GROUPS) return kvg_error;
+    koi_dptr(const kvg_u32) const ends = (koi_dptr(const kvg_u32))b->draw_tile_offsets + 1;
+    koi_dptr(const kvg__tile) const source = (koi_dptr(const kvg__tile))b->tiles;
+
+    if (koi_launch(
+        kvg__segsort_group, koi_dim3_make(draw_groups, 1, 1),
+        b->info_buffer, ends, (koi_dptr(const unsigned))b->bump, (koi_dptr(void))b->segsort_counts, b->segsort_bin_indices,
+        b->segsort_bin_offsets, b->segsort_dispatch, b->segsort_tile_meta, device->segsort_subgroups ? 1u : 0u
+    ) != KOI_SUCCESS) return kvg_error;
+    for (kvg_u32 bin = 0; bin < sorted_bins; bin++)
+    {
+        if (kvg__segsort_launch_bin(
+            bin, device->segsort_subgroups, b->segsort_dispatch + bin, ends,
+            (koi_dptr(const kvg_u32))b->segsort_bin_offsets, (koi_dptr(const kvg_u32))b->segsort_bin_indices,
+            source, b->tiles_scratch
+        ) != KOI_SUCCESS) return kvg_error;
+    }
+
+    if (hybrid_bin != 0u)
+    {
+        koi_dptr(koi_dispatch_indirect_args) const large = b->segsort_dispatch + KVG__SEGSORT_SPILL_BIN;
+        if (koi_launch(
+            kvg__segsort_large_scan, koi_dim3_make(1, 1, 1),
+            ends, (koi_dptr(const kvg_u32))b->segsort_bin_offsets, (koi_dptr(const kvg_u32))b->segsort_bin_indices,
+            b->segsort_large, b->segsort_tile_meta, large, hybrid_bin, passes, cap
+        ) != KOI_SUCCESS) return kvg_error;
+        if (koi_launch_indirect(
+            kvg__segsort_block, large, source, b->tiles_scratch,
+            (koi_dptr(const kvg__segsort_large))b->segsort_large, (koi_dptr(const kvg_u32))b->segsort_tile_meta,
+            b->segsort_segs, b->segsort_keys, b->segsort_values
+        ) != KOI_SUCCESS) return kvg_error;
+        for (kvg_u32 p = 0; p < passes; p++)
+        {
+            const kvg_bool even = (p & 1u) == 0u;
+            if (koi_launch_indirect(
+                kvg__segsort_block_merge, large + 1u + p,
+                (koi_dptr(const kvg_u32))b->segsort_segs,
+                (koi_dptr(const kvg_u32))(even ? b->segsort_keys : b->segsort_keys_swap),
+                (koi_dptr(const kvg_u32))(even ? b->segsort_values : b->segsort_values_swap),
+                even ? b->segsort_keys_swap : b->segsort_keys,
+                even ? b->segsort_values_swap : b->segsort_values,
+                (koi_dptr(const kvg__segsort_large))b->segsort_large, (koi_dptr(const kvg_u32))b->segsort_tile_meta,
+                source, b->tiles_scratch, p
+            ) != KOI_SUCCESS) return kvg_error;
+        }
+    }
+    // segments past the spill's tile size: sorted in tiles, then merged
+    // (ping-pong, the last pass writing the tiles)
+    else if (passes > 0u)
+    {
+        koi_dptr(koi_dispatch_indirect_args) const spill = b->segsort_dispatch + KVG__SEGSORT_SPILL_BIN;
+        if (koi_launch(
+            kvg__segsort_spill_tiles, koi_dim3_make(draw_groups, 1, 1),
+            ends, (koi_dptr(const kvg_u32))b->segsort_bin_offsets, (koi_dptr(const kvg_u32))b->segsort_bin_indices,
+            b->segsort_tiles, (koi_dptr(void))b->segsort_tile_meta, spill_tiles
+        ) != KOI_SUCCESS) return kvg_error;
+        if (koi_launch(kvg__segsort_spill_schedule, koi_dim3_make(1, 1, 1), b->segsort_tile_meta, spill, passes, spill_tiles) != KOI_SUCCESS)
+        {
+            return kvg_error;
+        }
+        if (kvg__segsort_launch_tiles(
+            spill, b->segsort_keys, b->segsort_values,
+            (koi_dptr(const kvg__segsort_tile_info))b->segsort_tiles, (koi_dptr(const kvg__segsort_tile_meta))b->segsort_tile_meta,
+            source
+        ) != KOI_SUCCESS) return kvg_error;
+        for (kvg_u32 p = 0; p < passes; p++)
+        {
+            const kvg_bool even = (p & 1u) == 0u;
+            if (koi_launch_indirect(
+                kvg__segsort_merge, spill + 1u + p,
+                (koi_dptr(const kvg_u32))(even ? b->segsort_keys : b->segsort_keys_swap),
+                (koi_dptr(const kvg_u32))(even ? b->segsort_values : b->segsort_values_swap),
+                even ? b->segsort_keys_swap : b->segsort_keys,
+                even ? b->segsort_values_swap : b->segsort_values,
+                (koi_dptr(const kvg__segsort_tile_info))b->segsort_tiles, (koi_dptr(const kvg_u32))b->segsort_tile_meta,
+                source, b->tiles_scratch, KVG__SEGSORT_TILE << p
+            ) != KOI_SUCCESS) return kvg_error;
+        }
+    }
+    b->sorted_tiles = b->tiles_scratch;
+    return kvg_ok;
 }
 
 static kvg_result kvg__device_sort_tiles(kvg__device * const device)
@@ -15829,9 +16650,12 @@ static kvg_result kvg__device_init(kvg__device * const device, const kvg_options
     device->mask_height = options->mask_atlas_dimensions.y;
     device->atlas_width = options->atlas_dimensions.x;
     device->atlas_height = options->atlas_dimensions.y;
+    device->segsort_hybrid_bin = KVG__SEGSORT_HYBRID_BIN;
     const koi_backend backend = koi_context_get_backend(KVG_NULL);
     if (backend == KOI_BACKEND_NONE || backend == KOI_BACKEND_CPU) return kvg_ok;
     koi_limits limits;
+    device->segsort_subgroups = koi_context_get_limits(KVG_NULL, &limits) == KOI_SUCCESS &&
+        limits.min_subgroup_size == 32u && limits.max_subgroup_size == 32u;
     device->pls = koi_context_get_limits(KVG_NULL, &limits) == KOI_SUCCESS &&
         limits.color_attachment_read != 0u && limits.pixel_local != 0u && limits.max_pixel_local_bytes >= sizeof(kvg__fine_pls_state);
     if (backend == KOI_BACKEND_GLES20) return kvg_error;
@@ -16201,6 +17025,22 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->tile_dispatch,
         (koi_dptr(void) *)&b->tiles,
         (koi_dptr(void) *)&b->tiles_scratch,
+        (koi_dptr(void) *)&b->line_tiles,
+        (koi_dptr(void) *)&b->draw_tiles,
+        (koi_dptr(void) *)&b->draw_tile_offsets,
+        (koi_dptr(void) *)&b->draw_tiles_reduced,
+        (koi_dptr(void) *)&b->segsort_keys,
+        (koi_dptr(void) *)&b->segsort_values,
+        (koi_dptr(void) *)&b->segsort_keys_swap,
+        (koi_dptr(void) *)&b->segsort_values_swap,
+        (koi_dptr(void) *)&b->segsort_counts,
+        (koi_dptr(void) *)&b->segsort_bin_offsets,
+        (koi_dptr(void) *)&b->segsort_bin_indices,
+        (koi_dptr(void) *)&b->segsort_dispatch,
+        (koi_dptr(void) *)&b->segsort_tiles,
+        (koi_dptr(void) *)&b->segsort_tile_meta,
+        (koi_dptr(void) *)&b->segsort_segs,
+        (koi_dptr(void) *)&b->segsort_large,
         (koi_dptr(void) *)&b->sort_histograms,
         (koi_dptr(void) *)&b->sort_offsets,
         (koi_dptr(void) *)&b->sort_reduced,
@@ -16311,7 +17151,7 @@ static kvg_result kvg__device_run(kvg__device * const device)
     KVG_TRY(kvg__device_flatten(device));
     KVG_TRY(kvg__device_clip(device));
     KVG_TRY(kvg__device_tile(device));
-    KVG_TRY(kvg__device_sort_tiles(device));
+    KVG_TRY(device->radix_sort ? kvg__device_sort_tiles(device) : kvg__device_segsort(device));
     KVG_TRY(kvg__device_strips(device));
     KVG_TRY(kvg__device_coarse_prepare(device));
     return kvg_ok;
