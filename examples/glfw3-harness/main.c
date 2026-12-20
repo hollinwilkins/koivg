@@ -772,17 +772,17 @@ int main(int argc, char ** argv)
         return 1;
     }
     kvg_options options = {
-        .run_jobs = pool != NULL ? kvg_cpu_pool_run : NULL,
-        .run_jobs_user = pool,
-        .cpu_threads = cpu_threads,
+        .start_jobs = pool != NULL ? kvg_cpu_pool_start : NULL,
+        .finish_jobs = pool != NULL ? kvg_cpu_pool_finish : NULL,
+        .jobs_user = pool,
         .max_dimensions = { .x = HARNESS_SIZE, .y = HARNESS_SIZE },
         .target_format = h.format,
         .overflow_policy = policy,
         // the filters scene's blurred and shadowed layers
         .max_filter_layers = 8,
         .backend = harness_cpu ? kvg_backend_cpu : kvg_backend_koi,
-        // the CPU's whole frame (streams to strips) lives in the frame arena
-        .frame_capacity = harness_cpu ? (kvg_size)1024 * 1024 * 1024 : 0,
+        // the CPU's frame work: Paris 30k's batches and strips
+        .cpu_frame_capacity = harness_cpu ? (kvg_size)1024 * 1024 * 1024 : 0,
     };
     kvg_api * api = NULL;
     if (kvg_api_init_alloc(&api, &options, &mems_system_allocator) != kvg_ok)

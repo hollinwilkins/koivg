@@ -958,11 +958,13 @@ typedef enum kvg_backend_enum
 } kvg_backend_enum;
 typedef kvg_u32 kvg_backend;
 
-// The CPU backend's jobs: run_jobs calls fn(job, i) for every i < n, on
-// any threads, and returns once every call has. Without it a frame runs on
-// the calling thread.
+// The CPU backend's jobs: start_jobs has fn(job, i) called for every i < n
+// on any threads (it may call them itself) and returns; finish_jobs returns
+// once every started call has (calling them on its thread too). Without
+// them a frame runs on the calling thread.
 typedef void (*kvg_job_fn)(void * job, kvg_u32 index);
-typedef void (*kvg_run_jobs_fn)(void * user, kvg_job_fn fn, void * job, kvg_u32 n);
+typedef void (*kvg_start_jobs_fn)(void * user, kvg_job_fn fn, void * job, kvg_u32 n);
+typedef void (*kvg_finish_jobs_fn)(void * user);
 
 // The CPU backend's target: width x height pixels of 4 floats (RGBA), rows
 // stride floats apart.
@@ -1053,11 +1055,13 @@ typedef struct kvg_options
     // RGBA16F slice; at most KVG__MAX_FILTER_LAYERS
     kvg_size max_filter_layers;
 
-    // the CPU backend's jobs (see kvg_run_jobs_fn), and the threads they run
-    // on (how finely work is split; 0: 1, or 4 with run_jobs)
-    kvg_run_jobs_fn run_jobs;
-    void * run_jobs_user;
-    kvg_u32 cpu_threads;
+    // the CPU backend's jobs (see kvg_start_jobs_fn), and its arena: a
+    // frame's work (the encoded scene's batches, their strips, coarse and
+    // fine's) lives there
+    kvg_start_jobs_fn start_jobs;
+    kvg_finish_jobs_fn finish_jobs;
+    void * jobs_user;
+    kvg_size cpu_frame_capacity;
 } kvg_options;
 
 typedef struct kvg_memory
@@ -1077,6 +1081,7 @@ typedef struct kvg_memory
     kvg_size display_iter_bytes;
     kvg_size glyphs_bytes;
     kvg_size cpu_target_bytes;
+    kvg_size cpu_frame_bytes;
 } kvg_memory;
 
 KVG_EXPORT void kvg_options_init(kvg_options * options);
@@ -1120,13 +1125,14 @@ KVG_EXPORT koi_texture * kvg_get_target();
 KVG_EXPORT kvg_result kvg_get_target_pixels(kvg_pixels * pixels);
 
 #ifdef KVG_CPU_POOL
-// A pool of threads for the CPU backend (pthreads): pass kvg_cpu_pool_run
-// as kvg_options.run_jobs and the pool as run_jobs_user. The calling thread
-// works too, so threads - 1 are made.
+// A pool of threads for the CPU backend (pthreads): pass kvg_cpu_pool_start
+// and kvg_cpu_pool_finish as kvg_options.start_jobs and finish_jobs, and the
+// pool as jobs_user. finish's caller works too, so threads - 1 are made.
 typedef struct kvg_cpu_pool kvg_cpu_pool;
 KVG_EXPORT kvg_result kvg_cpu_pool_create(kvg_u32 threads, kvg_cpu_pool ** pool);
 KVG_EXPORT void kvg_cpu_pool_destroy(kvg_cpu_pool * pool);
-KVG_EXPORT void kvg_cpu_pool_run(void * pool, kvg_job_fn fn, void * job, kvg_u32 n);
+KVG_EXPORT void kvg_cpu_pool_start(void * pool, kvg_job_fn fn, void * job, kvg_u32 n);
+KVG_EXPORT void kvg_cpu_pool_finish(void * pool);
 #endif
 KVG_EXPORT kvg_result kvg_set_overflow_policy(kvg_overflow_policy policy);
 KVG_EXPORT kvg_result kvg_get_frame_stats(kvg_frame_stats * stats);
@@ -2614,45 +2620,98 @@ typedef struct kvg__cpu_textures
     const unsigned * wind_rows;
 } kvg__cpu_textures;
 
-// A frame on the CPU backend, in the frame arena: the encoder's streams made
-// contiguous, then each stage's output.
-typedef struct kvg__cpu_frame
+// where the last batch ended in the encoder's streams (lengths)
+typedef struct kvg__cpu_cursor
 {
+    kvg_u32 draws;
+    kvg_u32 tags;
+    kvg_u32 points;
+    kvg_u32 paths;
+    kvg_u32 transforms;
+    kvg_u32 fills;
+    kvg_u32 strokes;
+    kvg_u32 data;
+} kvg__cpu_cursor;
+
+typedef struct kvg__cpu kvg__cpu;
+
+// A batch of draws: its slice of the streams (from a path's start), local:
+// the transforms and styles start with the one its first entries carry in
+// (seed counts it), analytic records from data_base. Then its strips (draw
+// indices the frame's, dense alpha columns its own) and alpha columns.
+typedef struct kvg__cpu_batch
+{
+    struct kvg__cpu_batch * next;
+    kvg__cpu * cpu;
     kvg__frame_info info;
-    kvg_u32 * path_tags;
-    kvg__path_monoid * path_monoids;
+    kvg_u32 first_draw;
+    kvg_u32 draws_n;
+    kvg_u32 tags_n;
+    kvg_u32 points_n;
+    kvg_u32 paths_n;
+    kvg_u32 transforms_n;
+    kvg_u32 stroke_base;
+    kvg_u32 data_base;
+    kvg__coverage_monoid seed;
+    kvg_u32 * tag_words;
     kvg_point * points;
+    kvg_u32 * coverage_words;
+    kvg_u32 * draw_tags;
     kvg_transform * transforms;
     kvg__style * styles;
-    kvg_u32 * coverage_tags;
-    kvg__coverage_monoid * coverage_monoids;
-    kvg_u32 * draw_tags;
-    kvg__draw_monoid * draw_monoids;
-    koi_u32_4 * coverage_data;
-    kvg_u32 analytic_n;
-    kvg_u32 * layer_events;
-    kvg__layer_monoid * layer_monoids;
-    kvg_u32 * layer_links;
-    kvg__bbox * layer_clips;
-    kvg_u32 * draw_clip_indices;
+    koi_u32_4 * data;
 
-    kvg__path_entry * path_entries;
-    kvg__segment * segments;
-    koi_f32_2 * fill_starts;
-    kvg__bbox * coverage_bboxes;
-    kvg__line * lines;
-    kvg_u32 lines_n;
-    // the tiles, grouped by draw (draw i's from tile_offsets[i] to [i + 1])
-    // and sorted by position in each
-    kvg_u32 * tile_offsets;
-    kvg__tile * tiles;
-    kvg_u32 tiles_n;
-    // a u32 per 4-pixel column (a row a byte), 4 per location as the GPU's
-    // alpha texels; the strips in draw order
+    kvg_result result;
+    kvg__strip * strips;
+    kvg_u32 strips_n;
+    kvg_u32 * alphas;
+    kvg_u32 alphas_n;
+    kvg_u32 alpha_base;
+    kvg_u32 strip_base;
+} kvg__cpu_batch;
+
+// a job's room: temp (a batch's scans, a path's lines, a draw's tiles) and
+// its strips and alpha columns so far
+typedef struct kvg__cpu_scratch
+{
+    kvg_u8 * temp;
+    kvg_size temp_cap;
+    kvg_size temp_used;
+    kvg_u32 * alphas;
+    kvg_u32 alphas_cap;
+    kvg_u32 alphas_n;
+    kvg__strip * strips;
+    kvg_u32 strips_cap;
+    kvg_u32 strips_n;
+    // what ran out (any of kvg__cpu_overflow)
+    kvg_u32 overflow;
+} kvg__cpu_scratch;
+
+typedef enum kvg__cpu_overflow_enum
+{
+    kvg__cpu_overflow_temp = 1u << 0u,
+    kvg__cpu_overflow_alphas = 1u << 1u,
+    kvg__cpu_overflow_strips = 1u << 2u,
+} kvg__cpu_overflow_enum;
+
+#define KVG__CPU_SCRATCH_SLOTS 64u
+#define KVG__CPU_SCRATCH_TEMP ((kvg_size)1u << 20u)
+#define KVG__CPU_SCRATCH_ALPHAS (64u * 1024u)
+#define KVG__CPU_SCRATCH_STRIPS (16u * 1024u)
+
+// A frame's joined strips (draw order) and alpha columns (a u32 per 4-pixel
+// column, a row a byte), then what coarse and fine need.
+typedef struct kvg__cpu_frame
+{
+    kvg__cpu_batch ** batch_table;
     kvg_u32 * alphas;
     kvg_u32 alphas_n;
     kvg__strip * strips;
     kvg_u32 strips_n;
+    kvg_u32 draws_n;
+    kvg_u32 * draw_tags;
+    kvg__draw_monoid * draw_monoids;
+    koi_u32_4 * coverage_data;
     // each draw's decoded paint (KVG__PAINT_TEXELS a draw)
     koi_u32_4 * paints;
     // the wide tiles (256 x 4 pixels, row by row): wide tile i's strips are
@@ -2665,7 +2724,7 @@ typedef struct kvg__cpu_frame
     kvg__cpu_textures textures;
 } kvg__cpu_frame;
 
-typedef struct kvg__cpu
+struct kvg__cpu
 {
     kvg__cpu_frame frame;
     float * target;
@@ -2675,10 +2734,27 @@ typedef struct kvg__cpu
     // called after each stage of a frame, named (profiling)
     void (*stage_done)(void * user, const char * stage);
     void * stage_user;
-    kvg_run_jobs_fn run_jobs;
-    void * run_jobs_user;
-    kvg_u32 threads;
-} kvg__cpu;
+    kvg_start_jobs_fn start_jobs;
+    kvg_finish_jobs_fn finish_jobs;
+    void * jobs_user;
+    // kvg_clear's color, written by the next frame's fine (or when the
+    // pixels are read)
+    kvg_bool clear_pending;
+    kvg_color clear_color;
+
+    // the CPU arena (reset each frame)
+    kvg_u8 * arena;
+    kvg_size arena_capacity;
+    _Atomic kvg_size arena_used;
+    // the frame's targets' bounds; the batches started, in draw order
+    kvg__frame_info info;
+    kvg__cpu_cursor cursor;
+    kvg__cpu_batch * batches;
+    kvg__cpu_batch * batches_last;
+    kvg_bool failed;
+    kvg__cpu_scratch scratch[KVG__CPU_SCRATCH_SLOTS];
+    _Atomic kvg_u32 scratch_busy[KVG__CPU_SCRATCH_SLOTS];
+};
 
 typedef enum kvg__api_state_enum
 {
@@ -3012,6 +3088,9 @@ static kvg_result kvg__device_filters_reserve(kvg__device * device, kvg_u32 text
 #define KVG__BLUR_MAX_RADIUS 256
 static kvg_result kvg__api_render(kvg_api * api);
 static void kvg__cpu_clear(kvg__cpu * cpu, kvg_color color);
+static void kvg__cpu_maybe_submit(kvg_api * api);
+static void kvg__cpu_begin(kvg_api * api);
+static void kvg__cpu_resolve_clear(kvg__cpu * cpu);
 static kvg_result kvg__cpu_render(kvg_api * api);
 static void kvg__mask_cache_maintain(kvg_api * api, kvg_size keep_epochs);
 
@@ -3035,6 +3114,7 @@ KVG_EXPORT kvg_result kvg_api_init(
     if (options2.backend == kvg_backend_cpu)
     {
         memory.cpu_target_bytes = (kvg_size)options2.max_dimensions.x * options2.max_dimensions.y * 4u * sizeof(float);
+        memory.cpu_frame_bytes = options2.cpu_frame_capacity;
     }
 
     memory.path_bytes = options2.path_capacity;
@@ -3133,6 +3213,8 @@ KVG_EXPORT kvg_result kvg_api_init(
     *required_size += memory.glyphs_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
     *required_size += memory.cpu_target_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
+    *required_size += memory.cpu_frame_bytes;
 
     if (buffer_len < *required_size) return kvg_alloc;
 
@@ -3279,13 +3361,20 @@ KVG_EXPORT kvg_result kvg_api_init(
             .target = (float *)((mems_ptr)buffer + buffer_offset),
             .width = options2.max_dimensions.x,
             .height = options2.max_dimensions.y,
-            .run_jobs = options2.run_jobs,
-            .run_jobs_user = options2.run_jobs_user,
-            .threads = options2.cpu_threads != 0u ? options2.cpu_threads : options2.run_jobs != KVG_NULL ? 4u : 1u,
+            .start_jobs = options2.start_jobs,
+            .finish_jobs = options2.start_jobs != KVG_NULL ? options2.finish_jobs : KVG_NULL,
+            .jobs_user = options2.jobs_user,
         };
         KVG_MEMSET((*api)->cpu.target, 0, memory.cpu_target_bytes);
     }
     buffer_offset += memory.cpu_target_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
+    if (options2.backend == kvg_backend_cpu)
+    {
+        (*api)->cpu.arena = (kvg_u8 *)((mems_ptr)buffer + buffer_offset);
+        (*api)->cpu.arena_capacity = memory.cpu_frame_bytes;
+    }
+    buffer_offset += memory.cpu_frame_bytes;
     KVG_ASSERT(buffer_offset == *required_size);
 
     if (options2.backend == kvg_backend_cpu) return kvg_ok;
@@ -4008,6 +4097,7 @@ KVG_EXPORT kvg_result kvg_begin_frame()
     api->filter_layers_n = 0;
     api->filter_slices[0] = api->filter_slices[1] = 0;
     api->filter_depth = 0;
+    if (api->backend == kvg_backend_cpu) kvg__cpu_begin(api);
 
     // ramps unused for 60 frames are evicted, checked every 60 frames
     if (api->epoch % 60 == 0)
@@ -4091,6 +4181,7 @@ KVG_EXPORT kvg_result kvg_get_target_pixels(kvg_pixels * const pixels)
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
     KVG_ENSURE_GUARD(api, kvg_error, pixels != KVG_NULL && api->backend == kvg_backend_cpu);
+    kvg__cpu_resolve_clear(&api->cpu);
     *pixels = (kvg_pixels){
         .data = api->cpu.target,
         .width = api->cpu.width,
@@ -4301,6 +4392,8 @@ KVG_EXPORT kvg_result kvg_begin_path()
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    // between draws: what's encoded so far can start on the CPU
+    if (api->backend == kvg_backend_cpu) kvg__cpu_maybe_submit(api);
     KVG_TRY(kvg__api_push_scope_kind(api, kvg__scope_kind_path));
 
     mems_bump_reset(&api->path_arena);
@@ -4853,6 +4946,9 @@ KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * const texture)
 #ifndef KVG_OPTIONS_DEFAULT_OVERFLOW_POLICY
 #   define KVG_OPTIONS_DEFAULT_OVERFLOW_POLICY kvg_overflow_policy_next_frame
 #endif
+#ifndef KVG_OPTIONS_DEFAULT_CPU_FRAME_CAPACITY
+#   define KVG_OPTIONS_DEFAULT_CPU_FRAME_CAPACITY ((kvg_size)64u * 1024u * 1024u)
+#endif
 #ifndef KVG_OPTIONS_DEFAULT_MAX_IMAGES
 #   define KVG_OPTIONS_DEFAULT_MAX_IMAGES 1024
 #endif
@@ -4923,6 +5019,7 @@ KVG_EXPORT void kvg_options_init(kvg_options * options)
     options->max_filter_layers = options->max_filter_layers == 0 ? KVG_OPTIONS_DEFAULT_MAX_FILTER_LAYERS : options->max_filter_layers;
     if (options->max_filter_layers > KVG__MAX_FILTER_LAYERS) options->max_filter_layers = KVG__MAX_FILTER_LAYERS;
     options->max_wind_rows = options->max_wind_rows == 0 ? KVG_OPTIONS_DEFAULT_MAX_WIND_ROWS : options->max_wind_rows;
+    options->cpu_frame_capacity = options->cpu_frame_capacity == 0 ? KVG_OPTIONS_DEFAULT_CPU_FRAME_CAPACITY : options->cpu_frame_capacity;
 
     options->is_initialized = kvg_true;
 }
@@ -17945,79 +18042,102 @@ static kvg_result kvg__device_collect(kvg__device * const device)
 
 /************** CPU BACKEND ***************/
 
-// at most this many jobs a stage; fewer items than this (tags, lines,
-// tiles) run as one
-#define KVG__CPU_JOBS_MAX 256u
-#define KVG__CPU_FLATTEN_MIN 512u
+// Frames on the CPU: while the scene's encoded, each batch of draws (a
+// slice of the streams from a path's start, copied) is queued as a job that
+// takes its paths one at a time through flatten, tiles, sort and strips. At
+// kvg_end_frame the last batch runs, the batches' strips are joined in draw
+// order, and coarse and fine draw them. Everything lives in the CPU arena,
+// a bump allocator the API thread and jobs share.
 
-static void kvg__cpu_run(const kvg__cpu * const cpu, const kvg_job_fn fn, void * const job, const kvg_u32 n)
+static void kvg__cpu_start(const kvg__cpu * const cpu, const kvg_job_fn fn, void * const job, const kvg_u32 n)
 {
     if (n == 0u) return;
-    if (cpu->run_jobs != KVG_NULL && n > 1u)
+    if (cpu->start_jobs != KVG_NULL)
     {
-        cpu->run_jobs(cpu->run_jobs_user, fn, job, n);
+        cpu->start_jobs(cpu->jobs_user, fn, job, n);
         return;
     }
     for (kvg_u32 i = 0; i < n; i++) fn(job, i);
+}
+
+static void kvg__cpu_finish(const kvg__cpu * const cpu)
+{
+    if (cpu->finish_jobs != KVG_NULL) cpu->finish_jobs(cpu->jobs_user);
+}
+
+static void kvg__cpu_run(const kvg__cpu * const cpu, const kvg_job_fn fn, void * const job, const kvg_u32 n)
+{
+    kvg__cpu_start(cpu, fn, job, n);
+    kvg__cpu_finish(cpu);
 }
 
 #ifdef KVG_CPU_POOL
 #include <pthread.h>
 #include <stdlib.h>
 
-struct kvg_cpu_pool
+#define KVG__POOL_QUEUE 4096u
+
+typedef struct kvg__pool_entry
 {
-    pthread_mutex_t lock;
-    pthread_cond_t start;
-    pthread_cond_t done;
-    pthread_t * threads;
-    kvg_u32 threads_n;
-    // the current run: its generation (workers wait for a new one), the
-    // next index, the calls finished, the workers that joined it and those
-    // still in it. A run ends once every worker has joined and left, so a
-    // late one can't take the next run's indices with this run's job.
-    kvg_u32 generation;
     kvg_job_fn fn;
     void * job;
     kvg_u32 n;
-    _Atomic kvg_u32 next;
-    _Atomic kvg_u32 finished;
-    kvg_u32 joined;
-    kvg_u32 inside;
+    kvg_u32 next;
+} kvg__pool_entry;
+
+// a queue of started jobs; workers (and kvg_cpu_pool_finish's caller) take
+// their calls one at a time
+struct kvg_cpu_pool
+{
+    pthread_mutex_t lock;
+    pthread_cond_t work;
+    pthread_cond_t idle;
+    pthread_t * threads;
+    kvg_u32 threads_n;
+    kvg__pool_entry queue[KVG__POOL_QUEUE];
+    kvg_u32 head;
+    kvg_u32 count;
+    // calls started and not yet returned
+    kvg_u64 pending;
     kvg_bool quit;
 };
 
-static void kvg__cpu_pool_work(kvg_cpu_pool * const p, const kvg_job_fn fn, void * const job, const kvg_u32 n)
+// the next queued call, under the lock
+static kvg_bool kvg__pool_take(kvg_cpu_pool * const p, kvg_job_fn * const fn, void ** const job, kvg_u32 * const index)
 {
-    for (;;)
+    if (p->count == 0u) return kvg_false;
+    kvg__pool_entry * const e = &p->queue[p->head];
+    *fn = e->fn;
+    *job = e->job;
+    *index = e->next++;
+    if (e->next == e->n)
     {
-        const kvg_u32 i = atomic_fetch_add_explicit(&p->next, 1u, memory_order_relaxed);
-        if (i >= n) return;
-        fn(job, i);
-        atomic_fetch_add_explicit(&p->finished, 1u, memory_order_acq_rel);
+        p->head = (p->head + 1u) % KVG__POOL_QUEUE;
+        p->count--;
     }
+    return kvg_true;
+}
+
+// a taken call run (unlocked), then counted off
+static void kvg__pool_call(kvg_cpu_pool * const p, const kvg_job_fn fn, void * const job, const kvg_u32 index)
+{
+    pthread_mutex_unlock(&p->lock);
+    fn(job, index);
+    pthread_mutex_lock(&p->lock);
+    if (--p->pending == 0u) pthread_cond_broadcast(&p->idle);
 }
 
 static void * kvg__cpu_pool_main(void * const arg)
 {
     kvg_cpu_pool * const p = (kvg_cpu_pool *)arg;
-    kvg_u32 seen = 0u;
     pthread_mutex_lock(&p->lock);
-    for (;;)
+    while (!p->quit)
     {
-        while (!p->quit && p->generation == seen) pthread_cond_wait(&p->start, &p->lock);
-        if (p->quit) break;
-        seen = p->generation;
-        const kvg_job_fn fn = p->fn;
-        void * const job = p->job;
-        const kvg_u32 n = p->n;
-        p->joined++;
-        p->inside++;
-        pthread_mutex_unlock(&p->lock);
-        kvg__cpu_pool_work(p, fn, job, n);
-        pthread_mutex_lock(&p->lock);
-        p->inside--;
-        pthread_cond_broadcast(&p->done);
+        kvg_job_fn fn;
+        void * job;
+        kvg_u32 index;
+        if (kvg__pool_take(p, &fn, &job, &index)) kvg__pool_call(p, fn, job, index);
+        else pthread_cond_wait(&p->work, &p->lock);
     }
     pthread_mutex_unlock(&p->lock);
     return KVG_NULL;
@@ -18028,8 +18148,8 @@ KVG_EXPORT kvg_result kvg_cpu_pool_create(const kvg_u32 threads, kvg_cpu_pool **
     kvg_cpu_pool * const p = (kvg_cpu_pool *)calloc(1, sizeof(kvg_cpu_pool));
     if (p == KVG_NULL) return kvg_alloc;
     pthread_mutex_init(&p->lock, KVG_NULL);
-    pthread_cond_init(&p->start, KVG_NULL);
-    pthread_cond_init(&p->done, KVG_NULL);
+    pthread_cond_init(&p->work, KVG_NULL);
+    pthread_cond_init(&p->idle, KVG_NULL);
     const kvg_u32 workers = threads > 1u ? threads - 1u : 0u;
     p->threads = (pthread_t *)calloc(workers > 0u ? workers : 1u, sizeof(pthread_t));
     if (p->threads == KVG_NULL)
@@ -18049,192 +18169,244 @@ KVG_EXPORT kvg_result kvg_cpu_pool_create(const kvg_u32 threads, kvg_cpu_pool **
 KVG_EXPORT void kvg_cpu_pool_destroy(kvg_cpu_pool * const p)
 {
     if (p == KVG_NULL) return;
+    kvg_cpu_pool_finish(p);
     pthread_mutex_lock(&p->lock);
     p->quit = kvg_true;
-    pthread_cond_broadcast(&p->start);
+    pthread_cond_broadcast(&p->work);
     pthread_mutex_unlock(&p->lock);
     for (kvg_u32 i = 0; i < p->threads_n; i++) pthread_join(p->threads[i], KVG_NULL);
-    pthread_cond_destroy(&p->done);
-    pthread_cond_destroy(&p->start);
+    pthread_cond_destroy(&p->idle);
+    pthread_cond_destroy(&p->work);
     pthread_mutex_destroy(&p->lock);
     free(p->threads);
     free(p);
 }
 
-// the calling thread works too; returns once every call has finished and
-// every worker has joined and left the run
-KVG_EXPORT void kvg_cpu_pool_run(void * const pool, const kvg_job_fn fn, void * const job, const kvg_u32 n)
+// queued, or run here when the queue's full
+KVG_EXPORT void kvg_cpu_pool_start(void * const pool, const kvg_job_fn fn, void * const job, const kvg_u32 n)
+{
+    kvg_cpu_pool * const p = (kvg_cpu_pool *)pool;
+    if (n == 0u) return;
+    pthread_mutex_lock(&p->lock);
+    if (p->count == KVG__POOL_QUEUE)
+    {
+        pthread_mutex_unlock(&p->lock);
+        for (kvg_u32 i = 0; i < n; i++) fn(job, i);
+        return;
+    }
+    p->queue[(p->head + p->count) % KVG__POOL_QUEUE] = (kvg__pool_entry){ .fn = fn, .job = job, .n = n };
+    p->count++;
+    p->pending += n;
+    pthread_cond_broadcast(&p->work);
+    pthread_mutex_unlock(&p->lock);
+}
+
+// the caller takes queued calls too, then waits for the rest
+KVG_EXPORT void kvg_cpu_pool_finish(void * const pool)
 {
     kvg_cpu_pool * const p = (kvg_cpu_pool *)pool;
     pthread_mutex_lock(&p->lock);
-    p->fn = fn;
-    p->job = job;
-    p->n = n;
-    atomic_store_explicit(&p->next, 0u, memory_order_relaxed);
-    atomic_store_explicit(&p->finished, 0u, memory_order_relaxed);
-    p->joined = 0u;
-    p->generation++;
-    pthread_cond_broadcast(&p->start);
-    pthread_mutex_unlock(&p->lock);
-
-    kvg__cpu_pool_work(p, fn, job, n);
-
-    pthread_mutex_lock(&p->lock);
-    while (atomic_load_explicit(&p->finished, memory_order_acquire) < n || p->joined < p->threads_n || p->inside > 0u)
+    while (p->pending > 0u)
     {
-        pthread_cond_wait(&p->done, &p->lock);
+        kvg_job_fn fn;
+        void * job;
+        kvg_u32 index;
+        if (kvg__pool_take(p, &fn, &job, &index)) kvg__pool_call(p, fn, job, index);
+        else pthread_cond_wait(&p->idle, &p->lock);
     }
     pthread_mutex_unlock(&p->lock);
 }
 #endif
 
+// the CPU arena: 16-byte aligned blocks, from any thread (KVG_NULL past it)
+static void * kvg__cpu_alloc(kvg__cpu * const cpu, const kvg_size bytes)
+{
+    const kvg_size size = (bytes + 15u) & ~(kvg_size)15u;
+    const kvg_size at = atomic_fetch_add_explicit(&cpu->arena_used, size > 0u ? size : 16u, memory_order_relaxed);
+    if (at + size > cpu->arena_capacity) return KVG_NULL;
+    return cpu->arena + at;
+}
+
+#define KVG__CPU_NEW(cpu, TYPE, n) ((TYPE *)kvg__cpu_alloc((cpu), (kvg_size)(n) * sizeof(TYPE)))
+
+static void kvg__cpu_batch_run(void * job, kvg_u32 index);
+
+// the color's kept until fine writes it (in parallel) or the pixels are read
 static void kvg__cpu_clear(kvg__cpu * const cpu, const kvg_color color)
 {
+    cpu->clear_pending = kvg_true;
+    cpu->clear_color = color;
+}
+
+static void kvg__cpu_resolve_clear(kvg__cpu * const cpu)
+{
+    if (!cpu->clear_pending) return;
     const kvg_size n = (kvg_size)cpu->width * cpu->height;
     for (kvg_size i = 0; i < n; i++)
     {
-        for (kvg_u32 c = 0; c < 4u; c++) cpu->target[i * 4u + c] = color.c[c];
+        for (kvg_u32 c = 0; c < 4u; c++) cpu->target[i * 4u + c] = cpu->clear_color.c[c];
     }
+    cpu->clear_pending = kvg_false;
 }
 
-#define KVG__DEFINE_SEGMENTS_COPY(LIST, ITEM) \
-static void LIST##_copy_to(const LIST * const list, void * const out) \
+#define KVG__DEFINE_SEGMENTS_COPY_RANGE(LIST, ITEM) \
+static void LIST##_copy_range(const LIST * const list, hwds_size from, const hwds_size to, ITEM * out) \
 { \
-    LIST##_segment_iter iter; \
-    LIST##_segment_iter_init(&iter, list); \
-    hwds_size len; \
-    ITEM * items; \
-    kvg_u8 * at = (kvg_u8 *)out; \
-    while (LIST##_segment_iter_next(&iter, &len, &items)) \
+    while (from < to) \
     { \
-        KVG_MEMCPY(at, items, len * sizeof(ITEM)); \
-        at += len * sizeof(ITEM); \
+        const hwds_u8 segment = LIST##_segment_for_slot(from); \
+        const hwds_size start = LIST##_capacity_for_segments(segment); \
+        const hwds_size end = LIST##_capacity_for_segments((hwds_size)segment + 1u); \
+        const hwds_size n = (end < to ? end : to) - from; \
+        KVG_MEMCPY(out, list->segments[segment] + (from - start), n * sizeof(ITEM)); \
+        out += n; \
+        from += n; \
     } \
 }
 
-KVG__DEFINE_SEGMENTS_COPY(kvg__path_tags, kvg__path_tag)
-KVG__DEFINE_SEGMENTS_COPY(kvg__coverage_tags, kvg__coverage_tag)
-KVG__DEFINE_SEGMENTS_COPY(kvg__points, kvg_point)
-KVG__DEFINE_SEGMENTS_COPY(kvg__transforms, kvg_transform)
-KVG__DEFINE_SEGMENTS_COPY(kvg__styles, kvg__style)
-KVG__DEFINE_SEGMENTS_COPY(kvg__draw_tags, kvg__draw_tag)
-KVG__DEFINE_SEGMENTS_COPY(kvg__brush_data, koi_u32_4)
-KVG__DEFINE_SEGMENTS_COPY(kvg__draw_paints, kvg_u32)
+KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__path_tags, kvg__path_tag)
+KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__coverage_tags, kvg__coverage_tag)
+KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__points, kvg_point)
+KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__transforms, kvg_transform)
+KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__styles, kvg__style)
+KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__draw_tags, kvg__draw_tag)
+KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__brush_data, koi_u32_4)
+KVG__DEFINE_SEGMENTS_COPY_RANGE(kvg__draw_paints, kvg_u32)
 
-#define KVG__CPU_ALLOC(arena, TYPE, n) ((TYPE *)mems_bump_alloc((arena), KVG_ALIGNOF(TYPE), ((kvg_size)(n) > 0 ? (kvg_size)(n) : 1u) * sizeof(TYPE)))
-
-// the encoder's streams, contiguous; tag words padded with zero tags
-static kvg_result kvg__cpu_write_frame(kvg_api * const api, kvg__cpu_frame * const f)
+// u8 tags [from, to) as u32 words, the last padded with zero tags
+static kvg_u32 * kvg__cpu_tag_words(kvg__cpu * const cpu, const kvg__path_tags * const path_tags, const kvg__coverage_tags * const coverage_tags, const kvg_size from, const kvg_size to)
 {
+    const kvg_size words_n = (to - from + 3u) / 4u;
+    kvg_u32 * const words = KVG__CPU_NEW(cpu, kvg_u32, words_n);
+    if (words == KVG_NULL) return KVG_NULL;
+    if (words_n > 0u) words[words_n - 1u] = 0u;
+    if (path_tags != KVG_NULL) kvg__path_tags_copy_range(path_tags, from, to, (kvg__path_tag *)words);
+    else kvg__coverage_tags_copy_range(coverage_tags, from, to, (kvg__coverage_tag *)words);
+    return words;
+}
+
+// a list's items [from, to), after the one before from when there is one
+// (what the batch's first entries carry in): its count, and whether it was
+#define KVG__CPU_CARRIED(cpu, LIST, list, ITEM, from, to, out, n, carried) do { \
+    (carried) = (from) > 0u; \
+    (n) = (kvg_u32)((to) - (from) + ((carried) ? 1u : 0u)); \
+    (out) = KVG__CPU_NEW(cpu, ITEM, (n)); \
+    if ((out) != KVG_NULL) LIST##_copy_range((list), (carried) ? (from) - 1u : (from), (to), (out)); \
+} while (0)
+
+// the streams since the last batch, as a batch, started (from a path's
+// start: the encoder's between draws)
+static void kvg__cpu_submit(kvg_api * const api)
+{
+    kvg__cpu * const cpu = &api->cpu;
     const kvg__encoder * const e = &api->encoder;
-    mems_bump * const arena = &api->frame_arena;
-    *f = (kvg__cpu_frame){0};
-    f->info = kvg__frame_info_from(e, &api->gradients, api->viewport);
-    f->info.mask_width = api->options.mask_atlas_dimensions.x;
-    f->info.mask_height = api->options.mask_atlas_dimensions.y;
-    f->info.atlas_width = api->options.atlas_dimensions.x;
-    f->info.atlas_height = api->options.atlas_dimensions.y;
+    const kvg__cpu_cursor c = cpu->cursor;
+    const kvg__cpu_cursor now = {
+        .draws = (kvg_u32)e->draw_tags.len,
+        .tags = (kvg_u32)e->path_tags.len,
+        .points = (kvg_u32)e->points.len,
+        .paths = (kvg_u32)e->paths_n,
+        .transforms = (kvg_u32)e->transforms.len,
+        .fills = (kvg_u32)e->fill_styles.len,
+        .strokes = (kvg_u32)e->stroke_styles.len,
+        .data = (kvg_u32)e->coverage_data.len,
+    };
+    if (now.draws == c.draws || cpu->failed) return;
 
-    const kvg_size path_words_n = kvg__path_tag_prefix_tag_words_n(f->info.path_tags_n);
-    const kvg_size coverage_words_n = kvg__coverage_tag_prefix_tag_words_n(f->info.draws_n);
-    f->path_tags = KVG__CPU_ALLOC(arena, kvg_u32, path_words_n);
-    f->coverage_tags = KVG__CPU_ALLOC(arena, kvg_u32, coverage_words_n);
-    f->points = KVG__CPU_ALLOC(arena, kvg_point, f->info.points_n);
-    f->transforms = KVG__CPU_ALLOC(arena, kvg_transform, f->info.transforms_n);
-    f->styles = KVG__CPU_ALLOC(arena, kvg__style, f->info.styles_n);
-    f->draw_tags = KVG__CPU_ALLOC(arena, kvg_u32, f->info.draws_n);
-    f->coverage_data = KVG__CPU_ALLOC(arena, koi_u32_4, e->coverage_data.len);
-    if (f->path_tags == KVG_NULL || f->coverage_tags == KVG_NULL || f->points == KVG_NULL ||
-        f->transforms == KVG_NULL || f->styles == KVG_NULL || f->draw_tags == KVG_NULL || f->coverage_data == KVG_NULL)
+    kvg__cpu_batch * const b = KVG__CPU_NEW(cpu, kvg__cpu_batch, 1u);
+    if (b == KVG_NULL)
     {
-        return kvg_alloc;
+        cpu->failed = kvg_true;
+        return;
     }
-    f->analytic_n = (kvg_u32)e->analytic_n;
-    kvg__draw_tags_copy_to(&e->draw_tags, f->draw_tags);
-    kvg__brush_data_copy_to(&e->coverage_data, f->coverage_data);
+    *b = (kvg__cpu_batch){
+        .cpu = cpu,
+        .first_draw = c.draws,
+        .draws_n = now.draws - c.draws,
+        .tags_n = now.tags - c.tags,
+        .points_n = now.points - c.points,
+        .paths_n = now.paths - c.paths,
+        .data_base = c.data,
+        .info = cpu->info,
+    };
+    b->tag_words = kvg__cpu_tag_words(cpu, &e->path_tags, KVG_NULL, c.tags, now.tags);
+    b->coverage_words = kvg__cpu_tag_words(cpu, KVG_NULL, &e->coverage_tags, c.draws, now.draws);
+    b->points = KVG__CPU_NEW(cpu, kvg_point, b->points_n);
+    b->draw_tags = KVG__CPU_NEW(cpu, kvg_u32, b->draws_n);
+    b->data = KVG__CPU_NEW(cpu, koi_u32_4, now.data - c.data);
+    kvg_bool carried_transform, carried_fill, carried_stroke;
+    kvg_u32 fills_n, strokes_n;
+    kvg__style * fills;
+    kvg__style * strokes;
+    KVG__CPU_CARRIED(cpu, kvg__transforms, &e->transforms, kvg_transform, c.transforms, now.transforms, b->transforms, b->transforms_n, carried_transform);
+    KVG__CPU_CARRIED(cpu, kvg__styles, &e->fill_styles, kvg__style, c.fills, now.fills, fills, fills_n, carried_fill);
+    KVG__CPU_CARRIED(cpu, kvg__styles, &e->stroke_styles, kvg__style, c.strokes, now.strokes, strokes, strokes_n, carried_stroke);
+    b->styles = KVG__CPU_NEW(cpu, kvg__style, fills_n + strokes_n);
+    if (b->tag_words == KVG_NULL || b->coverage_words == KVG_NULL || b->points == KVG_NULL || b->draw_tags == KVG_NULL ||
+        b->data == KVG_NULL || b->transforms == KVG_NULL || fills == KVG_NULL || strokes == KVG_NULL || b->styles == KVG_NULL)
+    {
+        cpu->failed = kvg_true;
+        return;
+    }
+    kvg__points_copy_range(&e->points, c.points, now.points, b->points);
+    kvg__draw_tags_copy_range(&e->draw_tags, c.draws, now.draws, b->draw_tags);
+    kvg__brush_data_copy_range(&e->coverage_data, c.data, now.data, b->data);
+    KVG_MEMCPY(b->styles, fills, (kvg_size)fills_n * sizeof(kvg__style));
+    KVG_MEMCPY(b->styles + fills_n, strokes, (kvg_size)strokes_n * sizeof(kvg__style));
+    b->stroke_base = fills_n;
+    // the lanes count into the local lists, whose first is the carried one
+    b->seed = kvg__coverage_monoid_identity();
+    b->seed.transform_index = carried_transform ? 1u : 0u;
+    b->seed.fill_style_index = carried_fill ? 1u : 0u;
+    b->seed.stroke_style_index = carried_stroke ? 1u : 0u;
 
-    if (path_words_n > 0) f->path_tags[path_words_n - 1u] = 0u;
-    if (coverage_words_n > 0) f->coverage_tags[coverage_words_n - 1u] = 0u;
-    kvg__path_tags_copy_to(&e->path_tags, f->path_tags);
-    kvg__coverage_tags_copy_to(&e->coverage_tags, f->coverage_tags);
-    kvg__points_copy_to(&e->points, f->points);
-    kvg__transforms_copy_to(&e->transforms, f->transforms);
-    kvg__styles_copy_to(&e->fill_styles, f->styles);
-    kvg__styles_copy_to(&e->stroke_styles, f->styles + e->fill_styles.len);
-    return kvg_ok;
+    if (cpu->batches_last != KVG_NULL) cpu->batches_last->next = b;
+    else cpu->batches = b;
+    cpu->batches_last = b;
+    cpu->cursor = now;
+    kvg__cpu_start(cpu, kvg__cpu_batch_run, b, 1u);
 }
 
-static kvg_result kvg__cpu_scan(kvg_api * const api, kvg__cpu_frame * const f)
-{
-    mems_bump * const arena = &api->frame_arena;
-    const kvg_u32 path_words_n = kvg__path_tag_prefix_tag_words_n(f->info.path_tags_n);
-    const kvg_u32 coverage_words_n = kvg__coverage_tag_prefix_tag_words_n(f->info.draws_n);
-    f->path_monoids = KVG__CPU_ALLOC(arena, kvg__path_monoid, path_words_n);
-    f->coverage_monoids = KVG__CPU_ALLOC(arena, kvg__coverage_monoid, coverage_words_n);
-    if (f->path_monoids == KVG_NULL || f->coverage_monoids == KVG_NULL) return kvg_alloc;
-    kvg__path_tag_prefix_sum_sequential(f->path_tags, f->path_monoids, path_words_n);
-    kvg__coverage_tag_prefix_sum_sequential(f->coverage_tags, f->coverage_monoids, coverage_words_n);
+// a batch is due once this much has been encoded since the last: small
+// ones first (a small scene still spreads over the threads), then about a
+// 32nd of what's been encoded (a big one isn't thousands of jobs)
+#define KVG__CPU_BATCH_TAGS 256u
+#define KVG__CPU_BATCH_TAGS_MAX 8192u
+#define KVG__CPU_BATCH_DRAWS 64u
 
-    const kvg_u32 draws_n = f->info.draws_n;
-    const kvg_u32 layers_n = f->info.layers_n;
-    f->draw_monoids = KVG__CPU_ALLOC(arena, kvg__draw_monoid, draws_n);
-    f->layer_events = KVG__CPU_ALLOC(arena, kvg_u32, layers_n);
-    f->layer_monoids = KVG__CPU_ALLOC(arena, kvg__layer_monoid, layers_n);
-    f->layer_links = KVG__CPU_ALLOC(arena, kvg_u32, layers_n);
-    // the last event at each depth (a link is the last one before it a
-    // depth up: depths step by one)
-    kvg_u32 * const last = KVG__CPU_ALLOC(arena, kvg_u32, layers_n + 1u);
-    if (f->draw_monoids == KVG_NULL || f->layer_events == KVG_NULL || f->layer_monoids == KVG_NULL ||
-        f->layer_links == KVG_NULL || last == KVG_NULL) return kvg_alloc;
-    kvg__draw_tag_prefix_sum_sequential(f->draw_tags, f->draw_monoids, draws_n);
-    for (kvg_u32 i = 0; i < draws_n; i++)
-    {
-        const kvg_u32 tag = f->draw_tags[i];
-        if (!kvg__draw_tag_is_layer(tag)) continue;
-        const kvg_u32 is_begin = (tag & kvg__draw_tag_kind_mask) == kvg__draw_tag_begin_layer ? 1u : 0u;
-        f->layer_events[f->draw_monoids[i].layer_index] = (i << 1u) | is_begin;
-    }
-    kvg__layer_event_prefix_sum_sequential(f->layer_events, f->layer_monoids, layers_n);
-    for (kvg_u32 e = 0; e < layers_n; e++)
-    {
-        const kvg_u32 depth = f->layer_monoids[e].pushes;
-        f->layer_links[e] = depth > 0u ? last[depth - 1u] : KVG__NOT_FOUND;
-        last[depth] = e;
-    }
-    mems_bump_free(arena, last);
-    return kvg_ok;
+static void kvg__cpu_maybe_submit(kvg_api * const api)
+{
+    if (api->target_kind != kvg_target_main || api->filter_depth != 0) return;
+    const kvg__encoder * const e = &api->encoder;
+    const kvg__cpu_cursor c = api->cpu.cursor;
+    const kvg_size tags = KVG_MIN(KVG_MAX((kvg_size)KVG__CPU_BATCH_TAGS, e->path_tags.len / 32u), (kvg_size)KVG__CPU_BATCH_TAGS_MAX);
+    const kvg_size draws = KVG_MAX((kvg_size)KVG__CPU_BATCH_DRAWS, tags / 4u);
+    if (e->path_tags.len - c.tags < tags && e->draw_tags.len - c.draws < draws) return;
+    kvg__cpu_submit(api);
 }
 
-// the analytic entries' bboxes, the layers' clips and each draw's
-static kvg_result kvg__cpu_clip(kvg_api * const api, kvg__cpu_frame * const f)
+// a job's temp block (KVG_NULL, and overflow set, past it)
+static void * kvg__scratch_temp(kvg__cpu_scratch * const s, const kvg_size bytes)
 {
-    mems_bump * const arena = &api->frame_arena;
-    const kvg_u32 draws_n = f->info.draws_n;
-    const kvg_u32 layers_n = f->info.layers_n;
-    f->layer_clips = KVG__CPU_ALLOC(arena, kvg__bbox, api->encoder.layer_begins_n);
-    f->draw_clip_indices = KVG__CPU_ALLOC(arena, kvg_u32, draws_n);
-    if (f->layer_clips == KVG_NULL || f->draw_clip_indices == KVG_NULL) return kvg_alloc;
-    if (f->analytic_n > 0u)
+    const kvg_size size = (bytes + 15u) & ~(kvg_size)15u;
+    if (s->temp_used + size > s->temp_cap)
     {
-        for (kvg_u32 i = 0; i < draws_n; i++)
-        {
-            kvg__analytic_bboxes_at(&f->info, f->draw_tags, f->coverage_tags, f->coverage_monoids, f->coverage_data, f->coverage_bboxes, i);
-        }
+        s->overflow |= kvg__cpu_overflow_temp;
+        return KVG_NULL;
     }
-    for (kvg_u32 e = 0; e < layers_n; e++)
+    void * const p = s->temp + s->temp_used;
+    s->temp_used += size;
+    return p;
+}
+
+static kvg__strip * kvg__scratch_strip(kvg__cpu_scratch * const s)
+{
+    if (s->strips_n == s->strips_cap)
     {
-        kvg__layer_clip_at(
-            &f->info, f->draw_tags, f->coverage_tags, f->coverage_bboxes, f->layer_events, f->layer_links,
-            f->layer_monoids, f->layer_clips, layers_n, e
-        );
+        s->overflow |= kvg__cpu_overflow_strips;
+        return KVG_NULL;
     }
-    for (kvg_u32 i = 0; i < draws_n; i++)
-    {
-        kvg__draw_clip_at(
-            f->draw_tags, f->draw_monoids, f->layer_events, f->layer_links, f->layer_monoids, f->draw_clip_indices, draws_n, i
-        );
-    }
-    return kvg_ok;
+    return &s->strips[s->strips_n++];
 }
 
 // tiles in order: by position, then line (a line has one tile a position)
@@ -18282,286 +18454,11 @@ static void kvg__cpu_sort_tiles(kvg__tile * const a, kvg__tile * const scratch, 
     if (from != a) KVG_MEMCPY(a, from, (kvg_size)n * sizeof(kvg__tile));
 }
 
-typedef struct kvg__cpu_tile_job
-{
-    const kvg__cpu_frame * f;
-    kvg_u32 jobs;
-    // each line's tiles; each draw's count, then its next tile
-    kvg_u32 * line_tiles;
-    _Atomic kvg_u32 * cursors;
-    kvg__tile * tiles;
-    kvg__tile * scratch;
-    kvg_u32 total;
-    const kvg_u32 * offsets;
-    // the sort's jobs: draws from draw_starts[k]
-    kvg_u32 draw_starts[KVG__CPU_JOBS_MAX + 1u];
-} kvg__cpu_tile_job;
-
-static kvg__tile_bounds kvg__cpu_line_bounds(const kvg__cpu_frame * const f, const kvg__line line)
-{
-    return kvg__tile_bounds_from_clip(kvg__draw_clip_bounds(f->info, f->draw_clip_indices, f->layer_clips, line.coverage_index));
-}
-
-static void kvg__cpu_tile_count(void * const job, const kvg_u32 k)
-{
-    kvg__cpu_tile_job * const j = (kvg__cpu_tile_job *)job;
-    const kvg__cpu_frame * const f = j->f;
-    const kvg_u32 per = (f->lines_n + j->jobs - 1u) / j->jobs;
-    const kvg_u32 end = KVG_MIN((k + 1u) * per, f->lines_n);
-    for (kvg_u32 i = k * per; i < end; i++)
-    {
-        const kvg__line line = f->lines[i];
-        const kvg_u32 n = kvg__tile_walk(line, i, kvg__cpu_line_bounds(f, line), KVG_NULL, 0u, 0u, kvg_false);
-        j->line_tiles[i] = n;
-        if (n != 0u) atomic_fetch_add_explicit(&j->cursors[line.coverage_index], n, memory_order_relaxed);
-    }
-}
-
-static void kvg__cpu_tile_write(void * const job, const kvg_u32 k)
-{
-    kvg__cpu_tile_job * const j = (kvg__cpu_tile_job *)job;
-    const kvg__cpu_frame * const f = j->f;
-    const kvg_u32 per = (f->lines_n + j->jobs - 1u) / j->jobs;
-    const kvg_u32 end = KVG_MIN((k + 1u) * per, f->lines_n);
-    for (kvg_u32 i = k * per; i < end; i++)
-    {
-        const kvg_u32 n = j->line_tiles[i];
-        if (n == 0u) continue;
-        const kvg__line line = f->lines[i];
-        const kvg_u32 base = atomic_fetch_add_explicit(&j->cursors[line.coverage_index], n, memory_order_relaxed);
-        kvg__tile_walk(line, i, kvg__cpu_line_bounds(f, line), j->tiles, base, j->total, kvg_true);
-    }
-}
-
-static void kvg__cpu_tile_sort(void * const job, const kvg_u32 k)
-{
-    kvg__cpu_tile_job * const j = (kvg__cpu_tile_job *)job;
-    for (kvg_u32 d = j->draw_starts[k]; d < j->draw_starts[k + 1u]; d++)
-    {
-        const kvg_u32 first = j->offsets[d];
-        kvg__cpu_sort_tiles(j->tiles + first, j->scratch + first, j->offsets[d + 1u] - first);
-    }
-}
-
-// each draw's tiles counted, offset, written and sorted; the tiles end the
-// arena
-static kvg_result kvg__cpu_tile(kvg_api * const api, kvg__cpu_frame * const f)
-{
-    mems_bump * const arena = &api->frame_arena;
-    const kvg_u32 draws_n = f->info.draws_n;
-    kvg_u32 * const offsets = KVG__CPU_ALLOC(arena, kvg_u32, draws_n + 1u);
-    kvg__cpu_tile_job * const job = KVG__CPU_ALLOC(arena, kvg__cpu_tile_job, 1u);
-    if (offsets == KVG_NULL || job == KVG_NULL) return kvg_alloc;
-    KVG_MEMSET(offsets, 0, ((kvg_size)draws_n + 1u) * sizeof(kvg_u32));
-    f->tile_offsets = offsets;
-    f->tiles = KVG_NULL;
-    f->tiles_n = 0u;
-    if (draws_n == 0u) return kvg_ok;
-
-    job->f = f;
-    job->jobs = f->lines_n < KVG__CPU_FLATTEN_MIN ? 1u : KVG_MIN(api->cpu.threads * 4u, KVG__CPU_JOBS_MAX);
-    job->line_tiles = KVG__CPU_ALLOC(arena, kvg_u32, f->lines_n);
-    if (job->line_tiles == KVG_NULL) return kvg_alloc;
-    job->cursors = (_Atomic kvg_u32 *)offsets;
-    kvg__cpu_run(&api->cpu, kvg__cpu_tile_count, job, job->jobs);
-    for (kvg_u32 d = 0; f->analytic_n > 0u && d < draws_n; d++)
-    {
-        const kvg__bbox px = kvg__tile_analytic_pixels(
-            &f->info, f->coverage_tags, f->coverage_monoids, f->coverage_data, f->draw_clip_indices, f->layer_clips, d
-        );
-        if (px.x0 < px.x1 && px.y0 < px.y1) offsets[d] = 1u;
-    }
-    kvg_u32 total = 0u;
-    for (kvg_u32 d = 0; d <= draws_n; d++)
-    {
-        const kvg_u32 n = offsets[d];
-        offsets[d] = total;
-        total += n;
-    }
-
-    // the cursors start at the offsets, and end at the next draw's
-    kvg_u32 * const cursors = KVG__CPU_ALLOC(arena, kvg_u32, draws_n + 1u);
-    kvg__tile * const tiles = KVG__CPU_ALLOC(arena, kvg__tile, total);
-    if (cursors == KVG_NULL || tiles == KVG_NULL) return kvg_alloc;
-    KVG_MEMCPY(cursors, offsets, ((kvg_size)draws_n + 1u) * sizeof(kvg_u32));
-    job->cursors = (_Atomic kvg_u32 *)cursors;
-    job->tiles = tiles;
-    job->total = total;
-    job->offsets = offsets;
-    kvg__cpu_run(&api->cpu, kvg__cpu_tile_write, job, job->jobs);
-    for (kvg_u32 d = 0; f->analytic_n > 0u && d < draws_n; d++)
-    {
-        const kvg__bbox px = kvg__tile_analytic_pixels(
-            &f->info, f->coverage_tags, f->coverage_monoids, f->coverage_data, f->draw_clip_indices, f->layer_clips, d
-        );
-        if (px.x0 >= px.x1 || px.y0 >= px.y1) continue;
-        kvg__tile tile;
-        tile.coverage_index = d;
-        tile.xy = (kvg_u32)px.x0 / KVG__TILE_WIDTH | (((kvg_u32)px.y0 / KVG__TILE_HEIGHT) << 16u);
-        tile.line = KVG__TILE_ANALYTIC;
-        tiles[offsets[d]] = tile;
-    }
-
-    // sorted in jobs of about equal tiles, each draw in its own range of
-    // the scratch
-    job->scratch = KVG__CPU_ALLOC(arena, kvg__tile, total);
-    if (job->scratch == KVG_NULL) return kvg_alloc;
-    const kvg_u32 sorts = total < KVG__CPU_FLATTEN_MIN ? 1u : job->jobs;
-    kvg_u32 d = 0;
-    for (kvg_u32 k = 0; k <= sorts; k++)
-    {
-        const kvg_u64 goal = (kvg_u64)total * k / sorts;
-        while (d < draws_n && offsets[d] < goal) d++;
-        job->draw_starts[k] = k == sorts ? draws_n : d;
-    }
-    kvg__cpu_run(&api->cpu, kvg__cpu_tile_sort, job, sorts);
-    mems_bump_free(arena, job->scratch);
-    f->tiles = tiles;
-    f->tiles_n = total;
-    return kvg_ok;
-}
-
-
-typedef struct kvg__cpu_flatten_job
-{
-    const kvg__cpu_frame * f;
-    kvg__line * lines;
-    kvg_size share;
-    kvg_u32 jobs;
-    kvg_u32 tags;
-    kvg__bump bumps[KVG__CPU_JOBS_MAX];
-} kvg__cpu_flatten_job;
-
-static void kvg__cpu_flatten_tags(void * const job, const kvg_u32 k)
-{
-    kvg__cpu_flatten_job * const j = (kvg__cpu_flatten_job *)job;
-    const kvg__cpu_frame * const f = j->f;
-    const kvg__frame_info info = f->info;
-    // its own counter (one in j, shared with others' cache lines, would
-    // bounce between threads)
-    kvg__bump bump = {0};
-    const kvg_u32 end = KVG_MIN((k + 1u) * j->tags, info.path_tags_n);
-    for (kvg_u32 i = k * j->tags; i < end && bump.failed == 0u; i++)
-    {
-        kvg__flatten_at(
-            f->path_tags, f->path_monoids, f->points, f->coverage_tags, f->coverage_monoids,
-            f->transforms, f->styles, f->segments, f->path_entries, f->fill_starts,
-            j->lines + (kvg_size)k * j->share, (_Atomic unsigned *)&bump, (_Atomic int *)f->coverage_bboxes,
-            info.path_tags_n, info.draws_n, info.paths_n, info.stroke_base,
-            (unsigned)(j->share < 0xffffffffu ? j->share : 0xffffffffu), i
-        );
-    }
-    j->bumps[k] = bump;
-}
-
-// each path's entries (draws split as the tags are), and each tag's
-// segment ends and fill start
-static void kvg__cpu_flatten_entries(void * const job, const kvg_u32 k)
-{
-    const kvg__cpu_flatten_job * const j = (const kvg__cpu_flatten_job *)job;
-    const kvg__cpu_frame * const f = j->f;
-    const kvg_u32 per = (f->info.draws_n + j->jobs - 1u) / j->jobs;
-    const kvg_u32 end = KVG_MIN((k + 1u) * per, f->info.draws_n);
-    for (kvg_u32 i = k * per; i < end; i++)
-    {
-        kvg__flatten_path_entries_at(f->coverage_tags, f->coverage_monoids, f->path_entries, f->info.draws_n, f->info.paths_n, i);
-    }
-}
-
-static void kvg__cpu_flatten_segments(void * const job, const kvg_u32 k)
-{
-    const kvg__cpu_flatten_job * const j = (const kvg__cpu_flatten_job *)job;
-    const kvg__cpu_frame * const f = j->f;
-    const kvg__frame_info info = f->info;
-    const kvg_u32 end = KVG_MIN((k + 1u) * j->tags, info.path_tags_n);
-    for (kvg_u32 i = k * j->tags; i < end; i++)
-    {
-        kvg__flatten_segments_at(
-            f->path_tags, f->path_monoids, f->points, f->coverage_tags, f->coverage_monoids, f->path_entries,
-            f->transforms, f->styles, f->segments, f->fill_starts,
-            info.path_tags_n, info.draws_n, info.paths_n, info.stroke_base, i
-        );
-    }
-}
-
-// the line soup is the arena's last allocation: it gets all that's left,
-// then keeps what flattening wrote
-static kvg_result kvg__cpu_flatten(kvg_api * const api, kvg__cpu_frame * const f)
-{
-    mems_bump * const arena = &api->frame_arena;
-    const kvg__frame_info info = f->info;
-    f->path_entries = KVG__CPU_ALLOC(arena, kvg__path_entry, info.paths_n);
-    f->segments = KVG__CPU_ALLOC(arena, kvg__segment, info.path_tags_n);
-    f->fill_starts = KVG__CPU_ALLOC(arena, koi_f32_2, info.path_tags_n);
-    f->coverage_bboxes = KVG__CPU_ALLOC(arena, kvg__bbox, info.draws_n);
-    if (f->path_entries == KVG_NULL || f->segments == KVG_NULL || f->fill_starts == KVG_NULL || f->coverage_bboxes == KVG_NULL)
-    {
-        return kvg_alloc;
-    }
-
-    for (kvg_u32 i = 0; i < info.draws_n; i++)
-    {
-        f->coverage_bboxes[i] = (kvg__bbox){ KVG__BBOX_EMPTY_MIN, KVG__BBOX_EMPTY_MIN, KVG__BBOX_EMPTY_MAX, KVG__BBOX_EMPTY_MAX };
-    }
-    KVG_MEMSET(f->path_entries, 0xff, (kvg_size)info.paths_n * sizeof(kvg__path_entry));
-    kvg__cpu_flatten_job job = { .f = f };
-    job.jobs = info.path_tags_n < KVG__CPU_FLATTEN_MIN ? 1u : KVG_MIN(api->cpu.threads * 4u, KVG__CPU_JOBS_MAX);
-    job.tags = (info.path_tags_n + job.jobs - 1u) / job.jobs;
-    if (info.paths_n > 0) kvg__cpu_run(&api->cpu, kvg__cpu_flatten_entries, &job, job.jobs);
-    kvg__cpu_run(&api->cpu, kvg__cpu_flatten_segments, &job, job.jobs);
-
-    mems_size bytes;
-    kvg__line * const lines = (kvg__line *)mems_bump_remaining_buffer(arena, KVG_ALIGNOF(kvg__line), &bytes);
-    if (lines == KVG_NULL) return kvg_alloc;
-    const kvg_size capacity = bytes / sizeof(kvg__line);
-
-    // each job flattens its tags into its share of the soup; the shares are
-    // then packed, and a job that outgrew its share runs again at the end
-    job.lines = lines;
-    job.share = capacity / job.jobs;
-    kvg__cpu_run(&api->cpu, kvg__cpu_flatten_tags, &job, job.jobs);
-    kvg_size n = 0;
-    for (kvg_u32 k = 0; k < job.jobs; k++)
-    {
-        if (job.bumps[k].failed != 0u) continue;
-        if (n != (kvg_size)k * job.share) KVG_MEMMOVE(lines + n, lines + (kvg_size)k * job.share, (kvg_size)job.bumps[k].lines * sizeof(kvg__line));
-        n += job.bumps[k].lines;
-    }
-    for (kvg_u32 k = 0; k < job.jobs; k++)
-    {
-        if (job.bumps[k].failed == 0u) continue;
-        kvg__bump bump = {0};
-        const kvg_size left = capacity - n;
-        const kvg_u32 end = KVG_MIN((k + 1u) * job.tags, info.path_tags_n);
-        for (kvg_u32 i = k * job.tags; i < end && bump.failed == 0u; i++)
-        {
-            kvg__flatten_at(
-                f->path_tags, f->path_monoids, f->points, f->coverage_tags, f->coverage_monoids,
-                f->transforms, f->styles, f->segments, f->path_entries, f->fill_starts,
-                lines + n, (_Atomic unsigned *)&bump, (_Atomic int *)f->coverage_bboxes,
-                info.path_tags_n, info.draws_n, info.paths_n, info.stroke_base,
-                (unsigned)(left < 0xffffffffu ? left : 0xffffffffu), i
-            );
-        }
-        if (bump.failed != 0u)
-        {
-            mems_bump_free(arena, lines);
-            return kvg_alloc;
-        }
-        n += bump.lines;
-    }
-    f->lines = lines;
-    f->lines_n = (kvg_u32)n;
-    mems_bump_rewind(arena, lines, n * sizeof(kvg__line));
-    return kvg_ok;
-}
-
 typedef struct kvg__cpu_span
 {
     kvg__strip_span span;
     kvg_u32 tile;
     kvg_u32 alpha;
-    kvg_u32 count;
 } kvg__cpu_span;
 
 static kvg_bool kvg__cpu_column_covered(const kvg_u32 * const alphas, const kvg_u32 column, const kvg_u32 rows)
@@ -18574,7 +18471,7 @@ static kvg_bool kvg__cpu_column_covered(const kvg_u32 * const alphas, const kvg_
     return (alphas[column] & mask) != 0u;
 }
 
-// a location's tiles: those at tile i's position (same draw)
+// a location's tiles: those at tile i's position
 static kvg_u32 kvg__cpu_location_end(const kvg__tile * const tiles, const kvg_u32 tiles_n, const kvg_u32 i)
 {
     kvg_u32 end = i + 1u;
@@ -18582,78 +18479,25 @@ static kvg_u32 kvg__cpu_location_end(const kvg__tile * const tiles, const kvg_u3
     return end;
 }
 
-// Strips in jobs of whole tile rows (a row's winding and carries run
-// along it; strips never leave it): each job counts its locations with
-// alpha columns and its spans, then builds them at its bases, counts each
-// span's records, and writes them at its base.
-typedef struct kvg__cpu_strip_chunk
+// one draw's strips from its sorted tiles: each location's cell, its alpha
+// columns from the row's running winding and carries, the spans it starts
+// or ends; then each span's records
+static void kvg__cpu_draw_strips(
+    kvg__cpu_scratch * const s, const kvg__tile * const tiles, const kvg_u32 tiles_n, const kvg__line * const lines,
+    const kvg__bbox clip, const kvg_bool even_odd, const kvg_u32 draw
+)
 {
-    kvg_u32 first_tile;
-    kvg_u32 end_tile;
-    kvg_u32 alphas;
-    kvg_u32 spans;
-    kvg_u32 strips;
-} kvg__cpu_strip_chunk;
-
-typedef struct kvg__cpu_strip_job
-{
-    const kvg__cpu_frame * f;
-    kvg_u32 * alphas;
-    kvg__cpu_span * spans;
-    kvg__strip * strips;
-    // each chunk's counts, then (scanned) its bases
-    kvg__cpu_strip_chunk chunks[KVG__CPU_JOBS_MAX];
-    kvg__cpu_strip_chunk bases[KVG__CPU_JOBS_MAX];
-} kvg__cpu_strip_job;
-
-static void kvg__cpu_strip_count(void * const job, const kvg_u32 k)
-{
-    kvg__cpu_strip_job * const j = (kvg__cpu_strip_job *)job;
-    kvg__cpu_strip_chunk * const c = &j->chunks[k];
-    const kvg__tile * const tiles = j->f->tiles;
-    const kvg_u32 end_tile = c->end_tile;
-    c->alphas = 0u;
-    c->spans = 0u;
-    for (kvg_u32 i = c->first_tile; i < end_tile; i = kvg__cpu_location_end(tiles, end_tile, i))
-    {
-        if (tiles[i].line == KVG__TILE_ANALYTIC)
-        {
-            c->spans++;
-            continue;
-        }
-        c->alphas++;
-        if (i == c->first_tile || kvg__strip_starts(tiles[i - 1u], tiles[i])) c->spans++;
-    }
-}
-
-// a chunk's locations: their alpha columns and spans (the span's end, then
-// its records counted)
-static void kvg__cpu_strip_build(void * const job, const kvg_u32 k)
-{
-    kvg__cpu_strip_job * const j = (kvg__cpu_strip_job *)job;
-    const kvg__cpu_frame * const f = j->f;
-    kvg__cpu_strip_chunk * const c = &j->chunks[k];
-    const kvg__tile * const tiles = f->tiles;
-    const kvg_u32 tiles_n = f->tiles_n;
-    kvg__cpu_span * const spans = j->spans + j->bases[k].spans;
+    kvg__cpu_span * const spans = (kvg__cpu_span *)kvg__scratch_temp(s, (kvg_size)tiles_n * sizeof(kvg__cpu_span));
+    if (spans == KVG_NULL) return;
     kvg_u32 spans_n = 0u;
-    kvg_u32 alpha_i = j->bases[k].alphas;
     kvg_i32 winding = 0;
     float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-    for (kvg_u32 i = c->first_tile; i < c->end_tile; )
+    for (kvg_u32 i = 0; i < tiles_n; )
     {
         const kvg_u32 end = kvg__cpu_location_end(tiles, tiles_n, i);
         const kvg__tile tile = tiles[i];
-        if (tile.line == KVG__TILE_ANALYTIC)
-        {
-            spans[spans_n++] = (kvg__cpu_span){ .tile = i, .count = 1u };
-            i = end;
-            continue;
-        }
-
-        const kvg__bbox clip = kvg__draw_clip_bounds(f->info, f->draw_clip_indices, f->layer_clips, tile.coverage_index);
         kvg__strip_cell cell;
-        kvg__strip_cell_build(&cell, tiles, f->lines, i, end, kvg__strip_first_column(tile, clip));
+        kvg__strip_cell_build(&cell, tiles, lines, i, end, kvg__strip_first_column(tile, clip));
         const kvg_bool row_start = i == 0u || !kvg__tile_same_row(tiles[i - 1u], tile);
         const kvg_bool strip_start = i == 0u || kvg__strip_starts(tiles[i - 1u], tile);
         if (row_start)
@@ -18661,16 +18505,20 @@ static void kvg__cpu_strip_build(void * const job, const kvg_u32 k)
             winding = 0;
             for (kvg_u32 r = 0; r < 4u; r++) acc[r] = 0.0f;
         }
-
-        const kvg_bool even_odd = kvg__strip_even_odd(f->coverage_tags, f->coverage_monoids, f->styles, tile.coverage_index);
+        if (s->alphas_n + 4u > s->alphas_cap)
+        {
+            s->overflow |= kvg__cpu_overflow_alphas;
+            return;
+        }
+        const kvg_u32 alpha = s->alphas_n / 4u;
         for (kvg_u32 col = 0; col < 4u; col++)
         {
-            j->alphas[alpha_i * 4u + col] = kvg__strip_alpha(acc[0] + cell.area[col * 4u], even_odd) |
+            s->alphas[s->alphas_n++] = kvg__strip_alpha(acc[0] + cell.area[col * 4u], even_odd) |
                 (kvg__strip_alpha(acc[1] + cell.area[col * 4u + 1u], even_odd) << 8u) |
                 (kvg__strip_alpha(acc[2] + cell.area[col * 4u + 2u], even_odd) << 16u) |
                 (kvg__strip_alpha(acc[3] + cell.area[col * 4u + 3u], even_odd) << 24u);
         }
-        if (strip_start) spans[spans_n++] = (kvg__cpu_span){ .tile = i, .alpha = alpha_i };
+        if (strip_start) spans[spans_n++] = (kvg__cpu_span){ .tile = i, .alpha = alpha };
         if (end == tiles_n || kvg__strip_starts(tile, tiles[end]))
         {
             const kvg_u32 x = kvg__tile_x(tile.xy);
@@ -18682,161 +18530,355 @@ static void kvg__cpu_strip_build(void * const job, const kvg_u32 k)
         }
         winding += cell.winding;
         for (kvg_u32 r = 0; r < 4u; r++) acc[r] += cell.acc[r];
-        alpha_i++;
         i = end;
     }
 
-    c->strips = 0u;
-    for (kvg_u32 s = 0; s < spans_n; s++)
+    for (kvg_u32 k = 0; k < spans_n; k++)
     {
-        kvg__cpu_span * const sp = &spans[s];
+        kvg__cpu_span * const sp = &spans[k];
         const kvg__tile tile = tiles[sp->tile];
-        if (tile.line == KVG__TILE_ANALYTIC)
-        {
-            c->strips += 1u;
-            continue;
-        }
-        const kvg__bbox clip = kvg__draw_clip_bounds(f->info, f->draw_clip_indices, f->layer_clips, tile.coverage_index);
-        const kvg_u32 rows = kvg__strip_rows_in(kvg__tile_y(tile.xy) * KVG__TILE_HEIGHT, clip);
-        if (rows == 0u) continue;
         const kvg_u32 tx0 = kvg__tile_x(tile.xy);
+        const kvg_u32 y = kvg__tile_y(tile.xy) * KVG__TILE_HEIGHT;
+        const kvg_u32 rows = kvg__strip_rows_in(y, clip);
+        if (rows == 0u) continue;
         const kvg_u32 dense_start = tx0 * KVG__TILE_WIDTH;
         const kvg_u32 column0 = sp->alpha * 4u;
         const kvg__strip_first first = kvg__strip_first_of(sp->span, tx0, clip);
         kvg_u32 x = first.x;
         kvg_u32 d_end = first.dense_end;
-        while (x < d_end && !kvg__cpu_column_covered(j->alphas, column0 + (x - dense_start), rows)) x++;
+        while (x < d_end && !kvg__cpu_column_covered(s->alphas, column0 + (x - dense_start), rows)) x++;
         if (first.solid_end == first.dense_end)
         {
-            while (d_end > x && !kvg__cpu_column_covered(j->alphas, column0 + (d_end - 1u - dense_start), rows)) d_end--;
+            while (d_end > x && !kvg__cpu_column_covered(s->alphas, column0 + (d_end - 1u - dense_start), rows)) d_end--;
         }
-        sp->span.range = x | (d_end << 16u);
-        sp->count = (d_end > x || first.solid_end > first.dense_end ? 1u : 0u) +
-            kvg__strip_extras(kvg__strip_wide_end(tx0), kvg__strip_solid_end(sp->span, clip));
-        c->strips += sp->count;
-    }
-}
-
-static void kvg__cpu_strip_emit(void * const job, const kvg_u32 k)
-{
-    kvg__cpu_strip_job * const j = (kvg__cpu_strip_job *)job;
-    const kvg__cpu_frame * const f = j->f;
-    const kvg__tile * const tiles = f->tiles;
-    const kvg__cpu_span * const spans = j->spans + j->bases[k].spans;
-    kvg__strip * const strips = j->strips;
-    kvg_u32 base = j->bases[k].strips;
-    for (kvg_u32 s = 0; s < j->chunks[k].spans; s++)
-    {
-        const kvg__cpu_span * const sp = &spans[s];
-        const kvg_u32 n = sp->count;
-        if (n == 0u) continue;
-        const kvg__tile tile = tiles[sp->tile];
-        const kvg__bbox clip = kvg__draw_clip_bounds(f->info, f->draw_clip_indices, f->layer_clips, tile.coverage_index);
-        if (tile.line == KVG__TILE_ANALYTIC)
-        {
-            const kvg_u32 offset = kvg__coverage_tag_prefix_tag_monoid(f->coverage_tags, f->coverage_monoids, tile.coverage_index).data_offset;
-            const kvg__bbox px = kvg__analytic_pixels(f->coverage_data, offset, clip);
-            kvg__strip rect;
-            rect.xy = (kvg_u32)px.x0 | ((kvg_u32)px.y0 << 16u);
-            rect.widths = (kvg_u32)(px.x1 - px.x0) | ((kvg_u32)(px.y1 - px.y0) << 16u) | KVG__STRIP_RECT;
-            rect.alpha = offset;
-            rect.coverage_index = tile.coverage_index;
-            strips[base++] = rect;
-            continue;
-        }
-        const kvg_u32 tx0 = kvg__tile_x(tile.xy);
-        const kvg_u32 y = kvg__tile_y(tile.xy) * KVG__TILE_HEIGHT;
-        const kvg_u32 rows = kvg__strip_rows_in(y, clip) << 24u;
         const kvg_u32 solid_end = kvg__strip_solid_end(sp->span, clip);
-        const kvg__strip_first first = kvg__strip_first_of(sp->span, tx0, clip);
-        const kvg_u32 x = sp->span.range & 0xffffu;
-        const kvg_u32 d_end = sp->span.range >> 16u;
         const kvg_u32 solid = first.solid_end - first.dense_end;
         kvg__strip strip;
-        strip.coverage_index = tile.coverage_index;
-        kvg_u32 m = 0u;
+        strip.coverage_index = draw;
         if (d_end > x || solid > 0u)
         {
+            kvg__strip * const out = kvg__scratch_strip(s);
+            if (out == KVG_NULL) return;
             strip.xy = x | (y << 16u);
-            strip.widths = (d_end - x) | (solid << 12u) | rows;
-            strip.alpha = sp->alpha * 4u + (x - tx0 * KVG__TILE_WIDTH);
-            strips[base] = strip;
-            m = 1u;
+            strip.widths = (d_end - x) | (solid << 12u) | (rows << 24u);
+            strip.alpha = column0 + (x - dense_start);
+            *out = strip;
         }
-        for (kvg_u32 wide = kvg__strip_wide_end(tx0); m < n; wide += KVG__WIDE_TILE_WIDTH, m++)
+        const kvg_u32 extras = kvg__strip_extras(kvg__strip_wide_end(tx0), solid_end);
+        kvg_u32 wide = kvg__strip_wide_end(tx0);
+        for (kvg_u32 m = 0; m < extras; m++, wide += KVG__WIDE_TILE_WIDTH)
         {
+            kvg__strip * const out = kvg__scratch_strip(s);
+            if (out == KVG_NULL) return;
             const kvg_u32 px1 = wide + KVG__WIDE_TILE_WIDTH < solid_end ? wide + KVG__WIDE_TILE_WIDTH : solid_end;
             strip.xy = wide | (y << 16u);
-            strip.widths = ((px1 - wide) << 12u) | rows;
+            strip.widths = ((px1 - wide) << 12u) | (rows << 24u);
             strip.alpha = 0u;
-            strips[base + m] = strip;
+            *out = strip;
         }
-        base += n;
     }
 }
 
-static kvg_result kvg__cpu_strips(kvg_api * const api, kvg__cpu_frame * const f)
+// a draw's lines (of the path's, those with its coverage index) tiled into
+// the temp's tail, sorted (bucketed by row, then each row by column and
+// line), then its strips
+static void kvg__cpu_draw_path(
+    kvg__cpu_scratch * const s, const kvg__cpu_batch * const b, const kvg__coverage_monoid * const cm,
+    const kvg__line * const lines, const kvg_u32 lines_n, const kvg_u32 d
+)
 {
-    mems_bump * const arena = &api->frame_arena;
-    const kvg__tile * const tiles = f->tiles;
-    const kvg_u32 tiles_n = f->tiles_n;
-    kvg__cpu_strip_job * const job = KVG__CPU_ALLOC(arena, kvg__cpu_strip_job, 1u);
-    if (job == KVG_NULL) return kvg_alloc;
-    job->f = f;
+    const kvg__bbox clip = kvg__target_bbox(b->info, kvg__draw_tag_target_kind(b->draw_tags[d]));
+    const kvg__tile_bounds tb = kvg__tile_bounds_from_clip(clip);
+    kvg__tile * const tiles = (kvg__tile *)(s->temp + s->temp_used);
+    const kvg_size room = (s->temp_cap - s->temp_used) / sizeof(kvg__tile);
+    const kvg_u32 capacity = (kvg_u32)(room < 0xffffffffu ? room : 0xffffffffu);
+    kvg_u32 n = 0u;
+    kvg_u32 y0 = 0xffffffffu, y1 = 0u;
+    for (kvg_u32 i = 0; i < lines_n; i++)
+    {
+        if (lines[i].coverage_index != d) continue;
+        const kvg_u32 at = n;
+        n += kvg__tile_walk(lines[i], i, tb, tiles, at, capacity, kvg_true);
+        if (n > at && n <= capacity)
+        {
+            const kvg_u32 a = kvg__tile_y(tiles[at].xy), z = kvg__tile_y(tiles[n - 1u].xy);
+            y0 = KVG_MIN(y0, KVG_MIN(a, z));
+            y1 = KVG_MAX(y1, KVG_MAX(a, z));
+        }
+    }
+    if (n == 0u) return;
+    if (n > capacity)
+    {
+        s->overflow |= kvg__cpu_overflow_temp;
+        return;
+    }
+    s->temp_used += (((kvg_size)n * sizeof(kvg__tile)) + 15u) & ~(kvg_size)15u;
 
-    // chunks of about equal tiles, each from a row's first
-    const kvg_u32 jobs = tiles_n < KVG__CPU_FLATTEN_MIN ? 1u : KVG_MIN(api->cpu.threads * 4u, KVG__CPU_JOBS_MAX);
-    kvg_u32 at = 0u;
-    for (kvg_u32 k = 0; k < jobs; k++)
+    // rows counted, then the tiles placed by row
+    const kvg_u32 rows = y1 - y0 + 1u;
+    kvg_u32 * const starts = (kvg_u32 *)kvg__scratch_temp(s, ((kvg_size)rows + 1u) * sizeof(kvg_u32));
+    kvg__tile * const sorted = (kvg__tile *)kvg__scratch_temp(s, (kvg_size)n * sizeof(kvg__tile));
+    if (starts == KVG_NULL || sorted == KVG_NULL) return;
+    KVG_MEMSET(starts, 0, ((kvg_size)rows + 1u) * sizeof(kvg_u32));
+    for (kvg_u32 i = 0; i < n; i++) starts[kvg__tile_y(tiles[i].xy) - y0 + 1u]++;
+    for (kvg_u32 r = 0; r < rows; r++) starts[r + 1u] += starts[r];
+    for (kvg_u32 i = 0; i < n; i++) sorted[starts[kvg__tile_y(tiles[i].xy) - y0]++] = tiles[i];
+    // each row (from the previous row's end) by column and line
+    kvg_u32 from = 0u;
+    for (kvg_u32 r = 0; r < rows; r++)
     {
-        kvg_u32 end = k + 1u == jobs ? tiles_n : (kvg_u32)((kvg_u64)tiles_n * (k + 1u) / jobs);
-        if (end < at) end = at;
-        while (end < tiles_n && end > 0u && kvg__tile_same_row(tiles[end - 1u], tiles[end])) end++;
-        job->chunks[k].first_tile = at;
-        job->chunks[k].end_tile = end;
-        at = end;
+        const kvg_u32 end = starts[r];
+        kvg__cpu_sort_tiles(sorted + from, tiles + from, end - from);
+        from = end;
     }
-    kvg__cpu_run(&api->cpu, kvg__cpu_strip_count, job, jobs);
-    kvg__cpu_strip_chunk total = {0};
-    for (kvg_u32 k = 0; k < jobs; k++)
-    {
-        job->bases[k] = total;
-        total.alphas += job->chunks[k].alphas;
-        total.spans += job->chunks[k].spans;
-    }
-    f->alphas = KVG__CPU_ALLOC(arena, kvg_u32, (kvg_size)total.alphas * 4u);
-    job->spans = KVG__CPU_ALLOC(arena, kvg__cpu_span, total.spans);
-    if (f->alphas == KVG_NULL || job->spans == KVG_NULL) return kvg_alloc;
-    f->alphas_n = total.alphas * 4u;
-    job->alphas = f->alphas;
-    kvg__cpu_run(&api->cpu, kvg__cpu_strip_build, job, jobs);
+    kvg__cpu_draw_strips(
+        s, sorted, n, lines, clip, kvg__strip_even_odd(b->coverage_words, cm, b->styles, d), b->first_draw + d
+    );
+}
 
-    for (kvg_u32 k = 0; k < jobs; k++)
+// a batch's draws into the scratch's strips and alphas (overflow: it ran
+// out of room, nothing's kept)
+static void kvg__cpu_batch_draws(kvg__cpu_scratch * const s, const kvg__cpu_batch * const b)
+{
+    const kvg_u32 tags_n = b->tags_n;
+    const kvg_u32 draws_n = b->draws_n;
+    const kvg_u32 paths_n = b->paths_n;
+    const kvg_u32 tag_words_n = (tags_n + 3u) / 4u;
+    const kvg_u32 coverage_words_n = (draws_n + 3u) / 4u;
+    kvg__path_monoid * const pm = (kvg__path_monoid *)kvg__scratch_temp(s, (kvg_size)tag_words_n * sizeof(kvg__path_monoid));
+    kvg__coverage_monoid * const cm = (kvg__coverage_monoid *)kvg__scratch_temp(s, (kvg_size)coverage_words_n * sizeof(kvg__coverage_monoid));
+    kvg__path_entry * const entries = (kvg__path_entry *)kvg__scratch_temp(s, (kvg_size)paths_n * sizeof(kvg__path_entry));
+    kvg__segment * const segments = (kvg__segment *)kvg__scratch_temp(s, (kvg_size)tags_n * sizeof(kvg__segment));
+    koi_f32_2 * const fill_starts = (koi_f32_2 *)kvg__scratch_temp(s, (kvg_size)tags_n * sizeof(koi_f32_2));
+    kvg_u32 * const path_first = (kvg_u32 *)kvg__scratch_temp(s, ((kvg_size)paths_n + 1u) * sizeof(kvg_u32));
+    kvg__bbox * const bboxes = (kvg__bbox *)kvg__scratch_temp(s, (kvg_size)draws_n * sizeof(kvg__bbox));
+    if (s->overflow) return;
+
+    kvg__path_tag_prefix_sum_sequential(b->tag_words, pm, tag_words_n);
+    kvg__coverage_tag_prefix_sum_sequential(b->coverage_words, cm, coverage_words_n);
+    for (kvg_u32 w = 0; w < coverage_words_n; w++) cm[w] = kvg__coverage_monoid_combine(b->seed, cm[w]);
+    KVG_MEMSET(entries, 0xff, (kvg_size)paths_n * sizeof(kvg__path_entry));
+    for (kvg_u32 d = 0; d < draws_n; d++)
     {
-        job->bases[k].strips = total.strips;
-        total.strips += job->chunks[k].strips;
+        kvg__flatten_path_entries_at(b->coverage_words, cm, entries, draws_n, paths_n, d);
+        bboxes[d] = (kvg__bbox){ KVG__BBOX_EMPTY_MIN, KVG__BBOX_EMPTY_MIN, KVG__BBOX_EMPTY_MAX, KVG__BBOX_EMPTY_MAX };
     }
-    job->strips = KVG__CPU_ALLOC(arena, kvg__strip, total.strips);
-    if (job->strips == KVG_NULL) return kvg_alloc;
-    kvg__cpu_run(&api->cpu, kvg__cpu_strip_emit, job, jobs);
-    f->strips = job->strips;
-    f->strips_n = total.strips;
+    kvg_u32 p = 0u;
+    for (kvg_u32 t = 0; t < tags_n; t++)
+    {
+        kvg__flatten_segments_at(
+            b->tag_words, pm, b->points, b->coverage_words, cm, entries, b->transforms, b->styles, segments, fill_starts,
+            tags_n, draws_n, paths_n, b->stroke_base, t
+        );
+        if ((kvg__tag_byte(b->tag_words, t) & kvg__path_tag_path) != 0u && p < paths_n) path_first[p++] = t;
+    }
+    for (; p <= paths_n; p++) path_first[p] = tags_n;
+
+    const kvg_size path_mark = s->temp_used;
+    kvg__line * lines = KVG_NULL;
+    kvg_u32 lines_n = 0u;
+    kvg_size draw_mark = path_mark;
+    for (kvg_u32 d = 0; d < draws_n && !s->overflow; d++)
+    {
+        const kvg_u32 tag = kvg__tag_byte(b->coverage_words, d);
+        const kvg_u32 kind = tag & kvg__coverage_tag_kind_mask;
+        if (kind == kvg__coverage_tag_none) continue;
+        const kvg__bbox clip = kvg__target_bbox(b->info, kvg__draw_tag_target_kind(b->draw_tags[d]));
+        if (kvg__coverage_is_analytic(kind))
+        {
+            const kvg_u32 offset = kvg__coverage_tag_prefix_tag_monoid(b->coverage_words, cm, d).data_offset;
+            const kvg__bbox px = kvg__analytic_pixels(b->data, offset, clip);
+            if (px.x0 >= px.x1 || px.y0 >= px.y1) continue;
+            kvg__strip * const rect = kvg__scratch_strip(s);
+            if (rect == KVG_NULL) return;
+            rect->xy = (kvg_u32)px.x0 | ((kvg_u32)px.y0 << 16u);
+            rect->widths = (kvg_u32)(px.x1 - px.x0) | ((kvg_u32)(px.y1 - px.y0) << 16u) | KVG__STRIP_RECT;
+            rect->alpha = b->data_base + offset;
+            rect->coverage_index = b->first_draw + d;
+            continue;
+        }
+        if (kind != kvg__coverage_tag_path) continue;
+        if ((tag & kvg__coverage_tag_previous) == 0u)
+        {
+            // the path's lines, for this entry and a stroke after it
+            const kvg_u32 path = kvg__coverage_tag_prefix_tag_monoid_inclusive(b->coverage_words, cm, d).path_index - 1u;
+            s->temp_used = path_mark;
+            lines = (kvg__line *)(s->temp + s->temp_used);
+            const kvg_size room = (s->temp_cap - s->temp_used) / sizeof(kvg__line);
+            const unsigned capacity = (unsigned)(room < 0xffffffffu ? room : 0xffffffffu);
+            kvg__bump bump = {0};
+            for (kvg_u32 t = path_first[path]; t < path_first[path + 1u] && bump.failed == 0u; t++)
+            {
+                kvg__flatten_at(
+                    b->tag_words, pm, b->points, b->coverage_words, cm, b->transforms, b->styles, segments, entries,
+                    fill_starts, lines, (_Atomic unsigned *)&bump, (_Atomic int *)bboxes, tags_n, draws_n, paths_n,
+                    b->stroke_base, capacity, t
+                );
+            }
+            if (bump.failed != 0u)
+            {
+                s->overflow |= kvg__cpu_overflow_temp;
+                return;
+            }
+            lines_n = bump.lines;
+            s->temp_used += (((kvg_size)lines_n * sizeof(kvg__line)) + 15u) & ~(kvg_size)15u;
+            draw_mark = s->temp_used;
+        }
+        s->temp_used = draw_mark;
+        kvg__cpu_draw_path(s, b, cm, lines, lines_n, d);
+    }
+}
+
+// a free scratch claimed (the slots are as many as jobs can run at once)
+static kvg_u32 kvg__cpu_claim(kvg__cpu * const cpu)
+{
+    for (;;)
+    {
+        for (kvg_u32 i = 0; i < KVG__CPU_SCRATCH_SLOTS; i++)
+        {
+            if (atomic_exchange_explicit(&cpu->scratch_busy[i], 1u, memory_order_acquire) == 0u) return i;
+        }
+    }
+}
+
+// room for a batch: the scratch's blocks (re)made at least this big
+static kvg_bool kvg__cpu_scratch_reserve(kvg__cpu * const cpu, kvg__cpu_scratch * const s, const kvg_size temp, const kvg_u32 alphas, const kvg_u32 strips)
+{
+    if (s->temp_cap < temp)
+    {
+        s->temp = (kvg_u8 *)kvg__cpu_alloc(cpu, temp);
+        s->temp_cap = s->temp != KVG_NULL ? temp : 0u;
+    }
+    if (s->alphas_cap < alphas)
+    {
+        s->alphas = KVG__CPU_NEW(cpu, kvg_u32, alphas);
+        s->alphas_cap = s->alphas != KVG_NULL ? alphas : 0u;
+    }
+    if (s->strips_cap < strips)
+    {
+        s->strips = KVG__CPU_NEW(cpu, kvg__strip, strips);
+        s->strips_cap = s->strips != KVG_NULL ? strips : 0u;
+    }
+    return s->temp != KVG_NULL && s->alphas != KVG_NULL && s->strips != KVG_NULL;
+}
+
+// a batch's job: its draws into a scratch (grown and run again when they
+// don't fit), then its strips and alphas kept
+static void kvg__cpu_batch_run(void * const job, const kvg_u32 index)
+{
+    (void)index;
+    kvg__cpu_batch * const b = (kvg__cpu_batch *)job;
+    kvg__cpu * const cpu = b->cpu;
+    const kvg_u32 slot = kvg__cpu_claim(cpu);
+    kvg__cpu_scratch * const s = &cpu->scratch[slot];
+    kvg_size temp = KVG__CPU_SCRATCH_TEMP;
+    kvg_u32 alphas = KVG__CPU_SCRATCH_ALPHAS;
+    kvg_u32 strips = KVG__CPU_SCRATCH_STRIPS;
+    b->result = kvg_alloc;
+    for (kvg_u32 attempt = 0; attempt < 32u; attempt++)
+    {
+        if (!kvg__cpu_scratch_reserve(cpu, s, temp, alphas, strips)) break;
+        s->temp_used = 0u;
+        s->alphas_n = 0u;
+        s->strips_n = 0u;
+        s->overflow = 0u;
+        kvg__cpu_batch_draws(s, b);
+        if (!s->overflow)
+        {
+            b->alphas = KVG__CPU_NEW(cpu, kvg_u32, s->alphas_n);
+            b->strips = KVG__CPU_NEW(cpu, kvg__strip, s->strips_n);
+            if (b->alphas != KVG_NULL && b->strips != KVG_NULL)
+            {
+                KVG_MEMCPY(b->alphas, s->alphas, (kvg_size)s->alphas_n * sizeof(kvg_u32));
+                KVG_MEMCPY(b->strips, s->strips, (kvg_size)s->strips_n * sizeof(kvg__strip));
+                b->alphas_n = s->alphas_n;
+                b->strips_n = s->strips_n;
+                b->result = kvg_ok;
+            }
+            break;
+        }
+        // only what ran out grows (it stops at the first that does)
+        temp = KVG_MAX(temp, s->temp_cap) * ((s->overflow & kvg__cpu_overflow_temp) != 0u ? 2u : 1u);
+        alphas = KVG_MAX(alphas, s->alphas_cap) * ((s->overflow & kvg__cpu_overflow_alphas) != 0u ? 2u : 1u);
+        strips = KVG_MAX(strips, s->strips_cap) * ((s->overflow & kvg__cpu_overflow_strips) != 0u ? 2u : 1u);
+    }
+    atomic_store_explicit(&cpu->scratch_busy[slot], 0u, memory_order_release);
+}
+
+// the batches' strips and alphas joined in draw order: a job a batch, at
+// its bases (a dense strip's alpha column moves by its batch's)
+static void kvg__cpu_join_batch(void * const job, const kvg_u32 index)
+{
+    kvg__cpu_frame * const f = (kvg__cpu_frame *)job;
+    const kvg__cpu_batch * const b = f->batch_table[index];
+    KVG_MEMCPY(f->alphas + b->alpha_base, b->alphas, (kvg_size)b->alphas_n * sizeof(kvg_u32));
+    kvg__strip * const out = f->strips + b->strip_base;
+    for (kvg_u32 i = 0; i < b->strips_n; i++)
+    {
+        kvg__strip strip = b->strips[i];
+        if ((strip.widths & KVG__STRIP_RECT) == 0u && kvg__strip_dense(strip) != 0u) strip.alpha += b->alpha_base;
+        out[i] = strip;
+    }
+}
+
+static kvg_result kvg__cpu_join(kvg_api * const api, kvg__cpu_frame * const f)
+{
+    kvg__cpu * const cpu = &api->cpu;
+    kvg_u32 batches_n = 0u;
+    kvg_u32 alphas_n = 0u;
+    kvg_u32 strips_n = 0u;
+    for (kvg__cpu_batch * b = cpu->batches; b != KVG_NULL; b = b->next)
+    {
+        if (b->result != kvg_ok) return b->result;
+        b->alpha_base = alphas_n;
+        b->strip_base = strips_n;
+        alphas_n += b->alphas_n;
+        strips_n += b->strips_n;
+        batches_n++;
+    }
+    f->batch_table = KVG__CPU_NEW(cpu, kvg__cpu_batch *, batches_n);
+    f->alphas = KVG__CPU_NEW(cpu, kvg_u32, alphas_n);
+    f->strips = KVG__CPU_NEW(cpu, kvg__strip, strips_n);
+    if (f->batch_table == KVG_NULL || f->alphas == KVG_NULL || f->strips == KVG_NULL) return kvg_alloc;
+    kvg_u32 i = 0u;
+    for (kvg__cpu_batch * b = cpu->batches; b != KVG_NULL; b = b->next) f->batch_table[i++] = b;
+    f->alphas_n = alphas_n;
+    f->strips_n = strips_n;
+    kvg__cpu_run(cpu, kvg__cpu_join_batch, f, batches_n);
+    return kvg_ok;
+}
+
+// the draw streams (tags, paints, brushes) and analytic records, for paints
+// and fine
+static kvg_result kvg__cpu_write_draws(kvg_api * const api, kvg__cpu_frame * const f)
+{
+    kvg__cpu * const cpu = &api->cpu;
+    const kvg__encoder * const e = &api->encoder;
+    const kvg_u32 draws_n = (kvg_u32)e->draw_tags.len;
+    f->draws_n = draws_n;
+    f->draw_tags = KVG__CPU_NEW(cpu, kvg_u32, draws_n);
+    f->draw_monoids = KVG__CPU_NEW(cpu, kvg__draw_monoid, draws_n);
+    f->coverage_data = KVG__CPU_NEW(cpu, koi_u32_4, e->coverage_data.len);
+    if (f->draw_tags == KVG_NULL || f->draw_monoids == KVG_NULL || f->coverage_data == KVG_NULL) return kvg_alloc;
+    kvg__draw_tags_copy_range(&e->draw_tags, 0u, draws_n, f->draw_tags);
+    kvg__brush_data_copy_range(&e->coverage_data, 0u, e->coverage_data.len, f->coverage_data);
+    kvg__draw_tag_prefix_sum_sequential(f->draw_tags, f->draw_monoids, draws_n);
     return kvg_ok;
 }
 
 static kvg_result kvg__cpu_paints(kvg_api * const api, kvg__cpu_frame * const f)
 {
-    mems_bump * const arena = &api->frame_arena;
+    kvg__cpu * const cpu = &api->cpu;
     const kvg__encoder * const e = &api->encoder;
-    const kvg_u32 draws_n = f->info.draws_n;
-    kvg_u32 * const draw_paints = KVG__CPU_ALLOC(arena, kvg_u32, e->draw_paints.len);
-    koi_u32_4 * const brush_data = KVG__CPU_ALLOC(arena, koi_u32_4, e->brush_data.len);
-    kvg_transform * const brush_transforms = KVG__CPU_ALLOC(arena, kvg_transform, e->brush_transforms.len);
-    f->paints = KVG__CPU_ALLOC(arena, koi_u32_4, (kvg_size)draws_n * KVG__PAINT_TEXELS);
+    const kvg_u32 draws_n = f->draws_n;
+    kvg_u32 * const draw_paints = KVG__CPU_NEW(cpu, kvg_u32, e->draw_paints.len);
+    koi_u32_4 * const brush_data = KVG__CPU_NEW(cpu, koi_u32_4, e->brush_data.len);
+    kvg_transform * const brush_transforms = KVG__CPU_NEW(cpu, kvg_transform, e->brush_transforms.len);
+    f->paints = KVG__CPU_NEW(cpu, koi_u32_4, (kvg_size)draws_n * KVG__PAINT_TEXELS);
     if (draw_paints == KVG_NULL || brush_data == KVG_NULL || brush_transforms == KVG_NULL || f->paints == KVG_NULL) return kvg_alloc;
-    kvg__draw_paints_copy_to(&e->draw_paints, draw_paints);
-    kvg__brush_data_copy_to(&e->brush_data, brush_data);
-    kvg__transforms_copy_to(&e->brush_transforms, brush_transforms);
+    kvg__draw_paints_copy_range(&e->draw_paints, 0u, e->draw_paints.len, draw_paints);
+    kvg__brush_data_copy_range(&e->brush_data, 0u, e->brush_data.len, brush_data);
+    kvg__transforms_copy_range(&e->brush_transforms, 0u, e->brush_transforms.len, brush_transforms);
     for (kvg_u32 d = 0; d < draws_n; d++)
     {
         const kvg__paint p = kvg__paint_decode(f->draw_tags, f->draw_monoids, draw_paints, brush_data, brush_transforms, d);
@@ -18871,11 +18913,10 @@ static void kvg__cpu_strip_wides(const kvg__cpu_frame * const f, const kvg__stri
 // (blends, layers) are drawn as plain ones for now
 static kvg_result kvg__cpu_coarse(kvg_api * const api, kvg__cpu_frame * const f)
 {
-    mems_bump * const arena = &api->frame_arena;
     f->wide_columns = (api->cpu.width + KVG__WIDE_TILE_WIDTH - 1u) / KVG__WIDE_TILE_WIDTH;
     f->wide_rows = (api->cpu.height + KVG__TILE_HEIGHT - 1u) / KVG__TILE_HEIGHT;
     const kvg_u32 wides_n = f->wide_columns * f->wide_rows;
-    f->wide_offsets = KVG__CPU_ALLOC(arena, kvg_u32, wides_n + 1u);
+    f->wide_offsets = KVG__CPU_NEW(&api->cpu, kvg_u32, wides_n + 1u);
     if (f->wide_offsets == KVG_NULL) return kvg_alloc;
     KVG_MEMSET(f->wide_offsets, 0, ((kvg_size)wides_n + 1u) * sizeof(kvg_u32));
     for (kvg_u32 i = 0; i < f->strips_n; i++)
@@ -18894,7 +18935,7 @@ static kvg_result kvg__cpu_coarse(kvg_api * const api, kvg__cpu_frame * const f)
         f->wide_offsets[i] = total;
         total += n;
     }
-    f->wide_strips = KVG__CPU_ALLOC(arena, kvg_u32, total);
+    f->wide_strips = KVG__CPU_NEW(&api->cpu, kvg_u32, total);
     if (f->wide_strips == KVG_NULL) return kvg_alloc;
     for (kvg_u32 i = 0; i < f->strips_n; i++)
     {
@@ -18910,25 +18951,139 @@ static kvg_result kvg__cpu_coarse(kvg_api * const api, kvg__cpu_frame * const f)
     return kvg_ok;
 }
 
-// one wide tile's strips over its pixels (from the target, back to it):
-// each pixel's paint times its coverage, over what's under (as the fast
-// path's src-over)
+// 4 floats: a pixel column's 4 rows of one channel
+#if defined(__GNUC__) || defined(__clang__)
+typedef float kvg__f4 __attribute__((vector_size(16)));
+typedef unsigned kvg__u4 __attribute__((vector_size(16)));
+static inline kvg__f4 kvg__f4_splat(const float v) { return (kvg__f4){ v, v, v, v }; }
+static inline kvg__f4 kvg__f4_make(const float a, const float b, const float c, const float d) { return (kvg__f4){ a, b, c, d }; }
+static inline kvg__f4 kvg__f4_add(const kvg__f4 a, const kvg__f4 b) { return a + b; }
+static inline kvg__f4 kvg__f4_sub(const kvg__f4 a, const kvg__f4 b) { return a - b; }
+static inline kvg__f4 kvg__f4_mul(const kvg__f4 a, const kvg__f4 b) { return a * b; }
+// a column's 4 alpha bytes (a row each) as coverage
+static inline kvg__f4 kvg__f4_alphas(const kvg_u32 w)
+{
+    const kvg__u4 b = ((kvg__u4){ w, w, w, w } >> (kvg__u4){ 0u, 8u, 16u, 24u }) & 0xffu;
+    return __builtin_convertvector(b, kvg__f4) * (1.0f / 255.0f);
+}
+#else
+typedef struct kvg__f4 { float v[4]; } kvg__f4;
+static kvg__f4 kvg__f4_splat(const float v) { kvg__f4 r = { { v, v, v, v } }; return r; }
+static kvg__f4 kvg__f4_make(const float a, const float b, const float c, const float d) { kvg__f4 r = { { a, b, c, d } }; return r; }
+static kvg__f4 kvg__f4_add(const kvg__f4 a, const kvg__f4 b) { kvg__f4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] + b.v[i]; return r; }
+static kvg__f4 kvg__f4_sub(const kvg__f4 a, const kvg__f4 b) { kvg__f4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] - b.v[i]; return r; }
+static kvg__f4 kvg__f4_mul(const kvg__f4 a, const kvg__f4 b) { kvg__f4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] * b.v[i]; return r; }
+static kvg__f4 kvg__f4_alphas(const kvg_u32 w)
+{
+    kvg__f4 r;
+    for (int i = 0; i < 4; i++) r.v[i] = (float)((w >> (8u * (unsigned)i)) & 0xffu) * (1.0f / 255.0f);
+    return r;
+}
+#endif
+
+// a 4 x 4 transpose: 4 channels of 4 rows <-> 4 rows of RGBA
+#if defined(__GNUC__) || defined(__clang__)
+static inline void kvg__f4_transpose(kvg__f4 * const v)
+{
+    const kvg__f4 t0 = __builtin_shufflevector(v[0], v[1], 0, 4, 1, 5);
+    const kvg__f4 t1 = __builtin_shufflevector(v[2], v[3], 0, 4, 1, 5);
+    const kvg__f4 t2 = __builtin_shufflevector(v[0], v[1], 2, 6, 3, 7);
+    const kvg__f4 t3 = __builtin_shufflevector(v[2], v[3], 2, 6, 3, 7);
+    v[0] = __builtin_shufflevector(t0, t1, 0, 1, 4, 5);
+    v[1] = __builtin_shufflevector(t0, t1, 2, 3, 6, 7);
+    v[2] = __builtin_shufflevector(t2, t3, 0, 1, 4, 5);
+    v[3] = __builtin_shufflevector(t2, t3, 2, 3, 6, 7);
+}
+#else
+static void kvg__f4_transpose(kvg__f4 * const v)
+{
+    kvg__f4 t[4];
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) t[i].v[j] = v[j].v[i];
+    for (int i = 0; i < 4; i++) v[i] = t[i];
+}
+#endif
+
+// rows (a bit each) as 1s and 0s
+static kvg__f4 kvg__f4_rows(const kvg_u32 rows)
+{
+    return kvg__f4_make((rows & 1u) ? 1.0f : 0.0f, (rows & 2u) ? 1.0f : 0.0f, (rows & 4u) ? 1.0f : 0.0f, (rows & 8u) ? 1.0f : 0.0f);
+}
+
+// a wide tile's pixels by column: 4 channels of 4 rows each
+typedef struct kvg__cpu_wide_pixels
+{
+    kvg__f4 c[KVG__WIDE_TILE_WIDTH][4];
+} kvg__cpu_wide_pixels;
+
+// color c (premultiplied, its channels as splats) times coverage a over a
+// column
+static inline void kvg__cpu_blend(kvg__f4 * const d, const kvg__f4 * const c, const kvg__f4 a)
+{
+    const kvg__f4 inv = kvg__f4_sub(kvg__f4_splat(1.0f), kvg__f4_mul(c[3], a));
+    for (kvg_u32 k = 0; k < 4u; k++) d[k] = kvg__f4_add(kvg__f4_mul(c[k], a), kvg__f4_mul(d[k], inv));
+}
+
+// a strip that paints every pixel of a whole wide tile (from x0, w wide)
+// with an opaque solid: its solid part spans the tile on all 4 rows
+static kvg_bool kvg__cpu_strip_covers(const kvg__cpu_frame * const f, const kvg__strip strip, const kvg_u32 x0, const kvg_u32 w, const kvg_u32 h)
+{
+    if ((strip.widths & KVG__STRIP_RECT) != 0u || h != KVG__TILE_HEIGHT || kvg__strip_rows(strip) != 0xfu) return kvg_false;
+    const kvg_u32 sx = strip.xy & 0xffffu;
+    const kvg_u32 solid_x = sx + kvg__strip_dense(strip);
+    if (solid_x > x0 || solid_x + kvg__strip_solid(strip) < x0 + w) return kvg_false;
+    const koi_u32_4 t0 = f->paints[(kvg_size)strip.coverage_index * KVG__PAINT_TEXELS];
+    if ((t0.x & KVG__PAINT_KIND_MASK) != KVG__PAINT_SOLID) return kvg_false;
+    return kvg__paint_color(t0).w == 1.0f;
+}
+
+// one wide tile's strips over its pixels (from the target, or its pending
+// clear color, and back): each pixel's paint times its coverage, over what's
+// under (as the fast path's src-over), a column of 4 rows at a time
 static void kvg__cpu_fine_wide(kvg__cpu * const cpu, const kvg__cpu_frame * const f, const kvg_u32 wide)
 {
-    float px[KVG__WIDE_TILE_WIDTH * KVG__TILE_HEIGHT * 4u];
+    kvg__cpu_wide_pixels px;
     const kvg_u32 x0 = (wide % f->wide_columns) * KVG__WIDE_TILE_WIDTH;
     const kvg_u32 y0 = (wide / f->wide_columns) * KVG__TILE_HEIGHT;
     const kvg_u32 w = KVG_MIN(KVG__WIDE_TILE_WIDTH, cpu->width - x0);
     const kvg_u32 h = KVG_MIN(KVG__TILE_HEIGHT, cpu->height - y0);
-    for (kvg_u32 r = 0; r < h; r++)
+    float * const target = cpu->target;
+    const kvg_size stride = (kvg_size)cpu->width * 4u;
+    // the last strip that covers the tile with an opaque solid: what's
+    // under it doesn't show
+    kvg_u32 first = f->wide_offsets[wide];
+    kvg_bool covered = kvg_false;
+    for (kvg_u32 n = f->wide_offsets[wide + 1u]; n > first; n--)
     {
-        KVG_MEMCPY(&px[r * KVG__WIDE_TILE_WIDTH * 4u], &cpu->target[((kvg_size)(y0 + r) * cpu->width + x0) * 4u], (kvg_size)w * 4u * sizeof(float));
+        if (kvg__cpu_strip_covers(f, f->strips[f->wide_strips[n - 1u]], x0, w, h))
+        {
+            first = n - 1u;
+            covered = kvg_true;
+            break;
+        }
+    }
+    if (!covered && cpu->clear_pending)
+    {
+        for (kvg_u32 x = 0; x < w; x++)
+        {
+            for (kvg_u32 k = 0; k < 4u; k++) px.c[x][k] = kvg__f4_splat(cpu->clear_color.c[k]);
+        }
+    }
+    else if (!covered)
+    {
+        for (kvg_u32 x = 0; x < w; x++)
+        {
+            for (kvg_u32 r = 0; r < 4u; r++)
+            {
+                KVG_MEMCPY(&px.c[x][r], &target[(kvg_size)(y0 + (r < h ? r : 0u)) * stride + (kvg_size)(x0 + x) * 4u], sizeof(kvg__f4));
+            }
+            kvg__f4_transpose(px.c[x]);
+        }
     }
 
     const kvg__cpu_textures * const tex = &f->textures;
-    for (kvg_u32 k = f->wide_offsets[wide]; k < f->wide_offsets[wide + 1u]; k++)
+    for (kvg_u32 n = first; n < f->wide_offsets[wide + 1u]; n++)
     {
-        const kvg__strip strip = f->strips[f->wide_strips[k]];
+        const kvg__strip strip = f->strips[f->wide_strips[n]];
         const kvg_u32 draw = strip.coverage_index;
         const koi_u32_4 t0 = f->paints[(kvg_size)draw * KVG__PAINT_TEXELS];
         if (kvg__paint_color(t0).w == 0.0f) continue;
@@ -18939,61 +19094,91 @@ static void kvg__cpu_fine_wide(kvg__cpu * const cpu, const kvg__cpu_frame * cons
         const kvg_u32 payload = rgba8 ? t0.y : draw;
         const koi_f32_4 g0 = kvg__u32_4_as_f32_4(f->paints[(kvg_size)draw * KVG__PAINT_TEXELS + 2u]);
         const koi_f32_4 g1 = kvg__u32_4_as_f32_4(f->paints[(kvg_size)draw * KVG__PAINT_TEXELS + 3u]);
-        const koi_f32_4 solid_color = solid ? kvg__cpu_paint_eval(tex, word, payload, koi_f32_2_make(0.0f, 0.0f)) : koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+        kvg__f4 color[4];
+        kvg_bool opaque = kvg_false;
+        if (solid)
+        {
+            const koi_f32_4 c = kvg__cpu_paint_eval(tex, word, payload, koi_f32_2_make(0.0f, 0.0f));
+            color[0] = kvg__f4_splat(c.x);
+            color[1] = kvg__f4_splat(c.y);
+            color[2] = kvg__f4_splat(c.z);
+            color[3] = kvg__f4_splat(c.w);
+            opaque = c.w == 1.0f;
+        }
 
         const kvg_u32 sx = strip.xy & 0xffffu;
         const kvg_u32 sy = strip.xy >> 16u;
-        kvg_u32 xa, xb, ra, rb, dense = 0u;
+        kvg_u32 xa, xb, dense = 0u;
         kvg_u32 rows = 0xfu;
         if (rect)
         {
             xa = KVG_MAX(sx, x0);
             xb = KVG_MIN(sx + (strip.widths & 0xffffu), x0 + w);
-            ra = sy > y0 ? sy - y0 : 0u;
-            rb = KVG_MIN(sy + ((strip.widths >> 16u) & 0x7fffu), y0 + h) - y0;
+            const kvg_u32 ra = sy > y0 ? sy - y0 : 0u;
+            const kvg_u32 rb = KVG_MIN(sy + ((strip.widths >> 16u) & 0x7fffu), y0 + h) - y0;
+            rows = 0u;
+            for (kvg_u32 r = ra; r < rb; r++) rows |= 1u << r;
         }
         else
         {
             dense = kvg__strip_dense(strip);
             xa = sx;
             xb = KVG_MIN(sx + dense + kvg__strip_solid(strip), x0 + w);
-            ra = 0u;
-            rb = h;
             rows = kvg__strip_rows(strip);
         }
-        for (kvg_u32 r = ra; r < rb; r++)
+        const kvg__f4 row_mask = kvg__f4_rows(rows);
+        const kvg_bool full = rows == 0xfu && h == KVG__TILE_HEIGHT;
+
+        for (kvg_u32 x = xa; x < xb; x++)
         {
-            if ((rows & (1u << r)) == 0u) continue;
-            const float py = (float)(y0 + r) + 0.5f;
-            for (kvg_u32 x = xa; x < xb; x++)
+            kvg__f4 * const d = px.c[x - x0];
+            const float pxf = (float)x + 0.5f;
+            kvg__f4 a = row_mask;
+            if (rect)
             {
-                const float pxf = (float)x + 0.5f;
-                float a = 1.0f;
-                if (rect)
+                float c[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                for (kvg_u32 r = 0; r < 4u; r++)
                 {
-                    a = kvg__cpu_analytic_coverage(tex, strip.alpha, koi_f32_2_make(pxf, py));
+                    if ((rows & (1u << r)) != 0u) c[r] = kvg__cpu_analytic_coverage(tex, strip.alpha, koi_f32_2_make(pxf, (float)(y0 + r) + 0.5f));
                 }
-                else if (x - sx < dense)
-                {
-                    a = (float)((f->alphas[strip.alpha + (x - sx)] >> (8u * r)) & 0xffu) / 255.0f;
-                }
-                if (a == 0.0f) continue;
-                const koi_f32_4 c = solid ? solid_color : kvg__cpu_paint_eval(
-                    tex, word, payload, koi_f32_2_make(g0.x * pxf + g0.y * py + g0.z, g1.x * pxf + g1.y * py + g1.z)
-                );
-                float * const d = &px[(r * KVG__WIDE_TILE_WIDTH + (x - x0)) * 4u];
-                const float inv = 1.0f - c.w * a;
-                d[0] = c.x * a + d[0] * inv;
-                d[1] = c.y * a + d[1] * inv;
-                d[2] = c.z * a + d[2] * inv;
-                d[3] = c.w * a + d[3] * inv;
+                a = kvg__f4_make(c[0], c[1], c[2], c[3]);
             }
+            else if (x - sx < dense)
+            {
+                a = kvg__f4_mul(kvg__f4_alphas(f->alphas[strip.alpha + (x - sx)]), row_mask);
+            }
+            else if (solid && opaque && full)
+            {
+                for (kvg_u32 k = 0; k < 4u; k++) d[k] = color[k];
+                continue;
+            }
+            if (!solid)
+            {
+                float c[4][4];
+                for (kvg_u32 r = 0; r < 4u; r++)
+                {
+                    const float py = (float)(y0 + r) + 0.5f;
+                    const koi_f32_4 v = (rows & (1u << r)) == 0u ? koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f) : kvg__cpu_paint_eval(
+                        tex, word, payload, koi_f32_2_make(g0.x * pxf + g0.y * py + g0.z, g1.x * pxf + g1.y * py + g1.z)
+                    );
+                    c[0][r] = v.x;
+                    c[1][r] = v.y;
+                    c[2][r] = v.z;
+                    c[3][r] = v.w;
+                }
+                for (kvg_u32 k = 0; k < 4u; k++) color[k] = kvg__f4_make(c[k][0], c[k][1], c[k][2], c[k][3]);
+            }
+            kvg__cpu_blend(d, color, a);
         }
     }
 
-    for (kvg_u32 r = 0; r < h; r++)
+    for (kvg_u32 x = 0; x < w; x++)
     {
-        KVG_MEMCPY(&cpu->target[((kvg_size)(y0 + r) * cpu->width + x0) * 4u], &px[r * KVG__WIDE_TILE_WIDTH * 4u], (kvg_size)w * 4u * sizeof(float));
+        kvg__f4_transpose(px.c[x]);
+        for (kvg_u32 r = 0; r < h; r++)
+        {
+            KVG_MEMCPY(&target[(kvg_size)(y0 + r) * stride + (kvg_size)(x0 + x) * 4u], &px.c[x][r], sizeof(kvg__f4));
+        }
     }
 }
 
@@ -19014,7 +19199,7 @@ static void kvg__cpu_fine_band(void * const job, const kvg_u32 band)
     const kvg_u32 end = KVG_MIN((band + 1u) * KVG__CPU_FINE_BAND, f->wide_rows) * f->wide_columns;
     for (kvg_u32 i = first; i < end; i++)
     {
-        if (f->wide_offsets[i] != f->wide_offsets[i + 1u]) kvg__cpu_fine_wide(j->cpu, f, i);
+        if (j->cpu->clear_pending || f->wide_offsets[i] != f->wide_offsets[i + 1u]) kvg__cpu_fine_wide(j->cpu, f, i);
     }
 }
 
@@ -19023,37 +19208,61 @@ static kvg_result kvg__cpu_fine(kvg_api * const api, kvg__cpu_frame * const f)
     f->textures = (kvg__cpu_textures){ .paints = f->paints, .coverage = f->coverage_data };
     kvg__cpu_fine_job job = { .cpu = &api->cpu, .f = f };
     kvg__cpu_run(&api->cpu, kvg__cpu_fine_band, &job, (f->wide_rows + KVG__CPU_FINE_BAND - 1u) / KVG__CPU_FINE_BAND);
+    api->cpu.clear_pending = kvg_false;
     return kvg_ok;
 }
 
-// the frame through its strips
-static kvg_result kvg__cpu_front(kvg_api * const api)
+// a frame's CPU work reset (kvg_begin_frame; nothing's running)
+static void kvg__cpu_begin(kvg_api * const api)
 {
-    kvg__cpu_frame * const f = &api->cpu.frame;
-    kvg_result r = kvg__cpu_write_frame(api, f);
-    if (r == kvg_ok) r = kvg__cpu_scan(api, f);
-    if (r == kvg_ok) r = kvg__cpu_flatten(api, f);
-    if (r == kvg_ok) r = kvg__cpu_clip(api, f);
-    if (r == kvg_ok) r = kvg__cpu_tile(api, f);
-    if (r == kvg_ok) r = kvg__cpu_strips(api, f);
-    return r;
+    kvg__cpu * const cpu = &api->cpu;
+    cpu->info = (kvg__frame_info){
+        .viewport_x = api->viewport.x,
+        .viewport_y = api->viewport.y,
+        .viewport_width = api->viewport.width,
+        .viewport_height = api->viewport.height,
+        .mask_width = api->options.mask_atlas_dimensions.x,
+        .mask_height = api->options.mask_atlas_dimensions.y,
+        .atlas_width = api->options.atlas_dimensions.x,
+        .atlas_height = api->options.atlas_dimensions.y,
+    };
+    atomic_store_explicit(&cpu->arena_used, 0u, memory_order_relaxed);
+    cpu->cursor = (kvg__cpu_cursor){0};
+    cpu->batches = KVG_NULL;
+    cpu->batches_last = KVG_NULL;
+    cpu->failed = kvg_false;
+    for (kvg_u32 i = 0; i < KVG__CPU_SCRATCH_SLOTS; i++) cpu->scratch[i] = (kvg__cpu_scratch){0};
+}
+
+static void kvg__cpu_stage(const kvg_api * const api, const char * const stage)
+{
+    if (api->cpu.stage_done != KVG_NULL) api->cpu.stage_done(api->cpu.stage_user, stage);
 }
 
 static kvg_result kvg__cpu_render(kvg_api * const api)
 {
-    api->cpu.stats.runs = 1u;
-    if (api->encoder.draw_tags.len == 0) return kvg_ok;
-    kvg__cpu_frame * const f = &api->cpu.frame;
-    static const char * const names[] = { "write", "scan", "flatten", "clip", "tile", "strips", "paints", "coarse", "fine" };
+    kvg__cpu * const cpu = &api->cpu;
+    cpu->stats.runs = 1u;
+    kvg__cpu_submit(api);
+    kvg__cpu_finish(cpu);
+    kvg__cpu_stage(api, "front");
+    if (cpu->failed) return kvg_alloc;
+    if (api->encoder.draw_tags.len == 0)
+    {
+        kvg__cpu_resolve_clear(cpu);
+        return kvg_ok;
+    }
+    kvg__cpu_frame * const f = &cpu->frame;
+    *f = (kvg__cpu_frame){0};
+    static const char * const names[] = { "join", "draws", "paints", "coarse", "fine" };
     kvg_result (* const stages[])(kvg_api *, kvg__cpu_frame *) = {
-        kvg__cpu_write_frame, kvg__cpu_scan, kvg__cpu_flatten, kvg__cpu_clip, kvg__cpu_tile, kvg__cpu_strips,
-        kvg__cpu_paints, kvg__cpu_coarse, kvg__cpu_fine,
+        kvg__cpu_join, kvg__cpu_write_draws, kvg__cpu_paints, kvg__cpu_coarse, kvg__cpu_fine,
     };
     for (kvg_u32 i = 0; i < sizeof(stages) / sizeof(stages[0]); i++)
     {
         const kvg_result r = stages[i](api, f);
         if (r != kvg_ok) return r;
-        if (api->cpu.stage_done != KVG_NULL) api->cpu.stage_done(api->cpu.stage_user, names[i]);
+        kvg__cpu_stage(api, names[i]);
     }
     return kvg_ok;
 }
