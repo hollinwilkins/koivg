@@ -509,6 +509,33 @@ void test_cpu_rect(void)
     }
 }
 
+// a dashed line on whole pixels: its color in the dashes, none in the gaps
+void test_cpu_dashed_line(void)
+{
+    kvg_set_api(cpu_api.api);
+    ok(kvg_clear((kvg_color){ .c = { 0.0f, 0.0f, 0.0f, 1.0f } }));
+    ok(kvg_begin_frame());
+    ok(kvg_set_fill(kvg_fill_none));
+    float dashes[] = { 20.0f, 10.0f };
+    ok(kvg_set_stroke(&(kvg_stroke){ .width = 6.0f, .dashes = dashes, .dashes_len = 2 }));
+    ok(kvg_set_stroke_color((kvg_color){ .c = { 1.0f, 0.0f, 0.0f, 1.0f } }));
+    ok(kvg_begin_path());
+    ok(kvg_move_to(10.0f, 20.0f));
+    ok(kvg_line_to(310.0f, 20.0f));
+    ok(kvg_end_path());
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    for (kvg_u32 y = 0; y < 40u; y++)
+    {
+        for (kvg_u32 x = 0; x < 330u; x++)
+        {
+            const float * const c = &px[((kvg_size)y * 512u + x) * 4u];
+            const kvg_bool in = x >= 10u && x < 310u && (x - 10u) % 30u < 20u && y >= 17u && y < 23u;
+            TEST_ASSERT_EQUAL_FLOAT(in ? 1.0f : 0.0f, c[0]);
+        }
+    }
+}
+
 // a triangle's coverage adds up to its area
 void test_cpu_triangle_area(void)
 {
@@ -799,6 +826,66 @@ static void filters_scene(const kvg_u32 frame)
 }
 
 
+static void stroke_color(const float r, const float g, const float b, const float a)
+{
+    ok(kvg_set_stroke_color((kvg_color){ .c = { r, g, b, a } }));
+}
+
+static void dashes_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    fill_color(0.95f, 0.95f, 0.9f, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    // a dashed circle, round caps on its curves, offset into a dash
+    ok(kvg_set_fill(kvg_fill_none));
+    float circle_dashes[] = { 24.0f, 12.0f, 4.0f, 12.0f };
+    ok(kvg_set_stroke(&(kvg_stroke){ .width = 8.0f, .start_cap = kvg_cap_round, .end_cap = kvg_cap_round, .dashes = circle_dashes, .dashes_len = 4, .dash_offset = 7.0f }));
+    stroke_color(0.1f, 0.3f, 0.8f, 1);
+    circle(130, 130, 90);
+    // dots
+    float dots[] = { 0.0f, 14.0f };
+    ok(kvg_set_stroke(&(kvg_stroke){ .width = 6.0f, .start_cap = kvg_cap_round, .end_cap = kvg_cap_round, .dashes = dots, .dashes_len = 2 }));
+    stroke_color(0.8f, 0.1f, 0.2f, 1);
+    ok(kvg_begin_path());
+    ok(kvg_move_to(260, 40));
+    ok(kvg_quad_to(380, 200, 490, 40));
+    ok(kvg_end_path());
+    // a filled square with a dashed miter outline, under an opacity
+    float odd[] = { 30.0f, 10.0f, 5.0f };
+    ok(kvg_push_scope());
+    ok(kvg_set_object_opacity(0.6f));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    ok(kvg_set_fill_color((kvg_color){ .c = { 0.9f, 0.7f, 0.1f, 1 } }));
+    ok(kvg_set_stroke(&(kvg_stroke){ .width = 10.0f, .join = kvg_join_miter, .miter_limit = 4.0f, .dashes = odd, .dashes_len = 3, .dash_offset = -12.0f }));
+    stroke_color(0.2f, 0.5f, 0.2f, 1);
+    ok(kvg_begin_path());
+    ok(kvg_move_to(280, 260));
+    ok(kvg_line_to(470, 260));
+    ok(kvg_line_to(470, 450));
+    ok(kvg_line_to(280, 450));
+    ok(kvg_close());
+    ok(kvg_end_path());
+    ok(kvg_pop_scope());
+    // a dashed open zigzag, transformed
+    float zig[] = { 15.0f, 6.0f };
+    ok(kvg_push_scope());
+    kvg_transform m;
+    kvg_transform_init_translate(&m, 40, 300);
+    kvg_transform_scale(&m, 1.5f, 1.5f);
+    ok(kvg_set_transform(&m));
+    ok(kvg_set_fill(kvg_fill_none));
+    ok(kvg_set_stroke(&(kvg_stroke){ .width = 4.0f, .join = kvg_join_round, .dashes = zig, .dashes_len = 2 }));
+    stroke_color(0.4f, 0.1f, 0.6f, 1);
+    ok(kvg_begin_path());
+    ok(kvg_move_to(0, 0));
+    for (int i = 1; i <= 6; i++) ok(kvg_line_to(25.0f * (float)i, (i & 1) ? 40.0f : 0.0f));
+    ok(kvg_move_to(0, 70));
+    ok(kvg_cubic_to(50, 20, 100, 120, 150, 70));
+    ok(kvg_end_path());
+    ok(kvg_pop_scope());
+}
+
+
 // a scene's frames drawn by the GPU and the CPU, the last's pixels compared
 static void compare_with_gpu(void (* const scene)(kvg_u32), const kvg_u32 frames, const double worst_allowed)
 {
@@ -854,6 +941,7 @@ void test_cpu_caches(void) { compare_with_gpu(cache_scene, 3u, 0.02); }
 void test_cpu_text(void) { compare_with_gpu(text_scene, 1u, 0.05); }
 void test_cpu_filters(void) { compare_with_gpu(filters_scene, 1u, 0.02); }
 void test_cpu_textures(void) { compare_with_gpu(textures_scene, 1u, 0.02); }
+void test_cpu_dashes(void) { compare_with_gpu(dashes_scene, 1u, 0.02); }
 
 int main(void)
 {
@@ -870,6 +958,7 @@ int main(void)
     RUN_TEST(test_cpu_rect);
     RUN_TEST(test_cpu_triangle_area);
     RUN_TEST(test_cpu_clear);
+    RUN_TEST(test_cpu_dashed_line);
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
     if (getenv("KOI_BACKEND") == KVG_NULL && koi_init(gpu_order, &gpu) == KOI_SUCCESS)
     {
@@ -885,6 +974,7 @@ int main(void)
     RUN_TEST(test_cpu_text);
     RUN_TEST(test_cpu_filters);
     RUN_TEST(test_cpu_textures);
+    RUN_TEST(test_cpu_dashes);
     if (gpu != KVG_NULL) koi_context_destroy(gpu);
     kvg_cpu_pool_destroy(pool);
     koi_context_destroy(host);

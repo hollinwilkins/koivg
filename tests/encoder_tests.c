@@ -889,6 +889,222 @@ void test_set_stroke_copies_dashes(void)
     TEST_ASSERT_EQUAL_FLOAT(3.0f, copy->dashes[2]);
 }
 
+/************** dashes ****************/
+
+static void set_dashes(const float * const dashes, const kvg_size n, const float offset)
+{
+    stroke.width = 1.0f;
+    stroke.dashes = (float *)dashes;
+    stroke.dashes_len = n;
+    stroke.dash_offset = offset;
+    apply_stroke();
+}
+
+static void assert_point(const kvg_size i, const float x, const float y)
+{
+    const kvg_point * const p = kvg__points_get(&api->encoder.points, i);
+    TEST_ASSERT_NOT_NULL(p);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, x, p->x);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, y, p->y);
+}
+
+static void line(const float x0, const float x1)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(x0, 0.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(x1, 0.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+}
+
+// a closed 10x10 square from (0, 0), clockwise in y-down
+static void square(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(0.0f, 0.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(10.0f, 0.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(10.0f, 10.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(0.0f, 10.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+}
+
+void test_dashed_line(void)
+{
+    const float dashes[] = { 10.0f, 5.0f };
+    set_dashes(dashes, 2, 0.0f);
+    line(0.0f, 40.0f);
+
+    ASSERT_TAGS(PATH, LINE | START | END, LINE | START | END, LINE | START | END);
+    TEST_ASSERT_EQUAL_UINT64(6, api->encoder.points.len);
+    assert_point(0, 0.0f, 0.0f);
+    assert_point(1, 10.0f, 0.0f);
+    assert_point(2, 15.0f, 0.0f);
+    assert_point(3, 25.0f, 0.0f);
+    assert_point(4, 30.0f, 0.0f);
+    assert_point(5, 40.0f, 0.0f);
+    ASSERT_COVERAGE(CPATH | STROKE | STYLE | XFORM);
+    TEST_ASSERT_EQUAL_UINT64(1, api->encoder.paths_n);
+    assert_stream_invariants();
+}
+
+void test_dash_offset_and_odd_count(void)
+{
+    // { 10 } is { 10, 10 }; 25 in: 5 left of a dash
+    const float dashes[] = { 10.0f };
+    set_dashes(dashes, 1, 25.0f);
+    line(0.0f, 40.0f);
+
+    ASSERT_TAGS(PATH, LINE | START | END, LINE | START | END, LINE | START | END);
+    assert_point(0, 0.0f, 0.0f);
+    assert_point(1, 5.0f, 0.0f);
+    assert_point(2, 15.0f, 0.0f);
+    assert_point(3, 25.0f, 0.0f);
+    assert_point(4, 35.0f, 0.0f);
+    assert_point(5, 40.0f, 0.0f);
+    assert_stream_invariants();
+}
+
+void test_negative_dash_offset_wraps(void)
+{
+    const float dashes[] = { 10.0f, 5.0f };
+    set_dashes(dashes, 2, -5.0f);
+    line(0.0f, 20.0f);
+
+    // -5 is 10 in: the gap first
+    ASSERT_TAGS(PATH, LINE | START | END);
+    assert_point(0, 5.0f, 0.0f);
+    assert_point(1, 15.0f, 0.0f);
+    assert_stream_invariants();
+}
+
+// the last dash of a closed subpath runs on into its first
+void test_closed_dashes_join_at_the_start(void)
+{
+    const float dashes[] = { 5.0f, 5.0f };
+    set_dashes(dashes, 2, 2.0f);
+    square();
+
+    // on [8, 13], [18, 23], [28, 33], then [38, 40] + [0, 3]
+    ASSERT_TAGS(
+        PATH,
+        LINE | START, LINE | END,
+        LINE | START, LINE | END,
+        LINE | START, LINE | END,
+        LINE | START, LINE | END
+    );
+    assert_point(0, 8.0f, 0.0f);
+    assert_point(1, 10.0f, 0.0f);
+    assert_point(2, 10.0f, 3.0f);
+    assert_point(9, 0.0f, 2.0f);
+    assert_point(10, 0.0f, 0.0f);
+    assert_point(11, 3.0f, 0.0f);
+    assert_stream_invariants();
+}
+
+void test_closed_subpath_in_one_dash_stays_closed(void)
+{
+    const float dashes[] = { 100.0f, 1.0f };
+    set_dashes(dashes, 2, 0.0f);
+    square();
+
+    ASSERT_TAGS(PATH, LINE | START | CLOSED, LINE, LINE, LINE | END);
+    assert_stream_invariants();
+}
+
+// the fill keeps the path, the stroke draws the dashes
+void test_dashed_fill_and_stroke(void)
+{
+    set_fill(kvg_fill_non_zero);
+    const float dashes[] = { 10.0f, 5.0f };
+    set_dashes(dashes, 2, 0.0f);
+    line(0.0f, 20.0f);
+
+    ASSERT_TAGS(PATH, LINE | START | END, PATH, LINE | START | END, LINE | START | END);
+    ASSERT_COVERAGE(CPATH | FILL | STYLE | XFORM, CPATH | STROKE | STYLE);
+    TEST_ASSERT_EQUAL_UINT64(2, api->encoder.paths_n);
+    assert_stream_invariants();
+}
+
+// a fill and its dashes under an opacity: one layer, as without dashes
+void test_dashed_fill_and_stroke_share_a_layer(void)
+{
+    set_fill(kvg_fill_non_zero);
+    const float dashes[] = { 10.0f, 5.0f };
+    set_dashes(dashes, 2, 0.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_opacity(0.5f));
+    line(0.0f, 20.0f);
+
+    TEST_ASSERT_EQUAL_UINT64(4, api->encoder.draw_tags.len);
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer, draw_tag_at(0) & kvg__draw_tag_begin_layer);
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer, draw_tag_at(3) & kvg__draw_tag_end_layer);
+    assert_stream_invariants();
+}
+
+void test_zero_dashes_draw_solid(void)
+{
+    const float dashes[] = { 0.0f, 0.0f };
+    set_dashes(dashes, 2, 0.0f);
+    line(0.0f, 20.0f);
+
+    ASSERT_TAGS(PATH, LINE | START | END);
+    assert_point(0, 0.0f, 0.0f);
+    assert_point(1, 20.0f, 0.0f);
+    assert_stream_invariants();
+}
+
+void test_negative_dash_is_an_error(void)
+{
+    const float dashes[] = { 10.0f, -5.0f };
+    set_dashes(dashes, 2, 0.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(0.0f, 0.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(20.0f, 0.0f));
+    TEST_ASSERT_EQUAL(kvg_error, kvg_end_path());
+}
+
+// zero-length dashes are dots under round caps, nothing under butt ones
+void test_zero_length_dashes_are_dots(void)
+{
+    const float dashes[] = { 0.0f, 10.0f };
+    stroke.start_cap = stroke.end_cap = kvg_cap_round;
+    set_dashes(dashes, 2, 0.0f);
+    line(0.0f, 20.0f);
+
+    ASSERT_TAGS(PATH, LINE | START | END, LINE | START | END, LINE | START | END);
+    assert_point(0, 0.0f, 0.0f);
+    assert_point(2, 10.0f, 0.0f);
+    assert_point(4, 20.0f, 0.0f);
+    TEST_ASSERT_TRUE(kvg__points_get(&api->encoder.points, 1)->x > 0.0f);
+
+    stroke.start_cap = stroke.end_cap = kvg_cap_butt;
+    set_dashes(dashes, 2, 0.0f);
+    const kvg_size tags = api->encoder.path_tags.len;
+    line(0.0f, 20.0f);
+    TEST_ASSERT_EQUAL_UINT64(tags, api->encoder.path_tags.len);
+    assert_stream_invariants();
+}
+
+// a curve's dashes split it at its arc length: each piece the same curve
+void test_dashed_cubic(void)
+{
+    const float dashes[] = { 5.0f, 5.0f };
+    set_dashes(dashes, 2, 0.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(0.0f, 0.0f));
+    // a straight cubic, evenly parameterized: its arc length is 30 t
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(10.0f, 0.0f, 20.0f, 0.0f, 30.0f, 0.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+
+    const kvg_u8 cubic = kvg__path_tag_cubic_to;
+    ASSERT_TAGS(PATH, cubic | START | END, cubic | START | END, cubic | START | END);
+    assert_point(0, 0.0f, 0.0f);
+    assert_point(1, 5.0f / 3.0f, 0.0f);
+    assert_point(3, 5.0f, 0.0f);
+    assert_point(4, 10.0f, 0.0f);
+    assert_point(7, 15.0f, 0.0f);
+    assert_stream_invariants();
+}
+
 /************** frames ****************/
 
 void test_new_frame_starts_a_fresh_encoding(void)
@@ -1549,6 +1765,17 @@ int main(void)
     RUN_TEST(test_styles_set_inside_path_apply_at_end_path);
     RUN_TEST(test_pop_scope_restores_styles);
     RUN_TEST(test_set_stroke_copies_dashes);
+    RUN_TEST(test_dashed_line);
+    RUN_TEST(test_dash_offset_and_odd_count);
+    RUN_TEST(test_negative_dash_offset_wraps);
+    RUN_TEST(test_closed_dashes_join_at_the_start);
+    RUN_TEST(test_closed_subpath_in_one_dash_stays_closed);
+    RUN_TEST(test_dashed_fill_and_stroke);
+    RUN_TEST(test_dashed_fill_and_stroke_share_a_layer);
+    RUN_TEST(test_zero_dashes_draw_solid);
+    RUN_TEST(test_negative_dash_is_an_error);
+    RUN_TEST(test_zero_length_dashes_are_dots);
+    RUN_TEST(test_dashed_cubic);
 
     RUN_TEST(test_new_frame_starts_a_fresh_encoding);
 

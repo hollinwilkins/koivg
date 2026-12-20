@@ -3112,6 +3112,7 @@ static kvg_result kvg__encoder_push_draw(
 
 static kvg_result kvg__encoder_begin_layer(kvg__encoder * encoder, kvg_bool clip);
 static kvg_result kvg__encoder_end_layer(kvg__encoder * encoder);
+static kvg__layer * kvg__encoder_top_layer(kvg__encoder * encoder);
 
 static kvg_result kvg__gradient_cache_init(
     kvg__gradient_cache * cache,
@@ -4517,6 +4518,316 @@ KVG_EXPORT kvg_result kvg_begin_path()
 }
 
 // the path's points' bounds, padded for a stroke, onto the target
+/************** DASHES ****************/
+
+#define KVG__DASH_STEPS 64u
+
+typedef struct kvg__dash_cursor
+{
+    const kvg__path_tags * tags;
+    const kvg__points * points;
+    // the next segment's tag and its first control point
+    hwds_size tag;
+    hwds_size point;
+    kvg_bool more;
+    // the segment's arc start, its control points, and its lengths at t = k / steps
+    float start;
+    kvg_u32 n;
+    kvg_point p[4];
+    kvg_u32 steps;
+    float table[KVG__DASH_STEPS + 1u];
+    float scale;
+} kvg__dash_cursor;
+
+static kvg_point kvg__dash_lerp(const kvg_point a, const kvg_point b, const float t)
+{
+    return (kvg_point){ a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t };
+}
+
+static float kvg__dash_dist(const kvg_point a, const kvg_point b)
+{
+    return hypotf(b.x - a.x, b.y - a.y);
+}
+
+// the blossom of a segment of degree n at (u, v, w): its point at t is (t, t, t)
+static kvg_point kvg__dash_blossom(const kvg_point * const p, const kvg_u32 n, const float u, const float v, const float w)
+{
+    const float ts[3] = { u, v, w };
+    kvg_point q[4];
+    for (kvg_u32 i = 0; i <= n; i++) q[i] = p[i];
+    for (kvg_u32 level = 0; level < n; level++)
+    {
+        for (kvg_u32 i = 0; i < n - level; i++) q[i] = kvg__dash_lerp(q[i], q[i + 1], ts[level]);
+    }
+    return q[0];
+}
+
+static void kvg__dash_measure(kvg__dash_cursor * const cur)
+{
+    if (cur->n == 1u)
+    {
+        cur->steps = 1u;
+        cur->table[0] = 0.0f;
+        cur->table[1] = kvg__dash_dist(cur->p[0], cur->p[1]);
+        return;
+    }
+    float hull = 0.0f;
+    for (kvg_u32 i = 0; i < cur->n; i++) hull += kvg__dash_dist(cur->p[i], cur->p[i + 1]);
+    const float want = ceilf(sqrtf(hull * cur->scale) * 2.0f);
+    cur->steps = want < 4.0f ? 4u : want > (float)KVG__DASH_STEPS ? KVG__DASH_STEPS : (kvg_u32)want;
+    cur->table[0] = 0.0f;
+    kvg_point last = cur->p[0];
+    for (kvg_u32 k = 1; k <= cur->steps; k++)
+    {
+        const float t = (float)k / (float)cur->steps;
+        const kvg_point q = kvg__dash_blossom(cur->p, cur->n, t, t, t);
+        cur->table[k] = cur->table[k - 1u] + kvg__dash_dist(last, q);
+        last = q;
+    }
+}
+
+static float kvg__dash_len(const kvg__dash_cursor * const cur)
+{
+    return cur->table[cur->steps];
+}
+
+// the segment after this one (kvg_false: the subpath's end)
+static kvg_bool kvg__dash_next(kvg__dash_cursor * const cur)
+{
+    if (!cur->more) return kvg_false;
+    const kvg__path_tag tag = *kvg__path_tags_get(cur->tags, cur->tag);
+    cur->start += kvg__dash_len(cur);
+    cur->n = tag & kvg__path_tag_segment_mask;
+    cur->p[0] = cur->p[cur->steps == 0u ? 0u : 3u];
+    kvg_point last = cur->p[0];
+    for (kvg_u32 i = 1; i <= cur->n; i++) last = cur->p[i] = *kvg__points_get(cur->points, cur->point++);
+    cur->p[3] = last;
+    cur->more = (tag & kvg__path_tag_subpath_end) == 0;
+    cur->tag++;
+    kvg__dash_measure(cur);
+    return kvg_true;
+}
+
+// at a subpath's first segment (its start tag)
+static void kvg__dash_cursor_init(
+    kvg__dash_cursor * const cur,
+    const kvg__path_tags * const tags,
+    const kvg__points * const points,
+    const hwds_size tag,
+    const hwds_size point,
+    const float scale
+)
+{
+    *cur = (kvg__dash_cursor){ .tags = tags, .points = points, .tag = tag, .point = point + 1u, .more = kvg_true, .scale = scale };
+    cur->p[0] = cur->p[3] = *kvg__points_get(points, point);
+    kvg__dash_next(cur);
+    cur->start = 0.0f;
+}
+
+// a length along the segment as its t
+static float kvg__dash_t(const kvg__dash_cursor * const cur, const float s)
+{
+    if (s <= 0.0f) return 0.0f;
+    const float * const table = cur->table;
+    if (s >= table[cur->steps]) return 1.0f;
+    kvg_u32 k = 0;
+    while (table[k + 1u] < s) k++;
+    const float span = table[k + 1u] - table[k];
+    const float f = span > 0.0f ? (s - table[k]) / span : 0.0f;
+    return ((float)k + f) / (float)cur->steps;
+}
+
+static void kvg__dash_seek(kvg__dash_cursor * const cur, const float s)
+{
+    while (s > cur->start + kvg__dash_len(cur) && kvg__dash_next(cur)) {}
+}
+
+// [a, b] of the subpath's arc into the builder: continuing its run, or a new one
+static kvg_result kvg__dash_emit(
+    kvg__dash_cursor * const cur,
+    kvg__path_builder * const out,
+    float a,
+    const float b,
+    kvg_bool * const drawing
+)
+{
+    kvg__dash_seek(cur, a);
+    for (;;)
+    {
+        const float end = cur->start + kvg__dash_len(cur);
+        const float e = cur->more && end < b ? end : b;
+        if (e > a)
+        {
+            const float t0 = kvg__dash_t(cur, a - cur->start);
+            const float t1 = kvg__dash_t(cur, e - cur->start);
+            const kvg_point * const p = cur->p;
+            const kvg_point q0 = kvg__dash_blossom(p, cur->n, t0, t0, t0);
+            if (!*drawing)
+            {
+                KVG_TRY(kvg__path_builder_move_to(out, q0.x, q0.y));
+                *drawing = kvg_true;
+            }
+            const kvg_point q3 = kvg__dash_blossom(p, cur->n, t1, t1, t1);
+            if (cur->n == 1u)
+            {
+                KVG_TRY(kvg__path_builder_line_to(out, q3.x, q3.y));
+            }
+            else if (cur->n == 2u)
+            {
+                const kvg_point q1 = kvg__dash_blossom(p, 2u, t0, t1, 0.0f);
+                KVG_TRY(kvg__path_builder_quad_to(out, q1.x, q1.y, q3.x, q3.y));
+            }
+            else
+            {
+                const kvg_point q1 = kvg__dash_blossom(p, 3u, t0, t0, t1);
+                const kvg_point q2 = kvg__dash_blossom(p, 3u, t0, t1, t1);
+                KVG_TRY(kvg__path_builder_cubic_to(out, q1.x, q1.y, q2.x, q2.y, q3.x, q3.y));
+            }
+        }
+        if (e >= b || !kvg__dash_next(cur)) return kvg_ok;
+        a = e;
+    }
+}
+
+// a zero-length dash: a dot its caps draw, along the path's direction there
+static kvg_result kvg__dash_dot(kvg__dash_cursor * const cur, kvg__path_builder * const out, const float s)
+{
+    kvg__dash_seek(cur, s);
+    const float t = kvg__dash_t(cur, s - cur->start);
+    const kvg_point * const p = cur->p;
+    const kvg_point q = kvg__dash_blossom(p, cur->n, t, t, t);
+    // the derivative's direction: the last level of de Casteljau
+    kvg_point d = { p[cur->n].x - p[0].x, p[cur->n].y - p[0].y };
+    if (cur->n > 1u)
+    {
+        const kvg_point a = cur->n == 2u ? kvg__dash_lerp(p[0], p[1], t) : kvg__dash_blossom(p, 2u, t, t, 0.0f);
+        const kvg_point b = cur->n == 2u ? kvg__dash_lerp(p[1], p[2], t) : kvg__dash_blossom(p + 1, 2u, t, t, 0.0f);
+        if (!kvg_point_equal(a, b)) d = (kvg_point){ b.x - a.x, b.y - a.y };
+    }
+    const float len = hypotf(d.x, d.y);
+    if (!(len > 0.0f)) d = (kvg_point){ 1.0f, 0.0f };
+    else d = (kvg_point){ d.x / len, d.y / len };
+    const float eps = 0.01f / cur->scale;
+    KVG_TRY(kvg__path_builder_move_to(out, q.x, q.y));
+    return kvg__path_builder_line_to(out, q.x + d.x * eps, q.y + d.y * eps);
+}
+
+// the path in [tags_base, len) dashed into out; kvg_false in *dashed: draw it solid
+static kvg_result kvg__dash_path(
+    const kvg__path_builder * const in,
+    kvg__path_builder * const out,
+    const kvg_stroke * const stroke,
+    const float scale,
+    kvg_bool * const dashed
+)
+{
+    *dashed = kvg_false;
+    const kvg_u32 n = (kvg_u32)stroke->dashes_len;
+    float sum = 0.0f;
+    for (kvg_u32 i = 0; i < n; i++)
+    {
+        if (!(stroke->dashes[i] >= 0.0f) || !isfinite(stroke->dashes[i])) return kvg_error;
+        sum += stroke->dashes[i];
+    }
+    // an odd list repeats to an even one
+    const kvg_u32 cycle = (n & 1u) ? 2u * n : n;
+    if (n & 1u) sum *= 2.0f;
+    // a pattern finer than a hundredth of a pixel is solid
+    if (!(sum * scale >= 0.01f) || !isfinite(stroke->dash_offset)) return kvg_ok;
+    *dashed = kvg_true;
+
+    float phase = fmodf(stroke->dash_offset, sum);
+    if (phase < 0.0f) phase += sum;
+    kvg_u32 first = 0;
+    while (phase >= stroke->dashes[first % n] && phase > 0.0f)
+    {
+        phase -= stroke->dashes[first % n];
+        first = (first + 1u) % cycle;
+    }
+    const float first_rem = stroke->dashes[first % n] - phase;
+    const kvg_bool dots = stroke->start_cap != kvg_cap_butt || stroke->end_cap != kvg_cap_butt;
+
+    hwds_size tag = in->tags_base;
+    hwds_size point = in->points_base;
+    const hwds_size tags_end = in->tags->len;
+    while (tag < tags_end)
+    {
+        const hwds_size subpath_tag = tag;
+        const hwds_size subpath_point = point;
+        const kvg_bool closed = (*kvg__path_tags_get(in->tags, tag) & kvg__path_tag_subpath_closed) != 0;
+        // the subpath's extent and its length
+        float length = 0.0f;
+        point++;
+        for (;;)
+        {
+            const kvg__path_tag t = *kvg__path_tags_get(in->tags, tag++);
+            point += t & kvg__path_tag_segment_mask;
+            if (t & kvg__path_tag_subpath_end) break;
+        }
+        kvg__dash_cursor cur;
+        kvg__dash_cursor_init(&cur, in->tags, in->points, subpath_tag, subpath_point, scale);
+        do { length = cur.start + kvg__dash_len(&cur); } while (kvg__dash_next(&cur));
+        kvg__dash_cursor_init(&cur, in->tags, in->points, subpath_tag, subpath_point, scale);
+
+        kvg_u32 i = first;
+        float rem = first_rem;
+        kvg_bool drawing = kvg_false;
+        if (closed && (i & 1u) == 0 && rem >= length)
+        {
+            // all of it one dash: still closed
+            KVG_TRY(kvg__dash_emit(&cur, out, 0.0f, length, &drawing));
+            KVG_TRY(kvg__path_builder_close(out));
+            continue;
+        }
+        // (a pattern too fine for the subpath's length draws it solid)
+        if (length / sum > 65536.0f)
+        {
+            KVG_TRY(kvg__dash_emit(&cur, out, 0.0f, length, &drawing));
+            if (closed) KVG_TRY(kvg__path_builder_close(out));
+            continue;
+        }
+        float pos = 0.0f;
+        // a closed subpath's first dash joins its last: drawn after it
+        float deferred = 0.0f;
+        if (closed && (i & 1u) == 0 && rem > 0.0f)
+        {
+            deferred = rem;
+            pos = rem;
+            i = (i + 1u) % cycle;
+            rem = stroke->dashes[i % n];
+        }
+        while (pos < length || (rem == 0.0f && pos <= length && (i & 1u) == 0))
+        {
+            const kvg_bool on = (i & 1u) == 0;
+            const float end = pos + rem;
+            if (on)
+            {
+                if (rem == 0.0f && !drawing)
+                {
+                    if (dots) KVG_TRY(kvg__dash_dot(&cur, out, pos));
+                }
+                else KVG_TRY(kvg__dash_emit(&cur, out, pos, fminf(end, length), &drawing));
+            }
+            if (end > length)
+            {
+                break;
+            }
+            pos = end;
+            i = (i + 1u) % cycle;
+            rem = stroke->dashes[i % n];
+            if (on) drawing = kvg_false;
+        }
+        if (deferred > 0.0f)
+        {
+            kvg__dash_cursor again;
+            kvg__dash_cursor_init(&again, in->tags, in->points, subpath_tag, subpath_point, scale);
+            KVG_TRY(kvg__dash_emit(&again, out, 0.0f, deferred, &drawing));
+        }
+        KVG_TRY(kvg__path_builder_finish(out));
+    }
+    return kvg_ok;
+}
+
 static void kvg__encoder_extend_path_bounds(
     kvg__encoder * const encoder,
     const kvg__path_builder * const builder,
@@ -4543,6 +4854,76 @@ static void kvg__encoder_extend_path_bounds(
     kvg_bounds_extend_point_in_place(&encoder->bounds, local.max);
 }
 
+// a dashed path: its fill (the path itself), then its stroke (the dashes)
+static kvg_result kvg__api_end_dashed_path(
+    kvg_api * const api,
+    kvg__path_builder * const builder,
+    kvg__path_builder * const dashes,
+    const kvg__scope * const scope,
+    const kvg_stroke * const solid,
+    const kvg_transform * const transform,
+    const kvg_transform * const brush_transform
+)
+{
+    KVG_TRY_GUARD(api, kvg__path_builder_finish(dashes));
+    const kvg_bool is_fill = kvg__scope_has_fill(scope);
+    const kvg_bool is_stroke = dashes->tags->len > 0;
+    const float opacity = scope->object_opacity < 1.0f ? scope->object_opacity : 1.0f;
+    // the two drawn as one, as kvg__encoder_draw does
+    const kvg_bool needs_layer = is_fill && is_stroke && (scope->object_mix != kvg_mix_normal || opacity < 1.0f);
+    const kvg_mix mix = needs_layer ? kvg_mix_normal : scope->object_mix;
+    const float draw_opacity = needs_layer ? 1.0f : opacity;
+
+    if (api->filter_depth > 0u) kvg__encoder_extend_path_bounds(&api->encoder, builder, transform, scope);
+    if (needs_layer) KVG_TRY_GUARD(api, kvg__encoder_begin_layer(&api->encoder, kvg_false));
+    if (is_fill)
+    {
+        KVG_TRY_GUARD(api, kvg__encoder_draw(
+            &api->encoder,
+            &(kvg__draw_desc){
+                .kind = kvg__coverage_tag_path,
+                .transform = transform,
+                .fill = scope->fill,
+                .fill_brush = scope->brushes[0],
+                .fill_brush_transform = brush_transform,
+                .mix = mix,
+                .opacity = draw_opacity,
+            }
+        ));
+        if (builder->tags != &builder->own_tags) api->encoder.paths_n++;
+        else KVG_TRY_GUARD(api, kvg__encoder_push_path(&api->encoder, builder->tags, builder->points));
+    }
+    else
+    {
+        kvg__path_builder_rollback(builder);
+    }
+    if (is_stroke)
+    {
+        KVG_TRY_GUARD(api, kvg__encoder_draw(
+            &api->encoder,
+            &(kvg__draw_desc){
+                .kind = kvg__coverage_tag_path,
+                .transform = transform,
+                .fill = kvg_fill_none,
+                .stroke = solid,
+                .stroke_brush = scope->brushes[1],
+                .stroke_brush_transform = brush_transform,
+                .mix = mix,
+                .opacity = draw_opacity,
+            }
+        ));
+        KVG_TRY_GUARD(api, kvg__encoder_push_path(&api->encoder, dashes->tags, dashes->points));
+    }
+    if (needs_layer)
+    {
+        kvg__layer * const layer = kvg__encoder_top_layer(&api->encoder);
+        layer->mix = scope->object_mix;
+        layer->opacity = opacity;
+        KVG_TRY_GUARD(api, kvg__encoder_end_layer(&api->encoder));
+    }
+    return kvg_ok;
+}
+
 static kvg_result kvg__api_end_path(kvg_api * const api)
 {
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_draw);
@@ -4558,15 +4939,25 @@ static kvg_result kvg__api_end_path(kvg_api * const api)
         kvg__path_builder_rollback(builder);
         return kvg_ok;
     }
-    if (kvg__stroke_has_dashes(&scope->stroke))
-    {
-        KVG_PANIC("dashes not yet supported");
-    }
-
     kvg_transform transform = scope->transform;
     kvg__api_to_target(api, &transform);
     kvg_transform brush_transform = transform;
     kvg_transform_inverse(&brush_transform);
+
+    kvg_stroke solid = scope->stroke;
+    solid.dashes_len = 0;
+    solid.dashes = KVG_NULL;
+    if (kvg__stroke_has_dashes(&scope->stroke))
+    {
+        KVG_TRY_GUARD(api, kvg__path_builder_finish(builder));
+        const float det = fabsf(transform.c[0] * transform.c[3] - transform.c[1] * transform.c[2]);
+        const float scale = det > 0.0f ? sqrtf(det) : 1.0f;
+        kvg__path_builder dashes;
+        kvg__path_builder_init(&dashes, &api->path_allocator);
+        kvg_bool dashed;
+        KVG_TRY_GUARD(api, kvg__dash_path(builder, &dashes, &scope->stroke, scale, &dashed));
+        if (dashed) return kvg__api_end_dashed_path(api, builder, &dashes, scope, &solid, &transform, &brush_transform);
+    }
 
     KVG_TRY_GUARD(api, kvg__encoder_draw(
         &api->encoder,
@@ -4576,7 +4967,7 @@ static kvg_result kvg__api_end_path(kvg_api * const api)
             .fill = scope->fill,
             .fill_brush = scope->brushes[0],
             .fill_brush_transform = &brush_transform,
-            .stroke = &scope->stroke,
+            .stroke = &solid,
             .stroke_brush = scope->brushes[1],
             .stroke_brush_transform = &brush_transform,
             .mix = scope->object_mix,

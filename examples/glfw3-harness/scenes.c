@@ -138,6 +138,61 @@ static void scene_strokes(const float t)
     }
 }
 
+// the strokes scene's curves dashed (the offset marching), then dashed closed shapes
+static void scene_dashes(const float t)
+{
+    const kvg_join joins[3] = { kvg_join_miter, kvg_join_round, kvg_join_bevel };
+    const kvg_cap caps[3] = { kvg_cap_butt, kvg_cap_round, kvg_cap_square };
+    float patterns[3][4] = { { 30, 12 }, { 0, 18 }, { 24, 8, 4, 8 } };
+    const kvg_size patterns_n[3] = { 2, 2, 4 };
+    for (int i = 0; i < 6; i++)
+    {
+        const float x = 60.0f + (float)(i % 3) * 320.0f;
+        const float y = 40.0f + (float)(i / 3) * 280.0f;
+        const kvg_stroke stroke = {
+            .width = 4.0f + 3.0f * (float)i,
+            .join = joins[i % 3],
+            .start_cap = caps[(i + i / 3) % 3],
+            .end_cap = caps[(i + i / 3) % 3],
+            .miter_limit = 4.0f,
+            .dashes = patterns[i % 3],
+            .dashes_len = patterns_n[i % 3],
+            .dash_offset = t * 40.0f,
+        };
+        kvg_set_stroke(&stroke);
+        kvg_set_fill(i < 3 ? kvg_fill_none : kvg_fill_non_zero);
+        kvg_set_fill_color(rgba(0.95f, 0.85f, 0.4f, 1));
+        kvg_set_stroke_color(rgba(0.15f, 0.2f, 0.45f, 1));
+        kvg_begin_path();
+        kvg_move_to(x + 20, y + 200);
+        kvg_line_to(x + 100, y + 20);
+        kvg_quad_to(x + 180, y + 120, x + 230, y + 30);
+        kvg_cubic_to(x + 260, y + 150, x + 120, y + 240, x + 200, y + 220);
+        kvg_end_path();
+    }
+    // closed: a circle, a star, a square under an opacity (its dashes wrap past the start)
+    float ring[] = { 18, 10 };
+    kvg_set_fill(kvg_fill_none);
+    kvg_set_stroke(&(kvg_stroke){ .width = 10.0f, .start_cap = kvg_cap_round, .end_cap = kvg_cap_round, .dashes = ring, .dashes_len = 2, .dash_offset = -t * 30.0f });
+    kvg_set_stroke_color(rgba(0.8f, 0.2f, 0.3f, 1));
+    circle_path(200, 800, 130);
+    float star[] = { 40, 15, 5, 15 };
+    kvg_set_stroke(&(kvg_stroke){ .width = 6.0f, .join = kvg_join_miter, .miter_limit = 10.0f, .dashes = star, .dashes_len = 4, .dash_offset = t * 30.0f });
+    kvg_set_stroke_color(rgba(0.1f, 0.5f, 0.3f, 1));
+    kvg_begin_path();
+    star_commands(520, 800, 140, 5, 2, t * 0.2f);
+    kvg_end_path();
+    float square[] = { 50, 20, 10 };
+    kvg_push_scope();
+    kvg_set_object_opacity(0.7f);
+    kvg_set_fill(kvg_fill_non_zero);
+    kvg_set_fill_color(rgba(0.3f, 0.6f, 0.9f, 1));
+    kvg_set_stroke(&(kvg_stroke){ .width = 14.0f, .join = kvg_join_round, .dashes = square, .dashes_len = 3, .dash_offset = t * 50.0f });
+    kvg_set_stroke_color(rgba(0.1f, 0.1f, 0.3f, 1));
+    rect_path(730, 680, 960, 920);
+    kvg_pop_scope();
+}
+
 // a few huge circles: more lines and tiles than the buffers start with
 static void scene_big(const float t)
 {
@@ -660,6 +715,7 @@ const harness_scene harness_scenes[] = {
     { "stars", "nonzero and even-odd stars (spinning)", scene_stars },
     { "circles", "400 small circles across tile edges", scene_circles },
     { "strokes", "stroked curves: joins, caps, widths", scene_strokes },
+    { "dashes", "dashed strokes: patterns, dots, offsets (marching), closed paths, a fill under an opacity", scene_dashes },
     { "big", "huge circles that overflow the first buffer sizes", scene_big },
     { "hdr", "colors above 1 (an RGBA8 target clamps them)", scene_hdr },
     { "images", "an atlas image at each quality and extend mode, tinted and rotated", scene_images },
