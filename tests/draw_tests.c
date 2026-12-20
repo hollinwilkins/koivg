@@ -45,7 +45,30 @@ static int target_h = 200;
 static float colors[MAX_DRAWS][4];
 static kvg_u32 colors_n;
 // each draw's external texture, for the composite (texels NULL: the atlas)
-static kvg__host_atlas_copy sources[MAX_DRAWS];
+// what the host reference samples (the GPU's textures, as the CPU backend
+// holds them)
+typedef struct atlas_copy
+{
+    const float * texels;
+    int width;
+    int height;
+} atlas_copy;
+
+static kvg__cpu_textures host;
+
+static void set_atlas(const atlas_copy a)
+{
+    host.atlas = a.texels;
+    host.atlas_width = a.width;
+    host.atlas_height = a.height;
+}
+
+static atlas_copy get_atlas(void)
+{
+    return (atlas_copy){ .texels = host.atlas, .width = host.atlas_width, .height = host.atlas_height };
+}
+
+static atlas_copy sources[MAX_DRAWS];
 
 static kvg_options options_for(const kvg_target_format format)
 {
@@ -247,9 +270,9 @@ static float * composite(const kvg__bump bump)
     float * const ramp = malloc(((size_t)info.gradient_texels_n + 1u) * 4u * sizeof(float));
     TEST_ASSERT_NOT_NULL(ramp);
     for (kvg_u32 i = 0; i < info.gradient_texels_n * 4u; i++) ramp[i] = half_to_float(halves[i]);
-    kvg__host_ramp = (kvg__host_ramp_copy){ .texels = ramp };
-    kvg__host_coverage = (kvg__host_coverage_copy){ .words = coverage_data };
-    kvg__host_paints = (kvg__host_paints_copy){ .texels = (const koi_u32_4 *)paints };
+    host.ramp = ramp;
+    host.coverage = coverage_data;
+    host.paints = (const koi_u32_4 *)paints;
 
     // unorm targets clamp what the shader writes, and what blending makes
     const kvg_bool unorm = api->options.target_format == kvg_target_format_rgba8;
@@ -269,7 +292,7 @@ static float * composite(const kvg__bump bump)
         while (s < bump.strips && strips[s].coverage_index < d) s++;
         firsts[d] = s;
     }
-    const kvg__host_atlas_copy atlas = kvg__host_atlas;
+    const atlas_copy atlas = get_atlas();
     for (kvg_u32 d = 0; d < info.draws_n; d++)
     {
         const kvg__paint paint = paints[d];
@@ -305,7 +328,7 @@ static float * composite(const kvg__bump bump)
                     for (kvg_u32 i = 0; i < width; i++)
                     {
                         float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
-                        if (rect) a = kvg__analytic_coverage(KVG_NULL, strip.alpha, koi_f32_2_make((float)(x + i) + 0.5f, (float)(y + r) + 0.5f), KVG_NULL, KVG_NULL, KVG_NULL);
+                        if (rect) a = kvg__cpu_analytic_coverage(&host, strip.alpha, koi_f32_2_make((float)(x + i) + 0.5f, (float)(y + r) + 0.5f));
                         cover[(size_t)(y + r) * target_w + x + i] = a;
                     }
                 }
@@ -349,7 +372,7 @@ static float * composite(const kvg__bump bump)
         TEST_ASSERT_TRUE(d < colors_n);
         const kvg_bool painted = (draw_tags[d] & kvg__draw_tag_kind_mask) != kvg__draw_tag_solid;
         const unsigned mix = (paint.t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
-        kvg__host_atlas = sources[d].texels != KVG_NULL ? sources[d] : atlas;
+        set_atlas(sources[d].texels != KVG_NULL ? sources[d] : atlas);
         for (kvg_u32 s = firsts[d]; s < firsts[d + 1u]; s++)
         {
             const kvg__strip strip = strips[s];
@@ -373,12 +396,12 @@ static float * composite(const kvg__bump bump)
                         const koi_f32_4 x0 = kvg__u32_4_as_f32_4(paint.t2);
                         const koi_f32_4 x1 = kvg__u32_4_as_f32_4(paint.t3);
                         const koi_f32_2 g = koi_f32_2_make(x0.x * px + x0.y * py + x0.z, x1.x * px + x1.y * py + x1.z);
-                        const koi_f32_4 c = kvg__paint_eval(paint.t0.x, d, g, KVG_NULL, KVG_NULL, KVG_NULL);
+                        const koi_f32_4 c = kvg__cpu_paint_eval(&host, paint.t0.x, d, g);
                         color_painted[0] = c.x, color_painted[1] = c.y, color_painted[2] = c.z, color_painted[3] = c.w;
                         color = color_painted;
                     }
                     float a = i < dense ? (float)((alphas[strip.alpha + i] >> (8u * r)) & 0xffu) / 255.0f : 1.0f;
-                    if (rect) a = kvg__analytic_coverage(KVG_NULL, strip.alpha, koi_f32_2_make(px, py), KVG_NULL, KVG_NULL, KVG_NULL);
+                    if (rect) a = kvg__cpu_analytic_coverage(&host, strip.alpha, koi_f32_2_make(px, py));
                     float * const p = &pixels[((size_t)(y + r) * target_w + x + i) * 4];
                     const koi_f32_4 out = kvg__fine_blend(
                         koi_f32_4_make(color[0], color[1], color[2], color[3]), a,
@@ -393,10 +416,10 @@ static float * composite(const kvg__bump bump)
     free(cover);
     free(boxes);
     free(firsts);
-    kvg__host_atlas = atlas;
-    kvg__host_ramp = (kvg__host_ramp_copy){0};
-    kvg__host_coverage = (kvg__host_coverage_copy){0};
-    kvg__host_paints = (kvg__host_paints_copy){0};
+    set_atlas(atlas);
+    host.ramp = NULL;
+    host.coverage = NULL;
+    host.paints = NULL;
     free(strips);
     free(alphas);
     free(draw_tags);
@@ -467,7 +490,7 @@ static void record_color(const kvg_color color)
         colors[colors_n][k] = c * a;
     }
     colors[colors_n][3] = a;
-    sources[colors_n] = (kvg__host_atlas_copy){0};
+    sources[colors_n] = (atlas_copy){0};
     colors_n++;
 }
 
@@ -494,7 +517,7 @@ static void rect_path(const float x0, const float y0, const float x1, const floa
 static void skip_draw(void)
 {
     TEST_ASSERT_TRUE(colors_n < MAX_DRAWS);
-    sources[colors_n] = (kvg__host_atlas_copy){0};
+    sources[colors_n] = (atlas_copy){0};
     colors_n++;
 }
 
@@ -808,11 +831,11 @@ static float * read_atlas(void)
         for (kvg_size i = 0; i < n; i++) texels[i] = half_to_float(raw[i]);
         free(raw);
     }
-    kvg__host_atlas = (kvg__host_atlas_copy){
+    set_atlas((atlas_copy){
         .texels = texels,
         .width = api->options.atlas_dimensions.x,
         .height = api->options.atlas_dimensions.y,
-    };
+    });
     return texels;
 }
 
@@ -918,7 +941,7 @@ void test_images(void)
 
     float * const atlas = read_atlas();
     float * const pixels = draw_and_check();
-    kvg__host_atlas = (kvg__host_atlas_copy){0};
+    set_atlas((atlas_copy){0});
 
     // nearest: texel (1, 0) magnified, premultiplied
     check_pixel(pixels, 14 + 7 + 3, 6 + 3, 50.0f / 255.0f, 215.0f / 255.0f, 97.0f / 255.0f, 1.0f);
@@ -933,7 +956,7 @@ void test_images(void)
 
 static koi_texture * external_texture(
     const koi_format format, const int width, const int height,
-    const float * const texels, kvg__host_atlas_copy * const copy
+    const float * const texels, atlas_copy * const copy
 )
 {
     koi_texture * texture = KVG_NULL;
@@ -953,11 +976,11 @@ static koi_texture * external_texture(
         TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_write(texture, 0, 0, raw, 0));
         free(raw);
     }
-    *copy = (kvg__host_atlas_copy){ .texels = texels, .width = width, .height = height };
+    *copy = (atlas_copy){ .texels = texels, .width = width, .height = height };
     return texture;
 }
 
-static void fill_texture(const kvg_texture * const texture, const kvg__host_atlas_copy source)
+static void fill_texture(const kvg_texture * const texture, const atlas_copy source)
 {
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_texture(texture));
     const kvg_u32 draw = colors_n;
@@ -994,7 +1017,7 @@ void test_external_textures(void)
     // 2x2, HDR
     const float b_texels[2 * 2 * 4] = { 3, 0.5f, 0, 1,  0, 2, 0.25f, 1,  0.5f, 0, 0.5f, 0.5f,  1, 1, 1, 1 };
 
-    kvg__host_atlas_copy a_copy, b_copy;
+    atlas_copy a_copy, b_copy;
     koi_texture * const a = external_texture(KOI_FORMAT_RGBA8_UNORM, 4, 3, a_texels, &a_copy);
     koi_texture * const b = external_texture(KOI_FORMAT_RGBA16_FLOAT, 2, 2, b_texels, &b_copy);
     const kvg_u32 id = upload_test_image();
@@ -1044,7 +1067,7 @@ void test_external_textures(void)
 
     float * const atlas = read_atlas();
     float * const pixels = draw_and_check();
-    kvg__host_atlas = (kvg__host_atlas_copy){0};
+    set_atlas((atlas_copy){0});
 
     // nearest: a's texel (1, 0)
     check_pixel(pixels, 70 + 10 + 5, 10 + 5, a_texels[4], a_texels[5], a_texels[6], a_texels[7]);
@@ -1073,7 +1096,7 @@ void test_external_texture_array_layer(void)
         TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_write(texture, 0, (uint32_t)layer, raw, 0));
     }
     // the composite reads layer 1 of the copy
-    const kvg__host_atlas_copy copy = { .texels = texels, .width = 2, .height = 2 };
+    const atlas_copy copy = { .texels = texels, .width = 2, .height = 2 };
     no_stroke();
 
     kvg_transform place = KVG_IDENTITY;
@@ -1309,11 +1332,9 @@ static float * read_masks(void)
     float * const texels = malloc(n * sizeof(float));
     for (kvg_size i = 0; i < n; i++) texels[i] = raw[i] / 255.0f;
     free(raw);
-    kvg__host_mask = (kvg__host_mask_copy){
-        .texels = texels,
-        .width = api->options.mask_atlas_dimensions.x,
-        .height = api->options.mask_atlas_dimensions.y,
-    };
+    host.masks = texels;
+    host.mask_width = api->options.mask_atlas_dimensions.x;
+    host.mask_height = api->options.mask_atlas_dimensions.y;
     return texels;
 }
 
@@ -1381,7 +1402,7 @@ void test_masks(void)
 
     float * const masks = read_masks();
     float * const pixels = draw_and_check();
-    kvg__host_mask = (kvg__host_mask_copy){0};
+    host.masks = NULL;
     TEST_ASSERT_EQUAL_UINT32(5, rect_strips());
 
     // nearest: texel (2, 0) (60) under the low mask, clear of the circle and
@@ -1411,7 +1432,8 @@ static void read_winds(void)
     windz_size curves_len, curves_capacity, rows_len, rows_capacity;
     const windz_piece * const curves = windz_bundle_get_curves(kvg_get_wind_bundle(), &curves_len, &curves_capacity);
     const windz_u32 * const rows = windz_bundle_get_rows(kvg_get_wind_bundle(), &rows_len, &rows_capacity);
-    kvg__host_wind = (kvg__host_wind_copy){ .points = &curves->p0.x, .rows = rows };
+    host.wind_points = &curves->p0.x;
+    host.wind_rows = rows;
 }
 
 // Wind shapes: a lens of quadratics, a circle of cubics, a square with a
@@ -1479,7 +1501,8 @@ void test_winds(void)
 
     read_winds();
     float * const pixels = draw_and_check();
-    kvg__host_wind = (kvg__host_wind_copy){0};
+    host.wind_points = NULL;
+    host.wind_rows = NULL;
     TEST_ASSERT_EQUAL_UINT32(4, rect_strips());
 
     // the lens' middle, the squares' rims, and their holes
@@ -1558,7 +1581,8 @@ void test_wind_star(void)
 
     read_winds();
     float * const pixels = draw_and_check();
-    kvg__host_wind = (kvg__host_wind_copy){0};
+    host.wind_points = NULL;
+    host.wind_rows = NULL;
     const windz_shape * const shape = windz_bundle_get_shape(kvg_get_wind_bundle(), star);
     TEST_ASSERT_NOT_NULL(shape);
 
@@ -1910,7 +1934,7 @@ static kvg_u32 continuing_passes(void)
 void test_coarse_textures(void)
 {
     float texels[2 * 2 * 4] = { 1, 0, 0, 1,  0, 1, 0, 1,  0, 0, 1, 1,  1, 1, 1, 1 };
-    kvg__host_atlas_copy copy_a, copy_b;
+    atlas_copy copy_a, copy_b;
     koi_texture * const ta = external_texture(KOI_FORMAT_RGBA16_FLOAT, 2, 2, texels, &copy_a);
     koi_texture * const tb = external_texture(KOI_FORMAT_RGBA16_FLOAT, 2, 2, texels, &copy_b);
     no_stroke();
@@ -2164,7 +2188,7 @@ void test_render_targets(void)
     check_pixel(pixels, 20, 20, 0.2f, 0.4f, 0.8f, 1.0f);
     free(pixels);
     free(masks);
-    kvg__host_mask = (kvg__host_mask_copy){0};
+    host.masks = NULL;
 
     release_api();
     atlas_layers = 1;
@@ -2309,7 +2333,7 @@ void test_layer_filter_with_texture(void)
 {
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
     float texels[4] = { 0, 1, 0, 1 };
-    kvg__host_atlas_copy copy;
+    atlas_copy copy;
     koi_texture * const green = external_texture(KOI_FORMAT_RGBA16_FLOAT, 1, 1, texels, &copy);
     no_stroke();
     TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());

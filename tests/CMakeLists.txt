@@ -3,6 +3,8 @@ project(tests)
 
 include(path_tests.cmake)
 include(encoder_tests.cmake)
+include(backend_tests.cmake)
+include(cpu_tests.cmake)
 include(brush_tests.cmake)
 include(path_tag_scan_tests.cmake)
 include(coverage_tag_scan_tests.cmake)

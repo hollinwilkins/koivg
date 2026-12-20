@@ -32,6 +32,9 @@
 //                     sorted (default 9: segments past 256 tiles; 0: none)
 //   --no-subgroups    the per-draw sort's workgroup kernels, not its 32-wide
 //                     subgroup ones
+//   --cpu             render on the CPU (kvg_backend_cpu); koi only shows
+//                     it. With --profile: each CPU stage's time a frame
+//   --threads N       with --cpu: on N threads (kvg_cpu_pool; default 1)
 //   --coarse          every draw by coarse rendering
 //   --kernel-fine     coarse's fine as a kernel and a copy, even where it
 //                     could run in the render pass
@@ -45,6 +48,7 @@
 // framebuffer, 1024x1024 on a 2x display).
 
 #define KOIVG_IMPLEMENTATION
+#define KVG_CPU_POOL
 #define MEMS_IMPLEMENTATION
 #define HWDS_IMPLEMENTATION
 #define HWRP_IMPLEMENTATION
@@ -127,6 +131,44 @@ static void gl_load(void ** const fn, const char * const name)
 }
 #define GL_LOAD(name) gl_load((void **)&gl.name, "gl" #name)
 
+// the frame rendered on the CPU (--cpu)
+static kvg_bool harness_cpu;
+
+static uint16_t float_to_half(const float f)
+{
+    union { float f; uint32_t u; } v = { f };
+    const uint32_t sign = (v.u >> 16) & 0x8000u;
+    const int e = (int)((v.u >> 23) & 0xffu) - 127 + 15;
+    uint32_t m = v.u & 0x7fffffu;
+    if (e >= 31) return (uint16_t)(sign | 0x7c00u);
+    if (e <= 0)
+    {
+        if (e < -10) return (uint16_t)sign;
+        m |= 0x800000u;
+        return (uint16_t)(sign | ((m >> (14 - e)) + ((m >> (13 - e)) & 1u)));
+    }
+    return (uint16_t)(sign | (((uint32_t)e << 10) + (m >> 13) + ((m >> 12) & 1u)));
+}
+
+// the target's pixels: RGBA16F (half) or RGBA8
+static int read_target(void * const pixels, const kvg_bool half)
+{
+    if (!harness_cpu) return koi_texture_read(kvg_get_target(), 0, 0, pixels, 0) == KOI_SUCCESS;
+    kvg_pixels p;
+    if (kvg_get_target_pixels(&p) != kvg_ok) return 0;
+    for (uint32_t y = 0; y < HARNESS_SIZE; y++)
+    {
+        for (uint32_t x = 0; x < HARNESS_SIZE * 4u; x++)
+        {
+            const float v = p.data[(size_t)y * p.stride + x];
+            const size_t i = (size_t)y * HARNESS_SIZE * 4u + x;
+            if (half) ((uint16_t *)pixels)[i] = float_to_half(v);
+            else ((uint8_t *)pixels)[i] = (uint8_t)(v <= 0.0f ? 0.0f : v >= 1.0f ? 255.0f : v * 255.0f + 0.5f);
+        }
+    }
+    return 1;
+}
+
 typedef struct blitter
 {
     GLuint texture;
@@ -158,9 +200,9 @@ static void blitter_init(blitter * const b, const kvg_bool half)
 
 // the target's row 0 is the image's top: uploaded as GL's row 0 (its
 // bottom), so the blit flips it
-static int blitter_present(blitter * const b, koi_texture * const target, const int width, const int height)
+static int blitter_present(blitter * const b, const int width, const int height)
 {
-    if (koi_texture_read(target, 0, 0, b->pixels, 0) != KOI_SUCCESS)
+    if (!read_target(b->pixels, b->half))
     {
         fprintf(stderr, "glfw3-harness: reading the target: %s\n", koi_get_error_string());
         return 0;
@@ -274,11 +316,11 @@ static int write_png_rows(FILE * const file, const void * const pixels, const kv
     return 1;
 }
 
-static int write_png(const char * const path, koi_texture * const target, const kvg_bool half)
+static int write_png(const char * const path, const kvg_bool half)
 {
     void * const pixels = malloc((size_t)HARNESS_SIZE * HARNESS_SIZE * (half ? 8u : 4u));
     FILE * const file = fopen(path, "wb");
-    int ok = pixels != NULL && file != NULL && koi_texture_read(target, 0, 0, pixels, 0) == KOI_SUCCESS;
+    int ok = pixels != NULL && file != NULL && read_target(pixels, half);
     if (ok) ok = write_png_rows(file, pixels, half);
     if (file != NULL && fclose(file) != 0) ok = 0;
     free(pixels);
@@ -331,7 +373,7 @@ static int present(harness * const h)
 {
     int width, height;
     glfwGetFramebufferSize(h->window, &width, &height);
-    if (!blitter_present(&h->blit, kvg_get_target(), width, height))
+    if (!blitter_present(&h->blit, width, height))
     {
         return 0;
     }
@@ -367,9 +409,59 @@ static int compare_entries(const void * const a, const void * const b)
     return x > y ? -1 : x < y;
 }
 
+// --cpu --profile: each stage's time, from the CPU backend's stage hook
+typedef struct cpu_profile
+{
+    double last;
+    profile_entry entries[16];
+    size_t entries_n;
+} cpu_profile;
+
+static void cpu_stage_done(void * const user, const char * const stage)
+{
+    cpu_profile * const p = (cpu_profile *)user;
+    const double t = now_ms();
+    size_t e = 0;
+    while (e < p->entries_n && strcmp(p->entries[e].name, stage) != 0) e++;
+    if (e == p->entries_n && p->entries_n < 16) p->entries[p->entries_n++] = (profile_entry){ .name = stage };
+    if (e < p->entries_n)
+    {
+        p->entries[e].ms += t - p->last;
+        p->entries[e].count++;
+    }
+    p->last = t;
+}
+
+static int profile_cpu_scene(harness * const h, const harness_scene * const scene, const long first_frame)
+{
+    const kvg_color background = { .c = { 1.0f, 1.0f, 1.0f, 1.0f } };
+    kvg_api * const api = kvg_get_api();
+    cpu_profile p = {0};
+    api->cpu.stage_done = cpu_stage_done;
+    api->cpu.stage_user = &p;
+    double total = 0.0;
+    for (long frame = 0; frame < h->profile; frame++)
+    {
+        if (kvg_begin_frame() != kvg_ok || kvg_clear(background) != kvg_ok) return 0;
+        scene->draw((float)(first_frame + frame) / 60.0f);
+        p.last = now_ms();
+        const double start = p.last;
+        if (kvg_end_frame() != kvg_ok) return 0;
+        total += now_ms() - start;
+    }
+    api->cpu.stage_done = NULL;
+    printf("%s: CPU render %.3f ms a frame (%ld frames)\n", scene->name, total / (double)h->profile, h->profile);
+    for (size_t e = 0; e < p.entries_n; e++)
+    {
+        printf("  %8.3f ms %5.1f%%  %s\n", p.entries[e].ms / (double)h->profile, 100.0 * p.entries[e].ms / total, p.entries[e].name);
+    }
+    return 1;
+}
+
 // the GPU time of a scene's frames, by kernel and render pass (see --profile)
 static int profile_scene(harness * const h, const harness_scene * const scene, const long first_frame)
 {
+    if (harness_cpu) return profile_cpu_scene(h, scene, first_frame);
     const kvg_color background = { .c = { 1.0f, 1.0f, 1.0f, 1.0f } };
     const uint32_t capacity = 2048;
     koi_profile_record * const records = malloc(capacity * sizeof(koi_profile_record));
@@ -506,7 +598,7 @@ static int run_scene(harness * const h, const harness_scene * const scene)
     {
         char path[1024];
         snprintf(path, sizeof(path), "%s/%s.png", h->out, scene->name);
-        if (!write_png(path, kvg_get_target(), h->format == kvg_target_format_rgba16f)) return 0;
+        if (!write_png(path, h->format == kvg_target_format_rgba16f)) return 0;
         printf("glfw3-harness: wrote %s\n", path);
     }
     return 1;
@@ -514,6 +606,8 @@ static int run_scene(harness * const h, const harness_scene * const scene)
 
 int main(int argc, char ** argv)
 {
+    kvg_u32 cpu_threads = 1u;
+    kvg_cpu_pool * pool = NULL;
     harness h = { .frames = -1 };
     const harness_scene * scenes[MAX_SCENES];
     int scenes_n = 0;
@@ -581,6 +675,14 @@ int main(int argc, char ** argv)
         else if (strcmp(argv[i], "--radix") == 0)
         {
             radix = kvg_true;
+        }
+        else if (strcmp(argv[i], "--cpu") == 0)
+        {
+            harness_cpu = kvg_true;
+        }
+        else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc)
+        {
+            cpu_threads = (kvg_u32)atoi(argv[++i]);
         }
         else if (strcmp(argv[i], "--coarse") == 0)
         {
@@ -664,12 +766,23 @@ int main(int argc, char ** argv)
     }
     if (h.format == kvg_target_format_default) h.format = kvg_target_format_rgba16f;
 
+    if (harness_cpu && cpu_threads > 1u && kvg_cpu_pool_create(cpu_threads, &pool) != kvg_ok)
+    {
+        fprintf(stderr, "glfw3-harness: making %u threads failed\n", (unsigned)cpu_threads);
+        return 1;
+    }
     kvg_options options = {
+        .run_jobs = pool != NULL ? kvg_cpu_pool_run : NULL,
+        .run_jobs_user = pool,
+        .cpu_threads = cpu_threads,
         .max_dimensions = { .x = HARNESS_SIZE, .y = HARNESS_SIZE },
         .target_format = h.format,
         .overflow_policy = policy,
         // the filters scene's blurred and shadowed layers
         .max_filter_layers = 8,
+        .backend = harness_cpu ? kvg_backend_cpu : kvg_backend_koi,
+        // the CPU's whole frame (streams to strips) lives in the frame arena
+        .frame_capacity = harness_cpu ? (kvg_size)1024 * 1024 * 1024 : 0,
     };
     kvg_api * api = NULL;
     if (kvg_api_init_alloc(&api, &options, &mems_system_allocator) != kvg_ok)
@@ -688,7 +801,8 @@ int main(int argc, char ** argv)
         coarse ? ", all coarse" : "", api->device.pls ? ", fine in the render pass" : "",
         api->device.radix_sort ? "by radix" : api->device.segsort_subgroups ? "per draw (subgroups" : "per draw (workgroups");
     if (!api->device.radix_sort && api->device.segsort_hybrid_bin != 0u) printf(", hybrid from bucket %u", (unsigned)api->device.segsort_hybrid_bin);
-    printf("%s\n", api->device.radix_sort ? "" : ")");
+    printf("%s%s\n", api->device.radix_sort ? "" : ")", harness_cpu ? "; rendered on the CPU" : "");
+    if (harness_cpu) printf("glfw3-harness: %u CPU thread%s\n", (unsigned)cpu_threads, cpu_threads == 1u ? "" : "s");
 
     int status = 0;
     if (!h.headless) blitter_init(&h.blit, h.format == kvg_target_format_rgba16f);
@@ -700,6 +814,7 @@ int main(int argc, char ** argv)
 
     free(h.blit.pixels);
     kvg_api_deinit_alloc(api, &mems_system_allocator);
+    kvg_cpu_pool_destroy(pool);
     koi_context_destroy(context);
     if (h.window != NULL) glfwDestroyWindow(h.window);
     if (!h.headless) glfwTerminate();
