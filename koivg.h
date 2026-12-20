@@ -2278,8 +2278,15 @@ typedef struct kvg__filter_layer
 typedef struct kvg__path_builder
 {
     mems_allocator allocator;
-    kvg__path_tags tags;
-    kvg__points points;
+    kvg__path_tags own_tags;
+    kvg__points own_points;
+    // the lists it writes: its own, or an encoder's streams (a drawn path's
+    // tags and points go straight there, from tags_base and points_base)
+    kvg__path_tags * tags;
+    kvg__points * points;
+    mems_allocator * lists_allocator;
+    hwds_size tags_base;
+    hwds_size points_base;
     kvg__path_builder_state state;
     kvg__path_tag * subpath_start;
     kvg_point * start_point;
@@ -2987,6 +2994,10 @@ static kvg_result kvg__path_builder_cubic_to(
 );
 
 static kvg_result kvg__path_builder_close(kvg__path_builder * builder);
+static kvg_result kvg__path_builder_init_into(kvg__path_builder * builder, kvg__encoder * encoder);
+static hwds_size kvg__path_builder_tags_n(const kvg__path_builder * builder);
+static kvg_point * kvg__path_builder_last_point(const kvg__path_builder * builder);
+static void kvg__path_builder_rollback(kvg__path_builder * builder);
 
 static kvg_result kvg__path_builder_subpath_finish(kvg__path_builder * builder);
 
@@ -4397,10 +4408,14 @@ KVG_EXPORT kvg_result kvg_begin_path()
     KVG_TRY(kvg__api_push_scope_kind(api, kvg__scope_kind_path));
 
     mems_bump_reset(&api->path_arena);
-    kvg__path_builder_init(
-        &api->path_builder,
-        &api->path_allocator
-    );
+    if (api->cache != KVG_NULL)
+    {
+        kvg__path_builder_init(&api->path_builder, &api->path_allocator);
+    }
+    else
+    {
+        KVG_TRY_GUARD(api, kvg__path_builder_init_into(&api->path_builder, &api->encoder));
+    }
     kvg__api_set_state(kvg__api_state_draw);
     kvg__api_set_draw_state(kvg__api_state_draw_path);
 
@@ -4410,19 +4425,15 @@ KVG_EXPORT kvg_result kvg_begin_path()
 // the path's points' bounds, padded for a stroke, onto the target
 static void kvg__encoder_extend_path_bounds(
     kvg__encoder * const encoder,
-    kvg__points * const points,
+    const kvg__path_builder * const builder,
     const kvg_transform * const transform,
     const kvg__scope * const scope
 )
 {
     kvg_bounds local = { { INFINITY, INFINITY }, { -INFINITY, -INFINITY } };
-    kvg__points_segment_iter iter;
-    kvg__points_segment_iter_init(&iter, points);
-    hwds_size len;
-    kvg_point * items;
-    while (kvg__points_segment_iter_next(&iter, &len, &items))
+    for (hwds_size i = builder->points_base; i < builder->points->len; i++)
     {
-        for (hwds_size i = 0; i < len; i++) kvg_bounds_extend_point_in_place(&local, items[i]);
+        kvg_bounds_extend_point_in_place(&local, *kvg__points_get(builder->points, i));
     }
     if (!(local.min.x <= local.max.x)) return;
     if (kvg__scope_has_stroke(scope))
@@ -4446,16 +4457,17 @@ static kvg_result kvg__api_end_path(kvg_api * const api)
     kvg__api_set_state(kvg__api_state_frame);
     kvg__api_set_draw_state(kvg__api_state_draw_init);
 
-    if (api->path_builder.tags.len == 0) return kvg_ok;
-
+    kvg__path_builder * const builder = &api->path_builder;
     const kvg__scope * const scope = kvg__api_get_current_scope();
+    if (kvg__path_builder_tags_n(builder) == 0 || (!kvg__scope_has_fill(scope) && !kvg__scope_has_stroke(scope)) || !(scope->object_opacity > 0.0f))
+    {
+        kvg__path_builder_rollback(builder);
+        return kvg_ok;
+    }
     if (kvg__stroke_has_dashes(&scope->stroke))
     {
         KVG_PANIC("dashes not yet supported");
     }
-
-    if (!kvg__scope_has_fill(scope) && !kvg__scope_has_stroke(scope)) return kvg_ok;
-    if (!(scope->object_opacity > 0.0f)) return kvg_ok;
 
     kvg_transform transform = scope->transform;
     kvg__api_to_target(api, &transform);
@@ -4478,14 +4490,12 @@ static kvg_result kvg__api_end_path(kvg_api * const api)
         }
     ));
 
-    KVG_TRY_GUARD(api, kvg__path_builder_finish(&api->path_builder));
-    kvg__encoder_extend_path_bounds(&api->encoder, &api->path_builder.points, &transform, scope);
-
-    KVG_TRY_GUARD(api, kvg__encoder_push_path(
-        &api->encoder,
-        &api->path_builder.tags,
-        &api->path_builder.points
-    ));
+    KVG_TRY_GUARD(api, kvg__path_builder_finish(builder));
+    // the bounds are a filtered layer's extent: outside one, nothing reads them
+    if (api->filter_depth > 0u) kvg__encoder_extend_path_bounds(&api->encoder, builder, &transform, scope);
+    // written into the streams already, or (a cache's own lists) copied in
+    if (builder->tags != &builder->own_tags) api->encoder.paths_n++;
+    else KVG_TRY_GUARD(api, kvg__encoder_push_path(&api->encoder, builder->tags, builder->points));
 
     return kvg_ok;
 }
@@ -4616,7 +4626,7 @@ static kvg_point kvg__api_pen(kvg_api * const api)
 {
     const kvg__path_builder * const builder = &api->path_builder;
     if (builder->state == kvg__path_builder_state_init && builder->start_point != KVG_NULL) return *builder->start_point;
-    const kvg_point * const last = kvg__points_get_last(&builder->points);
+    const kvg_point * const last = kvg__path_builder_last_point(builder);
     return last != KVG_NULL ? *last : (kvg_point){ 0.0f, 0.0f };
 }
 
@@ -5087,8 +5097,47 @@ static kvg_result kvg__path_builder_init(
     *builder = (kvg__path_builder){
         .allocator = *allocator,
     };
+    builder->tags = &builder->own_tags;
+    builder->points = &builder->own_points;
+    builder->lists_allocator = &builder->allocator;
 
     return kvg_ok;
+}
+
+// a builder writing into the encoder's streams, after the path's tag
+static kvg_result kvg__path_builder_init_into(kvg__path_builder * const builder, kvg__encoder * const encoder)
+{
+    kvg__path_tag * const path_tag = kvg__path_tags_append_alloc(&encoder->path_tags, &encoder->allocator);
+    if (path_tag == KVG_NULL) return kvg_alloc;
+    *path_tag = kvg__path_tag_path;
+    *builder = (kvg__path_builder){
+        .tags = &encoder->path_tags,
+        .points = &encoder->points,
+        .lists_allocator = &encoder->allocator,
+        .tags_base = encoder->path_tags.len,
+        .points_base = encoder->points.len,
+    };
+    return kvg_ok;
+}
+
+// its tags (this path's)
+static hwds_size kvg__path_builder_tags_n(const kvg__path_builder * const builder)
+{
+    return builder->tags->len - builder->tags_base;
+}
+
+// the last of this path's points (KVG_NULL: none yet)
+static kvg_point * kvg__path_builder_last_point(const kvg__path_builder * const builder)
+{
+    return builder->points->len > builder->points_base ? kvg__points_get_last(builder->points) : KVG_NULL;
+}
+
+// a path written into the encoder undone (not drawn): its tag too
+static void kvg__path_builder_rollback(kvg__path_builder * const builder)
+{
+    if (builder->tags == &builder->own_tags) return;
+    builder->tags->len = builder->tags_base - 1u;
+    builder->points->len = builder->points_base;
 }
 
 static kvg_result kvg__path_builder_move_to(
@@ -5102,7 +5151,7 @@ static kvg_result kvg__path_builder_move_to(
     {
         case kvg__path_builder_state_init:
         {
-            kvg_point * const add_point = kvg__points_append_alloc(&builder->points, &builder->allocator);
+            kvg_point * const add_point = kvg__points_append_alloc(builder->points, builder->lists_allocator);
             if (add_point == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
             *add_point = (kvg_point){ x0, y0 };
             builder->start_point = add_point;
@@ -5110,7 +5159,7 @@ static kvg_result kvg__path_builder_move_to(
         } break;
         case kvg__path_builder_state_move_to:
         {
-            kvg_point * const last_point = kvg__points_get_last(&builder->points);
+            kvg_point * const last_point = kvg__path_builder_last_point(builder);
             KVG_ASSERT(last_point != KVG_NULL);
             *last_point = (kvg_point){ x0, y0 };
         } break;
@@ -5118,7 +5167,7 @@ static kvg_result kvg__path_builder_move_to(
         {
             KVG_TRY(kvg__path_builder_subpath_finish(builder));
 
-            kvg_point * const add_point = kvg__points_append_alloc(&builder->points, &builder->allocator);
+            kvg_point * const add_point = kvg__points_append_alloc(builder->points, builder->lists_allocator);
             if (add_point == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
             *add_point = (kvg_point){ x0, y0 };
             builder->start_point = add_point;
@@ -5154,19 +5203,19 @@ static kvg_result kvg__path_builder_line_to(
         case kvg__path_builder_state_move_to:
         case kvg__path_builder_state_draw:
         {
-            const kvg_point * const last_point = kvg__points_get_last(&builder->points);
+            const kvg_point * const last_point = kvg__path_builder_last_point(builder);
 
             if (kvg_point_equal((kvg_point){ x1, y1 }, *last_point)) return kvg_ok;
 
-            kvg__path_tag * const add_tag = kvg__path_tags_append_alloc(&builder->tags, &builder->allocator);
-            kvg_point * const add_point = kvg__points_append_alloc(&builder->points, &builder->allocator);
+            kvg__path_tag * const add_tag = kvg__path_tags_append_alloc(builder->tags, builder->lists_allocator);
+            kvg_point * const add_point = kvg__points_append_alloc(builder->points, builder->lists_allocator);
 
             if (add_tag == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
             if (add_point == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
 
             if (builder->state == kvg__path_builder_state_move_to)
             {
-                builder->subpath_start = kvg__path_tags_get_last(&builder->tags);
+                builder->subpath_start = kvg__path_tags_get_last(builder->tags);
                 builder->state = kvg__path_builder_state_draw;
             }
 
@@ -5204,16 +5253,16 @@ static kvg_result kvg__path_builder_quad_to(
         case kvg__path_builder_state_move_to:
         case kvg__path_builder_state_draw:
         {
-            const kvg_point * const last_point = kvg__points_get_last(&builder->points);
+            const kvg_point * const last_point = kvg__path_builder_last_point(builder);
 
             if (
                 kvg_point_equal((kvg_point){ x1, y1 }, *last_point) &&
                 kvg_point_equal((kvg_point){ x2, y2 }, *last_point)
             ) return kvg_ok;
 
-            kvg__path_tag * const add_tag = kvg__path_tags_append_alloc(&builder->tags, &builder->allocator);
-            kvg_point * const add_point1 = kvg__points_append_alloc(&builder->points, &builder->allocator);
-            kvg_point * const add_point2 = kvg__points_append_alloc(&builder->points, &builder->allocator);
+            kvg__path_tag * const add_tag = kvg__path_tags_append_alloc(builder->tags, builder->lists_allocator);
+            kvg_point * const add_point1 = kvg__points_append_alloc(builder->points, builder->lists_allocator);
+            kvg_point * const add_point2 = kvg__points_append_alloc(builder->points, builder->lists_allocator);
 
             if (add_tag == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
             if (add_point1 == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
@@ -5221,7 +5270,7 @@ static kvg_result kvg__path_builder_quad_to(
 
             if (builder->state == kvg__path_builder_state_move_to)
             {
-                builder->subpath_start = kvg__path_tags_get_last(&builder->tags);
+                builder->subpath_start = kvg__path_tags_get_last(builder->tags);
                 builder->state = kvg__path_builder_state_draw;
             }
 
@@ -5261,7 +5310,7 @@ static kvg_result kvg__path_builder_cubic_to(
         case kvg__path_builder_state_move_to:
         case kvg__path_builder_state_draw:
         {
-            const kvg_point * const last_point = kvg__points_get_last(&builder->points);
+            const kvg_point * const last_point = kvg__path_builder_last_point(builder);
 
             if (
                 kvg_point_equal((kvg_point){ x1, y1 }, *last_point) &&
@@ -5269,10 +5318,10 @@ static kvg_result kvg__path_builder_cubic_to(
                 kvg_point_equal((kvg_point){ x3, y3 }, *last_point)
             ) return kvg_ok;
 
-            kvg__path_tag * const add_tag = kvg__path_tags_append_alloc(&builder->tags, &builder->allocator);
-            kvg_point * const add_point1 = kvg__points_append_alloc(&builder->points, &builder->allocator);
-            kvg_point * const add_point2 = kvg__points_append_alloc(&builder->points, &builder->allocator);
-            kvg_point * const add_point3 = kvg__points_append_alloc(&builder->points, &builder->allocator);
+            kvg__path_tag * const add_tag = kvg__path_tags_append_alloc(builder->tags, builder->lists_allocator);
+            kvg_point * const add_point1 = kvg__points_append_alloc(builder->points, builder->lists_allocator);
+            kvg_point * const add_point2 = kvg__points_append_alloc(builder->points, builder->lists_allocator);
+            kvg_point * const add_point3 = kvg__points_append_alloc(builder->points, builder->lists_allocator);
 
             if (add_tag == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
             if (add_point1 == KVG_NULL) KVG_SET_ERROR(builder, kvg_alloc);
@@ -5281,7 +5330,7 @@ static kvg_result kvg__path_builder_cubic_to(
 
             if (builder->state == kvg__path_builder_state_move_to)
             {
-                builder->subpath_start = kvg__path_tags_get_last(&builder->tags);
+                builder->subpath_start = kvg__path_tags_get_last(builder->tags);
                 builder->state = kvg__path_builder_state_draw;
             }
 
@@ -5304,7 +5353,7 @@ static kvg_result kvg__path_builder_close(kvg__path_builder * const builder)
     {
         case kvg__path_builder_state_draw:
         {
-            const kvg_point * const last_point = kvg__points_get_last(&builder->points);
+            const kvg_point * const last_point = kvg__path_builder_last_point(builder);
 
             KVG_ASSERT(last_point != KVG_NULL);
             KVG_ASSERT(builder->subpath_start != KVG_NULL);
@@ -5336,7 +5385,7 @@ static kvg_result kvg__path_builder_subpath_finish(kvg__path_builder * const bui
     {
         case kvg__path_builder_state_draw:
         {
-            kvg__path_tag * const subpath_end = kvg__path_tags_get_last(&builder->tags);
+            kvg__path_tag * const subpath_end = kvg__path_tags_get_last(builder->tags);
 
             KVG_ASSERT(builder->subpath_start != KVG_NULL);
             KVG_ASSERT(subpath_end != KVG_NULL);
@@ -5345,13 +5394,13 @@ static kvg_result kvg__path_builder_subpath_finish(kvg__path_builder * const bui
             *subpath_end |= kvg__path_tag_subpath_end;
 
             builder->subpath_start = KVG_NULL;
-            builder->start_point = kvg__points_get_last(&builder->points);
+            builder->start_point = kvg__path_builder_last_point(builder);
             builder->state = kvg__path_builder_state_init;
         } break;
         case kvg__path_builder_state_init: break;
         case kvg__path_builder_state_move_to:
         {
-            builder->points.len--;
+            builder->points->len--;
             builder->start_point = KVG_NULL;
             builder->state = kvg__path_builder_state_init;
         } break;
@@ -11399,7 +11448,7 @@ static kvg_result kvg__api_end_clip_path(kvg_api * const api)
     kvg__api_set_state(kvg__api_state_frame);
     kvg__api_set_draw_state(kvg__api_state_draw_init);
 
-    if (api->path_builder.tags.len == 0) return kvg__api_empty_clip(api);
+    if (kvg__path_builder_tags_n(&api->path_builder) == 0) return kvg__api_empty_clip(api);
 
     const kvg__scope * const scope = kvg__api_get_current_scope();
     kvg_transform transform = scope->transform;
@@ -11407,7 +11456,7 @@ static kvg_result kvg__api_end_clip_path(kvg_api * const api)
     const kvg_fill_kind fill = scope->fill == kvg_fill_even_odd ? kvg_fill_even_odd : kvg_fill_non_zero;
     KVG_TRY_GUARD(api, kvg__encoder_begin_clip_path(&api->encoder, &transform, fill));
     KVG_TRY_GUARD(api, kvg__path_builder_finish(&api->path_builder));
-    KVG_TRY_GUARD(api, kvg__encoder_push_path(&api->encoder, &api->path_builder.tags, &api->path_builder.points));
+    KVG_TRY_GUARD(api, kvg__encoder_push_path(&api->encoder, api->path_builder.tags, api->path_builder.points));
     return kvg_ok;
 }
 
@@ -11631,6 +11680,9 @@ static kvg_bool kvg__api_cache_begin(
     kvg__api_cache_free(api, state);
     *state = (kvg_cache_state){ .kind = kind, .is_stroke = stroke, .strike = strike, .id = KVG__CACHE_EMPTY };
     if (kvg_begin_path() != kvg_ok) return kvg_false;
+    // built in its own lists (it's drawn later, not as this path)
+    kvg__path_builder_rollback(&api->path_builder);
+    kvg__path_builder_init(&api->path_builder, &api->path_allocator);
     // the path is in its own units
     kvg__api_get_current_scope()->transform = (kvg_transform)KVG_IDENTITY;
     api->cache = state;
@@ -11675,7 +11727,7 @@ static kvg_result kvg__api_end_cache(kvg_api * const api)
     const kvg__scope path_scope = *kvg__api_get_current_scope();
     float x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
     kvg__points_segment_iter iter;
-    kvg__points_segment_iter_init(&iter, &api->path_builder.points);
+    kvg__points_segment_iter_init(&iter, api->path_builder.points);
     hwds_size len;
     kvg_point * points;
     while (kvg__points_segment_iter_next(&iter, &len, &points))
@@ -18229,6 +18281,210 @@ static void * kvg__cpu_alloc(kvg__cpu * const cpu, const kvg_size bytes)
 
 #define KVG__CPU_NEW(cpu, TYPE, n) ((TYPE *)kvg__cpu_alloc((cpu), (kvg_size)(n) * sizeof(TYPE)))
 
+// 4 floats: a pixel column's 4 rows of one channel
+#if defined(__GNUC__) || defined(__clang__)
+typedef float kvg__f4 __attribute__((vector_size(16)));
+typedef unsigned kvg__u4 __attribute__((vector_size(16)));
+static inline kvg__f4 kvg__f4_splat(const float v) { return (kvg__f4){ v, v, v, v }; }
+static inline kvg__f4 kvg__f4_make(const float a, const float b, const float c, const float d) { return (kvg__f4){ a, b, c, d }; }
+static inline kvg__f4 kvg__f4_add(const kvg__f4 a, const kvg__f4 b) { return a + b; }
+static inline kvg__f4 kvg__f4_sub(const kvg__f4 a, const kvg__f4 b) { return a - b; }
+static inline kvg__f4 kvg__f4_mul(const kvg__f4 a, const kvg__f4 b) { return a * b; }
+// a column's 4 alpha bytes (a row each) as coverage
+static inline kvg__f4 kvg__f4_alphas(const kvg_u32 w)
+{
+    const kvg__u4 b = ((kvg__u4){ w, w, w, w } >> (kvg__u4){ 0u, 8u, 16u, 24u }) & 0xffu;
+    return __builtin_convertvector(b, kvg__f4) * (1.0f / 255.0f);
+}
+#else
+typedef struct kvg__f4 { float v[4]; } kvg__f4;
+static kvg__f4 kvg__f4_splat(const float v) { kvg__f4 r = { { v, v, v, v } }; return r; }
+static kvg__f4 kvg__f4_make(const float a, const float b, const float c, const float d) { kvg__f4 r = { { a, b, c, d } }; return r; }
+static kvg__f4 kvg__f4_add(const kvg__f4 a, const kvg__f4 b) { kvg__f4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] + b.v[i]; return r; }
+static kvg__f4 kvg__f4_sub(const kvg__f4 a, const kvg__f4 b) { kvg__f4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] - b.v[i]; return r; }
+static kvg__f4 kvg__f4_mul(const kvg__f4 a, const kvg__f4 b) { kvg__f4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] * b.v[i]; return r; }
+static kvg__f4 kvg__f4_alphas(const kvg_u32 w)
+{
+    kvg__f4 r;
+    for (int i = 0; i < 4; i++) r.v[i] = (float)((w >> (8u * (unsigned)i)) & 0xffu) * (1.0f / 255.0f);
+    return r;
+}
+#endif
+
+// a 4 x 4 transpose: 4 channels of 4 rows <-> 4 rows of RGBA
+#if defined(__GNUC__) || defined(__clang__)
+static inline void kvg__f4_transpose(kvg__f4 * const v)
+{
+    const kvg__f4 t0 = __builtin_shufflevector(v[0], v[1], 0, 4, 1, 5);
+    const kvg__f4 t1 = __builtin_shufflevector(v[2], v[3], 0, 4, 1, 5);
+    const kvg__f4 t2 = __builtin_shufflevector(v[0], v[1], 2, 6, 3, 7);
+    const kvg__f4 t3 = __builtin_shufflevector(v[2], v[3], 2, 6, 3, 7);
+    v[0] = __builtin_shufflevector(t0, t1, 0, 1, 4, 5);
+    v[1] = __builtin_shufflevector(t0, t1, 2, 3, 6, 7);
+    v[2] = __builtin_shufflevector(t2, t3, 0, 1, 4, 5);
+    v[3] = __builtin_shufflevector(t2, t3, 2, 3, 6, 7);
+}
+#else
+static void kvg__f4_transpose(kvg__f4 * const v)
+{
+    kvg__f4 t[4];
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) t[i].v[j] = v[j].v[i];
+    for (int i = 0; i < 4; i++) v[i] = t[i];
+}
+#endif
+
+// rows (a bit each) as 1s and 0s
+static kvg__f4 kvg__f4_rows(const kvg_u32 rows)
+{
+    return kvg__f4_make((rows & 1u) ? 1.0f : 0.0f, (rows & 2u) ? 1.0f : 0.0f, (rows & 4u) ? 1.0f : 0.0f, (rows & 8u) ? 1.0f : 0.0f);
+}
+
+
+// lane-wise min, max, abs and floor (as fminf, fmaxf, fabsf, floorf), and
+// lanes to u32s (truncated, as a cast)
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__has_builtin)
+#   if __has_builtin(__builtin_elementwise_min) && __has_builtin(__builtin_elementwise_floor) && __has_builtin(__builtin_elementwise_abs)
+#       define KVG__F4_ELEMENTWISE 1
+#   endif
+#endif
+#ifdef KVG__F4_ELEMENTWISE
+static inline kvg__f4 kvg__f4_min(const kvg__f4 a, const kvg__f4 b) { return __builtin_elementwise_min(a, b); }
+static inline kvg__f4 kvg__f4_max(const kvg__f4 a, const kvg__f4 b) { return __builtin_elementwise_max(a, b); }
+static inline kvg__f4 kvg__f4_abs(const kvg__f4 a) { return __builtin_elementwise_abs(a); }
+static inline kvg__f4 kvg__f4_floor(const kvg__f4 a) { return __builtin_elementwise_floor(a); }
+#else
+static kvg__f4 kvg__f4_min(const kvg__f4 a, const kvg__f4 b) { float x[4], y[4]; KVG_MEMCPY(x, &a, 16); KVG_MEMCPY(y, &b, 16); return kvg__f4_make(fminf(x[0], y[0]), fminf(x[1], y[1]), fminf(x[2], y[2]), fminf(x[3], y[3])); }
+static kvg__f4 kvg__f4_max(const kvg__f4 a, const kvg__f4 b) { float x[4], y[4]; KVG_MEMCPY(x, &a, 16); KVG_MEMCPY(y, &b, 16); return kvg__f4_make(fmaxf(x[0], y[0]), fmaxf(x[1], y[1]), fmaxf(x[2], y[2]), fmaxf(x[3], y[3])); }
+static kvg__f4 kvg__f4_abs(const kvg__f4 a) { float x[4]; KVG_MEMCPY(x, &a, 16); return kvg__f4_make(fabsf(x[0]), fabsf(x[1]), fabsf(x[2]), fabsf(x[3])); }
+static kvg__f4 kvg__f4_floor(const kvg__f4 a) { float x[4]; KVG_MEMCPY(x, &a, 16); return kvg__f4_make(floorf(x[0]), floorf(x[1]), floorf(x[2]), floorf(x[3])); }
+#endif
+
+// a cell's coverage, rows as lanes: each column's pixel areas, each row's
+// carry past the cell, its winding
+typedef struct kvg__cpu_cell
+{
+    kvg__f4 area[4];
+    kvg__f4 acc;
+    kvg_i32 winding;
+} kvg__cpu_cell;
+
+// kvg__strip_add_line with a column's 4 rows at once (each lane the same
+// arithmetic as the row's)
+static void kvg__cpu_cell_add_line(
+    kvg__cpu_cell * const cell,
+    const kvg__line line,
+    const kvg_u32 tile_x,
+    const kvg_u32 tile_y,
+    const kvg_bool first_column,
+    const kvg_bool winding
+)
+{
+    const float left = (float)(tile_x * KVG__TILE_WIDTH);
+    const float top = (float)(tile_y * KVG__TILE_HEIGHT);
+    const float p0_x = line.p0.x - left;
+    const float p0_y = line.p0.y - top;
+    const float p1_x = line.p1.x - left;
+    const float p1_y = line.p1.y - top;
+    if (p0_y == p1_y) return;
+
+    const kvg_bool up = p0_y > p1_y;
+    const float sign = up ? 1.0f : -1.0f;
+    if (winding) cell->winding += up ? 1 : -1;
+
+    const float top_y = up ? p1_y : p0_y;
+    const float top_x = up ? p1_x : p0_x;
+    const float bottom_y = up ? p0_y : p1_y;
+    const float bottom_x = up ? p0_x : p1_x;
+    const float left_x = fminf(p0_x, p1_x);
+    const float right_x = fmaxf(p0_x, p1_x);
+
+    const float dx = bottom_x - top_x;
+    float y_slope = KVG__STRIP_STEEP;
+    if (dx != 0.0f)
+    {
+        const float s = (bottom_y - top_y) / dx;
+        y_slope = fabsf(s) < KVG__STRIP_STEEP ? s : (s < 0.0f ? -KVG__STRIP_STEEP : KVG__STRIP_STEEP);
+    }
+    const float x_slope = 1.0f / y_slope;
+    const kvg__f4 rows = kvg__f4_make(0.0f, 1.0f, 2.0f, 3.0f);
+    const kvg__f4 rows_end = kvg__f4_make(1.0f, 2.0f, 3.0f, 4.0f);
+    const kvg__f4 signs = kvg__f4_splat(sign);
+
+    if (first_column && left_x < 0.0f)
+    {
+        float y_min = top_y;
+        float y_max = bottom_y;
+        if (dx != 0.0f)
+        {
+            const float left_y = p0_x < p1_x ? p0_y : p1_y;
+            const float cross_y = fminf(fmaxf(top_y - top_x * y_slope, top_y), bottom_y);
+            y_min = fminf(left_y, cross_y);
+            y_max = fmaxf(left_y, cross_y);
+        }
+        const kvg__f4 h = kvg__f4_mul(signs, kvg__f4_max(
+            kvg__f4_sub(kvg__f4_min(rows_end, kvg__f4_splat(y_max)), kvg__f4_max(rows, kvg__f4_splat(y_min))),
+            kvg__f4_splat(0.0f)
+        ));
+        cell->acc = kvg__f4_add(cell->acc, h);
+        for (kvg_u32 x = 0u; x < 4u; x++) cell->area[x] = kvg__f4_add(cell->area[x], h);
+    }
+
+    if (right_x < 0.0f) return;
+
+    const float base = top_x - top_y * x_slope;
+    const kvg__f4 y_min = kvg__f4_max(kvg__f4_splat(top_y), rows);
+    const kvg__f4 y_max = kvg__f4_min(kvg__f4_splat(bottom_y), rows_end);
+    const kvg__f4 x_slopes = kvg__f4_splat(x_slope);
+    const kvg__f4 bases = kvg__f4_splat(base);
+    kvg__f4 carry = kvg__f4_splat(0.0f);
+    for (kvg_u32 x = 0u; x < 4u; x++)
+    {
+        const float px_left = (float)x;
+        const float px_right = px_left + 1.0f;
+        const kvg__f4 left_y = kvg__f4_min(kvg__f4_max(kvg__f4_splat((px_left - top_x) * y_slope + top_y), y_min), y_max);
+        const kvg__f4 right_y = kvg__f4_min(kvg__f4_max(kvg__f4_splat((px_right - top_x) * y_slope + top_y), y_min), y_max);
+        const kvg__f4 left_yx = kvg__f4_add(kvg__f4_mul(left_y, x_slopes), bases);
+        const kvg__f4 right_yx = kvg__f4_add(kvg__f4_mul(right_y, x_slopes), bases);
+        const kvg__f4 h = kvg__f4_abs(kvg__f4_sub(right_y, left_y));
+        const kvg__f4 area = kvg__f4_mul(h, kvg__f4_sub(kvg__f4_splat(px_right), kvg__f4_mul(kvg__f4_splat(0.5f), kvg__f4_add(left_yx, right_yx))));
+        cell->area[x] = kvg__f4_add(cell->area[x], kvg__f4_add(kvg__f4_mul(signs, area), carry));
+        carry = kvg__f4_add(carry, kvg__f4_mul(signs, h));
+    }
+    cell->acc = kvg__f4_add(cell->acc, carry);
+}
+
+static void kvg__cpu_cell_build(
+    kvg__cpu_cell * const cell, const kvg__tile * const tiles, const kvg__line * const lines,
+    const kvg_u32 i, const kvg_u32 end, const kvg_bool first_column
+)
+{
+    for (kvg_u32 x = 0u; x < 4u; x++) cell->area[x] = kvg__f4_splat(0.0f);
+    cell->acc = kvg__f4_splat(0.0f);
+    cell->winding = 0;
+    const kvg__tile first = tiles[i];
+    for (kvg_u32 j = i; j < end; j++)
+    {
+        kvg__cpu_cell_add_line(
+            cell, lines[kvg__tile_line_index(tiles[j].line)], kvg__tile_x(first.xy), kvg__tile_y(first.xy),
+            first_column, kvg__tile_winding(tiles[j].line)
+        );
+    }
+}
+
+// a column's 4 rows (acc + area) as alpha bytes, as kvg__strip_alpha
+static kvg_u32 kvg__cpu_alpha_column(const kvg__f4 v, const kvg_bool even_odd)
+{
+    kvg__f4 coverage = kvg__f4_abs(v);
+    if (even_odd)
+    {
+        coverage = kvg__f4_abs(kvg__f4_sub(v, kvg__f4_mul(kvg__f4_splat(2.0f), kvg__f4_floor(kvg__f4_add(kvg__f4_mul(v, kvg__f4_splat(0.5f)), kvg__f4_splat(0.5f))))));
+    }
+    const kvg__f4 a = kvg__f4_min(kvg__f4_add(kvg__f4_mul(coverage, kvg__f4_splat(255.0f)), kvg__f4_splat(0.5f)), kvg__f4_splat(255.0f));
+    float lanes[4];
+    KVG_MEMCPY(lanes, &a, sizeof(lanes));
+    return (kvg_u32)lanes[0] | ((kvg_u32)lanes[1] << 8u) | ((kvg_u32)lanes[2] << 16u) | ((kvg_u32)lanes[3] << 24u);
+}
+
 static void kvg__cpu_batch_run(void * job, kvg_u32 index);
 
 // the color's kept until fine writes it (in parallel) or the pixels are read
@@ -18370,9 +18626,9 @@ static void kvg__cpu_submit(kvg_api * const api)
 // a batch is due once this much has been encoded since the last: small
 // ones first (a small scene still spreads over the threads), then about a
 // 32nd of what's been encoded (a big one isn't thousands of jobs)
-#define KVG__CPU_BATCH_TAGS 256u
+#define KVG__CPU_BATCH_TAGS 64u
 #define KVG__CPU_BATCH_TAGS_MAX 8192u
-#define KVG__CPU_BATCH_DRAWS 64u
+#define KVG__CPU_BATCH_DRAWS 8u
 
 static void kvg__cpu_maybe_submit(kvg_api * const api)
 {
@@ -18491,19 +18747,19 @@ static void kvg__cpu_draw_strips(
     if (spans == KVG_NULL) return;
     kvg_u32 spans_n = 0u;
     kvg_i32 winding = 0;
-    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    kvg__f4 acc = kvg__f4_splat(0.0f);
     for (kvg_u32 i = 0; i < tiles_n; )
     {
         const kvg_u32 end = kvg__cpu_location_end(tiles, tiles_n, i);
         const kvg__tile tile = tiles[i];
-        kvg__strip_cell cell;
-        kvg__strip_cell_build(&cell, tiles, lines, i, end, kvg__strip_first_column(tile, clip));
+        kvg__cpu_cell cell;
+        kvg__cpu_cell_build(&cell, tiles, lines, i, end, kvg__strip_first_column(tile, clip));
         const kvg_bool row_start = i == 0u || !kvg__tile_same_row(tiles[i - 1u], tile);
         const kvg_bool strip_start = i == 0u || kvg__strip_starts(tiles[i - 1u], tile);
         if (row_start)
         {
             winding = 0;
-            for (kvg_u32 r = 0; r < 4u; r++) acc[r] = 0.0f;
+            acc = kvg__f4_splat(0.0f);
         }
         if (s->alphas_n + 4u > s->alphas_cap)
         {
@@ -18511,13 +18767,7 @@ static void kvg__cpu_draw_strips(
             return;
         }
         const kvg_u32 alpha = s->alphas_n / 4u;
-        for (kvg_u32 col = 0; col < 4u; col++)
-        {
-            s->alphas[s->alphas_n++] = kvg__strip_alpha(acc[0] + cell.area[col * 4u], even_odd) |
-                (kvg__strip_alpha(acc[1] + cell.area[col * 4u + 1u], even_odd) << 8u) |
-                (kvg__strip_alpha(acc[2] + cell.area[col * 4u + 2u], even_odd) << 16u) |
-                (kvg__strip_alpha(acc[3] + cell.area[col * 4u + 3u], even_odd) << 24u);
-        }
+        for (kvg_u32 col = 0; col < 4u; col++) s->alphas[s->alphas_n++] = kvg__cpu_alpha_column(kvg__f4_add(acc, cell.area[col]), even_odd);
         if (strip_start) spans[spans_n++] = (kvg__cpu_span){ .tile = i, .alpha = alpha };
         if (end == tiles_n || kvg__strip_starts(tile, tiles[end]))
         {
@@ -18529,7 +18779,7 @@ static void kvg__cpu_draw_strips(
             spans[spans_n - 1u].span.end = (x + 1u) | ((fill ? gap_end : dense_end) << 16u);
         }
         winding += cell.winding;
-        for (kvg_u32 r = 0; r < 4u; r++) acc[r] += cell.acc[r];
+        acc = kvg__f4_add(acc, cell.acc);
         i = end;
     }
 
@@ -18636,6 +18886,98 @@ static void kvg__cpu_draw_path(
     );
 }
 
+// a path's lines, its tags walked in order (kvg__flatten_at's per tag,
+// with the point offset, subpath and stroke ends kept as it goes rather than
+// looked up): the same lines in the same order
+static kvg_u32 kvg__cpu_flatten_path(
+    const kvg__cpu_batch * const b, const kvg__coverage_monoid * const cm, const kvg__path_monoid * const pm,
+    const kvg__path_entry entry, const kvg_u32 tag_first, const kvg_u32 tag_end,
+    kvg__segment * const segments, kvg__line * const lines, const unsigned capacity, kvg_bool * const failed
+)
+{
+    const kvg_u32 * const words = b->tag_words;
+    const kvg_point * const points = b->points;
+    const kvg_bool fill = entry.fill != KVG__NOT_FOUND;
+    const kvg_bool stroke = entry.stroke != KVG__NOT_FOUND;
+    const kvg_transform fill_transform = kvg__path_transform(entry, b->transforms);
+    kvg_transform stroke_transform = kvg__transform_identity();
+    kvg__style style = {0};
+    if (stroke)
+    {
+        const kvg__coverage_monoid scm = kvg__entry_monoid(b->coverage_words, cm, entry.stroke);
+        stroke_transform = kvg__entry_transform(scm, b->transforms);
+        style = b->styles[b->stroke_base + scm.stroke_style_index - 1u];
+    }
+    const kvg_u32 first_offset = kvg__path_tag_prefix_tag_monoid(words, pm, tag_first).segment_offset;
+
+    // the stroke's ends at each segment's start
+    if (stroke)
+    {
+        const float half = 0.5f * style.line_width;
+        kvg_u32 offset = first_offset;
+        for (kvg_u32 t = tag_first; t < tag_end; t++)
+        {
+            const kvg_u32 tag = kvg__tag_byte(words, t);
+            const kvg_u32 seg = tag & kvg__path_tag_segment_mask;
+            if (seg == 0u) continue;
+            const koi_f32_2 p0 = kvg__point_load(points, offset);
+            const koi_f32_2 n = kvg__stroke_normal(kvg__tangent_or_x(kvg__segment_start_tangent(points, offset, seg)), half);
+            segments[t].stroke_front = kvg__transform_apply(stroke_transform, koi_f32_2_add(p0, n));
+            segments[t].stroke_back = kvg__transform_apply(stroke_transform, koi_f32_2_sub(p0, n));
+            offset += seg + ((tag & kvg__path_tag_subpath_end) != 0u ? 1u : 0u);
+        }
+    }
+
+    kvg__bump bump = {0};
+    kvg__subpath subpath = {0};
+    koi_f32_2 subpath_start = koi_f32_2_make(0.0f, 0.0f);
+    kvg_u32 offset = first_offset;
+    for (kvg_u32 t = tag_first; t < tag_end && bump.failed == 0u; t++)
+    {
+        const kvg_u32 tag = kvg__tag_byte(words, t);
+        const kvg_u32 seg = tag & kvg__path_tag_segment_mask;
+        if (seg == 0u) continue;
+        subpath.is_start = (tag & kvg__path_tag_subpath_start) != 0u;
+        subpath.is_end = (tag & kvg__path_tag_subpath_end) != 0u;
+        if (subpath.is_start)
+        {
+            subpath.start_tag = t;
+            subpath.start_offset = offset;
+            subpath.is_closed = (tag & kvg__path_tag_subpath_closed) != 0u;
+            if (fill) subpath_start = kvg__transform_apply(fill_transform, kvg__point_load(points, offset));
+        }
+        const kvg__cubic cubic = kvg__segment_cubic(points, offset, seg);
+        if (fill)
+        {
+            kvg__line_sink sink = kvg__line_sink_make(capacity, entry.fill);
+            const koi_f32_2 start = kvg__transform_apply(fill_transform, cubic.p0);
+            const koi_f32_2 end = subpath.is_end && subpath.is_closed ? subpath_start : kvg__transform_apply(fill_transform, cubic.p3);
+            if (seg == kvg__path_tag_line_to)
+            {
+                kvg__line_write(lines, &sink, kvg__lines_alloc((_Atomic unsigned *)&bump, &sink, 1u), start, end);
+            }
+            else
+            {
+                kvg__flatten_euler(lines, (_Atomic unsigned *)&bump, &sink, cubic, fill_transform, 0.0f, start, end);
+            }
+            if (subpath.is_end && !subpath.is_closed && !kvg__f2_equal(cubic.p3, kvg__point_load(points, subpath.start_offset)))
+            {
+                kvg__line_write(lines, &sink, kvg__lines_alloc((_Atomic unsigned *)&bump, &sink, 1u), end, subpath_start);
+            }
+        }
+        if (stroke)
+        {
+            kvg__line_sink sink = kvg__line_sink_make(capacity, entry.stroke);
+            kvg__stroke_segment(
+                lines, (_Atomic unsigned *)&bump, &sink, words, points, segments, t, seg, offset, subpath, cubic, style, stroke_transform
+            );
+        }
+        offset += seg + (subpath.is_end ? 1u : 0u);
+    }
+    *failed = bump.failed != 0u;
+    return bump.lines;
+}
+
 // a batch's draws into the scratch's strips and alphas (overflow: it ran
 // out of room, nothing's kept)
 static void kvg__cpu_batch_draws(kvg__cpu_scratch * const s, const kvg__cpu_batch * const b)
@@ -18649,9 +18991,7 @@ static void kvg__cpu_batch_draws(kvg__cpu_scratch * const s, const kvg__cpu_batc
     kvg__coverage_monoid * const cm = (kvg__coverage_monoid *)kvg__scratch_temp(s, (kvg_size)coverage_words_n * sizeof(kvg__coverage_monoid));
     kvg__path_entry * const entries = (kvg__path_entry *)kvg__scratch_temp(s, (kvg_size)paths_n * sizeof(kvg__path_entry));
     kvg__segment * const segments = (kvg__segment *)kvg__scratch_temp(s, (kvg_size)tags_n * sizeof(kvg__segment));
-    koi_f32_2 * const fill_starts = (koi_f32_2 *)kvg__scratch_temp(s, (kvg_size)tags_n * sizeof(koi_f32_2));
     kvg_u32 * const path_first = (kvg_u32 *)kvg__scratch_temp(s, ((kvg_size)paths_n + 1u) * sizeof(kvg_u32));
-    kvg__bbox * const bboxes = (kvg__bbox *)kvg__scratch_temp(s, (kvg_size)draws_n * sizeof(kvg__bbox));
     if (s->overflow) return;
 
     kvg__path_tag_prefix_sum_sequential(b->tag_words, pm, tag_words_n);
@@ -18661,15 +19001,10 @@ static void kvg__cpu_batch_draws(kvg__cpu_scratch * const s, const kvg__cpu_batc
     for (kvg_u32 d = 0; d < draws_n; d++)
     {
         kvg__flatten_path_entries_at(b->coverage_words, cm, entries, draws_n, paths_n, d);
-        bboxes[d] = (kvg__bbox){ KVG__BBOX_EMPTY_MIN, KVG__BBOX_EMPTY_MIN, KVG__BBOX_EMPTY_MAX, KVG__BBOX_EMPTY_MAX };
     }
     kvg_u32 p = 0u;
     for (kvg_u32 t = 0; t < tags_n; t++)
     {
-        kvg__flatten_segments_at(
-            b->tag_words, pm, b->points, b->coverage_words, cm, entries, b->transforms, b->styles, segments, fill_starts,
-            tags_n, draws_n, paths_n, b->stroke_base, t
-        );
         if ((kvg__tag_byte(b->tag_words, t) & kvg__path_tag_path) != 0u && p < paths_n) path_first[p++] = t;
     }
     for (; p <= paths_n; p++) path_first[p] = tags_n;
@@ -18706,21 +19041,15 @@ static void kvg__cpu_batch_draws(kvg__cpu_scratch * const s, const kvg__cpu_batc
             lines = (kvg__line *)(s->temp + s->temp_used);
             const kvg_size room = (s->temp_cap - s->temp_used) / sizeof(kvg__line);
             const unsigned capacity = (unsigned)(room < 0xffffffffu ? room : 0xffffffffu);
-            kvg__bump bump = {0};
-            for (kvg_u32 t = path_first[path]; t < path_first[path + 1u] && bump.failed == 0u; t++)
-            {
-                kvg__flatten_at(
-                    b->tag_words, pm, b->points, b->coverage_words, cm, b->transforms, b->styles, segments, entries,
-                    fill_starts, lines, (_Atomic unsigned *)&bump, (_Atomic int *)bboxes, tags_n, draws_n, paths_n,
-                    b->stroke_base, capacity, t
-                );
-            }
-            if (bump.failed != 0u)
+            kvg_bool failed = kvg_false;
+            lines_n = kvg__cpu_flatten_path(
+                b, cm, pm, entries[path], path_first[path], path_first[path + 1u], segments, lines, capacity, &failed
+            );
+            if (failed)
             {
                 s->overflow |= kvg__cpu_overflow_temp;
                 return;
             }
-            lines_n = bump.lines;
             s->temp_used += (((kvg_size)lines_n * sizeof(kvg__line)) + 15u) & ~(kvg_size)15u;
             draw_mark = s->temp_used;
         }
@@ -18951,64 +19280,6 @@ static kvg_result kvg__cpu_coarse(kvg_api * const api, kvg__cpu_frame * const f)
     return kvg_ok;
 }
 
-// 4 floats: a pixel column's 4 rows of one channel
-#if defined(__GNUC__) || defined(__clang__)
-typedef float kvg__f4 __attribute__((vector_size(16)));
-typedef unsigned kvg__u4 __attribute__((vector_size(16)));
-static inline kvg__f4 kvg__f4_splat(const float v) { return (kvg__f4){ v, v, v, v }; }
-static inline kvg__f4 kvg__f4_make(const float a, const float b, const float c, const float d) { return (kvg__f4){ a, b, c, d }; }
-static inline kvg__f4 kvg__f4_add(const kvg__f4 a, const kvg__f4 b) { return a + b; }
-static inline kvg__f4 kvg__f4_sub(const kvg__f4 a, const kvg__f4 b) { return a - b; }
-static inline kvg__f4 kvg__f4_mul(const kvg__f4 a, const kvg__f4 b) { return a * b; }
-// a column's 4 alpha bytes (a row each) as coverage
-static inline kvg__f4 kvg__f4_alphas(const kvg_u32 w)
-{
-    const kvg__u4 b = ((kvg__u4){ w, w, w, w } >> (kvg__u4){ 0u, 8u, 16u, 24u }) & 0xffu;
-    return __builtin_convertvector(b, kvg__f4) * (1.0f / 255.0f);
-}
-#else
-typedef struct kvg__f4 { float v[4]; } kvg__f4;
-static kvg__f4 kvg__f4_splat(const float v) { kvg__f4 r = { { v, v, v, v } }; return r; }
-static kvg__f4 kvg__f4_make(const float a, const float b, const float c, const float d) { kvg__f4 r = { { a, b, c, d } }; return r; }
-static kvg__f4 kvg__f4_add(const kvg__f4 a, const kvg__f4 b) { kvg__f4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] + b.v[i]; return r; }
-static kvg__f4 kvg__f4_sub(const kvg__f4 a, const kvg__f4 b) { kvg__f4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] - b.v[i]; return r; }
-static kvg__f4 kvg__f4_mul(const kvg__f4 a, const kvg__f4 b) { kvg__f4 r; for (int i = 0; i < 4; i++) r.v[i] = a.v[i] * b.v[i]; return r; }
-static kvg__f4 kvg__f4_alphas(const kvg_u32 w)
-{
-    kvg__f4 r;
-    for (int i = 0; i < 4; i++) r.v[i] = (float)((w >> (8u * (unsigned)i)) & 0xffu) * (1.0f / 255.0f);
-    return r;
-}
-#endif
-
-// a 4 x 4 transpose: 4 channels of 4 rows <-> 4 rows of RGBA
-#if defined(__GNUC__) || defined(__clang__)
-static inline void kvg__f4_transpose(kvg__f4 * const v)
-{
-    const kvg__f4 t0 = __builtin_shufflevector(v[0], v[1], 0, 4, 1, 5);
-    const kvg__f4 t1 = __builtin_shufflevector(v[2], v[3], 0, 4, 1, 5);
-    const kvg__f4 t2 = __builtin_shufflevector(v[0], v[1], 2, 6, 3, 7);
-    const kvg__f4 t3 = __builtin_shufflevector(v[2], v[3], 2, 6, 3, 7);
-    v[0] = __builtin_shufflevector(t0, t1, 0, 1, 4, 5);
-    v[1] = __builtin_shufflevector(t0, t1, 2, 3, 6, 7);
-    v[2] = __builtin_shufflevector(t2, t3, 0, 1, 4, 5);
-    v[3] = __builtin_shufflevector(t2, t3, 2, 3, 6, 7);
-}
-#else
-static void kvg__f4_transpose(kvg__f4 * const v)
-{
-    kvg__f4 t[4];
-    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) t[i].v[j] = v[j].v[i];
-    for (int i = 0; i < 4; i++) v[i] = t[i];
-}
-#endif
-
-// rows (a bit each) as 1s and 0s
-static kvg__f4 kvg__f4_rows(const kvg_u32 rows)
-{
-    return kvg__f4_make((rows & 1u) ? 1.0f : 0.0f, (rows & 2u) ? 1.0f : 0.0f, (rows & 4u) ? 1.0f : 0.0f, (rows & 8u) ? 1.0f : 0.0f);
-}
-
 // a wide tile's pixels by column: 4 channels of 4 rows each
 typedef struct kvg__cpu_wide_pixels
 {
@@ -19182,6 +19453,21 @@ static void kvg__cpu_fine_wide(kvg__cpu * const cpu, const kvg__cpu_frame * cons
     }
 }
 
+// a wide tile with nothing on it, cleared: its rows filled
+static void kvg__cpu_fill_wide(kvg__cpu * const cpu, const kvg__cpu_frame * const f, const kvg_u32 wide)
+{
+    const kvg_u32 x0 = (wide % f->wide_columns) * KVG__WIDE_TILE_WIDTH;
+    const kvg_u32 y0 = (wide / f->wide_columns) * KVG__TILE_HEIGHT;
+    const kvg_u32 w = KVG_MIN(KVG__WIDE_TILE_WIDTH, cpu->width - x0);
+    const kvg_u32 h = KVG_MIN(KVG__TILE_HEIGHT, cpu->height - y0);
+    const kvg__f4 clear = kvg__f4_make(cpu->clear_color.c[0], cpu->clear_color.c[1], cpu->clear_color.c[2], cpu->clear_color.c[3]);
+    for (kvg_u32 r = 0; r < h; r++)
+    {
+        float * const row = &cpu->target[((kvg_size)(y0 + r) * cpu->width + x0) * 4u];
+        for (kvg_u32 x = 0; x < w; x++) KVG_MEMCPY(row + (kvg_size)x * 4u, &clear, sizeof(clear));
+    }
+}
+
 // fine's jobs: bands of wide tile rows
 #define KVG__CPU_FINE_BAND 4u
 
@@ -19199,7 +19485,8 @@ static void kvg__cpu_fine_band(void * const job, const kvg_u32 band)
     const kvg_u32 end = KVG_MIN((band + 1u) * KVG__CPU_FINE_BAND, f->wide_rows) * f->wide_columns;
     for (kvg_u32 i = first; i < end; i++)
     {
-        if (j->cpu->clear_pending || f->wide_offsets[i] != f->wide_offsets[i + 1u]) kvg__cpu_fine_wide(j->cpu, f, i);
+        if (f->wide_offsets[i] != f->wide_offsets[i + 1u]) kvg__cpu_fine_wide(j->cpu, f, i);
+        else if (j->cpu->clear_pending) kvg__cpu_fill_wide(j->cpu, f, i);
     }
 }
 

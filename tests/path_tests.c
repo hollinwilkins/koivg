@@ -46,10 +46,10 @@ static void begin(void)
 
 static void assert_tags(const kvg_u8 * const expected, const kvg_size n)
 {
-    TEST_ASSERT_EQUAL_UINT64(n, pb.tags.len);
+    TEST_ASSERT_EQUAL_UINT64(n, pb.tags->len);
     for (kvg_size i = 0; i < n; i++)
     {
-        const kvg__path_tag * const tag = kvg__path_tags_get(&pb.tags, i);
+        const kvg__path_tag * const tag = kvg__path_tags_get(pb.tags, i);
         TEST_ASSERT_NOT_NULL(tag);
         TEST_ASSERT_EQUAL_HEX8(expected[i], *tag);
     }
@@ -57,10 +57,10 @@ static void assert_tags(const kvg_u8 * const expected, const kvg_size n)
 
 static void assert_points(const kvg_point * const expected, const kvg_size n)
 {
-    TEST_ASSERT_EQUAL_UINT64(n, pb.points.len);
+    TEST_ASSERT_EQUAL_UINT64(n, pb.points->len);
     for (kvg_size i = 0; i < n; i++)
     {
-        const kvg_point * const point = kvg__points_get(&pb.points, i);
+        const kvg_point * const point = kvg__points_get(pb.points, i);
         TEST_ASSERT_NOT_NULL(point);
         TEST_ASSERT_EQUAL_FLOAT(expected[i].x, point->x);
         TEST_ASSERT_EQUAL_FLOAT(expected[i].y, point->y);
@@ -85,13 +85,13 @@ static void assert_points(const kvg_point * const expected, const kvg_size n)
 static void assert_point_count_matches_tags(void)
 {
     kvg_size expected = 0;
-    for (kvg_size i = 0; i < pb.tags.len; i++)
+    for (kvg_size i = 0; i < pb.tags->len; i++)
     {
-        const kvg__path_tag tag = *kvg__path_tags_get(&pb.tags, i);
+        const kvg__path_tag tag = *kvg__path_tags_get(pb.tags, i);
         expected += tag & kvg__path_tag_segment_mask;
         if (tag & kvg__path_tag_subpath_end) expected += 1;
     }
-    TEST_ASSERT_EQUAL_UINT64(expected, pb.points.len);
+    TEST_ASSERT_EQUAL_UINT64(expected, pb.points->len);
 }
 
 /************** open / closed subpaths ****************/
@@ -235,8 +235,8 @@ void test_move_to_only_produces_nothing(void)
     kvg__path_builder_move_to(&pb, 1.0f, 1.0f);
     TEST_ASSERT_EQUAL(kvg_ok, kvg__path_builder_finish(&pb));
 
-    TEST_ASSERT_EQUAL_UINT64(0, pb.tags.len);
-    TEST_ASSERT_EQUAL_UINT64(0, pb.points.len);
+    TEST_ASSERT_EQUAL_UINT64(0, pb.tags->len);
+    TEST_ASSERT_EQUAL_UINT64(0, pb.points->len);
 }
 
 /************** initial segments (no move_to) ****************/
@@ -319,8 +319,8 @@ void test_close_on_empty_builder_is_noop(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg__path_builder_close(&pb));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__path_builder_finish(&pb));
 
-    TEST_ASSERT_EQUAL_UINT64(0, pb.tags.len);
-    TEST_ASSERT_EQUAL_UINT64(0, pb.points.len);
+    TEST_ASSERT_EQUAL_UINT64(0, pb.tags->len);
+    TEST_ASSERT_EQUAL_UINT64(0, pb.points->len);
     TEST_ASSERT_EQUAL(kvg_ok, pb.last_error);
 }
 
@@ -330,8 +330,8 @@ void test_move_close_drops_move_point(void)
     kvg__path_builder_move_to(&pb, 1.0f, 1.0f);
     TEST_ASSERT_EQUAL(kvg_ok, kvg__path_builder_close(&pb));
 
-    TEST_ASSERT_EQUAL_UINT64(0, pb.tags.len);
-    TEST_ASSERT_EQUAL_UINT64(0, pb.points.len);
+    TEST_ASSERT_EQUAL_UINT64(0, pb.tags->len);
+    TEST_ASSERT_EQUAL_UINT64(0, pb.points->len);
 }
 
 void test_double_close_is_noop(void)
