@@ -380,7 +380,7 @@ static void assert_stream_invariants(void)
             (kind != kvg__draw_tag_none && !is_layer) || clip_begin,
             "draw kind disagrees with its coverage entry"
         );
-        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tag & (0x00fffe00u & ~(kvg_u32)kvg__draw_tag_backdrop), "reserved draw tag bits set");
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tag & (0x00fffe00u & ~(kvg_u32)(kvg__draw_tag_backdrop | kvg__draw_tag_fast_clip)), "reserved draw tag bits set");
         if (!is_layer) TEST_ASSERT_FALSE_MESSAGE(tag & kvg__draw_tag_clip, "CLIP on a draw that isn't a layer");
         paint_n += kvg__draw_tag_paint_size(tag);
 
@@ -1524,7 +1524,7 @@ void test_trivial_layer_is_dropped(void)
 }
 
 // clips: a path's coverage entry on the begin, analytic ones too; an empty
-// path clips everything (an empty rect)
+// path clips everything (an empty rect). The rect ones stay fast clips.
 void test_clips(void)
 {
     set_fill(kvg_fill_even_odd);
@@ -1544,10 +1544,13 @@ void test_clips(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
 
     const kvg_u32 clip = kvg__draw_tag_coarse | kvg__draw_tag_clip;
+    const kvg_u32 fast = clip | kvg__draw_tag_fast_clip;
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | clip, draw_tag_at(0));
-    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | clip, draw_tag_at(1));
-    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | clip, draw_tag_at(2));
-    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | clip, draw_tag_at(3));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | fast, draw_tag_at(1));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_begin_layer | fast, draw_tag_at(2));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | fast, draw_tag_at(3));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | fast, draw_tag_at(4));
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_end_layer | clip, draw_tag_at(5));
     TEST_ASSERT_EQUAL_UINT32(2, paint_word(3, 0));
     TEST_ASSERT_EQUAL_UINT32(1, paint_word(4, 0));
     TEST_ASSERT_EQUAL_UINT32(0, paint_word(5, 0));
@@ -1576,16 +1579,17 @@ void test_layers_must_balance(void)
 // The scheduler's passes: fast runs, and coarse ranges (a mix draw, a
 // layer that blends, a mix inside a layer joins it); adjacent coarse ranges
 // join; a trivial layer stays fast.
-// a clip and its contents always go to coarse; a backdrop's capture ends its
-// pass (its filter between), the rest of its clip continuing it
-void test_clips_are_coarse_and_backdrops_cut_passes(void)
+// a plain rect clip and its contents stay on the fast path; a backdrop's
+// clip is a layer, its capture ending its pass (its filter between), the
+// rest of the clip continuing it
+void test_rect_clips_stay_fast_and_backdrops_cut_passes(void)
 {
     set_fill(kvg_fill_non_zero);
-    triangle(0.0f);                                                // 0 fast
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(0.0f, 0.0f, 10.0f, 10.0f)); // 1 coarse..
+    triangle(0.0f);                                                // 0 fast..
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(0.0f, 0.0f, 10.0f, 10.0f)); // 1 a fast clip
     triangle(1.0f);                                                // 2
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());                     // ..3
-    triangle(2.0f);                                                // 4 fast
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());                     // 3
+    triangle(2.0f);                                                // ..4
     TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(0.0f, 0.0f, 10.0f, 10.0f)); // 5 coarse
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 2.0f })); // 6 capture, 7 its slice
     TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());                     // 8
@@ -1594,12 +1598,14 @@ void test_clips_are_coarse_and_backdrops_cut_passes(void)
     TEST_ASSERT_EQUAL_UINT64(9, api->encoder.draw_tags.len);
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_capture, draw_tag_at(6) & kvg__draw_tag_kind_mask);
     TEST_ASSERT_EQUAL(kvg_ok, kvg__scheduler_build(scheduler, &api->encoder.allocator, 9u, kvg_false));
-    const kvg_u32 firsts[] = { 0, 1, 4, 5, 7 };
-    const kvg_bool coarse[] = { kvg_false, kvg_true, kvg_false, kvg_true, kvg_true };
-    const kvg_u32 backdrop[] = { 0, 0, 0, 1, 0 };
-    const kvg_bool continues[] = { kvg_false, kvg_false, kvg_false, kvg_false, kvg_true };
-    TEST_ASSERT_EQUAL_UINT64(5, scheduler->passes.len);
-    for (kvg_u32 i = 0; i < 5; i++)
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_fast_clip, draw_tag_at(1) & kvg__draw_tag_fast_clip);
+    TEST_ASSERT_EQUAL_HEX32(0, draw_tag_at(5) & kvg__draw_tag_fast_clip);
+    const kvg_u32 firsts[] = { 0, 5, 7 };
+    const kvg_bool coarse[] = { kvg_false, kvg_true, kvg_true };
+    const kvg_u32 backdrop[] = { 0, 1, 0 };
+    const kvg_bool continues[] = { kvg_false, kvg_false, kvg_true };
+    TEST_ASSERT_EQUAL_UINT64(3, scheduler->passes.len);
+    for (kvg_u32 i = 0; i < 3; i++)
     {
         const kvg__pass * const pass = kvg__passes_get(&scheduler->passes, i);
         TEST_ASSERT_EQUAL_UINT32(firsts[i], pass->first);
@@ -1834,7 +1840,7 @@ int main(void)
     RUN_TEST(test_layer_around_mix_is_dropped);
     RUN_TEST(test_layers_must_balance);
     RUN_TEST(test_schedule_passes);
-    RUN_TEST(test_clips_are_coarse_and_backdrops_cut_passes);
+    RUN_TEST(test_rect_clips_stay_fast_and_backdrops_cut_passes);
     RUN_TEST(test_targets);
     RUN_TEST(test_brush_transforms_are_deduped);
     RUN_TEST(test_draw_without_fill_or_stroke_pushes_nothing);

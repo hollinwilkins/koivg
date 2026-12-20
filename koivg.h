@@ -1566,7 +1566,11 @@ typedef enum kvg__draw_tag_enum
     // all of its capture, even where its clip covers nothing
     kvg__draw_tag_backdrop = 1u << 20u,
 
-    // bits 21-23 - reserved
+    // bit 21 - a rect clip that stayed plain (its begin and end): no layer,
+    // its rect (its begin's coverage record) multiplies its draws' coverage
+    kvg__draw_tag_fast_clip = 1u << 21u,
+
+    // bits 22-23 - reserved
 
     // bits 24-31 - blend: mix in 24-27, compose in 28-31. 0 = normal +
     // src-over, the only blend the fast path supports.
@@ -2173,6 +2177,8 @@ typedef struct kvg__layer
     // a layer inside composed (not src-over): this one's its backdrop, so
     // it's kept even with nothing of its own to apply
     kvg_bool keep;
+    // a clip by an axis-aligned rect: plain at its end, it's a fast clip
+    kvg_bool rect;
     // its backdrop filtered starts its contents; a clip's bounds (target pixels)
     kvg_bool backdrop;
     kvg_bounds clip_bounds;
@@ -2509,6 +2515,8 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg_u32) layer_block_min;
     koi_dptr(kvg_u32) layer_links;
     koi_dptr(kvg__bbox) layer_clips;
+    // fast clips' rects (see kvg__layer_rect)
+    koi_dptr(koi_f32_4) layer_rects;
     koi_dptr(kvg_u32) draw_clip_indices;
 
     koi_dptr(kvg__bump) bump;
@@ -2836,6 +2844,8 @@ typedef struct kvg__cpu_frame
     const kvg__filter_layer * filter_layers;
     float * filter_pixels[2];
     kvg_u32 filter_width, filter_height;
+    // each draw's fast clips' rect (a layer end's: its parent's)
+    koi_f32_4 * fast_clips;
 } kvg__cpu_frame;
 
 struct kvg__cpu
@@ -6619,7 +6629,22 @@ static kvg_result kvg__encoder_end_layer(kvg__encoder * const encoder)
     kvg__layer * const parent = kvg__layers_get_last(&encoder->layers);
     if (layer.compose != kvg_compose_src_over && parent != KVG_NULL) parent->keep = kvg_true;
 
-    if (!layer.keep && !layer.clip && !layer.filter && layer.mix == kvg_mix_normal && layer.compose == kvg_compose_src_over && opacity >= 1.0f)
+    const kvg_bool plain = !layer.keep && !layer.filter && !layer.backdrop && layer.mix == kvg_mix_normal && layer.compose == kvg_compose_src_over && opacity >= 1.0f;
+    if (plain && layer.rect)
+    {
+        // a fast clip: its begin and end stay layer events (clip bounds), with
+        // no coarse range; its rect clips its draws' coverage
+        *layer.begin_tag |= kvg__draw_tag_fast_clip;
+        kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(&encoder->coverage_tags, &encoder->allocator);
+        if (coverage_tag == KVG_NULL) return kvg_alloc;
+        *coverage_tag = kvg__coverage_tag_none;
+        kvg__draw_tag * const draw_tag = kvg__draw_tags_append_alloc(&encoder->draw_tags, &encoder->allocator);
+        if (draw_tag == KVG_NULL) return kvg_alloc;
+        *draw_tag = kvg__draw_tag_end_layer | kvg__draw_tag_coarse | kvg__draw_tag_clip | kvg__draw_tag_fast_clip | encoder->target;
+        encoder->layers_n++;
+        return kvg__encoder_push_paint_words(encoder, 1, &layer.begin);
+    }
+    if (plain && !layer.clip)
     {
         // none with OPACITY keeps the begin's word
         *layer.begin_tag = kvg__draw_tag_none | kvg__draw_tag_opacity | encoder->target;
@@ -10219,6 +10244,75 @@ __host__ __device__ static kvg__bbox kvg__draw_clip_bounds(
     return index >= KVG__CLIP_TARGET_FIRST ? kvg__target_bbox(info, KVG__NOT_FOUND - index) : layer_clips[index];
 }
 
+// Fast clips' rects (target pixels): from layer event j up, the intersection
+// of the fast clips' rects (their begins' coverage records) up to the first
+// layer that isn't one. Nothing to clip: KVG__FAST_CLIP_NONE.
+#define KVG__FAST_CLIP_NONE koi_f32_4_make(-1e30f, -1e30f, 1e30f, 1e30f)
+
+__host__ __device__ static koi_f32_4 kvg__fast_clip_from(
+    const unsigned * const draw_tags,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const koi_u32_4 * const coverage_data,
+    const unsigned * const events,
+    const unsigned * const links,
+    unsigned j
+)
+{
+    koi_f32_4 r = KVG__FAST_CLIP_NONE;
+    for (; j != KVG__NOT_FOUND; j = links[j])
+    {
+        const unsigned draw = kvg__layer_event_draw_index(events[j]);
+        if ((draw_tags[draw] & kvg__draw_tag_fast_clip) == 0u) break;
+        const unsigned offset = kvg__coverage_tag_prefix_tag_monoid(coverage_tag_words, coverage_monoids, draw).data_offset;
+        const koi_u32_4 w = coverage_data[offset + KVG__ANALYTIC_HEADER];
+        const koi_f32_4 c = koi_f32_4_make(koi_u32_as_f32(w.x), koi_u32_as_f32(w.y), koi_u32_as_f32(w.z), koi_u32_as_f32(w.w));
+        r = koi_f32_4_make(fmaxf(r.x, c.x), fmaxf(r.y, c.y), fminf(r.z, c.z), fminf(r.w, c.w));
+    }
+    return r;
+}
+
+// each layer's: [2 i] its contents', [2 i + 1] its end's (from its parent)
+__compute__ koi_workgroup_size(KVG__CLIP_WG, 1, 1)
+void kvg__layer_rect(
+    const unsigned * const draw_tags,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const koi_u32_4 * const coverage_data,
+    const unsigned * const events,
+    const unsigned * const links,
+    const kvg__layer_monoid * const monoids,
+    koi_f32_4 * const layer_rects,
+    const unsigned layers_n
+)
+{
+    const unsigned e = koi_global_id.x;
+    if (e >= layers_n || (events[e] & KVG__LAYER_EVENT_BEGIN) == 0u) return;
+    const unsigned i = kvg__layer_begin_index(monoids, e);
+    layer_rects[i * 2u] = kvg__fast_clip_from(draw_tags, coverage_tag_words, coverage_monoids, coverage_data, events, links, e);
+    layer_rects[i * 2u + 1u] = kvg__fast_clip_from(draw_tags, coverage_tag_words, coverage_monoids, coverage_data, events, links, links[e]);
+}
+
+// a draw's fast clip rect (end: a layer end's, from its parent)
+__host__ __device__ static koi_f32_4 kvg__fast_clip_rect(
+    const unsigned * const draw_clip_indices,
+    const koi_f32_4 * const layer_rects,
+    const unsigned draw,
+    const unsigned end
+)
+{
+    const unsigned index = draw_clip_indices[draw];
+    return index >= KVG__CLIP_TARGET_FIRST ? KVG__FAST_CLIP_NONE : layer_rects[index * 2u + end];
+}
+
+// how much of pixel (px, py) a fast clip's rect covers
+__host__ __device__ static float kvg__fast_clip_cover(const koi_f32_4 r, const float px, const float py)
+{
+    const float cx = fminf(fmaxf(fminf(px + 1.0f, r.z) - fmaxf(px, r.x), 0.0f), 1.0f);
+    const float cy = fminf(fmaxf(fminf(py + 1.0f, r.w) - fmaxf(py, r.y), 0.0f), 1.0f);
+    return cx * cy;
+}
+
 static kvg_u32 kvg__clip_groups_n(const kvg_size n)
 {
     return (kvg_u32)((n + KVG__CLIP_WG - 1u) / KVG__CLIP_WG);
@@ -11147,6 +11241,7 @@ static kvg_result kvg__api_rect(kvg_api * const api, const float x, const float 
         &api->encoder, kvg__coverage_tag_rectangle, record, KVG__ANALYTIC_HEADER + 1u,
         scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity, clip
     ));
+    if (clip) kvg__encoder_top_layer(&api->encoder)->rect = kvg_true;
     return kvg_ok;
 }
 
@@ -11161,6 +11256,7 @@ static kvg_result kvg__api_empty_clip(kvg_api * const api)
         &api->encoder, kvg__coverage_tag_rectangle, record, KVG__ANALYTIC_HEADER + 1u,
         (kvg_brush){0}, KVG_NULL, kvg_mix_normal, 1.0f, kvg_true
     ));
+    kvg__encoder_top_layer(&api->encoder)->rect = kvg_true;
     return kvg_ok;
 }
 
@@ -12087,6 +12183,14 @@ KVG_EXPORT kvg_result kvg_set_layer_backdrop_filters(const kvg_filter * const fi
     layer->backdrop = kvg_true;
     // the layer is drawn even when it changes nothing else
     layer->keep = kvg_true;
+    // clips are roots: the nearest around it stays a layer
+    for (hwds_size i = api->encoder.layers.len - 1u; i-- > 0;)
+    {
+        kvg__layer * const around = kvg__layers_get(&api->encoder.layers, i);
+        if (!around->clip) continue;
+        around->keep = kvg_true;
+        break;
+    }
 
     kvg__filter_step steps[KVG_MAX_FILTERS];
     kvg_u32 steps_n;
@@ -14926,6 +15030,12 @@ __host__ __device__ static kvg__paint kvg__paint_decode(
     const unsigned coarse = (tag & kvg__draw_tag_coarse) != 0u ?
         KVG__PAINT_COARSE | ((tag & kvg__draw_tag_mix_mask) >> kvg__draw_tag_mix_shift) << KVG__PAINT_MIX_SHIFT : 0u;
     const kvg__draw_monoid monoid = draw_monoids[draw];
+    // a fast clip's begin and end: nothing (culled; the fast path skips them)
+    if ((tag & kvg__draw_tag_fast_clip) != 0u)
+    {
+        out.t0 = koi_u32_4_make(KVG__PAINT_SOLID | KVG__PAINT_COARSE, 0u, 0u, 0u);
+        return out;
+    }
     if (kind == kvg__draw_tag_begin_layer || kind == kvg__draw_tag_end_layer)
     {
         const unsigned layer = KVG__PAINT_COARSE |
@@ -15376,6 +15486,7 @@ typedef struct kvg__strip_vertex_output
     unsigned paint_and_coverage_flag __flat__;  // the paint word (see kvg__paint)
     unsigned dense_end __flat__;                // alpha columns from tex_coord.x 0
     unsigned col_idx_or_coverage __flat__;      // alpha column; with KVG__PAINT_COVERAGE_RECT, the coverage record
+    koi_f32_4 clip;                             // its fast clips' rect (the same at every vertex)
 } kvg__strip_vertex_output;
 
 __device__ static unsigned kvg__alpha_column(koi_utexture2d alphas, const unsigned column)
@@ -15395,6 +15506,8 @@ __vertex__ kvg__strip_vertex_output kvg__strip_vs(
     const unsigned * const schedule_firsts,
     const unsigned schedule,
     koi_utexture2d paints,
+    const unsigned * const draw_clip_indices,
+    const koi_f32_4 * const layer_rects,
     const unsigned target_width,
     const unsigned target_height,
     const unsigned alpha_only
@@ -15435,6 +15548,7 @@ __vertex__ kvg__strip_vertex_output kvg__strip_vs(
     out.paint_and_coverage_flag = (t0.x & ~KVG__PAINT_COARSE) | (rect ? KVG__PAINT_COVERAGE_RECT : 0u) | (alpha_only != 0u ? KVG__PAINT_COARSE : 0u);
     out.dense_end = dense;
     out.col_idx_or_coverage = strip->alpha;
+    out.clip = kvg__fast_clip_rect(draw_clip_indices, layer_rects, draw, 0u);
 
     // a triangle strip: top left, top right, bottom left, bottom right
     const kvg_bool right = (koi_vertex_index & 1u) != 0u;
@@ -15489,6 +15603,7 @@ __fragment__ koi_f32_4 kvg__strip_fs(
     {
         a = (float)((kvg__alpha_column(alphas, in.col_idx_or_coverage + dx) >> (8u * row)) & 0xffu) / 255.0f;
     }
+    a *= kvg__fast_clip_cover(in.clip, floorf(in.scene_at.x), floorf(in.scene_at.y));
     const koi_f32_4 color = kvg__paint_eval(in.paint_and_coverage_flag, in.payload, in.sample_xy, paints, atlas, ramp);
     // a mask target (R8) keeps coverage: alpha in red
     if ((in.paint_and_coverage_flag & KVG__PAINT_COARSE) != 0u) return koi_f32_4_make(color.w * a, color.w * a, color.w * a, color.w * a);
@@ -16538,6 +16653,8 @@ void kvg__fine(
     const unsigned * const ptcl,
     unsigned * const blend_spill,
     unsigned * const captures,
+    const unsigned * const draw_clip_indices,
+    const koi_f32_4 * const layer_rects,
     const kvg__strip * const strips,
     koi_utexture2d alphas,
     koi_utexture2d coverage,
@@ -16655,6 +16772,14 @@ void kvg__fine(
                 c = kvg__fine_coverage(strips, ptcl[at + 2u], ptcl[at + 3u], px, py, target_height, alphas, coverage, masks, wind_curves, wind_rows);
             }
             at += 6u;
+            {
+                // the fast clips it's in
+                const koi_f32_4 fc = kvg__fast_clip_rect(draw_clip_indices, layer_rects, end, 1u);
+                c = koi_f32_4_make(
+                    c.x * kvg__fast_clip_cover(fc, (float)px, (float)py), c.y * kvg__fast_clip_cover(fc, (float)px, (float)(py + 1u)),
+                    c.z * kvg__fast_clip_cover(fc, (float)px, (float)(py + 2u)), c.w * kvg__fast_clip_cover(fc, (float)px, (float)(py + 3u))
+                );
+            }
             const koi_u32_4 t0 = kvg__paint_texel(paints, end, 0u);
             const unsigned mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
             const unsigned compose = (t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
@@ -16694,8 +16819,15 @@ void kvg__fine(
             continue;
         }
         const unsigned draw = ptcl[at + 1u];
-        const koi_f32_4 a = kvg__fine_coverage(strips, ptcl[at + 2u], ptcl[at + 3u], px, py, target_height, alphas, coverage, masks, wind_curves, wind_rows);
+        koi_f32_4 a = kvg__fine_coverage(strips, ptcl[at + 2u], ptcl[at + 3u], px, py, target_height, alphas, coverage, masks, wind_curves, wind_rows);
         at += 4u;
+        {
+            const koi_f32_4 fc = kvg__fast_clip_rect(draw_clip_indices, layer_rects, draw, 0u);
+            a = koi_f32_4_make(
+                a.x * kvg__fast_clip_cover(fc, (float)px, (float)py), a.y * kvg__fast_clip_cover(fc, (float)px, (float)(py + 1u)),
+                a.z * kvg__fast_clip_cover(fc, (float)px, (float)(py + 2u)), a.w * kvg__fast_clip_cover(fc, (float)px, (float)(py + 3u))
+            );
+        }
         if (a.x == 0.0f && a.y == 0.0f && a.z == 0.0f && a.w == 0.0f) continue;
 
         const koi_u32_4 t0 = kvg__paint_texel(paints, draw, 0u);
@@ -17067,6 +17199,8 @@ __device__ static koi_f32_4 kvg__fine_pixel(
     const unsigned * const ptcl,
     kvg__fine_pls_state * const state,
     unsigned * const blend_spill,
+    const unsigned * const draw_clip_indices,
+    const koi_f32_4 * const layer_rects,
     const kvg__strip * const strips,
     koi_utexture2d alphas,
     koi_utexture2d coverage,
@@ -17129,6 +17263,7 @@ __device__ static koi_f32_4 kvg__fine_pixel(
                 ), r);
             }
             at += 6u;
+            k *= kvg__fast_clip_cover(kvg__fast_clip_rect(draw_clip_indices, layer_rects, end, 1u), (float)px, (float)py);
             const koi_u32_4 t0 = kvg__paint_texel(paints, end, 0u);
             const unsigned mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
             const unsigned compose = (t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
@@ -17159,7 +17294,7 @@ __device__ static koi_f32_4 kvg__fine_pixel(
         const unsigned draw = ptcl[at + 1u];
         const float a = kvg__f32_4_row(kvg__fine_coverage_rows(
             strips, ptcl[at + 2u], ptcl[at + 3u], px, y0, target_height, alphas, coverage, masks, wind_curves, wind_rows, r, r + 1u
-        ), r);
+        ), r) * kvg__fast_clip_cover(kvg__fast_clip_rect(draw_clip_indices, layer_rects, draw, 0u), (float)px, (float)py);
         at += 4u;
         if (a == 0.0f) continue;
         const koi_u32_4 t0 = kvg__paint_texel(paints, draw, 0u);
@@ -17194,6 +17329,8 @@ __fragment__ koi_f32_4 kvg__fine_pls_fs(
     __pixel_local__ kvg__fine_pls_state * const state,
     const unsigned * const ptcl,
     __pixel_private__ unsigned * const blend_spill,
+    const unsigned * const draw_clip_indices,
+    const koi_f32_4 * const layer_rects,
     const kvg__strip * const strips,
     koi_utexture2d alphas,
     koi_utexture2d coverage,
@@ -17217,7 +17354,7 @@ __fragment__ koi_f32_4 kvg__fine_pls_fs(
     const koi_f32_4 v = koi_color_attachment_read(0u);
     const koi_f32_4 backdrop = target_mode == KVG__FINE_TARGET_MASK ? koi_f32_4_make(v.x, v.x, v.x, v.x) : v;
     const koi_f32_4 p = kvg__fine_pixel(
-        ptcl, state, blend_spill, strips, alphas, coverage, paints, ramp, atlas, masks, wind_curves, wind_rows,
+        ptcl, state, blend_spill, draw_clip_indices, layer_rects, strips, alphas, coverage, paints, ramp, atlas, masks, wind_curves, wind_rows,
         ptcl[pass * tiles_n + in.tile], ptcl[passes_n * tiles_n + in.tile * KVG__PTCL_INITIAL],
         px, py, target_height, backdrop, unorm
     );
@@ -17542,6 +17679,7 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_block_min, kvg__layer_link_blocks_n(info.layers_n) * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_links, info.layers_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_clips, encoder->layer_begins_n * sizeof(kvg__bbox), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_rects, KVG_MAX(encoder->layer_begins_n, 1u) * 2u * sizeof(koi_f32_4), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_clip_indices, info.draws_n * sizeof(kvg_u32), KVG_NULL));
 
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->bump, sizeof(kvg__bump), KVG_NULL));
@@ -17781,7 +17919,7 @@ static kvg_result kvg__device_clip(kvg__device * const device)
             b->info_buffer, b->draw_tags, b->coverage_tags, b->coverage_monoids, b->coverage_data, b->coverage_bboxes
         ) != KOI_SUCCESS) return kvg_error;
     }
-    return kvg__clip_launch(
+    KVG_TRY(kvg__clip_launch(
         b->info_buffer,
         b->coverage_tags,
         b->coverage_bboxes,
@@ -17794,7 +17932,13 @@ static kvg_result kvg__device_clip(kvg__device * const device)
         b->draw_clip_indices,
         b->info.draws_n,
         b->info.layers_n
-    );
+    ));
+    if (b->info.layers_n == 0) return kvg_ok;
+    return koi_launch(
+        kvg__layer_rect, koi_dim3_make(kvg__clip_groups_n(b->info.layers_n), 1, 1),
+        b->draw_tags, b->coverage_tags, b->coverage_monoids, b->coverage_data, b->layer_events, b->layer_links, b->layer_monoids,
+        b->layer_rects, (unsigned)b->info.layers_n
+    ) == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
 // the tiles sorted per draw (see GPU: SEGMENTED TILE SORT), into
@@ -18502,6 +18646,7 @@ static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options
             ),
             (
                 b->strips, (koi_dptr(const unsigned))b->schedule_firsts, (unsigned)i, device->paints,
+                (koi_dptr(const unsigned))b->draw_clip_indices, (koi_dptr(const koi_f32_4))b->layer_rects,
                 t.width, t.height, t.mode == KVG__FINE_TARGET_MASK ? 1u : 0u
             ),
             (
@@ -18654,7 +18799,8 @@ static kvg_result kvg__device_fine(
                 k, (unsigned)g.tiles_n, g.wide_width, t.width, t.height
             ),
             (
-                KOI_PIXEL_LOCAL, (koi_dptr(const unsigned))b->ptcl, b->coarse_blend, b->strips,
+                KOI_PIXEL_LOCAL, (koi_dptr(const unsigned))b->ptcl, b->coarse_blend,
+                (koi_dptr(const unsigned))b->draw_clip_indices, (koi_dptr(const koi_f32_4))b->layer_rects, b->strips,
                 device->alphas, device->coverage, device->paints, device->ramp,
                 texture != KVG_NULL ? texture : t.atlas, t.masks, device->wind_curves, device->wind_rows,
                 k, b->coarse_passes_n, (unsigned)g.tiles_n, t.height, t.mode, unorm
@@ -18686,7 +18832,8 @@ static kvg_result kvg__device_fine(
     if (wide_height > KOI_ALGO_MAX_GROUPS) return kvg_error;
     KVG__COARSE_TRY(koi_launch(
         kvg__fine, koi_dim3_make(wide_width, wide_height, 1),
-        (koi_dptr(void))b->bump, b->ptcl, b->coarse_blend, b->captures, b->strips,
+        (koi_dptr(void))b->bump, b->ptcl, b->coarse_blend, b->captures,
+        (koi_dptr(const unsigned))b->draw_clip_indices, (koi_dptr(const koi_f32_4))b->layer_rects, b->strips,
         device->alphas, device->coverage, device->paints, device->ramp,
         texture != KVG_NULL ? texture : t.atlas,
         t.masks,
@@ -18803,6 +18950,7 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->ptcl,
         (koi_dptr(void) *)&b->coarse_blend,
         (koi_dptr(void) *)&b->captures,
+        (koi_dptr(void) *)&b->layer_rects,
         (koi_dptr(void) *)&b->coarse_passes,
     };
     for (kvg_size i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
@@ -20381,6 +20529,37 @@ static kvg_result kvg__cpu_coarse(kvg_api * const api, kvg__cpu_frame * const f)
     for (kvg_u32 i = 0; i < f->strips_n; i++) f->draw_strips[f->strips[i].coverage_index + 1u]++;
     for (kvg_u32 d = 0; d < draws_n; d++) f->draw_strips[d + 1u] += f->draw_strips[d];
 
+    // the fast clips' rects: a stack over the layer events (a fast clip's
+    // rect from its begin's record; any other layer's contents unclipped)
+    f->fast_clips = KVG__CPU_NEW(cpu, koi_f32_4, draws_n);
+    koi_f32_4 * const fast_stack = KVG__CPU_NEW(cpu, koi_f32_4, api->encoder.layers_n + 2u);
+    if (f->fast_clips == KVG_NULL || fast_stack == KVG_NULL) return kvg_alloc;
+    {
+        kvg_u32 top = 0u;
+        fast_stack[0] = KVG__FAST_CLIP_NONE;
+        for (kvg_u32 d = f->first_draw; d < f->end_draw; d++)
+        {
+            const kvg_u32 tag = f->draw_tags[d];
+            const kvg_u32 kind = tag & kvg__draw_tag_kind_mask;
+            if (kind == kvg__draw_tag_end_layer && top > 0u) top--;
+            f->fast_clips[d] = fast_stack[top];
+            if (kind != kvg__draw_tag_begin_layer) continue;
+            koi_f32_4 r = KVG__FAST_CLIP_NONE;
+            if ((tag & kvg__draw_tag_fast_clip) != 0u)
+            {
+                r = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+                if (f->draw_strips[d] < f->draw_strips[d + 1u])
+                {
+                    const koi_u32_4 w = f->coverage_data[f->strips[f->draw_strips[d]].alpha + KVG__ANALYTIC_HEADER];
+                    const koi_f32_4 c = koi_f32_4_make(koi_u32_as_f32(w.x), koi_u32_as_f32(w.y), koi_u32_as_f32(w.z), koi_u32_as_f32(w.w));
+                    const koi_f32_4 p = fast_stack[top];
+                    r = koi_f32_4_make(fmaxf(p.x, c.x), fmaxf(p.y, c.y), fminf(p.z, c.z), fminf(p.w, c.w));
+                }
+            }
+            fast_stack[++top] = r;
+        }
+    }
+
     const kvg__bbox target = kvg__target_bbox(cpu->info, f->target_kind);
     kvg_u32 depth = 0u;
     f->max_depth = 0u;
@@ -20577,21 +20756,42 @@ static void kvg__cpu_fine_strips(
         color[3] = kvg__f4_splat(solid_color.w);
     }
     const kvg_bool opaque = solid && mix == kvg_mix_normal && solid_color.w == 1.0f;
+    // its fast clips: the columns they reach, each row's share
+    const koi_f32_4 fc = f->fast_clips[draw];
+    const kvg_bool clipped = fc.x > -1e29f || fc.y > -1e29f || fc.z < 1e29f || fc.w < 1e29f;
+    kvg_u32 cx0 = x0, cx1 = x0 + w;
+    if (clipped)
+    {
+        cx0 = (kvg_u32)KVG_MAX((float)x0, fminf(floorf(fc.x), (float)(x0 + w)));
+        cx1 = (kvg_u32)KVG_MAX((float)cx0, fminf(ceilf(fc.z), (float)(x0 + w)));
+    }
     for (kvg_u32 i = command.first; i < command.first + command.count; i++)
     {
         const kvg__strip strip = f->strips[i];
         const kvg_bool rect = (strip.widths & KVG__STRIP_RECT) != 0u;
         const kvg_u32 sx = strip.xy & 0xffffu;
         const kvg_u32 dense = rect ? 0u : kvg__strip_dense(strip);
-        const kvg_u32 xa = KVG_MAX(sx, x0);
-        const kvg_u32 xb = KVG_MIN(rect ? sx + (strip.widths & 0xffffu) : sx + dense + kvg__strip_solid(strip), x0 + w);
+        const kvg_u32 xa = KVG_MAX(KVG_MAX(sx, x0), cx0);
+        const kvg_u32 xb = KVG_MIN(KVG_MIN(rect ? sx + (strip.widths & 0xffffu) : sx + dense + kvg__strip_solid(strip), x0 + w), cx1);
         const kvg_u32 rows = rect ? 0xfu : kvg__strip_rows(strip);
         const kvg_bool full = !rect && (rows & ((1u << h) - 1u)) == ((1u << h) - 1u);
         const kvg__f4 row_mask = kvg__f4_rows(rows & ((1u << h) - 1u));
         for (kvg_u32 x = xa; x < xb; x++)
         {
             kvg__f4 * const d = px->c[x - x0];
-            if (opaque && full && !rect && x - sx >= dense)
+            kvg__f4 k = kvg__f4_splat(1.0f);
+            kvg_bool inside = kvg_true;
+            if (clipped)
+            {
+                float kr[4];
+                for (kvg_u32 r = 0; r < 4u; r++)
+                {
+                    kr[r] = kvg__fast_clip_cover(fc, (float)x, (float)(y0 + r));
+                    inside = inside && (r >= h || kr[r] == 1.0f);
+                }
+                k = kvg__f4_make(kr[0], kr[1], kr[2], kr[3]);
+            }
+            if (opaque && full && !rect && x - sx >= dense && inside)
             {
                 if (h == KVG__TILE_HEIGHT)
                 {
@@ -20603,6 +20803,7 @@ static void kvg__cpu_fine_strips(
             if (rect) a = kvg__cpu_strip_coverage(f, strip, x, y0, h);
             else if (x - sx < dense) a = kvg__f4_mul(kvg__f4_alphas(f->alphas[strip.alpha + (x - sx)]), row_mask);
             else a = row_mask;
+            if (clipped) a = kvg__f4_mul(a, k);
             if (solid && mix == kvg_mix_normal)
             {
                 kvg__cpu_blend(d, color, a);
@@ -20667,6 +20868,8 @@ static void kvg__cpu_fine_end(
         }
         float kr[4];
         KVG_MEMCPY(kr, &k, sizeof(kr));
+        // the fast clips it's in
+        for (kvg_u32 r = 0; r < 4u; r++) kr[r] *= kvg__fast_clip_cover(f->fast_clips[end], (float)column, (float)(y0 + r));
         const kvg_bool in_x = (kvg_i32)column >= bounds.x0 && (kvg_i32)column < bounds.x1;
         for (kvg_u32 r = 0; r < 4u; r++)
         {
