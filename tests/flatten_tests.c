@@ -791,9 +791,9 @@ void test_overflow_counts_without_writing(void)
     const kvg_u32 capacity = lines_n / 3;
     TEST_ASSERT_EQUAL(kvg_ok, kvg__flatten_launch(
         b->path_tags, b->path_monoids, b->points,
-        b->coverage_tags, b->coverage_monoids, b->coverage_reduced,
-        b->transforms, b->styles, b->segments, b->lines, b->bump, b->coverage_bboxes,
-        b->info.path_tags_n, b->info.draws_n, b->info.stroke_base, capacity
+        b->coverage_tags, b->coverage_monoids,
+        b->transforms, b->styles, b->segments, b->path_entries, b->fill_starts, b->lines, b->bump, b->coverage_bboxes,
+        b->info.path_tags_n, b->info.draws_n, b->info.paths_n, b->info.stroke_base, capacity
     ));
     const kvg__bump bump = read_bump();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(lines_n, bump.lines, backend_name);
@@ -812,9 +812,9 @@ void test_overflow_counts_without_writing(void)
     // exactly enough room is not a failure
     TEST_ASSERT_EQUAL(kvg_ok, kvg__flatten_launch(
         b->path_tags, b->path_monoids, b->points,
-        b->coverage_tags, b->coverage_monoids, b->coverage_reduced,
-        b->transforms, b->styles, b->segments, b->lines, b->bump, b->coverage_bboxes,
-        b->info.path_tags_n, b->info.draws_n, b->info.stroke_base, lines_n
+        b->coverage_tags, b->coverage_monoids,
+        b->transforms, b->styles, b->segments, b->path_entries, b->fill_starts, b->lines, b->bump, b->coverage_bboxes,
+        b->info.path_tags_n, b->info.draws_n, b->info.paths_n, b->info.stroke_base, lines_n
     ));
     const kvg__bump exact = read_bump();
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(lines_n, exact.lines, backend_name);
@@ -823,9 +823,9 @@ void test_overflow_counts_without_writing(void)
     // one short is
     TEST_ASSERT_EQUAL(kvg_ok, kvg__flatten_launch(
         b->path_tags, b->path_monoids, b->points,
-        b->coverage_tags, b->coverage_monoids, b->coverage_reduced,
-        b->transforms, b->styles, b->segments, b->lines, b->bump, b->coverage_bboxes,
-        b->info.path_tags_n, b->info.draws_n, b->info.stroke_base, lines_n - 1
+        b->coverage_tags, b->coverage_monoids,
+        b->transforms, b->styles, b->segments, b->path_entries, b->fill_starts, b->lines, b->bump, b->coverage_bboxes,
+        b->info.path_tags_n, b->info.draws_n, b->info.paths_n, b->info.stroke_base, lines_n - 1
     ));
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(kvg__bump_stage_flatten, read_bump().failed, backend_name);
 

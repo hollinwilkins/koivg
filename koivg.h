@@ -1548,6 +1548,16 @@ typedef struct kvg__segment
     kvg_u32 _reserved;
 } kvg__segment;
 
+// a path's coverage entries (KVG__NOT_FOUND if none) and its transform
+// (transforms[transform_index - 1], 0: the identity)
+typedef struct kvg__path_entry
+{
+    kvg_u32 fill;
+    kvg_u32 stroke;
+    kvg_u32 transform_index;
+    kvg_u32 _reserved;
+} kvg__path_entry;
+
 typedef struct kvg__bump
 {
     kvg_u32 failed;
@@ -2373,6 +2383,11 @@ typedef struct kvg__frame_buffers
 
     koi_dptr(kvg__bump) bump;
     koi_dptr(kvg__segment) segments;
+    // each path's coverage entries and transform
+    koi_dptr(kvg__path_entry) path_entries;
+    // each fill segment's start, transformed (once, so neighbors meet
+    // exactly)
+    koi_dptr(koi_f32_2) fill_starts;
     koi_dptr(kvg__line) lines;
     koi_dptr(kvg__bbox) coverage_bboxes;
     koi_dptr(koi_dispatch_indirect_args) tile_dispatch;
@@ -8632,6 +8647,51 @@ __device__ static kvg__coverage_monoid kvg__entry_monoid(
     return kvg__coverage_tag_prefix_tag_monoid_inclusive(coverage_tag_words, coverage_monoids, entry);
 }
 
+// each path's entries and transform, from the entry that counts it (a thread
+// per entry; a fill and its stroke share the transform)
+__compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
+void kvg__flatten_path_entries(
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    kvg__path_entry * const path_entries,
+    const unsigned coverage_tags_n,
+    const unsigned paths_n
+)
+{
+    const unsigned i = koi_global_id.x;
+    if (i >= coverage_tags_n) return;
+    const kvg__coverage_monoid through = kvg__coverage_tag_prefix_tag_monoid_inclusive(coverage_tag_words, coverage_monoids, i);
+    const unsigned before = kvg__coverage_tag_prefix_tag_monoid(coverage_tag_words, coverage_monoids, i).path_index;
+    if (through.path_index <= before || through.path_index - 1u >= paths_n) return;
+    const kvg__segment_entries e = kvg__segment_entries_of(coverage_tag_words, coverage_tags_n, i);
+    kvg__path_entry entry;
+    entry.fill = e.fill;
+    entry.stroke = e.stroke;
+    entry.transform_index = through.transform_index;
+    entry._reserved = 0u;
+    path_entries[through.path_index - 1u] = entry;
+}
+
+__device__ static kvg__path_entry kvg__path_entry_of(
+    const kvg__path_entry * const path_entries,
+    const unsigned paths_n,
+    const unsigned path_i
+)
+{
+    if (path_i < paths_n) return path_entries[path_i];
+    kvg__path_entry none;
+    none.fill = KVG__NOT_FOUND;
+    none.stroke = KVG__NOT_FOUND;
+    none.transform_index = 0u;
+    none._reserved = 0u;
+    return none;
+}
+
+__device__ static kvg_transform kvg__path_transform(const kvg__path_entry entry, const kvg_transform * const transforms)
+{
+    return entry.transform_index > 0u ? transforms[entry.transform_index - 1u] : kvg__transform_identity();
+}
+
 __compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
 void kvg__flatten_segments(
     const unsigned * const path_tag_words,
@@ -8639,12 +8699,14 @@ void kvg__flatten_segments(
     const kvg_point * const points,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
-    const kvg__coverage_monoid * const coverage_reduced,
+    const kvg__path_entry * const path_entries,
     const kvg_transform * const transforms,
     const kvg__style * const styles,
     kvg__segment * const segments,
+    koi_f32_2 * const fill_starts,
     const unsigned path_tags_n,
     const unsigned coverage_tags_n,
+    const unsigned paths_n,
     const unsigned stroke_base
 )
 {
@@ -8655,33 +8717,19 @@ void kvg__flatten_segments(
     if (seg == 0u) return;
 
     const kvg__path_monoid m = kvg__path_tag_prefix_tag_monoid(path_tag_words, path_monoids, tag_i);
-    const unsigned coverage_i = kvg__coverage_find_path(
-        coverage_tag_words,
-        coverage_monoids,
-        coverage_reduced,
-        kvg__coverage_tag_prefix_tag_words_n(coverage_tags_n),
-        m.path_index - 1u
-    );
-    const kvg__segment_entries entries = kvg__segment_entries_of(coverage_tag_words, coverage_tags_n, coverage_i);
+    const kvg__path_entry entries = kvg__path_entry_of(path_entries, paths_n, m.path_index - 1u);
     const koi_f32_2 p0 = kvg__point_load(points, m.segment_offset);
+    if (entries.fill != KVG__NOT_FOUND) fill_starts[tag_i] = kvg__transform_apply(kvg__path_transform(entries, transforms), p0);
+    // the stroke's ends (its joins read the next segment's)
+    if (entries.stroke == KVG__NOT_FOUND) return;
 
     kvg__segment out;
     out.fill_start = koi_f32_2_make(0.0f, 0.0f);
     out.stroke_front = out.fill_start;
     out.stroke_back = out.fill_start;
-    out.coverage_index = coverage_i;
+    out.coverage_index = entries.fill != KVG__NOT_FOUND ? entries.fill : entries.stroke;
     out._reserved = 0u;
 
-    if (entries.fill != KVG__NOT_FOUND)
-    {
-        const kvg_transform transform = kvg__entry_transform(
-            kvg__entry_monoid(coverage_tag_words, coverage_monoids, entries.fill),
-            transforms
-        );
-        out.fill_start = kvg__transform_apply(transform, p0);
-    }
-
-    if (entries.stroke != KVG__NOT_FOUND)
     {
         const kvg__coverage_monoid cm = kvg__entry_monoid(coverage_tag_words, coverage_monoids, entries.stroke);
         const kvg_transform transform = kvg__entry_transform(cm, transforms);
@@ -8801,11 +8849,14 @@ void kvg__flatten(
     const kvg_transform * const transforms,
     const kvg__style * const styles,
     const kvg__segment * const segments,
+    const kvg__path_entry * const path_entries,
+    const koi_f32_2 * const fill_starts,
     kvg__line * const lines,
     _Atomic unsigned * const bump,
     _Atomic int * const bboxes,
     const unsigned path_tags_n,
     const unsigned coverage_tags_n,
+    const unsigned paths_n,
     const unsigned stroke_base,
     const unsigned lines_capacity
 )
@@ -8817,42 +8868,41 @@ void kvg__flatten(
     const unsigned seg = tag & kvg__path_tag_segment_mask;
     if (seg == 0u) return;
 
-    const kvg__segment this_segment = segments[tag_i];
-    const kvg__segment_entries entries = kvg__segment_entries_of(
-        coverage_tag_words,
-        coverage_tags_n,
-        this_segment.coverage_index
-    );
+    const kvg__path_monoid m = kvg__path_tag_prefix_tag_monoid(path_tag_words, path_monoids, tag_i);
+    const kvg__path_entry entries = kvg__path_entry_of(path_entries, paths_n, m.path_index - 1u);
     if (entries.fill == KVG__NOT_FOUND && entries.stroke == KVG__NOT_FOUND) return;
 
-    const kvg__path_monoid m = kvg__path_tag_prefix_tag_monoid(path_tag_words, path_monoids, tag_i);
-
+    // the subpath's start: for a fill only at its end (to close it or end
+    // there)
     kvg__subpath subpath;
     subpath.is_start = (tag & kvg__path_tag_subpath_start) != 0u;
     subpath.is_end = (tag & kvg__path_tag_subpath_end) != 0u;
-    subpath.start_tag = subpath.is_start ?
-        tag_i :
-        kvg__path_tag_prefix_tag_monoid_inclusive(path_tag_words, path_monoids, tag_i).subpath_start - 1u;
-    subpath.is_closed = (kvg__tag_byte(path_tag_words, subpath.start_tag) & kvg__path_tag_subpath_closed) != 0u;
-    subpath.start_offset = subpath.is_start ?
-        m.segment_offset :
-        kvg__path_tag_prefix_tag_monoid(path_tag_words, path_monoids, subpath.start_tag).segment_offset;
+    subpath.start_tag = tag_i;
+    subpath.start_offset = m.segment_offset;
+    subpath.is_closed = kvg_false;
+    if (!subpath.is_start && (subpath.is_end || entries.stroke != KVG__NOT_FOUND))
+    {
+        subpath.start_tag = kvg__path_tag_prefix_tag_monoid_inclusive(path_tag_words, path_monoids, tag_i).subpath_start - 1u;
+        subpath.start_offset = kvg__path_tag_prefix_tag_monoid(path_tag_words, path_monoids, subpath.start_tag).segment_offset;
+    }
+    if (subpath.is_end || entries.stroke != KVG__NOT_FOUND)
+    {
+        subpath.is_closed = (kvg__tag_byte(path_tag_words, subpath.start_tag) & kvg__path_tag_subpath_closed) != 0u;
+    }
 
     const kvg__cubic cubic = kvg__segment_cubic(points, m.segment_offset, seg);
 
     if (entries.fill != KVG__NOT_FOUND)
     {
-        const kvg_transform transform = kvg__entry_transform(
-            kvg__entry_monoid(coverage_tag_words, coverage_monoids, entries.fill),
-            transforms
-        );
+        const kvg_transform transform = kvg__path_transform(entries, transforms);
         kvg__line_sink sink = kvg__line_sink_make(lines_capacity, entries.fill);
 
-        const koi_f32_2 start = this_segment.fill_start;
-        const kvg_bool shares_end = !subpath.is_end || subpath.is_closed;
-        const koi_f32_2 end = shares_end ?
-            segments[subpath.is_end ? subpath.start_tag : tag_i + 1u].fill_start :
-            kvg__transform_apply(transform, cubic.p3);
+        // its ends are the transformed starts (of this, the next segment or
+        // the subpath's first), so neighbors meet exactly
+        const koi_f32_2 start = fill_starts[tag_i];
+        const koi_f32_2 subpath_start = fill_starts[subpath.start_tag];
+        const koi_f32_2 end = !subpath.is_end ? fill_starts[tag_i + 1u] :
+            subpath.is_closed ? subpath_start : kvg__transform_apply(transform, cubic.p3);
 
         if (seg == kvg__path_tag_line_to)
         {
@@ -8865,16 +8915,9 @@ void kvg__flatten(
 
         if (subpath.is_end && !subpath.is_closed)
         {
-            const koi_f32_2 subpath_start = kvg__point_load(points, subpath.start_offset);
-            if (!kvg__f2_equal(cubic.p3, subpath_start))
+            if (!kvg__f2_equal(cubic.p3, kvg__point_load(points, subpath.start_offset)))
             {
-                kvg__line_write(
-                    lines,
-                    &sink,
-                    kvg__lines_alloc(bump, &sink, 1u),
-                    end,
-                    segments[subpath.start_tag].fill_start
-                );
+                kvg__line_write(lines, &sink, kvg__lines_alloc(bump, &sink, 1u), end, subpath_start);
             }
         }
         kvg__line_sink_merge(&sink, bboxes);
@@ -8914,15 +8957,17 @@ static kvg_result kvg__flatten_launch(
     koi_dptr(kvg_point) points,
     koi_dptr(kvg_u32) coverage_tag_words,
     koi_dptr(kvg__coverage_monoid) coverage_monoids,
-    koi_dptr(kvg__coverage_monoid) coverage_reduced,
     koi_dptr(kvg_transform) transforms,
     koi_dptr(kvg__style) styles,
     koi_dptr(kvg__segment) segments,
+    koi_dptr(kvg__path_entry) path_entries,
+    koi_dptr(koi_f32_2) fill_starts,
     koi_dptr(kvg__line) lines,
     koi_dptr(kvg__bump) bump,
     koi_dptr(kvg__bbox) bboxes,
     const kvg_size path_tags_n,
     const kvg_size coverage_tags_n,
+    const kvg_size paths_n,
     const kvg_size stroke_base,
     const kvg_size lines_capacity
 )
@@ -8948,6 +8993,23 @@ static kvg_result kvg__flatten_launch(
     const kvg_u32 groups_n = kvg__flatten_groups_n(path_tags_n);
     if (groups_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
 
+    if (paths_n > 0)
+    {
+        // paths without an entry: none (all ones), drawn by nothing
+        if (koi_memset(path_entries, 0xff, paths_n * sizeof(kvg__path_entry)) != KOI_SUCCESS) return kvg_error;
+        const kvg_u32 entry_groups_n = kvg__flatten_groups_n(coverage_tags_n);
+        if (entry_groups_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
+        if (entry_groups_n > 0u && koi_launch(
+            kvg__flatten_path_entries,
+            koi_dim3_make(entry_groups_n, 1, 1),
+            coverage_tag_words,
+            coverage_monoids,
+            path_entries,
+            (unsigned)coverage_tags_n,
+            (unsigned)paths_n
+        ) != KOI_SUCCESS) return kvg_error;
+    }
+
     result = koi_launch(
         kvg__flatten_segments,
         koi_dim3_make(groups_n, 1, 1),
@@ -8956,12 +9018,14 @@ static kvg_result kvg__flatten_launch(
         points,
         coverage_tag_words,
         coverage_monoids,
-        coverage_reduced,
+        path_entries,
         transforms,
         styles,
         segments,
+        fill_starts,
         (unsigned)path_tags_n,
         (unsigned)coverage_tags_n,
+        (unsigned)paths_n,
         (unsigned)stroke_base
     );
     if (result != KOI_SUCCESS) return kvg_error;
@@ -8977,11 +9041,14 @@ static kvg_result kvg__flatten_launch(
         transforms,
         styles,
         segments,
+        path_entries,
+        fill_starts,
         lines,
         (koi_dptr(void))bump,
         (koi_dptr(void))bboxes,
         (unsigned)path_tags_n,
         (unsigned)coverage_tags_n,
+        (unsigned)paths_n,
         (unsigned)stroke_base,
         (unsigned)(lines_capacity < 0xffffffffu ? lines_capacity : 0xffffffffu)
     );
@@ -12719,6 +12786,12 @@ void kvg__strip_setup(
     const unsigned tiles = atomic_load_explicit(&bump[kvg__bump_slot_tiles], memory_order_relaxed);
     unsigned tiles_n = tiles < tiles_capacity ? tiles : tiles_capacity;
     if ((failed & (kvg__bump_stage_flatten | kvg__bump_stage_tile)) != 0u) tiles_n = 0u;
+    // more tiles than a dispatch reaches (the capacity's clamped to that)
+    else if (tiles > tiles_capacity)
+    {
+        atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_strip, memory_order_relaxed);
+        tiles_n = 0u;
+    }
     sizes[kvg__strip_size_tiles] = tiles_n + 1u;
     kvg__dispatch_write(dispatch, kvg__dispatch_slot_tiles, tiles_n + 1u);
 }
@@ -15856,6 +15929,8 @@ static kvg_result kvg__device_write_frame(
 
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->bump, sizeof(kvg__bump), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segments, info.path_tags_n * sizeof(kvg__segment), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->path_entries, KVG_MAX(info.paths_n, 1u) * sizeof(kvg__path_entry), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->fill_starts, KVG_MAX(info.path_tags_n, 1u) * sizeof(koi_f32_2), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->lines, (kvg_size)info.path_tags_n * KVG__LINES_PER_PATH_TAG * sizeof(kvg__line), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_bboxes, info.draws_n * sizeof(kvg__bbox), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tile_dispatch, sizeof(koi_dispatch_indirect_args), KVG_NULL));
@@ -15987,15 +16062,17 @@ static kvg_result kvg__device_flatten(kvg__device * const device)
         b->points,
         b->coverage_tags,
         b->coverage_monoids,
-        b->coverage_reduced,
         b->transforms,
         b->styles,
         b->segments,
+        b->path_entries,
+        b->fill_starts,
         b->lines,
         b->bump,
         b->coverage_bboxes,
         b->info.path_tags_n,
         b->info.draws_n,
+        b->info.paths_n,
         b->info.stroke_base,
         lines_capacity
     );
@@ -16289,8 +16366,11 @@ static kvg_result kvg__device_strips(kvg__device * const device)
     // analytic locations have no alpha columns: room for one per entry
     const kvg_size alphas_capacity = locations_capacity > 0xfffffffeu ? 0xfffffffeu : locations_capacity;
     locations_capacity += b->analytic_n;
-    if (tiles_capacity > 0xfffffffeu) tiles_capacity = 0xfffffffeu;
-    if (locations_capacity > 0xfffffffeu) locations_capacity = 0xfffffffeu;
+    // no more than a dispatch reaches (KOI_ALGO_MAX_GROUPS workgroups); the
+    // first frame's tiles estimate can be far past it
+    const kvg_size dispatch_max = (kvg_size)KOI_ALGO_MAX_GROUPS * KVG__STRIP_WG - 1u;
+    if (tiles_capacity > dispatch_max) tiles_capacity = dispatch_max;
+    if (locations_capacity > dispatch_max) locations_capacity = dispatch_max;
     if (strips_capacity > 0xffffffffu) strips_capacity = 0xffffffffu;
 
     const kvg_size tiles_n = tiles_capacity + 1u;
@@ -17035,6 +17115,8 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->draw_clip_indices,
         (koi_dptr(void) *)&b->bump,
         (koi_dptr(void) *)&b->segments,
+        (koi_dptr(void) *)&b->path_entries,
+        (koi_dptr(void) *)&b->fill_starts,
         (koi_dptr(void) *)&b->lines,
         (koi_dptr(void) *)&b->coverage_bboxes,
         (koi_dptr(void) *)&b->tile_dispatch,
