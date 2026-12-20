@@ -14,8 +14,9 @@
 //   --policy next-frame|rerun
 //                     kvg's overflow policy (windowed default next-frame,
 //                     headless default rerun, so every saved frame is whole)
-//   --format rgba16f|rgba8
-//                     the backing texture (default rgba16f)
+//   --format rgba16f|rgba8|rgba8_srgb
+//                     the backing texture (default rgba16f; rgba8_srgb stores
+//                     sRGB-encoded bytes, rgba8 linear ones)
 //   --svg FILE        the SVG the tiger scenes draw (the Ghostscript tiger)
 //   --svg-size S      draw the SVG's (0, 0) to (S, S) (an SVG without a
 //                     viewBox, like Paris 30k: 1096.25)
@@ -151,7 +152,17 @@ static uint16_t float_to_half(const float f)
 }
 
 // the target's pixels: RGBA16F (half) or RGBA8
-static int read_target(void * const pixels, const kvg_bool half)
+static float srgb_decode(const float v)
+{
+    return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f);
+}
+
+static float srgb_encode(const float v)
+{
+    return v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f;
+}
+
+static int read_target(void * const pixels, const kvg_bool half, const kvg_bool srgb)
 {
     if (!harness_cpu) return koi_texture_read(kvg_get_target(), 0, 0, pixels, 0) == KOI_SUCCESS;
     kvg_pixels p;
@@ -160,7 +171,8 @@ static int read_target(void * const pixels, const kvg_bool half)
     {
         for (uint32_t x = 0; x < HARNESS_SIZE * 4u; x++)
         {
-            const float v = p.data[(size_t)y * p.stride + x];
+            float v = p.data[(size_t)y * p.stride + x];
+            if (srgb && x % 4u != 3u) v = srgb_encode(v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v);
             const size_t i = (size_t)y * HARNESS_SIZE * 4u + x;
             if (half) ((uint16_t *)pixels)[i] = float_to_half(v);
             else ((uint8_t *)pixels)[i] = (uint8_t)(v <= 0.0f ? 0.0f : v >= 1.0f ? 255.0f : v * 255.0f + 0.5f);
@@ -202,7 +214,7 @@ static void blitter_init(blitter * const b, const kvg_bool half)
 // bottom), so the blit flips it
 static int blitter_present(blitter * const b, const int width, const int height)
 {
-    if (!read_target(b->pixels, b->half))
+    if (!read_target(b->pixels, b->half, kvg_false))
     {
         fprintf(stderr, "glfw3-harness: reading the target: %s\n", koi_get_error_string());
         return 0;
@@ -259,7 +271,8 @@ static float clamp01(const float v)
     return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
 }
 
-static int write_png_rows(FILE * const file, const void * const pixels, const kvg_bool half)
+// half: rgba16f, written as PQ; else 8-bit, srgb: its bytes encoded
+static int write_png_rows(FILE * const file, const void * const pixels, const kvg_bool half, const kvg_bool srgb)
 {
     png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
     png_infop info = png != NULL ? png_create_info_struct(png) : NULL;
@@ -289,6 +302,7 @@ static int write_png_rows(FILE * const file, const void * const pixels, const kv
             for (int k = 0; k < 4; k++)
             {
                 c[k] = half ? half_to_float(((const uint16_t *)pixels)[i + k]) : ((const unsigned char *)pixels)[i + k] / 255.0f;
+                if (srgb && k < 3) c[k] = srgb_decode(c[k]);
             }
             const float a = clamp01(c[3]);
             for (int k = 0; k < 4; k++)
@@ -304,7 +318,8 @@ static int write_png_rows(FILE * const file, const void * const pixels, const kv
                 }
                 else
                 {
-                    row[x * 4u + (size_t)k] = (unsigned char)(clamp01(straight) * 255.0f + 0.5f);
+                    const float v = srgb && k < 3 ? srgb_encode(clamp01(straight)) : straight;
+                    row[x * 4u + (size_t)k] = (unsigned char)(clamp01(v) * 255.0f + 0.5f);
                 }
             }
         }
@@ -316,12 +331,12 @@ static int write_png_rows(FILE * const file, const void * const pixels, const kv
     return 1;
 }
 
-static int write_png(const char * const path, const kvg_bool half)
+static int write_png(const char * const path, const kvg_bool half, const kvg_bool srgb)
 {
     void * const pixels = malloc((size_t)HARNESS_SIZE * HARNESS_SIZE * (half ? 8u : 4u));
     FILE * const file = fopen(path, "wb");
-    int ok = pixels != NULL && file != NULL && read_target(pixels, half);
-    if (ok) ok = write_png_rows(file, pixels, half);
+    int ok = pixels != NULL && file != NULL && read_target(pixels, half, srgb);
+    if (ok) ok = write_png_rows(file, pixels, half, srgb);
     if (file != NULL && fclose(file) != 0) ok = 0;
     free(pixels);
     if (!ok) fprintf(stderr, "glfw3-harness: writing %s failed (%s)\n", path, koi_get_error_string());
@@ -336,7 +351,7 @@ static void usage(void)
         "usage: glfw3-harness [options] <scene>\n"
         "       glfw3-harness --headless [options] <scene>... | all\n"
         "       glfw3-harness --list\n"
-        "options: --frames N  --out DIR  --policy next-frame|rerun  --format rgba16f|rgba8\n");
+        "options: --frames N  --out DIR  --policy next-frame|rerun  --format rgba16f|rgba8|rgba8_srgb\n");
 }
 
 static void list_scenes(void)
@@ -568,7 +583,7 @@ static float * target_floats(void)
     const size_t n = (size_t)HARNESS_SIZE * HARNESS_SIZE * 4u;
     float * const out = malloc(n * sizeof(float));
     uint16_t * const half = malloc(n * sizeof(uint16_t));
-    if (out == NULL || half == NULL || !read_target(half, kvg_true))
+    if (out == NULL || half == NULL || !read_target(half, kvg_true, kvg_false))
     {
         free(out);
         free(half);
@@ -665,7 +680,7 @@ static int run_scene(harness * const h, const harness_scene * const scene)
     {
         char path[1024];
         snprintf(path, sizeof(path), "%s/%s.png", h->out, scene->name);
-        if (!write_png(path, h->format == kvg_target_format_rgba16f)) return 0;
+        if (!write_png(path, h->format == kvg_target_format_rgba16f, h->format == kvg_target_format_rgba8_srgb)) return 0;
         printf("glfw3-harness: wrote %s\n", path);
     }
     if (h->raw || h->diff != NULL) return raw_scene(h, scene);
@@ -705,6 +720,7 @@ int main(int argc, char ** argv)
             const char * const f = argv[++i];
             if (strcmp(f, "rgba16f") == 0) h.format = kvg_target_format_rgba16f;
             else if (strcmp(f, "rgba8") == 0) h.format = kvg_target_format_rgba8;
+            else if (strcmp(f, "rgba8_srgb") == 0) h.format = kvg_target_format_rgba8_srgb;
             else return usage(), 2;
         }
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc)
@@ -873,7 +889,7 @@ int main(int argc, char ** argv)
     if (no_subgroups) api->device.segsort_subgroups = kvg_false;
     if (hybrid_bin >= 0) api->device.segsort_hybrid_bin = (kvg_u32)hybrid_bin;
     printf("glfw3-harness: %s, %s target, %s%s%s, tiles sorted %s", koi_backend_name(backend),
-        h.format == kvg_target_format_rgba8 ? "rgba8" : "rgba16f", h.headless ? "headless" : "windowed",
+        h.format == kvg_target_format_rgba8 ? "rgba8" : h.format == kvg_target_format_rgba8_srgb ? "rgba8_srgb" : "rgba16f", h.headless ? "headless" : "windowed",
         coarse ? ", all coarse" : "", api->device.pls ? ", fine in the render pass" : "",
         api->device.radix_sort ? "by radix" : api->device.segsort_subgroups ? "per draw (subgroups" : "per draw (workgroups");
     if (!api->device.radix_sort && api->device.segsort_hybrid_bin != 0u) printf(", hybrid from bucket %u", (unsigned)api->device.segsort_hybrid_bin);
