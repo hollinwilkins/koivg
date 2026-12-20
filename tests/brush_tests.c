@@ -35,7 +35,9 @@ enum
 
 void setUp(void)
 {
+    // koi's (no context: the encoder only; texture brushes take koi textures)
     const kvg_options options = {
+        .backend = kvg_backend_koi,
         .path_capacity = 64 * 1024,
         .frame_capacity = 1024 * 1024,
         .max_scopes = 16,

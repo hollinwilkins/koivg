@@ -45,10 +45,9 @@ static void circle_path(const float cx, const float cy, const float r)
     kvg_end_path();
 }
 
-// a self-intersecting star: points joined every `step` points
-static void star_path(const float cx, const float cy, const float r, const int points, const int step, const float rotation)
+// a self-intersecting star's commands: points joined every `step` points
+static void star_commands(const float cx, const float cy, const float r, const int points, const int step, const float rotation)
 {
-    kvg_begin_path();
     for (int i = 0; i < points; i++)
     {
         const float a = rotation + 2.0f * PI * (float)((i * step) % points) / (float)points - PI / 2.0f;
@@ -58,6 +57,12 @@ static void star_path(const float cx, const float cy, const float r, const int p
         else kvg_line_to(x, y);
     }
     kvg_close();
+}
+
+static void star_path(const float cx, const float cy, const float r, const int points, const int step, const float rotation)
+{
+    kvg_begin_path();
+    star_commands(cx, cy, r, points, step, rotation);
     kvg_end_path();
 }
 
@@ -278,10 +283,15 @@ static void scene_images(const float t)
     }
 }
 
+// the same pixels for the CPU backend (kvg_texture.cpu)
+static kvg_u8 ring_pixels[32 * 32 * 4];
+static float ramp_pixels[8 * 2 * 4];
+static const kvg_cpu_texture rings_cpu = { .pixels = ring_pixels, .format = kvg_pixel_format_rgba8, .width = 32, .height = 32, .layers = 1 };
+static const kvg_cpu_texture ramp_cpu = { .pixels = ramp_pixels, .format = kvg_pixel_format_rgba32f, .width = 8, .height = 2, .layers = 1 };
+
 // premultiplied: a ring pattern in 8 bits and an HDR ramp in floats
 static void make_textures(koi_texture ** const rings, koi_texture ** const ramp)
 {
-    kvg_u8 ring_pixels[32 * 32 * 4];
     for (int y = 0; y < 32; y++)
     {
         for (int x = 0; x < 32; x++)
@@ -299,7 +309,6 @@ static void make_textures(koi_texture ** const rings, koi_texture ** const ramp)
     koi_texture_create(koi_texture_desc(.format = KOI_FORMAT_RGBA8_UNORM, .width = 32, .height = 32), rings);
     koi_texture_write(*rings, 0, 0, ring_pixels, 0);
 
-    float ramp_pixels[8 * 2 * 4];
     for (int y = 0; y < 2; y++)
     {
         for (int x = 0; x < 8; x++)
@@ -356,13 +365,13 @@ static void scene_textures(const float t)
         else if (k % 3 == 1)
         {
             kvg_transform_scale(&place, 10.0f, 10.0f);
-            const kvg_texture brush = { .transform = &place, .texture = rings, .quality = kvg_quality_high, .extend_x = kvg_extend_reflect, .extend_y = kvg_extend_reflect };
+            const kvg_texture brush = { .transform = &place, .texture = rings, .cpu = &rings_cpu, .quality = kvg_quality_high, .extend_x = kvg_extend_reflect, .extend_y = kvg_extend_reflect };
             kvg_set_fill_texture(&brush);
         }
         else
         {
             kvg_transform_scale(&place, 40.0f, 160.0f);
-            const kvg_texture brush = { .transform = &place, .texture = ramp, .quality = kvg_quality_medium };
+            const kvg_texture brush = { .transform = &place, .texture = ramp, .cpu = &ramp_cpu, .quality = kvg_quality_medium };
             kvg_set_fill_texture(&brush);
         }
         rect_path(x, y, x + 320.0f, y + 320.0f);
@@ -375,7 +384,7 @@ static void scene_textures(const float t)
     kvg_transform_init_translate(&place, -160.0f, -160.0f);
     kvg_transform_scale(&place, 10.0f, 10.0f);
     const kvg_tint tint = { .mode = kvg_tint_multiply, .color = rgba(1.0f, 1.0f, 1.0f, 0.6f) };
-    const kvg_texture brush = { .transform = &place, .texture = rings, .quality = kvg_quality_high, .tint = &tint };
+    const kvg_texture brush = { .transform = &place, .texture = rings, .cpu = &rings_cpu, .quality = kvg_quality_high, .tint = &tint };
     kvg_set_fill_texture(&brush);
     circle_path(0, 0, 160);
     kvg_pop_scope();
@@ -561,6 +570,92 @@ static void scene_filters(const float t)
     kvg_pop_layer();
 }
 
+// layers: every mix mode (a layer and a shape each), every compose mode,
+// layer opacity, color filters, path and rect clips (nested, one rotating)
+static int layers_part = 15;
+
+static void scene_layers(const float t)
+{
+    fill_with(kvg_fill_non_zero, rgba(0.15f, 0.2f, 0.35f, 1));
+    rect_path(0, 0, 1024, 1024);
+    for (int i = 0; (layers_part & 1) && i < 16; i++)
+    {
+        const float x = 20.0f + (float)(i % 8) * 125.0f;
+        const float y = 20.0f + (float)(i / 8) * 125.0f;
+        fill_with(kvg_fill_non_zero, rgba(0.9f, 0.5f, 0.1f, 0.9f));
+        rect_path(x, y, x + 70, y + 100);
+        kvg_push_layer();
+        kvg_set_layer_mix((kvg_mix)i);
+        fill_with(kvg_fill_non_zero, rgba(0.2f, 0.6f, 0.95f, 0.8f));
+        circle_path(x + 70, y + 50, 45);
+        kvg_pop_layer();
+        // the same mix as a shape's
+        kvg_push_scope();
+        kvg_set_object_mix((kvg_mix)i);
+        fill_with(kvg_fill_non_zero, rgba(0.95f, 0.9f, 0.2f, 0.7f));
+        rect_path(x + 10, y + 80, x + 110, y + 110);
+        kvg_pop_scope();
+    }
+    for (int i = 0; (layers_part & 2) && i < 14; i++)
+    {
+        const float x = 20.0f + (float)(i % 7) * 140.0f;
+        const float y = 290.0f + (float)(i / 7) * 130.0f;
+        // kept (a plain layer is dropped, and a compose would reach past it)
+        kvg_push_layer();
+        kvg_set_layer_opacity(0.95f);
+        fill_with(kvg_fill_non_zero, rgba(0.9f, 0.1f, 0.3f, 1));
+        rect_path(x, y, x + 80, y + 80);
+        kvg_push_layer();
+        kvg_set_layer_compose((kvg_compose)i);
+        kvg_set_layer_opacity(0.85f);
+        fill_with(kvg_fill_non_zero, rgba(0.1f, 0.4f, 0.95f, 1));
+        circle_path(x + 80, y + 80, 50);
+        kvg_pop_layer();
+        kvg_pop_layer();
+    }
+    // a rotating path clip around nested layers, a rect clip inside it
+    if (layers_part & 4)
+    {
+    kvg_push_scope();
+    kvg_translate(300, 800);
+    kvg_rotate(t * 0.5f);
+    fill_with(kvg_fill_non_zero, rgba(1, 1, 1, 1));
+    kvg_begin_clip();
+    star_commands(0, 0, 180, 5, 2, 0);
+    kvg_end_clip();
+    kvg_set_transform(&(kvg_transform)KVG_IDENTITY);
+    fill_with(kvg_fill_non_zero, rgba(0.3f, 0.9f, 0.4f, 1));
+    rect_path(100, 600, 500, 1000);
+    kvg_push_layer();
+    kvg_set_layer_opacity(0.6f);
+    kvg_clip_rect(200, 700, 200, 200);
+    fill_with(kvg_fill_even_odd, rgba(0.9f, 0.2f, 0.8f, 1));
+    star_path(300, 800, 160, 7, 3, t);
+    kvg_pop_clip();
+    kvg_pop_layer();
+    kvg_pop_clip();
+    kvg_pop_scope();
+    }
+    if (!(layers_part & 8)) return;
+    // color filters on a layer
+    const kvg_filter filters[] = {
+        { .kind = kvg_filter_hue_rotate, .amount = 1.5f },
+        { .kind = kvg_filter_saturate, .amount = 2.0f },
+    };
+    kvg_push_layer();
+    kvg_set_layer_filters(filters, 2);
+    fill_with(kvg_fill_non_zero, rgba(0.9f, 0.5f, 0.1f, 1));
+    circle_path(780, 800, 150);
+    fill_with(kvg_fill_non_zero, rgba(0.1f, 0.5f, 0.9f, 0.7f));
+    rect_path(700, 700, 980, 900);
+    kvg_pop_layer();
+}
+
+static void scene_layers_mix(const float t) { layers_part = 1; scene_layers(t); layers_part = 15; }
+static void scene_layers_compose(const float t) { layers_part = 2; scene_layers(t); layers_part = 15; }
+static void scene_layers_clip(const float t) { layers_part = 4; scene_layers(t); layers_part = 15; }
+static void scene_layers_filter(const float t) { layers_part = 8; scene_layers(t); layers_part = 15; }
+
 const harness_scene harness_scenes[] = {
     { "blend", "translucent rectangles in draw order", scene_blend },
     { "stars", "nonzero and even-odd stars (spinning)", scene_stars },
@@ -573,6 +668,11 @@ const harness_scene harness_scenes[] = {
     { "textures", "external textures (8-bit and float) interleaved with an atlas image", scene_textures },
     { "coverage", "analytic coverage: rects, blurs (a ring, inverted), masks, winds", scene_coverage },
     { "filters", "layer filters: blurs (animated, nested), color filters, a drop shadow", scene_filters },
+    { "layers", "layers: every mix and compose mode, opacity, color filters, path and rect clips", scene_layers },
+    { "layers-mix", "layers: the mix modes", scene_layers_mix },
+    { "layers-compose", "layers: the compose modes", scene_layers_compose },
+    { "layers-clip", "layers: clips", scene_layers_clip },
+    { "layers-filter", "layers: color filters", scene_layers_filter },
 };
 
 const int harness_scenes_n = (int)(sizeof(harness_scenes) / sizeof(harness_scenes[0]));

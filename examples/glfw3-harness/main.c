@@ -362,6 +362,10 @@ typedef struct harness
     kvg_target_format format;
     long frames;
     const char * out;
+    // with out: the target's floats too (<scene>.f32); diff: compared with
+    // another run's
+    kvg_bool raw;
+    const char * diff;
     long bench;
     long profile;
     GLFWwindow * window;
@@ -558,6 +562,69 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
     return h->profile > 0 ? profile_scene(h, scene, warm + h->bench) : 1;
 }
 
+// the target as floats (RGBA16F's halves widened)
+static float * target_floats(void)
+{
+    const size_t n = (size_t)HARNESS_SIZE * HARNESS_SIZE * 4u;
+    float * const out = malloc(n * sizeof(float));
+    uint16_t * const half = malloc(n * sizeof(uint16_t));
+    if (out == NULL || half == NULL || !read_target(half, kvg_true))
+    {
+        free(out);
+        free(half);
+        return NULL;
+    }
+    for (size_t i = 0; i < n; i++) out[i] = half_to_float(half[i]);
+    free(half);
+    return out;
+}
+
+// --raw writes the floats, --diff compares them with another run's
+static int raw_scene(harness * const h, const harness_scene * const scene)
+{
+    const size_t n = (size_t)HARNESS_SIZE * HARNESS_SIZE * 4u;
+    float * const pixels = target_floats();
+    if (pixels == NULL) return 0;
+    char path[1024];
+    if (h->raw && h->out != NULL)
+    {
+        snprintf(path, sizeof(path), "%s/%s.f32", h->out, scene->name);
+        FILE * const file = fopen(path, "wb");
+        if (file == NULL || fwrite(pixels, sizeof(float), n, file) != n) fprintf(stderr, "glfw3-harness: writing %s failed\n", path);
+        if (file != NULL) fclose(file);
+    }
+    if (h->diff != NULL)
+    {
+        snprintf(path, sizeof(path), "%s/%s.f32", h->diff, scene->name);
+        float * const other = malloc(n * sizeof(float));
+        FILE * const file = fopen(path, "rb");
+        if (other == NULL || file == NULL || fread(other, sizeof(float), n, file) != n)
+        {
+            printf("%-12s diff: no %s\n", scene->name, path);
+        }
+        else
+        {
+            double worst = 0.0, sum = 0.0;
+            size_t over = 0, far = 0, worst_i = 0;
+            for (size_t i = 0; i < n; i++)
+            {
+                const double d = fabs((double)pixels[i] - (double)other[i]);
+                if (d > worst) { worst = d; worst_i = i; }
+                sum += d;
+                if (d > 0.004) over++;
+                if (d > 0.05) far++;
+            }
+            printf("%-12s diff: max %.4f at (%u, %u) mean %.6f  > 0.004: %.3f%%  > 0.05: %.3f%%\n", scene->name, worst,
+                (unsigned)((worst_i / 4u) % HARNESS_SIZE), (unsigned)((worst_i / 4u) / HARNESS_SIZE), sum / (double)n,
+                100.0 * (double)over / (double)n, 100.0 * (double)far / (double)n);
+        }
+        if (file != NULL) fclose(file);
+        free(other);
+    }
+    free(pixels);
+    return 1;
+}
+
 static int run_scene(harness * const h, const harness_scene * const scene)
 {
     if (h->bench > 0) return bench_scene(h, scene);
@@ -601,6 +668,7 @@ static int run_scene(harness * const h, const harness_scene * const scene)
         if (!write_png(path, h->format == kvg_target_format_rgba16f)) return 0;
         printf("glfw3-harness: wrote %s\n", path);
     }
+    if (h->raw || h->diff != NULL) return raw_scene(h, scene);
     return 1;
 }
 
@@ -675,6 +743,14 @@ int main(int argc, char ** argv)
         else if (strcmp(argv[i], "--radix") == 0)
         {
             radix = kvg_true;
+        }
+        else if (strcmp(argv[i], "--raw") == 0)
+        {
+            h.raw = kvg_true;
+        }
+        else if (strcmp(argv[i], "--diff") == 0 && i + 1 < argc)
+        {
+            h.diff = argv[++i];
         }
         else if (strcmp(argv[i], "--cpu") == 0)
         {

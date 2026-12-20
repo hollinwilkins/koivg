@@ -61,11 +61,14 @@ static void set_atlas(const atlas_copy a)
     host.atlas = a.texels;
     host.atlas_width = a.width;
     host.atlas_height = a.height;
+    host.atlas_format = kvg_pixel_format_rgba32f;
+    host.atlas_stride = 0;
+    host.atlas_layer_stride = 0;
 }
 
 static atlas_copy get_atlas(void)
 {
-    return (atlas_copy){ .texels = host.atlas, .width = host.atlas_width, .height = host.atlas_height };
+    return (atlas_copy){ .texels = (const float *)host.atlas, .width = host.atlas_width, .height = host.atlas_height };
 }
 
 static atlas_copy sources[MAX_DRAWS];

@@ -408,6 +408,74 @@ void test_pool_runs_each_once(void)
 
 /************** pixels ****************/
 
+static koi_context * gpu;
+
+static void circle(float cx, float cy, float r);
+
+// external textures: an 8-bit 2-layer array (layer 1) and a float one, as
+// koi textures on the GPU and kvg_cpu_texture on the CPU
+static kvg_u8 rings8[2][16 * 16 * 4];
+static float ramp32[4 * 2 * 4];
+
+static void textures_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    for (int l = 0; l < 2; l++)
+    {
+        for (int i = 0; i < 16 * 16; i++)
+        {
+            const int x = i % 16, y = i / 16;
+            const kvg_u8 a = (kvg_u8)(((x + y) & 3) ? 255 : 120);
+            rings8[l][i * 4 + 0] = (kvg_u8)((l ? x * 16 : 200) * a / 255);
+            rings8[l][i * 4 + 1] = (kvg_u8)((y * 16) * a / 255);
+            rings8[l][i * 4 + 2] = (kvg_u8)((l ? 60 : 255 - x * 16) * a / 255);
+            rings8[l][i * 4 + 3] = a;
+        }
+    }
+    for (int i = 0; i < 8; i++)
+    {
+        ramp32[i * 4 + 0] = 0.25f * (float)(i % 4) + 0.1f;
+        ramp32[i * 4 + 1] = i < 4 ? 0.8f : 1.6f;
+        ramp32[i * 4 + 2] = 0.3f;
+        ramp32[i * 4 + 3] = 1.0f;
+    }
+    static koi_texture * rings = KVG_NULL;
+    static koi_texture * ramp = KVG_NULL;
+    const kvg_bool cpu = kvg_get_backend() == kvg_backend_cpu;
+    if (!cpu && rings == KVG_NULL)
+    {
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_create(koi_texture_desc(.format = KOI_FORMAT_RGBA8_UNORM, .width = 16, .height = 16, .depth_or_layers = 2), &rings));
+        for (int l = 0; l < 2; l++) TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_write(rings, 0, (uint32_t)l, rings8[l], 0));
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_create(koi_texture_desc(.format = KOI_FORMAT_RGBA32_FLOAT, .width = 4, .height = 2), &ramp));
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_write(ramp, 0, 0, ramp32, 0));
+    }
+    static const kvg_cpu_texture rings_cpu = { .pixels = rings8, .format = kvg_pixel_format_rgba8, .width = 16, .height = 16, .layers = 2 };
+    static const kvg_cpu_texture ramp_cpu = { .pixels = ramp32, .format = kvg_pixel_format_rgba32f, .width = 4, .height = 2, .layers = 1 };
+
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    kvg_transform a;
+    kvg_transform_init_translate(&a, 30.0f, 30.0f);
+    kvg_transform_scale(&a, 8.0f, 8.0f);
+    ok(kvg_set_fill_texture(&(kvg_texture){ .transform = &a, .texture = rings, .cpu = &rings_cpu, .layer = 1, .quality = kvg_quality_high, .extend_x = kvg_extend_reflect, .extend_y = kvg_extend_repeat }));
+    ok(kvg_draw_rect(30.0f, 30.0f, 300.0f, 200.0f));
+    kvg_transform b;
+    kvg_transform_init_translate(&b, 100.0f, 260.0f);
+    kvg_transform_scale(&b, 60.0f, 90.0f);
+    ok(kvg_set_fill_texture(&(kvg_texture){ .transform = &b, .texture = ramp, .cpu = &ramp_cpu, .quality = kvg_quality_medium }));
+    circle(220.0f, 350.0f, 120.0f);
+    ok(kvg_set_fill_texture(&(kvg_texture){ .transform = &a, .texture = rings, .cpu = &rings_cpu, .layer = 0 }));
+    circle(400.0f, 120.0f, 80.0f);
+}
+
+static float half_to_float(const kvg_u16 h)
+{
+    const int e = (h >> 10) & 0x1f;
+    const int m = h & 0x3ff;
+    float v = e == 0 ? (float)m / 1024.0f / 16384.0f : (1.0f + (float)m / 1024.0f) * (float)(1 << e) / 32768.0f;
+    return (h & 0x8000) ? -v : v;
+}
+
 static const float * cpu_pixels(void)
 {
     kvg_pixels p;
@@ -486,15 +554,6 @@ void test_cpu_clear(void)
     TEST_ASSERT_EQUAL_FLOAT(0.0f, px[(500u * 512u + 500u) * 4u + 0u]);
 }
 
-static koi_context * gpu;
-
-static float half_to_float(const kvg_u16 h)
-{
-    const int e = (h >> 10) & 0x1f;
-    const int m = h & 0x3ff;
-    float v = e == 0 ? (float)m / 1024.0f / 16384.0f : (1.0f + (float)m / 1024.0f) * (float)(1 << e) / 32768.0f;
-    return (h & 0x8000) ? -v : v;
-}
 
 // the same scene (no layers or clips: those are coarse) drawn by the GPU's
 // fast path and the CPU: alike to the alphas' and the target's precision
@@ -542,6 +601,260 @@ void test_cpu_matches_gpu(void)
     koi_set_context(host);
 }
 
+/************** features, against the GPU ****************/
+
+static void * read_asset(const char * const name, kvg_size * const len)
+{
+    char path[1024];
+    const char * const file = __FILE__;
+    const char * const slash = strrchr(file, '/');
+    snprintf(path, sizeof(path), "%.*s/assets/%s", (int)(slash != KVG_NULL ? slash - file : 1), slash != KVG_NULL ? file : ".", name);
+    FILE * const f = fopen(path, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(f, path);
+    fseek(f, 0, SEEK_END);
+    *len = (kvg_size)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    void * const data = malloc(*len);
+    TEST_ASSERT_EQUAL(*len, fread(data, 1, *len, f));
+    fclose(f);
+    return data;
+}
+
+static void fill_color(const float r, const float g, const float b, const float a)
+{
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    ok(kvg_set_fill_color((kvg_color){ .c = { r, g, b, a } }));
+}
+
+static void circle_commands(const float cx, const float cy, const float r)
+{
+    const float k = 0.5522847498f * r;
+    ok(kvg_move_to(cx + r, cy));
+    ok(kvg_cubic_to(cx + r, cy + k, cx + k, cy + r, cx, cy + r));
+    ok(kvg_cubic_to(cx - k, cy + r, cx - r, cy + k, cx - r, cy));
+    ok(kvg_cubic_to(cx - r, cy - k, cx - k, cy - r, cx, cy - r));
+    ok(kvg_cubic_to(cx + k, cy - r, cx + r, cy - k, cx + r, cy));
+    ok(kvg_close());
+}
+
+static void circle(const float cx, const float cy, const float r)
+{
+    ok(kvg_begin_path());
+    circle_commands(cx, cy, r);
+    ok(kvg_end_path());
+}
+
+// drawn into the mask atlas and an image atlas layer, then both used
+static void targets_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    kvg_api * const api = kvg_get_api();
+    kvg_u32 mask_id, image_id;
+    ok(kvg_create_mask(64, 64, &mask_id));
+    ok(kvg_create_image(64, 64, &image_id));
+    const kvg__atlas_allocation * const m = kvg__atlas_get_allocation(&api->masks, mask_id);
+    const kvg__atlas_allocation * const im = kvg__atlas_get_allocation(&api->atlas, image_id);
+    const float mx = (float)m->rect.x, my = (float)m->rect.y;
+    const float ix = (float)im->rect.x, iy = (float)im->rect.y;
+
+    ok(kvg_push_target(kvg_target_mask_atlas, 0));
+    ok(kvg_clear_rect(mx, my, 64.0f, 64.0f));
+    // a color: the mask keeps its alpha
+    fill_color(0.3f, 0.1f, 0.6f, 0.8f);
+    circle(mx + 32.0f, my + 32.0f, 24.0f);
+    ok(kvg_push_layer());
+    ok(kvg_set_layer_opacity(0.5f));
+    ok(kvg_draw_rect(mx, my, 16.0f, 16.0f));
+    ok(kvg_pop_layer());
+    ok(kvg_pop_target());
+
+    ok(kvg_push_target(kvg_target_image_atlas, (kvg_u32)im->layer));
+    ok(kvg_clear_rect(ix, iy, 64.0f, 64.0f));
+    fill_color(1, 0, 0, 1);
+    ok(kvg_draw_rect(ix + 4.0f, iy + 4.0f, 40.0f, 40.0f));
+    ok(kvg_push_scope());
+    ok(kvg_set_object_mix(kvg_mix_multiply));
+    fill_color(0.5f, 1, 0.5f, 1);
+    circle(ix + 40.0f, iy + 40.0f, 20.0f);
+    ok(kvg_pop_scope());
+    ok(kvg_pop_target());
+
+    fill_color(0.2f, 0.4f, 0.8f, 1);
+    ok(kvg_draw_rect(0.0f, 0.0f, 320.0f, 200.0f));
+    fill_color(0, 1, 0, 1);
+    kvg_transform place;
+    kvg_transform_init_translate(&place, 100.0f, 50.0f);
+    ok(kvg_draw_mask(&(kvg_mask){ .mask_id = mask_id, .transform = &place }));
+    kvg_transform at;
+    kvg_transform_init_translate(&at, 300.0f, 260.0f);
+    kvg_transform_scale(&at, 2.0f, 2.0f);
+    ok(kvg_set_fill_image(&(kvg_image){ .transform = &at, .image_id = image_id, .quality = kvg_quality_medium }));
+    ok(kvg_draw_rect(300.0f, 260.0f, 128.0f, 128.0f));
+}
+
+// mask and wind caches built, reused, and remade at another strike
+static kvg_cache_state cache_fill, cache_stroke, cache_wind;
+
+static void cache_scene(const kvg_u32 frame)
+{
+    if (frame == 0) cache_fill = cache_stroke = cache_wind = (kvg_cache_state){0};
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    ok(kvg_set_fill_color((kvg_color){ .c = { 1, 0, 0, 1 } }));
+    ok(kvg_set_stroke_color((kvg_color){ .c = { 0, 1, 0, 1 } }));
+    ok(kvg_set_stroke(&(kvg_stroke){ .width = 4.0f }));
+    ok(kvg_push_scope());
+    if (frame == 2) ok(kvg_scale(2.0f, 2.0f));
+    if (kvg_cache_fill(kvg_cache_mask, 1.0f, &cache_fill)) { circle_commands(0, 0, 20); ok(kvg_end_path()); }
+    if (kvg_cache_stroke(kvg_cache_mask, 1.0f, &cache_stroke)) { circle_commands(0, 0, 20); ok(kvg_end_path()); }
+    if (kvg_cache_fill(kvg_cache_wind, 1.0f, &cache_wind)) { circle_commands(0, 0, 20); ok(kvg_end_path()); }
+    const float k = frame == 2 ? 0.5f : 1.0f;
+    ok(kvg_draw_cache(&(kvg_cache){ .x = 40.0f * k, .y = 40.0f * k, .state = &cache_fill }));
+    ok(kvg_draw_cache(&(kvg_cache){ .x = 100.0f, .y = 40.0f, .state = &cache_fill }));
+    ok(kvg_pop_scope());
+    ok(kvg_draw_cache(&(kvg_cache){ .x = 160.0f, .y = 40.0f, .state = &cache_stroke }));
+    ok(kvg_draw_cache(&(kvg_cache){ .x = 220.0f, .y = 40.0f, .state = &cache_wind }));
+}
+
+// text: filled and outlined runs, underlined, upright and rotated
+static void text_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    kvg_size len;
+    void * const ttf = read_asset("fonts/IBM_Plex_Mono/IBMPlexMono-Regular.ttf", &len);
+    if (kvg_set_default_font_family("IBM Plex Mono") != kvg_ok)
+    {
+        kvg_get_api()->last_error = kvg_ok;
+        ok(kvg_add_font(ttf, len));
+        ok(kvg_set_default_font_family("IBM Plex Mono"));
+    }
+    free(ttf);
+    kvg_u32 style, outline;
+    ok(kvg_create_text_style(&(kvg_text_style){
+        .text = { .fill = { .kind = kvg_paint_color, .data.color = { .c = { 1, 0, 0, 1 } } } },
+        .underline = { .fill = { .kind = kvg_paint_color, .data.color = { .c = { 0, 1, 0, 1 } } } },
+    }, &style));
+    ok(kvg_create_text_style(&(kvg_text_style){
+        .text = {
+            .stroke = { .kind = kvg_paint_color, .data.color = { .c = { 1, 0, 1, 1 } } },
+            .stroke_style = { .width = 2.0f, .join = kvg_join_round },
+        },
+    }, &outline));
+    scripz_size required = 0;
+    scripz_text * text = KVG_NULL;
+    TEST_ASSERT_EQUAL(scripz_alloc, scripz_text_init(&text, 64 * 1024, 0, KVG_NULL, &required));
+    void * const text_buffer = malloc(required);
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_init(&text, 64 * 1024, required, text_buffer, &required));
+    scripz_api * const sz = kvg_get_text_builder();
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_size(sz, 40.0f));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_push_scope(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_tag(sz, style));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_underline(sz, scripz_true));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, "HI"));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_pop_scope(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, " ok"));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_push_scope(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_tag(sz, outline));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, " W"));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_pop_scope(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_end(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_flow(text, 0.0f));
+    fill_color(0, 0, 1, 1);
+    ok(kvg_draw_text(text, 10.0f, 10.0f, kvg_anchor_top_left, scripz_align_left));
+    ok(kvg_push_scope());
+    ok(kvg_translate(180.0f, 140.0f));
+    ok(kvg_rotate(0.3f));
+    ok(kvg_draw_text(text, 0.0f, 0.0f, kvg_anchor_center, scripz_align_left));
+    ok(kvg_pop_scope());
+    free(text_buffer);
+}
+
+// filtered layers: a blur, a drop shadow over color filters, nested
+static void filters_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    fill_color(0.9f, 0.9f, 0.8f, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    ok(kvg_push_layer());
+    ok(kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 6.0f }));
+    fill_color(0.9f, 0.2f, 0.1f, 1);
+    circle(120, 120, 60);
+    ok(kvg_pop_layer());
+    const kvg_filter shadow[] = {
+        { .kind = kvg_filter_grayscale, .amount = 0.7f },
+        { .kind = kvg_filter_drop_shadow, .amount = 4.0f, .offset = { 10, 12 }, .color = { .c = { 0, 0, 0, 0.6f } } },
+        { .kind = kvg_filter_hue_rotate, .amount = 1.0f },
+    };
+    ok(kvg_push_layer());
+    ok(kvg_set_layer_filters(shadow, 3));
+    fill_color(0.1f, 0.5f, 0.9f, 1);
+    ok(kvg_draw_rect(260, 60, 160, 120));
+    ok(kvg_push_layer());
+    ok(kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 3.0f }));
+    fill_color(1, 1, 0.2f, 1);
+    circle(340, 120, 40);
+    ok(kvg_pop_layer());
+    ok(kvg_pop_layer());
+}
+
+
+// a scene's frames drawn by the GPU and the CPU, the last's pixels compared
+static void compare_with_gpu(void (* const scene)(kvg_u32), const kvg_u32 frames, const double worst_allowed)
+{
+    if (gpu == KVG_NULL) TEST_IGNORE_MESSAGE("no GPU");
+    koi_set_context(gpu);
+    test_api g = make_api(kvg_backend_koi);
+    test_api c = make_api(kvg_backend_cpu);
+    const kvg_color background = { .c = { 0, 0, 0, 0 } };
+    for (kvg_u32 frame = 0; frame < frames; frame++)
+    {
+        kvg_set_api(g.api);
+        ok(kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+        ok(kvg_clear(background));
+        ok(kvg_begin_frame());
+        scene(frame);
+        ok(kvg_end_frame());
+    }
+    kvg_u16 * const half = malloc(512u * 512u * 4u * sizeof(kvg_u16));
+    TEST_ASSERT_NOT_NULL(half);
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(kvg_get_target(), 0, 0, half, 0));
+    for (kvg_u32 frame = 0; frame < frames; frame++)
+    {
+        kvg_set_api(c.api);
+        ok(kvg_clear(background));
+        ok(kvg_begin_frame());
+        scene(frame);
+        ok(kvg_end_frame());
+    }
+    const float * const px = cpu_pixels();
+    double worst = 0.0, sum = 0.0;
+    kvg_size off = 0, worst_i = 0;
+    for (kvg_size i = 0; i < 512u * 512u * 4u; i++)
+    {
+        const double d = fabs((double)half_to_float(half[i]) - (double)px[i]);
+        if (d > worst) { worst = d; worst_i = i; }
+        sum += half_to_float(half[i]);
+        if (d > 0.004) off++;
+    }
+    char message[160];
+    snprintf(message, sizeof(message), "worst %.4f at (%u, %u), %u values off", worst, (unsigned)((worst_i / 4u) % 512u), (unsigned)((worst_i / 4u) / 512u), (unsigned)off);
+    TEST_ASSERT_TRUE_MESSAGE(sum > 100.0, "the GPU drew nothing");
+    TEST_ASSERT_TRUE_MESSAGE(worst <= worst_allowed, message);
+    TEST_ASSERT_TRUE_MESSAGE(off < 512u * 512u * 4u / 2000u, message);
+    free(half);
+    kvg_set_api(KVG_NULL);
+    free_api(&c);
+    free_api(&g);
+    koi_set_context(host);
+}
+
+void test_cpu_targets(void) { compare_with_gpu(targets_scene, 1u, 0.02); }
+void test_cpu_caches(void) { compare_with_gpu(cache_scene, 3u, 0.02); }
+void test_cpu_text(void) { compare_with_gpu(text_scene, 1u, 0.05); }
+void test_cpu_filters(void) { compare_with_gpu(filters_scene, 1u, 0.02); }
+void test_cpu_textures(void) { compare_with_gpu(textures_scene, 1u, 0.02); }
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -567,6 +880,11 @@ int main(void)
         gpu = KVG_NULL;
     }
     RUN_TEST(test_cpu_matches_gpu);
+    RUN_TEST(test_cpu_targets);
+    RUN_TEST(test_cpu_caches);
+    RUN_TEST(test_cpu_text);
+    RUN_TEST(test_cpu_filters);
+    RUN_TEST(test_cpu_textures);
     if (gpu != KVG_NULL) koi_context_destroy(gpu);
     kvg_cpu_pool_destroy(pool);
     koi_context_destroy(host);
