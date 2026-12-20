@@ -22,6 +22,9 @@
 //                     scene drawn) and submit + GPU (kvg_end_frame, then
 //                     koi_device_synchronize) times; overflow policy
 //                     next-frame
+//   --profile N       with --bench: then GPU-time N frames (koi_profile_begin)
+//                     and print each kernel's and render pass's time a
+//                     frame, slowest first
 //   --coarse          every draw by coarse rendering
 //   --kernel-fine     coarse's fine as a kernel and a copy, even where it
 //                     could run in the render pass
@@ -311,6 +314,7 @@ typedef struct harness
     long frames;
     const char * out;
     long bench;
+    long profile;
     GLFWwindow * window;
     blitter blit;
 } harness;
@@ -341,6 +345,78 @@ static int compare_doubles(const void * const a, const void * const b)
 {
     const double x = *(const double *)a, y = *(const double *)b;
     return x < y ? -1 : x > y;
+}
+
+typedef struct profile_entry
+{
+    const char * name;
+    double ms;
+    long count;
+} profile_entry;
+
+static int compare_entries(const void * const a, const void * const b)
+{
+    const double x = ((const profile_entry *)a)->ms, y = ((const profile_entry *)b)->ms;
+    return x > y ? -1 : x < y;
+}
+
+// the GPU time of a scene's frames, by kernel and render pass (see --profile)
+static int profile_scene(harness * const h, const harness_scene * const scene, const long first_frame)
+{
+    const kvg_color background = { .c = { 1.0f, 1.0f, 1.0f, 1.0f } };
+    const uint32_t capacity = 2048;
+    koi_profile_record * const records = malloc(capacity * sizeof(koi_profile_record));
+    if (koi_profile_begin(capacity) != KOI_SUCCESS)
+    {
+        fprintf(stderr, "glfw3-harness: no GPU timestamps here (%s)\n", koi_get_error_string());
+        free(records);
+        return 0;
+    }
+    for (long frame = 0; frame < h->profile; frame++)
+    {
+        koi_timestamp_mark("frame");
+        if (kvg_begin_frame() != kvg_ok || kvg_clear(background) != kvg_ok) return 0;
+        scene->draw((float)(first_frame + frame) / 60.0f);
+        if (kvg_end_frame() != kvg_ok) return 0;
+    }
+    koi_timestamp_mark("frame");
+    uint32_t n = capacity;
+    const koi_result ended = koi_profile_end(records, &n);
+    if (ended != KOI_SUCCESS && ended != KOI_ERROR_OUT_OF_MEMORY) { free(records); return 0; }
+
+    // each name's time, and the frames' busy time
+    profile_entry * const entries = calloc(n + 1u, sizeof(profile_entry));
+    size_t entries_n = 0;
+    double busy = 0.0;
+    long frames = 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const koi_profile_record * const r = &records[i];
+        if (r->kind == KOI_PROFILE_MARK)
+        {
+            frames++;
+            continue;
+        }
+        const double ms = (double)(r->end_ns - r->start_ns) / 1e6;
+        busy += ms;
+        size_t e = 0;
+        while (e < entries_n && strcmp(entries[e].name, r->name) != 0) e++;
+        if (e == entries_n) entries[entries_n++] = (profile_entry){ .name = r->name };
+        entries[e].ms += ms;
+        entries[e].count++;
+    }
+    frames = frames > 1 ? frames - 1 : 1;
+    qsort(entries, entries_n, sizeof(profile_entry), compare_entries);
+    printf("%s: GPU busy %.3f ms a frame (%ld frames%s)\n",
+        scene->name, busy / (double)frames, frames, ended == KOI_SUCCESS ? "" : ", records overflowed");
+    for (size_t e = 0; e < entries_n; e++)
+    {
+        printf("  %8.3f ms %5.1f%%  x%-4.1f %s\n", entries[e].ms / (double)frames, 100.0 * entries[e].ms / busy,
+            (double)entries[e].count / (double)frames, entries[e].name);
+    }
+    free(entries);
+    free(records);
+    return 1;
 }
 
 // a scene's frames timed (see --bench)
@@ -380,7 +456,7 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
     free(encode);
     free(gpu);
     free(total);
-    return 1;
+    return h->profile > 0 ? profile_scene(h, scene, warm + h->bench) : 1;
 }
 
 static int run_scene(harness * const h, const harness_scene * const scene)
@@ -477,6 +553,10 @@ int main(int argc, char ** argv)
         {
             h.bench = strtol(argv[++i], NULL, 10);
             h.headless = kvg_true;
+        }
+        else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc)
+        {
+            h.profile = strtol(argv[++i], NULL, 10);
         }
         else if (strcmp(argv[i], "--coarse") == 0)
         {
