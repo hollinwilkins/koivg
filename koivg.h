@@ -2190,6 +2190,9 @@ typedef struct kvg__layer
     kvg_bool rect;
     // the most mask clips open at once inside it
     kvg_u32 masks;
+    // what's drawn in it can reach (target pixels: the clips' around it, and
+    // its own if it's one)
+    kvg__bbox trim;
     // its backdrop filtered starts its contents; a clip's bounds (target pixels)
     kvg_bool backdrop;
     kvg_bounds clip_bounds;
@@ -2208,6 +2211,20 @@ typedef struct kvg__draw_range
     kvg_u32 first;
     kvg_u32 last;
 } kvg__draw_range;
+
+// from draw `draw` on, what draws can reach (the clips open there): the CPU
+// front end's trim (the GPU's is its clip bounds pass)
+typedef struct kvg__trim_run
+{
+    kvg_u32 draw;
+    kvg__bbox box;
+} kvg__trim_run;
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__trim_runs
+#define HWDS_ITEM kvg__trim_run
+#include "hw_ds.h"
 
 #define HWDS_SEGMENT_LIST_DECLARATION
 #define HWDS_SEGMENT_LIST_IMPLEMENTATION
@@ -2298,6 +2315,7 @@ typedef struct kvg__encoder
     kvg_size layers_n;
     kvg_size layer_begins_n;
     kvg__layers layers;
+    kvg__trim_runs trims;
     // the target draws go to (its draw tag bits), and the layers open when
     // it was pushed
     kvg__draw_tag target;
@@ -2730,6 +2748,7 @@ typedef struct kvg__cpu_cursor
     kvg_u32 fills;
     kvg_u32 strokes;
     kvg_u32 data;
+    kvg_u32 trims;
 } kvg__cpu_cursor;
 
 typedef struct kvg__cpu kvg__cpu;
@@ -2759,6 +2778,8 @@ typedef struct kvg__cpu_batch
     kvg_transform * transforms;
     kvg__style * styles;
     koi_u32_4 * data;
+    // each draw's trim (the clips open at it)
+    kvg__bbox * trims;
 
     kvg_result result;
     kvg__strip * strips;
@@ -6598,6 +6619,41 @@ static kvg_result kvg__encoder_push_draw(
     return kvg__encoder_push_paint_words(encoder, paint_n, paint);
 }
 
+#define KVG__TRIM_NONE ((kvg__bbox){ -0x40000000, -0x40000000, 0x40000000, 0x40000000 })
+
+// the trim draws in the innermost open layer have (none: KVG__TRIM_NONE)
+static kvg__bbox kvg__encoder_trim(const kvg__encoder * const encoder)
+{
+    const kvg__layer * const top = kvg__layers_get_last(&encoder->layers);
+    return top != KVG_NULL ? top->trim : KVG__TRIM_NONE;
+}
+
+// from the next draw on, draws can reach box
+static kvg_result kvg__encoder_trim_run(kvg__encoder * const encoder, const kvg__bbox box)
+{
+    kvg__trim_run * const run = kvg__trim_runs_append_alloc(&encoder->trims, &encoder->allocator);
+    if (run == KVG_NULL) return kvg_alloc;
+    *run = (kvg__trim_run){ (kvg_u32)encoder->draw_tags.len, box };
+    return kvg_ok;
+}
+
+// the clip just begun (its bounds known): what's drawn in it is trimmed to them
+static kvg_result kvg__encoder_trim_clip(kvg__encoder * const encoder, const kvg_bounds bounds)
+{
+    kvg__layer * const layer = kvg__layers_get_last(&encoder->layers);
+    kvg__bbox t = layer->trim;
+    if (bounds.min.x <= bounds.max.x && bounds.min.y <= bounds.max.y)
+    {
+        t.x0 = KVG_MAX(t.x0, (kvg_i32)fmaxf(floorf(bounds.min.x), -1073741824.0f));
+        t.y0 = KVG_MAX(t.y0, (kvg_i32)fmaxf(floorf(bounds.min.y), -1073741824.0f));
+        t.x1 = KVG_MIN(t.x1, (kvg_i32)fminf(ceilf(bounds.max.x), 1073741824.0f));
+        t.y1 = KVG_MIN(t.y1, (kvg_i32)fminf(ceilf(bounds.max.y), 1073741824.0f));
+    }
+    else t = (kvg__bbox){ 0, 0, 0, 0 };
+    layer->trim = t;
+    return kvg__encoder_trim_run(encoder, t);
+}
+
 // A begin_layer; a clip's coverage entry is already pushed. Its blend and
 // opacity are kvg__encoder_end_layer's to write.
 static kvg_result kvg__encoder_begin_layer(kvg__encoder * const encoder, const kvg_bool clip)
@@ -6611,6 +6667,7 @@ static kvg_result kvg__encoder_begin_layer(kvg__encoder * const encoder, const k
     }
     KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len + 1u);
 
+    const kvg__bbox trim = kvg__encoder_trim(encoder);
     kvg__layer * const layer = kvg__layers_append_alloc(&encoder->layers, &encoder->allocator);
     if (layer == KVG_NULL) return kvg_alloc;
     kvg__draw_tag * const draw_tag = kvg__draw_tags_append_alloc(&encoder->draw_tags, &encoder->allocator);
@@ -6621,6 +6678,7 @@ static kvg_result kvg__encoder_begin_layer(kvg__encoder * const encoder, const k
     *draw_tag = kvg__draw_tag_begin_layer | kvg__draw_tag_coarse | (clip ? kvg__draw_tag_clip : 0u) | encoder->target;
     *word = kvg__opacity_word(1.0f);
     *layer = (kvg__layer){
+        .trim = trim,
         .begin_tag = draw_tag,
         .opacity_word = word,
         .begin = (kvg_u32)(encoder->draw_tags.len - 1u),
@@ -6669,6 +6727,7 @@ static kvg_result kvg__encoder_end_layer(kvg__encoder * const encoder)
         if (draw_tag == KVG_NULL) return kvg_alloc;
         *draw_tag = kvg__draw_tag_end_layer | kvg__draw_tag_coarse | kvg__draw_tag_clip | kvg__draw_tag_fast_clip | encoder->target;
         encoder->layers_n++;
+        KVG_TRY(kvg__encoder_trim_run(encoder, kvg__encoder_trim(encoder)));
         return kvg__encoder_push_paint_words(encoder, 1, &layer.begin);
     }
     if (plain && !layer.clip)
@@ -6694,6 +6753,7 @@ static kvg_result kvg__encoder_end_layer(kvg__encoder * const encoder)
     *draw_tag = kvg__draw_tag_end_layer | kvg__draw_tag_coarse | (layer.clip ? kvg__draw_tag_clip : 0u) | blend | encoder->target |
         (layer.filter ? kvg__draw_tag_filter : 0u);
     encoder->layers_n++;
+    if (layer.clip) KVG_TRY(kvg__encoder_trim_run(encoder, kvg__encoder_trim(encoder)));
     KVG_TRY(kvg__scheduler_coarse(&encoder->scheduler, &encoder->allocator, layer.begin, (kvg_u32)encoder->draw_tags.len));
     if (!layer.filter) return kvg__encoder_push_paint_words(encoder, 1, &layer.begin);
     kvg_u32 words[14];
@@ -11213,7 +11273,7 @@ static kvg_result kvg__encoder_push_analytic(
     {
         KVG_TRY(kvg__encoder_begin_layer(encoder, kvg_true));
         kvg__encoder_top_layer(encoder)->clip_bounds = (kvg_bounds){ { b[0], b[1] }, { b[2], b[3] } };
-        return kvg_ok;
+        return kvg__encoder_trim_clip(encoder, kvg__encoder_top_layer(encoder)->clip_bounds);
     }
     kvg_bounds_extend_point_in_place(&encoder->bounds, (kvg_point){ b[0], b[1] });
     kvg_bounds_extend_point_in_place(&encoder->bounds, (kvg_point){ b[2], b[3] });
@@ -12372,6 +12432,7 @@ static kvg_result kvg__api_end_clip_path(kvg_api * const api)
     }
     kvg_bounds_transform_in_place(&bounds, &transform);
     kvg__encoder_top_layer(&api->encoder)->clip_bounds = bounds;
+    KVG_TRY_GUARD(api, kvg__encoder_trim_clip(&api->encoder, bounds));
     return kvg_ok;
 }
 
@@ -19761,6 +19822,7 @@ static void kvg__cpu_submit(kvg_api * const api)
         .data = (kvg_u32)e->coverage_data.len,
     };
     if (now.draws == c.draws || cpu->failed) return;
+    kvg_u32 trims = c.trims;
 
     kvg__cpu_batch * const b = KVG__CPU_NEW(cpu, kvg__cpu_batch, 1u);
     if (b == KVG_NULL)
@@ -19783,6 +19845,7 @@ static void kvg__cpu_submit(kvg_api * const api)
     b->points = KVG__CPU_NEW(cpu, kvg_point, b->points_n);
     b->draw_tags = KVG__CPU_NEW(cpu, kvg_u32, b->draws_n);
     b->data = KVG__CPU_NEW(cpu, koi_u32_4, now.data - c.data);
+    b->trims = KVG__CPU_NEW(cpu, kvg__bbox, b->draws_n);
     kvg_bool carried_transform, carried_fill, carried_stroke;
     kvg_u32 fills_n, strokes_n;
     kvg__style * fills;
@@ -19792,7 +19855,7 @@ static void kvg__cpu_submit(kvg_api * const api)
     KVG__CPU_CARRIED(cpu, kvg__styles, &e->stroke_styles, kvg__style, c.strokes, now.strokes, strokes, strokes_n, carried_stroke);
     b->styles = KVG__CPU_NEW(cpu, kvg__style, fills_n + strokes_n);
     if (b->tag_words == KVG_NULL || b->coverage_words == KVG_NULL || b->points == KVG_NULL || b->draw_tags == KVG_NULL ||
-        b->data == KVG_NULL || b->transforms == KVG_NULL || fills == KVG_NULL || strokes == KVG_NULL || b->styles == KVG_NULL)
+        b->data == KVG_NULL || b->trims == KVG_NULL || b->transforms == KVG_NULL || fills == KVG_NULL || strokes == KVG_NULL || b->styles == KVG_NULL)
     {
         cpu->failed = kvg_true;
         return;
@@ -19800,6 +19863,15 @@ static void kvg__cpu_submit(kvg_api * const api)
     kvg__points_copy_range(&e->points, c.points, now.points, b->points);
     kvg__draw_tags_copy_range(&e->draw_tags, c.draws, now.draws, b->draw_tags);
     kvg__brush_data_copy_range(&e->coverage_data, c.data, now.data, b->data);
+    {
+        // the run each draw is in (the last one at or before it)
+        kvg__bbox box = trims > 0u ? kvg__trim_runs_get(&e->trims, trims - 1u)->box : KVG__TRIM_NONE;
+        for (kvg_u32 d = c.draws; d < now.draws; d++)
+        {
+            while (trims < e->trims.len && kvg__trim_runs_get(&e->trims, trims)->draw <= d) box = kvg__trim_runs_get(&e->trims, trims++)->box;
+            b->trims[d - c.draws] = box;
+        }
+    }
     KVG_MEMCPY(b->styles, fills, (kvg_size)fills_n * sizeof(kvg__style));
     KVG_MEMCPY(b->styles + fills_n, strokes, (kvg_size)strokes_n * sizeof(kvg__style));
     b->stroke_base = fills_n;
@@ -19813,6 +19885,7 @@ static void kvg__cpu_submit(kvg_api * const api)
     else cpu->batches = b;
     cpu->batches_last = b;
     cpu->cursor = now;
+    cpu->cursor.trims = trims;
     kvg__cpu_start(cpu, kvg__cpu_batch_run, b, 1u);
 }
 
@@ -20030,7 +20103,7 @@ static void kvg__cpu_draw_path(
     const kvg__line * const lines, const kvg_u32 lines_n, const kvg_u32 d
 )
 {
-    const kvg__bbox clip = kvg__target_bbox(b->info, kvg__draw_tag_target_kind(b->draw_tags[d]));
+    const kvg__bbox clip = kvg__bbox_intersect(kvg__target_bbox(b->info, kvg__draw_tag_target_kind(b->draw_tags[d])), b->trims[d]);
     const kvg__tile_bounds tb = kvg__tile_bounds_from_clip(clip);
     kvg__tile * const tiles = (kvg__tile *)(s->temp + s->temp_used);
     const kvg_size room = (s->temp_cap - s->temp_used) / sizeof(kvg__tile);
@@ -20211,7 +20284,8 @@ static void kvg__cpu_batch_draws(kvg__cpu_scratch * const s, const kvg__cpu_batc
         const kvg_u32 tag = kvg__tag_byte(b->coverage_words, d);
         const kvg_u32 kind = tag & kvg__coverage_tag_kind_mask;
         if (kind == kvg__coverage_tag_none) continue;
-        const kvg__bbox clip = kvg__target_bbox(b->info, kvg__draw_tag_target_kind(b->draw_tags[d]));
+        kvg__bbox clip = kvg__target_bbox(b->info, kvg__draw_tag_target_kind(b->draw_tags[d]));
+        if ((b->draw_tags[d] & kvg__draw_tag_kind_mask) != kvg__draw_tag_capture) clip = kvg__bbox_intersect(clip, b->trims[d]);
         if (kvg__coverage_is_analytic(kind))
         {
             const kvg_u32 offset = kvg__coverage_tag_prefix_tag_monoid(b->coverage_words, cm, d).data_offset;

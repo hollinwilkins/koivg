@@ -858,6 +858,32 @@ void test_cpu_layer_in_path_clip(void)
     assert_pixel(px, 250, 150, 0, 0, 0, 0);
 }
 
+// what's drawn in a clip is only rasterized where the clip is
+static kvg_u32 clipped_circle_strips(const kvg_bool path_clip)
+{
+    fast_clip_begin();
+    if (path_clip) circle_clip(255, 255, 6);
+    else ok(kvg_clip_rect(250, 250, 10, 10));
+    fill_color(1, 0, 0, 1);
+    circle(256, 256, 200);
+    ok(kvg_pop_clip());
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    assert_pixel(px, 255, 255, 1, 0, 0, 1);
+    assert_pixel(px, 240, 255, 0, 0, 0, 0);
+    return cpu_api.api->cpu.frame.strips_n;
+}
+
+void test_cpu_clips_trim(void)
+{
+    // untrimmed: a few for every 4 rows of the circle, hundreds
+    const kvg_u32 rect = clipped_circle_strips(kvg_false);
+    const kvg_u32 path = clipped_circle_strips(kvg_true);
+    TEST_ASSERT_TRUE(rect < 12u);
+    // (the clip's own circle's strips too)
+    TEST_ASSERT_TRUE(path < 40u);
+}
+
 // a triangle's coverage adds up to its area
 void test_cpu_triangle_area(void)
 {
@@ -1488,6 +1514,7 @@ int main(void)
     RUN_TEST(test_cpu_clear_in_path_clip);
     RUN_TEST(test_cpu_backdrop_in_path_clip);
     RUN_TEST(test_cpu_layer_in_path_clip);
+    RUN_TEST(test_cpu_clips_trim);
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
     if (getenv("KOI_BACKEND") == KVG_NULL && koi_init(gpu_order, &gpu) == KOI_SUCCESS)
     {
