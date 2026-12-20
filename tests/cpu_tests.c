@@ -884,6 +884,160 @@ void test_cpu_clips_trim(void)
     TEST_ASSERT_TRUE(path < 40u);
 }
 
+static kvg_size hits_of(const kvg_u32 probe, kvg_hit * const hits, kvg_u64 * const frame)
+{
+    kvg_size n = 0;
+    ok(kvg_get_hits(probe, hits, KVG_MAX_HITS, &n, frame));
+    return n;
+}
+
+static void hit_rect(const kvg_u32 id, const float x, const float y, const float w, const float h)
+{
+    ok(kvg_set_hit_id(id));
+    ok(kvg_draw_rect(x, y, w, h));
+    ok(kvg_set_hit_id(0));
+}
+
+// under a point: the tagged draws covering it, topmost first; a frame says when
+void test_cpu_hits_under_a_point(void)
+{
+    fast_clip_begin();
+    const kvg_hit_probe probes[] = {
+        { .id = 7, .point = { 60.5f, 60.5f } },
+        { .id = 8, .point = { 20.5f, 20.5f } },
+        { .id = 9, .point = { 300.5f, 300.5f } },
+    };
+    ok(kvg_set_hit_probes(probes, 3));
+    fill_color(1, 0, 0, 1);
+    hit_rect(1, 10, 10, 100, 100);
+    hit_rect(2, 50, 50, 100, 100);
+    ok(kvg_draw_rect(200, 200, 200, 200));
+    ok(kvg_end_frame());
+
+    kvg_hit hits[KVG_MAX_HITS];
+    kvg_u64 frame = 0;
+    TEST_ASSERT_EQUAL_UINT64(2, hits_of(7, hits, &frame));
+    TEST_ASSERT_TRUE(frame > 0);
+    TEST_ASSERT_EQUAL_UINT32(2, hits[0].id);
+    TEST_ASSERT_EQUAL_UINT32(1, hits[1].id);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, hits[0].distance);
+    TEST_ASSERT_TRUE(hits[0].order > hits[1].order);
+    TEST_ASSERT_EQUAL_UINT64(1, hits_of(8, hits, &frame));
+    TEST_ASSERT_EQUAL_UINT32(1, hits[0].id);
+    // an untagged draw isn't hit
+    TEST_ASSERT_EQUAL_UINT64(0, hits_of(9, hits, &frame));
+    TEST_ASSERT_TRUE(frame > 0);
+    // not a probe
+    TEST_ASSERT_EQUAL_UINT64(0, hits_of(10, hits, &frame));
+    TEST_ASSERT_EQUAL_UINT64(0, frame);
+}
+
+// slop: under the point first, then the nearest within reach
+void test_cpu_hit_slop(void)
+{
+    fast_clip_begin();
+    const kvg_hit_probe probes[] = {
+        { .id = 1, .point = { 104.5f, 50.5f }, .slop = 8.0f },
+        { .id = 2, .point = { 115.5f, 50.5f }, .slop = 8.0f },
+        { .id = 3, .point = { 130.5f, 50.5f }, .slop = 8.0f },
+    };
+    ok(kvg_set_hit_probes(probes, 3));
+    fill_color(1, 0, 0, 1);
+    hit_rect(1, 10, 10, 100, 100);  // its right edge at 110
+    hit_rect(2, 120, 10, 100, 100); // its left at 120
+    ok(kvg_end_frame());
+
+    kvg_hit hits[KVG_MAX_HITS];
+    kvg_u64 frame;
+    // under rect 1, and 120 - 105 = 15 from rect 2: beyond the slop
+    TEST_ASSERT_EQUAL_UINT64(1, hits_of(1, hits, &frame));
+    TEST_ASSERT_EQUAL_UINT32(1, hits[0].id);
+    // between them: 5 from rect 1's edge (115 - 110), 4.5 from rect 2's (120 - 115.5)
+    TEST_ASSERT_EQUAL_UINT64(2, hits_of(2, hits, &frame));
+    TEST_ASSERT_EQUAL_UINT32(2, hits[0].id);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 4.5f, hits[0].distance);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 5.5f, hits[1].distance);
+    TEST_ASSERT_EQUAL_UINT64(1, hits_of(3, hits, &frame));
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.0f, hits[0].distance);
+}
+
+// a pixel is hit at the threshold's coverage
+void test_cpu_hit_threshold(void)
+{
+    const kvg_hit_probe probe = { .id = 1, .point = { 10.5f, 50.5f } };
+    kvg_hit hits[KVG_MAX_HITS];
+    kvg_u64 frame;
+    for (int i = 0; i < 2; i++)
+    {
+        fast_clip_begin();
+        ok(kvg_set_hit_probes(&probe, 1));
+        ok(kvg_set_hit_threshold(i == 0 ? 0.5f : 0.25f));
+        fill_color(1, 0, 0, 1);
+        // a third of pixel 10's column
+        hit_rect(1, 10.7f, 10, 100, 100);
+        ok(kvg_end_frame());
+        TEST_ASSERT_EQUAL_UINT64(i == 0 ? 0u : 1u, hits_of(1, hits, &frame));
+    }
+    ok(kvg_set_hit_threshold(0.5f));
+}
+
+// clips bound hits: a rect clip's, a path clip's
+void test_cpu_hits_in_clips(void)
+{
+    fast_clip_begin();
+    const kvg_hit_probe probes[] = {
+        { .id = 1, .point = { 30.5f, 30.5f } },
+        { .id = 2, .point = { 70.5f, 70.5f } },
+        { .id = 3, .point = { 230.5f, 230.5f } },
+        { .id = 4, .point = { 205.5f, 205.5f } },
+    };
+    ok(kvg_set_hit_probes(probes, 4));
+    fill_color(1, 0, 0, 1);
+    ok(kvg_clip_rect(50, 50, 100, 100));
+    hit_rect(1, 0, 0, 200, 200);
+    ok(kvg_pop_clip());
+    circle_clip(250, 250, 40);
+    hit_rect(2, 200, 200, 100, 100);
+    ok(kvg_pop_clip());
+    ok(kvg_end_frame());
+
+    kvg_hit hits[KVG_MAX_HITS];
+    kvg_u64 frame;
+    TEST_ASSERT_EQUAL_UINT64(0, hits_of(1, hits, &frame));
+    TEST_ASSERT_EQUAL_UINT64(1, hits_of(2, hits, &frame));
+    TEST_ASSERT_EQUAL_UINT64(1, hits_of(3, hits, &frame));
+    TEST_ASSERT_EQUAL_UINT32(2, hits[0].id);
+    // in the rect, outside the circle
+    TEST_ASSERT_EQUAL_UINT64(0, hits_of(4, hits, &frame));
+}
+
+// a hit-only draw: hit, not drawn; a scope's id goes with it
+void test_cpu_hit_only(void)
+{
+    fast_clip_begin();
+    const kvg_hit_probe probe = { .id = 1, .point = { 60.5f, 60.5f } };
+    ok(kvg_set_hit_probes(&probe, 1));
+    fill_color(1, 0, 0, 1);
+    ok(kvg_push_scope());
+    ok(kvg_set_hit_id(5));
+    ok(kvg_set_hit_only(kvg_true));
+    ok(kvg_draw_rect(10, 10, 100, 100));
+    circle(60, 60, 20);
+    ok(kvg_pop_scope());
+    // the scope's gone: untagged, drawn
+    ok(kvg_draw_rect(300, 300, 10, 10));
+    ok(kvg_end_frame());
+
+    kvg_hit hits[KVG_MAX_HITS];
+    kvg_u64 frame;
+    // the rect and circle both 5: one hit
+    TEST_ASSERT_EQUAL_UINT64(1, hits_of(1, hits, &frame));
+    TEST_ASSERT_EQUAL_UINT32(5, hits[0].id);
+    const float * const px = cpu_pixels();
+    assert_pixel(px, 60, 60, 0, 0, 0, 0);
+    assert_pixel(px, 305, 305, 1, 0, 0, 1);
+}
+
 // a triangle's coverage adds up to its area
 void test_cpu_triangle_area(void)
 {
@@ -1424,6 +1578,105 @@ static void mask_clips_scene(const kvg_u32 frame)
 }
 
 
+// tagged draws of each kind, in clips, hit-only, under probes with slop
+static const kvg_hit_probe hits_probes[] = {
+    { .id = 1, .point = { 60.5f, 60.5f } },
+    { .id = 2, .point = { 160.5f, 70.5f }, .slop = 10.0f },
+    { .id = 3, .point = { 300.25f, 120.75f }, .slop = 6.0f },
+    { .id = 4, .point = { 420.5f, 300.5f } },
+    { .id = 5, .point = { 250.5f, 420.5f }, .slop = 12.0f },
+    { .id = 6, .point = { 5.5f, 500.5f } },
+};
+
+static void hits_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    ok(kvg_set_hit_probes(hits_probes, sizeof(hits_probes) / sizeof(hits_probes[0])));
+    fill_color(0.9f, 0.9f, 0.9f, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    fill_color(0.8f, 0.2f, 0.2f, 1);
+    hit_rect(10, 20.5f, 20.5f, 100, 100);
+    ok(kvg_set_hit_id(11));
+    circle(80, 80, 40);
+    ok(kvg_set_hit_id(12));
+    ok(kvg_set_stroke(&(kvg_stroke){ .width = 3.0f }));
+    ok(kvg_set_fill(kvg_fill_none));
+    ok(kvg_set_stroke_color((kvg_color){ .c = { 0, 0, 0, 1 } }));
+    ok(kvg_begin_path());
+    ok(kvg_move_to(140, 40));
+    ok(kvg_cubic_to(170, 120, 200, 0, 240, 90));
+    ok(kvg_end_path());
+    ok(kvg_set_hit_id(0));
+    // (the stroke's scope state, reset)
+    fill_color(0.2f, 0.5f, 0.8f, 1);
+    ok(kvg_clip_rect(260.5f, 90.25f, 80, 60));
+    hit_rect(13, 200, 50, 200, 200);
+    ok(kvg_pop_clip());
+    ok(kvg_begin_clip());
+    circle_commands(420, 300, 50);
+    ok(kvg_end_clip());
+    hit_rect(14, 360, 240, 120, 120);
+    ok(kvg_pop_clip());
+    ok(kvg_push_scope());
+    ok(kvg_set_hit_id(15));
+    ok(kvg_set_hit_only(kvg_true));
+    circle(250, 430, 15);
+    ok(kvg_pop_scope());
+}
+
+// the GPU's hits (read back after the frame) are the CPU's
+void test_gpu_hits_match_cpu(void)
+{
+    if (gpu == KVG_NULL) TEST_IGNORE_MESSAGE("no GPU");
+    koi_set_context(gpu);
+    test_api g = make_api(kvg_backend_koi);
+    test_api c = make_api(kvg_backend_cpu);
+    const kvg_size probes_n = sizeof(hits_probes) / sizeof(hits_probes[0]);
+    kvg_hit gh[KVG_MAX_HIT_PROBES][KVG_MAX_HITS], ch[KVG_MAX_HIT_PROBES][KVG_MAX_HITS];
+    kvg_size gn[KVG_MAX_HIT_PROBES], cn[KVG_MAX_HIT_PROBES];
+    kvg_u64 frame = 0;
+
+    kvg_set_api(g.api);
+    ok(kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    for (kvg_u32 f = 0; f < 2u; f++)
+    {
+        ok(kvg_begin_frame());
+        hits_scene(f);
+        ok(kvg_end_frame());
+    }
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_device_synchronize());
+    for (kvg_size p = 0; p < probes_n; p++)
+    {
+        ok(kvg_get_hits(hits_probes[p].id, gh[p], KVG_MAX_HITS, &gn[p], &frame));
+        TEST_ASSERT_TRUE_MESSAGE(frame > 0, "no GPU hits read back");
+    }
+
+    kvg_set_api(c.api);
+    ok(kvg_begin_frame());
+    hits_scene(0);
+    ok(kvg_end_frame());
+    for (kvg_size p = 0; p < probes_n; p++) ok(kvg_get_hits(hits_probes[p].id, ch[p], KVG_MAX_HITS, &cn[p], &frame));
+
+    kvg_size total = 0;
+    for (kvg_size p = 0; p < probes_n; p++)
+    {
+        char message[96];
+        snprintf(message, sizeof(message), "probe %u: GPU %u hits, CPU %u", (unsigned)hits_probes[p].id, (unsigned)gn[p], (unsigned)cn[p]);
+        TEST_ASSERT_EQUAL_UINT64_MESSAGE(cn[p], gn[p], message);
+        for (kvg_size i = 0; i < cn[p]; i++)
+        {
+            TEST_ASSERT_EQUAL_UINT32_MESSAGE(ch[p][i].id, gh[p][i].id, message);
+            TEST_ASSERT_FLOAT_WITHIN_MESSAGE(1e-4f, ch[p][i].distance, gh[p][i].distance, message);
+        }
+        total += cn[p];
+    }
+    TEST_ASSERT_TRUE_MESSAGE(total >= 6u, "the scene's hits");
+    kvg_set_api(KVG_NULL);
+    free_api(&c);
+    free_api(&g);
+    koi_set_context(host);
+}
+
 // a scene's frames drawn by the GPU and the CPU, the last's pixels compared
 static void compare_with_gpu(void (* const scene)(kvg_u32), const kvg_u32 frames, const double worst_allowed)
 {
@@ -1515,6 +1768,11 @@ int main(void)
     RUN_TEST(test_cpu_backdrop_in_path_clip);
     RUN_TEST(test_cpu_layer_in_path_clip);
     RUN_TEST(test_cpu_clips_trim);
+    RUN_TEST(test_cpu_hits_under_a_point);
+    RUN_TEST(test_cpu_hit_slop);
+    RUN_TEST(test_cpu_hit_threshold);
+    RUN_TEST(test_cpu_hits_in_clips);
+    RUN_TEST(test_cpu_hit_only);
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
     if (getenv("KOI_BACKEND") == KVG_NULL && koi_init(gpu_order, &gpu) == KOI_SUCCESS)
     {
@@ -1534,6 +1792,7 @@ int main(void)
     RUN_TEST(test_cpu_backdrops);
     RUN_TEST(test_cpu_fast_clips);
     RUN_TEST(test_cpu_mask_clips);
+    RUN_TEST(test_gpu_hits_match_cpu);
     if (gpu != KVG_NULL) koi_context_destroy(gpu);
     kvg_cpu_pool_destroy(pool);
     koi_context_destroy(host);
