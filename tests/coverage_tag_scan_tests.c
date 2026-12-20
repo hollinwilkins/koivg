@@ -7,7 +7,7 @@
 #define MEMS_IMPLEMENTATION
 #define HWDS_IMPLEMENTATION
 #define HWRP_IMPLEMENTATION
-#define SLUGZ_IMPLEMENTATION
+#define WINDZ_IMPLEMENTATION
 #define SCRIPZ_IMPLEMENTATION
 #define KB_TEXT_SHAPE_IMPLEMENTATION
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -41,7 +41,7 @@ static kvg_u32 reference_data_size(const kvg_u32 kind)
     {
         case kvg__coverage_tag_blur: return 9;
         case kvg__coverage_tag_mask: return 4;
-        case kvg__coverage_tag_slug: return 5;
+        case kvg__coverage_tag_wind: return 6;
         case kvg__coverage_tag_rectangle: return 4;
         default: return 0;
     }

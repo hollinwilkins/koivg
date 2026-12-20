@@ -7,7 +7,7 @@
 #define MEMS_IMPLEMENTATION
 #define HWDS_IMPLEMENTATION
 #define HWRP_IMPLEMENTATION
-#define SLUGZ_IMPLEMENTATION
+#define WINDZ_IMPLEMENTATION
 #define SCRIPZ_IMPLEMENTATION
 #define KB_TEXT_SHAPE_IMPLEMENTATION
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -1323,61 +1323,57 @@ void test_masks(void)
     TEST_ASSERT_EQUAL(kvg_error, kvg_draw_mask(&unknown));
 }
 
-static void slug_square(slugz_api * const sapi, const float x0, const float y0, const float x1, const float y1)
+static void wind_square(windz_api * const sapi, const float x0, const float y0, const float x1, const float y1)
 {
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_move_to(sapi, x0, y0));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_line_to(sapi, x1, y0));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_line_to(sapi, x1, y1));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_line_to(sapi, x0, y1));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_close(sapi));
+    TEST_ASSERT_EQUAL(windz_ok, windz_move_to(sapi, x0, y0));
+    TEST_ASSERT_EQUAL(windz_ok, windz_line_to(sapi, x1, y0));
+    TEST_ASSERT_EQUAL(windz_ok, windz_line_to(sapi, x1, y1));
+    TEST_ASSERT_EQUAL(windz_ok, windz_line_to(sapi, x0, y1));
+    TEST_ASSERT_EQUAL(windz_ok, windz_close(sapi));
 }
 
-// the reference reads the bundle's curves (as floats) and bands
-static float * read_slugs(void)
+// the reference reads the bundle's curves and rows
+static void read_winds(void)
 {
-    slugz_size curves_len, curves_capacity, bands_len, bands_capacity;
-    const hwsimd_f16x4 * const curves = slugz_bundle_get_curves(kvg_get_slug_bundle(), &curves_len, &curves_capacity);
-    const slugz_u32 * const bands = slugz_bundle_get_bands(kvg_get_slug_bundle(), &bands_len, &bands_capacity);
-    const kvg_u16 * const halves = (const kvg_u16 *)(const void *)curves;
-    float * const points = malloc((size_t)curves_len * 4 * sizeof(float) + 1);
-    for (size_t i = 0; i < (size_t)curves_len * 4; i++) points[i] = half_to_float(halves[i]);
-    kvg__host_slug = (kvg__host_slug_copy){ .points = points, .bands = bands };
-    return points;
+    windz_size curves_len, curves_capacity, rows_len, rows_capacity;
+    const windz_piece * const curves = windz_bundle_get_curves(kvg_get_wind_bundle(), &curves_len, &curves_capacity);
+    const windz_u32 * const rows = windz_bundle_get_rows(kvg_get_wind_bundle(), &rows_len, &rows_capacity);
+    kvg__host_wind = (kvg__host_wind_copy){ .points = &curves->p0.x, .rows = rows };
 }
 
-// Slug shapes: a lens of quadratics, a circle of cubics, a square with a
+// Wind shapes: a lens of quadratics, a circle of cubics, a square with a
 // hole wound the other way (open under nonzero) and one wound the same way
 // under even-odd, transformed and between paths.
-void test_slugs(void)
+void test_winds(void)
 {
-    slugz_api * sapi = KVG_NULL;
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_api_init_alloc(&sapi, KVG_NULL, &mems_system_allocator));
+    windz_api * sapi = KVG_NULL;
+    TEST_ASSERT_EQUAL(windz_ok, windz_api_init_alloc(&sapi, KVG_NULL, &mems_system_allocator));
     kvg_u64 lens, circle_id, opposite, same;
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_begin(sapi, kvg_get_slug_bundle()));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_begin_shape(sapi));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_move_to(sapi, -10.0f, 0.0f));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_quad_to(sapi, 0.0f, -10.0f, 10.0f, 0.0f));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_quad_to(sapi, 0.0f, 10.0f, -10.0f, 0.0f));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_close(sapi));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_end_shape(sapi, &lens));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_begin_shape(sapi));
+    TEST_ASSERT_EQUAL(windz_ok, windz_begin(sapi, kvg_get_wind_bundle()));
+    TEST_ASSERT_EQUAL(windz_ok, windz_begin_shape(sapi));
+    TEST_ASSERT_EQUAL(windz_ok, windz_move_to(sapi, -10.0f, 0.0f));
+    TEST_ASSERT_EQUAL(windz_ok, windz_quad_to(sapi, 0.0f, -10.0f, 10.0f, 0.0f));
+    TEST_ASSERT_EQUAL(windz_ok, windz_quad_to(sapi, 0.0f, 10.0f, -10.0f, 0.0f));
+    TEST_ASSERT_EQUAL(windz_ok, windz_close(sapi));
+    TEST_ASSERT_EQUAL(windz_ok, windz_end_shape(sapi, &lens));
+    TEST_ASSERT_EQUAL(windz_ok, windz_begin_shape(sapi));
     const float k = 0.5522847498f * 10.0f;
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_move_to(sapi, 10.0f, 0.0f));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_cubic_to(sapi, 10.0f, k, k, 10.0f, 0.0f, 10.0f));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_cubic_to(sapi, -k, 10.0f, -10.0f, k, -10.0f, 0.0f));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_cubic_to(sapi, -10.0f, -k, -k, -10.0f, 0.0f, -10.0f));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_cubic_to(sapi, k, -10.0f, 10.0f, -k, 10.0f, 0.0f));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_close(sapi));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_end_shape(sapi, &circle_id));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_begin_shape(sapi));
-    slug_square(sapi, 0.0f, 0.0f, 30.0f, 30.0f);
-    slug_square(sapi, 10.0f, 20.0f, 20.0f, 10.0f);
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_end_shape(sapi, &opposite));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_begin_shape(sapi));
-    slug_square(sapi, 0.0f, 0.0f, 30.0f, 30.0f);
-    slug_square(sapi, 10.0f, 10.0f, 20.0f, 20.0f);
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_end_shape(sapi, &same));
-    TEST_ASSERT_EQUAL(slugz_ok, slugz_end(sapi));
+    TEST_ASSERT_EQUAL(windz_ok, windz_move_to(sapi, 10.0f, 0.0f));
+    TEST_ASSERT_EQUAL(windz_ok, windz_cubic_to(sapi, 10.0f, k, k, 10.0f, 0.0f, 10.0f));
+    TEST_ASSERT_EQUAL(windz_ok, windz_cubic_to(sapi, -k, 10.0f, -10.0f, k, -10.0f, 0.0f));
+    TEST_ASSERT_EQUAL(windz_ok, windz_cubic_to(sapi, -10.0f, -k, -k, -10.0f, 0.0f, -10.0f));
+    TEST_ASSERT_EQUAL(windz_ok, windz_cubic_to(sapi, k, -10.0f, 10.0f, -k, 10.0f, 0.0f));
+    TEST_ASSERT_EQUAL(windz_ok, windz_close(sapi));
+    TEST_ASSERT_EQUAL(windz_ok, windz_end_shape(sapi, &circle_id));
+    TEST_ASSERT_EQUAL(windz_ok, windz_begin_shape(sapi));
+    wind_square(sapi, 0.0f, 0.0f, 30.0f, 30.0f);
+    wind_square(sapi, 10.0f, 20.0f, 20.0f, 10.0f);
+    TEST_ASSERT_EQUAL(windz_ok, windz_end_shape(sapi, &opposite));
+    TEST_ASSERT_EQUAL(windz_ok, windz_begin_shape(sapi));
+    wind_square(sapi, 0.0f, 0.0f, 30.0f, 30.0f);
+    wind_square(sapi, 10.0f, 10.0f, 20.0f, 20.0f);
+    TEST_ASSERT_EQUAL(windz_ok, windz_end_shape(sapi, &same));
+    TEST_ASSERT_EQUAL(windz_ok, windz_end(sapi));
     no_stroke();
 
     fill_with(rgba(0.2f, 0.2f, 0.2f, 1.0f));
@@ -1388,29 +1384,29 @@ void test_slugs(void)
     kvg_transform_scale(&big, 3.0f, 3.0f);
     fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
     record_color(rgba(1.0f, 0.0f, 0.0f, 1.0f));
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_slug(&(kvg_slug){ .transform = &big, .x = 15.0f, .y = 10.0f, .id = lens }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_wind(&(kvg_wind){ .transform = &big, .x = 15.0f, .y = 10.0f, .id = lens }));
 
     TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
     TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(120.0f, 40.0f));
     TEST_ASSERT_EQUAL(kvg_ok, kvg_rotate(0.3f));
     fill_with(rgba(0.0f, 0.8f, 0.2f, 0.75f));
     record_color(rgba(0.0f, 0.8f, 0.2f, 0.75f));
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_slug(&(kvg_slug){ .transform = &big, .id = circle_id }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_wind(&(kvg_wind){ .transform = &big, .id = circle_id }));
     TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
 
     kvg_transform twice = KVG_IDENTITY;
     kvg_transform_scale(&twice, 2.0f, 2.0f);
     fill_with(rgba(0.0f, 0.3f, 1.0f, 1.0f));
     record_color(rgba(0.0f, 0.3f, 1.0f, 1.0f));
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_slug(&(kvg_slug){ .transform = &twice, .x = 85.0f, .y = 40.0f, .id = opposite }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_wind(&(kvg_wind){ .transform = &twice, .x = 85.0f, .y = 40.0f, .id = opposite }));
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_even_odd));
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_color(rgba(1.0f, 0.6f, 0.0f, 1.0f)));
     record_color(rgba(1.0f, 0.6f, 0.0f, 1.0f));
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_slug(&(kvg_slug){ .transform = &twice, .x = 125.0f, .y = 40.0f, .id = same }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_wind(&(kvg_wind){ .transform = &twice, .x = 125.0f, .y = 40.0f, .id = same }));
 
-    float * const points = read_slugs();
+    read_winds();
     float * const pixels = draw_and_check();
-    kvg__host_slug = (kvg__host_slug_copy){0};
+    kvg__host_wind = (kvg__host_wind_copy){0};
     TEST_ASSERT_EQUAL_UINT32(4, rect_strips());
 
     // the lens' middle, the squares' rims, and their holes
@@ -1420,12 +1416,115 @@ void test_slugs(void)
     check_pixel(pixels, 255, 85, 1.0f, 0.6f, 0.0f, 1.0f);
     check_pixel(pixels, 280, 110, 0.0f, 0.0f, 0.0f, 0.0f);
     free(pixels);
-    free(points);
-    slugz_api_deinit_alloc(sapi, &mems_system_allocator);
+    windz_api_deinit_alloc(sapi, &mems_system_allocator);
 }
 
 // analytic entries take a location each but no alpha columns: a frame of
 // only rects and blurs needs none
+// a point's winding from a shape's outline (monotone pieces, a +x ray)
+static int wind_winding(const windz_shape * const shape, const double px, const double py)
+{
+    windz_size len, capacity;
+    const windz_piece * const pieces = windz_bundle_get_curves(kvg_get_wind_bundle(), &len, &capacity) + shape->curves_index;
+    int w = 0;
+    for (windz_u32 i = 0; i < shape->outline_len; i++)
+    {
+        const windz_piece * const p = pieces + i;
+        const double y0 = p->p0.y, y1 = p->p1.y, y2 = p->p2.y;
+        if (py < fmin(y0, y2) || py >= fmax(y0, y2)) continue;
+        const double a = y0 - 2.0 * y1 + y2, b = 2.0 * (y1 - y0), c = y0 - py;
+        double t;
+        if (fabs(a) < 1e-12) t = -c / b;
+        else
+        {
+            const double sq = sqrt(fmax(b * b - 4.0 * a * c, 0.0));
+            t = (-b + sq) / (2.0 * a);
+            if (t < 0.0 || t > 1.0) t = (-b - sq) / (2.0 * a);
+        }
+        const double mt = 1.0 - t;
+        const double x = mt * mt * p->p0.x + 2.0 * mt * t * p->p1.x + t * t * p->p2.x;
+        if (x > px) w += y2 > y0 ? 1 : -1;
+    }
+    return w;
+}
+
+// The harness' star (quadratics through its center), nonzero and even-odd,
+// against a supersampled reference: no speckles at the arm tips, and off
+// only where a pixel spans more than two winding levels (its crossings).
+void test_wind_star(void)
+{
+    windz_api * sapi = KVG_NULL;
+    TEST_ASSERT_EQUAL(windz_ok, windz_api_init_alloc(&sapi, KVG_NULL, &mems_system_allocator));
+    kvg_u64 star = 0;
+    TEST_ASSERT_EQUAL(windz_ok, windz_begin(sapi, kvg_get_wind_bundle()));
+    TEST_ASSERT_EQUAL(windz_ok, windz_begin_shape(sapi));
+    const float pi = 3.14159265f;
+    for (int i = 0; i < 5; i++)
+    {
+        const float a = (float)(i * 2) * 2.0f * pi / 5.0f - pi / 2.0f;
+        if (i == 0) TEST_ASSERT_EQUAL(windz_ok, windz_move_to(sapi, 50.0f * cosf(a), 50.0f * sinf(a)));
+        else TEST_ASSERT_EQUAL(windz_ok, windz_quad_to(sapi, 0.0f, 0.0f, 50.0f * cosf(a), 50.0f * sinf(a)));
+    }
+    TEST_ASSERT_EQUAL(windz_ok, windz_close(sapi));
+    TEST_ASSERT_EQUAL(windz_ok, windz_end_shape(sapi, &star));
+    TEST_ASSERT_EQUAL(windz_ok, windz_end(sapi));
+    no_stroke();
+
+    const float scales[2] = { 0.95f, 1.3f };
+    const float xs[2] = { 80.3f, 220.6f };
+    const float y = 100.25f;
+    for (int k = 0; k < 2; k++)
+    {
+        kvg_transform s = KVG_IDENTITY;
+        kvg_transform_scale(&s, scales[k], scales[k]);
+        fill_with(rgba(1.0f, 1.0f, 1.0f, 1.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(k == 0 ? kvg_fill_non_zero : kvg_fill_even_odd));
+        record_color(rgba(1.0f, 1.0f, 1.0f, 1.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_wind(&(kvg_wind){ .transform = &s, .x = xs[k] / scales[k], .y = y / scales[k], .id = star }));
+    }
+
+    read_winds();
+    float * const pixels = draw_and_check();
+    kvg__host_wind = (kvg__host_wind_copy){0};
+    const windz_shape * const shape = windz_bundle_get_shape(kvg_get_wind_bundle(), star);
+    TEST_ASSERT_NOT_NULL(shape);
+
+    for (int k = 0; k < 2; k++)
+    {
+        const float scale = scales[k];
+        kvg_u32 off = 0;
+        float tip_error = 0.0f;
+        for (int py = (int)(y - 52.0f * scale); py <= (int)(y + 52.0f * scale); py++)
+        {
+            for (int px = (int)(xs[k] - 52.0f * scale); px <= (int)(xs[k] + 52.0f * scale); px++)
+            {
+                int inside = 0;
+                for (int j = 0; j < 16; j++)
+                {
+                    for (int i = 0; i < 16; i++)
+                    {
+                        const double lx = ((double)px + (i + 0.5) / 16.0 - xs[k]) / scale;
+                        const double ly = ((double)py + (j + 0.5) / 16.0 - y) / scale;
+                        const int w = wind_winding(shape, lx, ly);
+                        inside += k == 0 ? w != 0 : (w & 1) != 0;
+                    }
+                }
+                const float error = fabsf(pixels[((size_t)py * target_w + px) * 4 + 3] - (float)inside / 256.0f);
+                if (error > 0.1f) off++;
+                const float lx = ((float)px + 0.5f - xs[k]) / scale;
+                const float ly = ((float)py + 0.5f - y) / scale;
+                if (lx * lx + ly * ly > 44.0f * 44.0f) tip_error = fmaxf(tip_error, error);
+            }
+        }
+        char message[96];
+        snprintf(message, sizeof(message), "%s: star %d: %u pixels off, tips %f", backend_name, k, off, tip_error);
+        TEST_ASSERT_TRUE_MESSAGE(off <= 6u, message);
+        TEST_ASSERT_TRUE_MESSAGE(tip_error < 0.06f, message);
+    }
+    free(pixels);
+    windz_api_deinit_alloc(sapi, &mems_system_allocator);
+}
+
 void test_analytic_takes_no_alphas(void)
 {
     no_stroke();
@@ -1951,7 +2050,7 @@ void test_end_frame_targets(void)
 
 // Caching: a circle's fill as a mask (drawn twice, rebuilt only when the
 // strike changes), its stroke as a mask (with the stroke brush), its fill as
-// a slug; a slug stroke isn't a thing.
+// a wind; a wind stroke isn't a thing.
 static void cached_circle(void)
 {
     circle_commands(0.0f, 0.0f, 20.0f);
@@ -1966,7 +2065,7 @@ static void draw_cached(kvg_cache_state * const state, const float x, const floa
 void test_cache(void)
 {
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
-    kvg_cache_state fill = {0}, stroke = {0}, slug = {0};
+    kvg_cache_state fill = {0}, stroke = {0}, wind = {0};
     const kvg_color red = rgba(1.0f, 0.0f, 0.0f, 1.0f);
     const kvg_color green = rgba(0.0f, 1.0f, 0.0f, 1.0f);
     for (int frame = 0; frame < 3; frame++)
@@ -1983,7 +2082,7 @@ void test_cache(void)
         TEST_ASSERT_EQUAL(frame != 1, built);
         if (built) cached_circle();
         if (kvg_cache_stroke(kvg_cache_mask, 1.0f, &stroke)) cached_circle();
-        if (kvg_cache_fill(kvg_cache_slug, 1.0f, &slug)) cached_circle();
+        if (kvg_cache_fill(kvg_cache_wind, 1.0f, &wind)) cached_circle();
         TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
         const float k = frame == 2 ? 0.5f : 1.0f;
         draw_cached(&fill, 40.0f * k, 40.0f * k);
@@ -1992,7 +2091,7 @@ void test_cache(void)
         if (frame < 2)
         {
             draw_cached(&stroke, 160.0f, 40.0f);
-            draw_cached(&slug, 220.0f, 40.0f);
+            draw_cached(&wind, 220.0f, 40.0f);
         }
         end_frame_cleared();
         TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
@@ -2005,7 +2104,7 @@ void test_cache(void)
             check_pixel(pixels, 70, 40, 0.0f, 0.0f, 0.0f, 0.0f);
             check_pixel(pixels, 180, 40, 0.0f, 1.0f, 0.0f, 1.0f); // on the stroke
             check_pixel(pixels, 160, 40, 0.0f, 0.0f, 0.0f, 0.0f); // its middle
-            check_pixel(pixels, 220, 40, 1.0f, 0.0f, 0.0f, 1.0f); // the slug
+            check_pixel(pixels, 220, 40, 1.0f, 0.0f, 0.0f, 1.0f); // the wind
             check_pixel(pixels, 220, 70, 0.0f, 0.0f, 0.0f, 0.0f);
         }
         else
@@ -2017,12 +2116,12 @@ void test_cache(void)
         }
         free(pixels);
     }
-    // the slug's outline as a path: stroked, not filled
+    // the wind's outline as a path: stroked, not filled
     TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_none));
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(0.0f, 1.0f, 0.0f, 1.0f)));
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 4.0f }));
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_path_from_slug(&(kvg_slug){ .id = slug.id, .x = 220.0f, .y = 120.0f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_path_from_wind(&(kvg_wind){ .id = wind.id, .x = 220.0f, .y = 120.0f }));
     end_frame_cleared();
     {
         float * const pixels = read_target();
@@ -2041,9 +2140,9 @@ void test_cache(void)
     no_stroke();
     TEST_ASSERT_TRUE(kvg_cache_fill(kvg_cache_mask, 1.0f, &fill));
     cached_circle();
-    TEST_ASSERT_TRUE(kvg_cache_fill(kvg_cache_slug, 1.0f, &slug));
+    TEST_ASSERT_TRUE(kvg_cache_fill(kvg_cache_wind, 1.0f, &wind));
     cached_circle();
-    TEST_ASSERT_FALSE(kvg_cache_stroke(kvg_cache_slug, 1.0f, &slug));
+    TEST_ASSERT_FALSE(kvg_cache_stroke(kvg_cache_wind, 1.0f, &wind));
     TEST_ASSERT_EQUAL(kvg_error, api->last_error);
     api->last_error = kvg_ok;
     TEST_ASSERT_EQUAL(kvg_ok, kvg_release_cache(&fill));
@@ -2085,7 +2184,7 @@ static kvg_u32 count_pixels(const float * const pixels, const int x0, const int 
 }
 
 // Text: a span with a style (red glyphs, a green underline), a span with
-// none (the scope's blue fill); upright (glyph masks) and rotated (slugs).
+// none (the scope's blue fill); upright (glyph masks) and rotated (winds).
 void test_text(void)
 {
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
@@ -2153,7 +2252,7 @@ void test_text(void)
     TEST_ASSERT_TRUE(green > 30u);
     TEST_ASSERT_TRUE(blue > 150u);
     TEST_ASSERT_TRUE(magenta > 60u);
-    // rotated: the same colors through slugs (fills) and paths (outlines)
+    // rotated: the same colors through winds (fills) and paths (outlines)
     TEST_ASSERT_TRUE(count_pixels(pixels, 60, 80, 320, 200, 1.0f, 0.0f, 0.0f) > 150u);
     TEST_ASSERT_TRUE(count_pixels(pixels, 60, 80, 320, 200, 0.0f, 0.0f, 1.0f) > 150u);
     TEST_ASSERT_TRUE(count_pixels(pixels, 60, 80, 320, 200, 1.0f, 0.0f, 1.0f) > 60u);
@@ -2332,7 +2431,8 @@ int main(void)
         RUN_TEST(test_rects);
         RUN_TEST(test_blurs);
         RUN_TEST(test_masks);
-        RUN_TEST(test_slugs);
+        RUN_TEST(test_winds);
+        RUN_TEST(test_wind_star);
         RUN_TEST(test_mix_modes);
         RUN_TEST(test_layers);
         RUN_TEST(test_destructive_layer);
@@ -2366,7 +2466,8 @@ int main(void)
         RUN_TEST(test_rects);
         RUN_TEST(test_blurs);
         RUN_TEST(test_masks);
-        RUN_TEST(test_slugs);
+        RUN_TEST(test_winds);
+        RUN_TEST(test_wind_star);
         RUN_TEST(test_mix_modes);
         RUN_TEST(test_layers);
         RUN_TEST(test_destructive_layer);

@@ -381,16 +381,16 @@ static void scene_textures(const float t)
     kvg_pop_scope();
 }
 
-static void slug_ring(slugz_api * const sapi, const float r, const kvg_bool clockwise)
+static void wind_ring(windz_api * const sapi, const float r, const kvg_bool clockwise)
 {
     const float k = 0.5522847498f * r;
     const float s = clockwise ? 1.0f : -1.0f;
-    slugz_move_to(sapi, r, 0.0f);
-    slugz_cubic_to(sapi, r, s * k, k, s * r, 0.0f, s * r);
-    slugz_cubic_to(sapi, -k, s * r, -r, s * k, -r, 0.0f);
-    slugz_cubic_to(sapi, -r, -s * k, -k, -s * r, 0.0f, -s * r);
-    slugz_cubic_to(sapi, k, -s * r, r, -s * k, r, 0.0f);
-    slugz_close(sapi);
+    windz_move_to(sapi, r, 0.0f);
+    windz_cubic_to(sapi, r, s * k, k, s * r, 0.0f, s * r);
+    windz_cubic_to(sapi, -k, s * r, -r, s * k, -r, 0.0f);
+    windz_cubic_to(sapi, -r, -s * k, -k, -s * r, 0.0f, -s * r);
+    windz_cubic_to(sapi, k, -s * r, r, -s * k, r, 0.0f);
+    windz_close(sapi);
 }
 
 static void scene_coverage(const float t)
@@ -412,24 +412,24 @@ static void scene_coverage(const float t)
         kvg_create_mask(32, 32, &mask);
         kvg_upload_mask(mask, coverage);
 
-        slugz_api * sapi = NULL;
-        slugz_api_init_alloc(&sapi, NULL, &mems_system_allocator);
-        slugz_begin(sapi, kvg_get_slug_bundle());
-        slugz_begin_shape(sapi);
-        slug_ring(sapi, 50.0f, kvg_true);
-        slug_ring(sapi, 30.0f, kvg_false);
-        slugz_end_shape(sapi, &ring);
-        slugz_begin_shape(sapi);
+        windz_api * sapi = NULL;
+        windz_api_init_alloc(&sapi, NULL, &mems_system_allocator);
+        windz_begin(sapi, kvg_get_wind_bundle());
+        windz_begin_shape(sapi);
+        wind_ring(sapi, 50.0f, kvg_true);
+        wind_ring(sapi, 30.0f, kvg_false);
+        windz_end_shape(sapi, &ring);
+        windz_begin_shape(sapi);
         for (int i = 0; i < 5; i++)
         {
             const float a = (float)(i * 2) * 2.0f * PI / 5.0f - PI / 2.0f;
-            if (i == 0) slugz_move_to(sapi, 50.0f * cosf(a), 50.0f * sinf(a));
-            else slugz_quad_to(sapi, 0.0f, 0.0f, 50.0f * cosf(a), 50.0f * sinf(a));
+            if (i == 0) windz_move_to(sapi, 50.0f * cosf(a), 50.0f * sinf(a));
+            else windz_quad_to(sapi, 0.0f, 0.0f, 50.0f * cosf(a), 50.0f * sinf(a));
         }
-        slugz_close(sapi);
-        slugz_end_shape(sapi, &star);
-        slugz_end(sapi);
-        slugz_api_deinit_alloc(sapi, &mems_system_allocator);
+        windz_close(sapi);
+        windz_end_shape(sapi, &star);
+        windz_end(sapi);
+        windz_api_deinit_alloc(sapi, &mems_system_allocator);
     }
     const kvg_stroke none = { .width = 0.0f };
     kvg_set_stroke(&none);
@@ -479,7 +479,7 @@ static void scene_coverage(const float t)
     kvg_draw_mask(&(kvg_mask){ .transform = &centered, .mask_id = mask, .quality = kvg_quality_high });
     kvg_pop_scope();
 
-    // slugs: a ring, a star (nonzero, even-odd), small to large
+    // winds: a ring, a star (nonzero, even-odd), small to large
     for (int i = 0; i < 6; i++)
     {
         const float scale = 0.25f + 0.35f * (float)i;
@@ -489,8 +489,8 @@ static void scene_coverage(const float t)
         kvg_set_fill_color(rgba(0.1f, 0.15f, 0.3f, 1.0f));
         float x = 60.0f;
         for (int j = 0; j < i; j++) x += 20.0f + 100.0f * (0.25f + 0.35f * (float)j);
-        kvg_draw_slug(&(kvg_slug){ .transform = &s, .x = (x + 50.0f * scale) / scale, .y = 640.0f / scale, .id = ring });
-        kvg_draw_slug(&(kvg_slug){ .transform = &s, .x = (x + 50.0f * scale) / scale, .y = 860.0f / scale, .id = star });
+        kvg_draw_wind(&(kvg_wind){ .transform = &s, .x = (x + 50.0f * scale) / scale, .y = 640.0f / scale, .id = ring });
+        kvg_draw_wind(&(kvg_wind){ .transform = &s, .x = (x + 50.0f * scale) / scale, .y = 860.0f / scale, .id = star });
     }
 }
 
@@ -504,7 +504,7 @@ const harness_scene harness_scenes[] = {
     { "images", "an atlas image at each quality and extend mode, tinted and rotated", scene_images },
     { "gradients", "linear, radial and sweep gradients in each extend mode", scene_gradients },
     { "textures", "external textures (8-bit and float) interleaved with an atlas image", scene_textures },
-    { "coverage", "analytic coverage: rects, blurs (a ring, inverted), masks, slugs", scene_coverage },
+    { "coverage", "analytic coverage: rects, blurs (a ring, inverted), masks, winds", scene_coverage },
 };
 
 const int harness_scenes_n = (int)(sizeof(harness_scenes) / sizeof(harness_scenes[0]));

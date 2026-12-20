@@ -501,7 +501,7 @@ KVG_INLINE kvg_size kvg__strlen(const char * const str)
 #include "hw_ds.h"
 #include "hw_simd.h"
 #include "hw_rectpack.h"
-#include "slugz.h"
+#include "windz.h"
 #include "scripz.h"
 
 typedef enum kvg_result_enum
@@ -890,18 +890,18 @@ typedef struct kvg_text_style
 // - mask: the path rasterized into the mask atlas at a strike scale: scale
 //   times the floor of the scope's scale (at least 1). It's rebuilt when the
 //   strike changes (or the mask was freed). Fills and strokes.
-// - slug: the path's fill as a slug shape (resolution independent). Fills
+// - wind: the path's fill as a wind shape (resolution independent). Fills
 //   only. It's rebuilt when the bundle dropped the shape.
 typedef enum kvg_cache_kind_enum
 {
     kvg_cache_none = 0,
     kvg_cache_mask = 1,
-    kvg_cache_slug = 2,
+    kvg_cache_wind = 2,
 } kvg_cache_kind_enum;
 typedef kvg_u32 kvg_cache_kind;
 
 // a cache's state: zeroed to start (kvg_cache_none). A mask's id names its
-// entry in the api's mask cache (slot | generation << 32); a slug's, its shape.
+// entry in the api's mask cache (slot | generation << 32); a wind's, its shape.
 typedef struct kvg_cache_state
 {
     kvg_cache_kind kind;
@@ -919,14 +919,14 @@ typedef struct kvg_cache
     kvg_cache_state * state;
 } kvg_cache;
 
-// A shape in the slug bundle (kvg_get_slug_bundle), filled by the scope's fill
+// A shape in the wind bundle (kvg_get_wind_bundle), filled by the scope's fill
 // rule: its design space placed by transform, then moved by (x, y).
-typedef struct kvg_slug
+typedef struct kvg_wind
 {
     const kvg_transform * transform;
     float x, y;
     kvg_u64 id;
-} kvg_slug;
+} kvg_wind;
 
 // The backing texture's format. 0 picks the default, RGBA16F.
 typedef enum kvg_target_format_enum
@@ -1007,10 +1007,10 @@ typedef struct kvg_options
     kvg_size max_glyphs;
     kvg_point_u16 mask_atlas_dimensions;
 
-    // the slug bundle (kvg_get_slug_bundle)
-    kvg_size max_slug_shapes;
-    kvg_size max_slug_points;
-    kvg_size max_slug_bands;
+    // the wind bundle (kvg_get_wind_bundle): shapes, pieces and row table u32s
+    kvg_size max_wind_shapes;
+    kvg_size max_wind_curves;
+    kvg_size max_wind_rows;
 } kvg_options;
 
 typedef struct kvg_memory
@@ -1021,8 +1021,8 @@ typedef struct kvg_memory
     kvg_size gradients_bytes;
     kvg_size atlas_bytes;
     kvg_size masks_bytes;
-    kvg_size slugs_bytes;
-    kvg_size slug_builder_bytes;
+    kvg_size winds_bytes;
+    kvg_size wind_builder_bytes;
     kvg_size mask_cache_bytes;
     kvg_size text_styles_bytes;
     kvg_size fonts_bytes;
@@ -1100,10 +1100,10 @@ KVG_EXPORT kvg_result kvg_begin_path();
 KVG_EXPORT kvg_result kvg_end_path();
 KVG_EXPORT kvg_result kvg_draw_rect(float x, float y, float width, float height);
 KVG_EXPORT kvg_result kvg_draw_blur(const kvg_blur * blur);
-KVG_EXPORT kvg_result kvg_draw_slug(const kvg_slug * slug);
-// The slug's outline as a path (its curves), drawn with the scope's fill and
-// stroke: placed as kvg_draw_slug places it.
-KVG_EXPORT kvg_result kvg_draw_path_from_slug(const kvg_slug * slug);
+KVG_EXPORT kvg_result kvg_draw_wind(const kvg_wind * wind);
+// The wind's outline as a path (its curves), drawn with the scope's fill and
+// stroke: placed as kvg_draw_wind places it.
+KVG_EXPORT kvg_result kvg_draw_path_from_wind(const kvg_wind * wind);
 KVG_EXPORT kvg_result kvg_draw_mask(const kvg_mask * mask);
 
 KVG_EXPORT kvg_result kvg_begin_clip();
@@ -1149,7 +1149,7 @@ KVG_EXPORT kvg_result kvg_set_text_style(kvg_u32 id, const kvg_text_style * styl
 KVG_EXPORT kvg_result kvg_delete_text_style(kvg_u32 id);
 KVG_EXPORT kvg_result kvg_clip_rect(float x, float y, float width, float height);
 KVG_EXPORT kvg_result kvg_clip_blur(const kvg_blur * blur);
-KVG_EXPORT kvg_result kvg_clip_slug(const kvg_slug * slug);
+KVG_EXPORT kvg_result kvg_clip_wind(const kvg_wind * wind);
 KVG_EXPORT kvg_result kvg_clip_mask(const kvg_mask * mask);
 
 KVG_EXPORT kvg_result kvg_move_to(float x0, float y0);
@@ -1201,9 +1201,9 @@ KVG_EXPORT kvg_result kvg_upload_mask(kvg_u32 mask_id, const kvg_u8 * coverage);
 KVG_EXPORT kvg_result kvg_delete_masks(kvg_size masks_len, const kvg_u32 * masks);
 KVG_EXPORT kvg_result kvg_reset_masks();
 
-// The api's slug bundle: build shapes into it with a slugz_api (slugz.h);
-// kvg_draw_slug draws them. A frame that draws slugs uploads the bundle.
-KVG_EXPORT slugz_bundle * kvg_get_slug_bundle();
+// The api's wind bundle: build shapes into it with a windz_api (windz.h);
+// kvg_draw_wind draws them. A frame that draws winds uploads the bundle.
+KVG_EXPORT windz_bundle * kvg_get_wind_bundle();
 
 KVG_EXPORT kvg_u32 kvg_color_equal(kvg_color a, kvg_color b);
 KVG_EXPORT kvg_bool kvg_color_is_hdr(kvg_color color);
@@ -1330,7 +1330,7 @@ typedef enum kvg__coverage_tag_enum
     kvg__coverage_tag_path = 1u,
     kvg__coverage_tag_blur = 2u,
     kvg__coverage_tag_mask = 3u,
-    kvg__coverage_tag_slug = 4u,
+    kvg__coverage_tag_wind = 4u,
     kvg__coverage_tag_rectangle = 5u,
     kvg__coverage_tag_kind_mask = 7u,
 
@@ -2009,7 +2009,7 @@ typedef struct kvg__encoder
     // data_offset
     kvg__brush_data coverage_data;
     kvg_size analytic_n;
-    kvg_size slug_n;
+    kvg_size wind_n;
 
     kvg__styles fill_styles;
     kvg__styles stroke_styles;
@@ -2083,7 +2083,7 @@ typedef struct kvg__text_style_slot
     kvg_brush brushes[KVG__TEXT_STYLE_PAINTS];
 } kvg__text_style_slot;
 
-// a glyph's cache: by font, glyph, mask or slug, fill or stroke, strike and
+// a glyph's cache: by font, glyph, mask or wind, fill or stroke, strike and
 // stroke style
 typedef struct kvg__glyph_key
 {
@@ -2270,11 +2270,11 @@ typedef struct kvg__device
     // the mask atlas (R8), made by the first kvg_upload_mask
     koi_texture2d masks;
     koi_texture2d masks_empty;
-    // the slug bundle's curves and bands, uploaded by frames that draw slugs
-    koi_texture2d slug_curves;
-    koi_utexture2d slug_bands;
-    kvg_u32 slug_curves_rows;
-    kvg_u32 slug_bands_rows;
+    // the wind bundle's curves and rows, uploaded by frames that draw winds
+    koi_utexture2d wind_curves;
+    koi_utexture2d wind_rows;
+    kvg_u32 wind_curves_rows;
+    kvg_u32 wind_rows_rows;
     // the strip stage's alphas (see KVG__ALPHAS_TEXTURE_WIDTH)
     koi_utexture2d alphas;
     kvg_u32 alphas_rows;
@@ -2368,14 +2368,14 @@ struct kvg_api
     scripz_display_iter * display_iter;
     kvg__glyph_cache_map glyphs;
     float cache_strike;
-    slugz_api * slug_builder;
+    windz_api * wind_builder;
     kvg__scopes scopes;
 
     kvg_size epoch;
     kvg__gradient_cache gradients;
     kvg__atlas atlas;
     kvg__atlas masks;
-    slugz_bundle * slugs;
+    windz_bundle * winds;
 
     kvg_result last_error;
 };
@@ -2629,7 +2629,7 @@ static kvg_result kvg__device_upload_image(
     kvg_pixel_format format, const void * pixels, kvg_bool * is_opaque
 );
 static kvg_result kvg__device_masks_reserve(kvg__device * device, const kvg_options * options);
-static kvg_result kvg__device_upload_slugs(kvg__device * device, slugz_bundle * bundle);
+static kvg_result kvg__device_upload_winds(kvg__device * device, windz_bundle * bundle);
 static kvg_result kvg__api_render(kvg_api * api);
 static void kvg__mask_cache_maintain(kvg_api * api, kvg_size keep_epochs);
 
@@ -2687,13 +2687,13 @@ KVG_EXPORT kvg_result kvg_api_init(
         &memory.masks_bytes
     ) == kvg_alloc);
 
-    const slugz_bundle_options slug_options = {
-        .max_shapes = options2.max_slug_shapes,
-        .max_points = options2.max_slug_points,
-        .max_bands = options2.max_slug_bands,
+    const windz_bundle_options wind_options = {
+        .max_shapes = options2.max_wind_shapes,
+        .max_curves = options2.max_wind_curves,
+        .max_rows = options2.max_wind_rows,
     };
-    slugz_bundle * slugs_dry = KVG_NULL;
-    KVG_ENSURE(slugz_bundle_init(&slugs_dry, &slug_options, 0, KVG_NULL, &memory.slugs_bytes) == slugz_alloc);
+    windz_bundle * winds_dry = KVG_NULL;
+    KVG_ENSURE(windz_bundle_init(&winds_dry, &wind_options, 0, KVG_NULL, &memory.winds_bytes) == windz_alloc);
     memory.mask_cache_bytes = options2.max_masks * sizeof(struct kvg__mask_cache_entry);
     memory.text_styles_bytes = options2.max_text_styles * sizeof(kvg__text_style_slot);
     {
@@ -2705,10 +2705,10 @@ KVG_EXPORT kvg_result kvg_api_init(
         KVG_ENSURE(scripz_display_iter_init(&iter_dry, 0, KVG_NULL, &memory.display_iter_bytes) == scripz_alloc);
         KVG_ENSURE(kvg__glyph_cache_map_init(KVG_NULL, options2.max_glyphs * 2u, options2.max_glyphs, 0, KVG_NULL, &memory.glyphs_bytes) == hwds_alloc);
     }
-    slugz_options builder_options = {0};
-    slugz_options_init(&builder_options);
-    slugz_api * builder_dry = KVG_NULL;
-    KVG_ENSURE(slugz_api_init(&builder_dry, &builder_options, 0, KVG_NULL, &memory.slug_builder_bytes) == slugz_alloc);
+    windz_options builder_options = {0};
+    windz_options_init(&builder_options);
+    windz_api * builder_dry = KVG_NULL;
+    KVG_ENSURE(windz_api_init(&builder_dry, &builder_options, 0, KVG_NULL, &memory.wind_builder_bytes) == windz_alloc);
 
     *required_size = 0;
     *required_size += sizeof(kvg_api);
@@ -2725,9 +2725,9 @@ KVG_EXPORT kvg_result kvg_api_init(
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
     *required_size += memory.masks_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
-    *required_size += memory.slugs_bytes;
+    *required_size += memory.winds_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
-    *required_size += memory.slug_builder_bytes;
+    *required_size += memory.wind_builder_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
     *required_size += memory.mask_cache_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
@@ -2832,26 +2832,26 @@ KVG_EXPORT kvg_result kvg_api_init(
     buffer_offset += memory.masks_bytes;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
 
-    KVG_ENSURE(slugz_bundle_init(
-        &(*api)->slugs,
-        &slug_options,
-        memory.slugs_bytes,
+    KVG_ENSURE(windz_bundle_init(
+        &(*api)->winds,
+        &wind_options,
+        memory.winds_bytes,
         (void *)((mems_ptr)buffer + buffer_offset),
-        &memory.slugs_bytes
-    ) == slugz_ok);
+        &memory.winds_bytes
+    ) == windz_ok);
 
-    buffer_offset += memory.slugs_bytes;
+    buffer_offset += memory.winds_bytes;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
 
-    KVG_ENSURE(slugz_api_init(
-        &(*api)->slug_builder,
+    KVG_ENSURE(windz_api_init(
+        &(*api)->wind_builder,
         &builder_options,
-        memory.slug_builder_bytes,
+        memory.wind_builder_bytes,
         (void *)((mems_ptr)buffer + buffer_offset),
-        &memory.slug_builder_bytes
-    ) == slugz_ok);
+        &memory.wind_builder_bytes
+    ) == windz_ok);
 
-    buffer_offset += memory.slug_builder_bytes;
+    buffer_offset += memory.wind_builder_bytes;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
 
     (*api)->mask_cache = (struct kvg__mask_cache_entry *)((mems_ptr)buffer + buffer_offset);
@@ -3543,11 +3543,11 @@ KVG_EXPORT kvg_result kvg_begin_frame()
     {
         kvg__gradient_cache_maintain(&api->gradients, 60);
         kvg__mask_cache_maintain(api, 60);
-        slugz_bundle_maintain(api->slugs, 60);
+        windz_bundle_maintain(api->winds, 60);
     }
     api->epoch++;
     api->gradients.epoch = api->epoch;
-    slugz_bundle_next_epoch(api->slugs);
+    windz_bundle_next_epoch(api->winds);
 
     kvg__scopes_reset(&api->scopes);
     kvg__scope * const scope = kvg__scopes_append(&api->scopes);
@@ -3891,9 +3891,9 @@ KVG_EXPORT kvg_result kvg_move_to(
         &api->path_builder,
         x0, y0
     ));
-    if (api->cache != KVG_NULL && api->cache->kind == kvg_cache_slug)
+    if (api->cache != KVG_NULL && api->cache->kind == kvg_cache_wind)
     {
-        KVG_ENSURE_GUARD(api, kvg_error, slugz_move_to(api->slug_builder, x0, y0) == slugz_ok);
+        KVG_ENSURE_GUARD(api, kvg_error, windz_move_to(api->wind_builder, x0, y0) == windz_ok);
     }
 
     return kvg_ok;
@@ -3912,9 +3912,9 @@ KVG_EXPORT kvg_result kvg_line_to(
         &api->path_builder,
         x1, y1
     ));
-    if (api->cache != KVG_NULL && api->cache->kind == kvg_cache_slug)
+    if (api->cache != KVG_NULL && api->cache->kind == kvg_cache_wind)
     {
-        KVG_ENSURE_GUARD(api, kvg_error, slugz_line_to(api->slug_builder, x1, y1) == slugz_ok);
+        KVG_ENSURE_GUARD(api, kvg_error, windz_line_to(api->wind_builder, x1, y1) == windz_ok);
     }
 
     return kvg_ok;
@@ -3935,9 +3935,9 @@ KVG_EXPORT kvg_result kvg_quad_to(
         x1, y1,
         x2, y2
     ));
-    if (api->cache != KVG_NULL && api->cache->kind == kvg_cache_slug)
+    if (api->cache != KVG_NULL && api->cache->kind == kvg_cache_wind)
     {
-        KVG_ENSURE_GUARD(api, kvg_error, slugz_quad_to(api->slug_builder, x1, y1, x2, y2) == slugz_ok);
+        KVG_ENSURE_GUARD(api, kvg_error, windz_quad_to(api->wind_builder, x1, y1, x2, y2) == windz_ok);
     }
 
     return kvg_ok;
@@ -3960,9 +3960,9 @@ KVG_EXPORT kvg_result kvg_cubic_to(
         x2, y2,
         x3, y3
     ));
-    if (api->cache != KVG_NULL && api->cache->kind == kvg_cache_slug)
+    if (api->cache != KVG_NULL && api->cache->kind == kvg_cache_wind)
     {
-        KVG_ENSURE_GUARD(api, kvg_error, slugz_cubic_to(api->slug_builder, x1, y1, x2, y2, x3, y3) == slugz_ok);
+        KVG_ENSURE_GUARD(api, kvg_error, windz_cubic_to(api->wind_builder, x1, y1, x2, y2, x3, y3) == windz_ok);
     }
 
     return kvg_ok;
@@ -3978,9 +3978,9 @@ KVG_EXPORT kvg_result kvg_close()
     KVG_TRY_GUARD(api, kvg__path_builder_close(
         &api->path_builder
     ));
-    if (api->cache != KVG_NULL && api->cache->kind == kvg_cache_slug)
+    if (api->cache != KVG_NULL && api->cache->kind == kvg_cache_wind)
     {
-        KVG_ENSURE_GUARD(api, kvg_error, slugz_close(api->slug_builder) == slugz_ok);
+        KVG_ENSURE_GUARD(api, kvg_error, windz_close(api->wind_builder) == windz_ok);
     }
 
     return kvg_ok;
@@ -4182,14 +4182,14 @@ KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * const texture)
 #ifndef KVG_OPTIONS_DEFAULT_MASK_ATLAS_HEIGHT
 #   define KVG_OPTIONS_DEFAULT_MASK_ATLAS_HEIGHT 1024
 #endif
-#ifndef KVG_OPTIONS_DEFAULT_MAX_SLUG_SHAPES
-#   define KVG_OPTIONS_DEFAULT_MAX_SLUG_SHAPES 1024
+#ifndef KVG_OPTIONS_DEFAULT_MAX_WIND_SHAPES
+#   define KVG_OPTIONS_DEFAULT_MAX_WIND_SHAPES 1024
 #endif
-#ifndef KVG_OPTIONS_DEFAULT_MAX_SLUG_POINTS
-#   define KVG_OPTIONS_DEFAULT_MAX_SLUG_POINTS (256 * 1024)
+#ifndef KVG_OPTIONS_DEFAULT_MAX_WIND_CURVES
+#   define KVG_OPTIONS_DEFAULT_MAX_WIND_CURVES (128 * 1024)
 #endif
-#ifndef KVG_OPTIONS_DEFAULT_MAX_SLUG_BANDS
-#   define KVG_OPTIONS_DEFAULT_MAX_SLUG_BANDS (256 * 1024)
+#ifndef KVG_OPTIONS_DEFAULT_MAX_WIND_ROWS
+#   define KVG_OPTIONS_DEFAULT_MAX_WIND_ROWS (256 * 1024)
 #endif
 
 KVG_EXPORT void kvg_options_init(kvg_options * options)
@@ -4217,9 +4217,9 @@ KVG_EXPORT void kvg_options_init(kvg_options * options)
     options->max_glyphs = options->max_glyphs == 0 ? KVG_OPTIONS_DEFAULT_MAX_GLYPHS : options->max_glyphs;
     options->mask_atlas_dimensions.x = options->mask_atlas_dimensions.x == 0 ? KVG_OPTIONS_DEFAULT_MASK_ATLAS_WIDTH : options->mask_atlas_dimensions.x;
     options->mask_atlas_dimensions.y = options->mask_atlas_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_MASK_ATLAS_HEIGHT : options->mask_atlas_dimensions.y;
-    options->max_slug_shapes = options->max_slug_shapes == 0 ? KVG_OPTIONS_DEFAULT_MAX_SLUG_SHAPES : options->max_slug_shapes;
-    options->max_slug_points = options->max_slug_points == 0 ? KVG_OPTIONS_DEFAULT_MAX_SLUG_POINTS : options->max_slug_points;
-    options->max_slug_bands = options->max_slug_bands == 0 ? KVG_OPTIONS_DEFAULT_MAX_SLUG_BANDS : options->max_slug_bands;
+    options->max_wind_shapes = options->max_wind_shapes == 0 ? KVG_OPTIONS_DEFAULT_MAX_WIND_SHAPES : options->max_wind_shapes;
+    options->max_wind_curves = options->max_wind_curves == 0 ? KVG_OPTIONS_DEFAULT_MAX_WIND_CURVES : options->max_wind_curves;
+    options->max_wind_rows = options->max_wind_rows == 0 ? KVG_OPTIONS_DEFAULT_MAX_WIND_ROWS : options->max_wind_rows;
 
     options->is_initialized = kvg_true;
 }
@@ -6738,7 +6738,7 @@ static kvg_result kvg__path_tag_scan_launch(
     (0u << (4u * kvg__coverage_tag_path)) | \
     (9u << (4u * kvg__coverage_tag_blur)) | \
     (4u << (4u * kvg__coverage_tag_mask)) | \
-    (5u << (4u * kvg__coverage_tag_slug)) | \
+    (6u << (4u * kvg__coverage_tag_wind)) | \
     (4u << (4u * kvg__coverage_tag_rectangle)))
 
 __host__ __device__ static kvg_u32 kvg__coverage_tag_data_size(const kvg__coverage_tag tag)
@@ -8676,7 +8676,7 @@ __host__ __device__ static koi_f32_4 kvg__cubic_weights(const float t)
 __host__ __device__ static kvg_bool kvg__coverage_is_analytic(const unsigned kind)
 {
     return kind == kvg__coverage_tag_rectangle || kind == kvg__coverage_tag_blur ||
-        kind == kvg__coverage_tag_mask || kind == kvg__coverage_tag_slug;
+        kind == kvg__coverage_tag_mask || kind == kvg__coverage_tag_wind;
 }
 
 __host__ __device__ static koi_f32_4 kvg__u32_4_as_f32_4(const koi_u32_4 v)
@@ -8811,154 +8811,236 @@ __host__ __device__ static float kvg__mask_coverage(koi_texture2d masks, const k
     return fminf(fmaxf(c, 0.0f), 1.0f);
 }
 
-// slug curves (RG16F, a point per texel) and bands (RG32Uint, two u32 per
-// texel), KVG__SLUG_TEXTURE_WIDTH texels a row
-#define KVG__SLUG_TEXTURE_WIDTH 1024u
+// wind curves (RG32Uint, a point's float bits per texel, three a piece) and
+// rows (RG32Uint, two u32 per texel), KVG__WIND_TEXTURE_WIDTH texels a row.
+// The coverage is a port of windfoil-algorithm's windfoil.wgsl (Apache-2.0,
+// https://github.com/texel-org/windfoil-algorithm): each pixel integrates the
+// shape's winding number over its footprint box and folds the average.
+#define KVG__WIND_TEXTURE_WIDTH 1024u
+// below this many pixels across (both axes), the band density stands in for the curves
+#define KVG__WIND_GUARD_PX 3.7f
 
-typedef struct kvg__host_slug_copy
+typedef struct kvg__host_wind_copy
 {
     const float * points;
-    const unsigned * bands;
-} kvg__host_slug_copy;
-static kvg__host_slug_copy kvg__host_slug;
+    const unsigned * rows;
+} kvg__host_wind_copy;
+static kvg__host_wind_copy kvg__host_wind;
 
 #ifdef __KOI_DEVICE__
-__host__ __device__ static koi_f32_2 kvg__slug_point(koi_texture2d curves, const unsigned index)
+__host__ __device__ static koi_f32_2 kvg__wind_point(koi_utexture2d curves, const unsigned index)
 {
-    const koi_f32_4 t = koi_texture2d_load(
-        curves, koi_i32_2_make((int)(index % KVG__SLUG_TEXTURE_WIDTH), (int)(index / KVG__SLUG_TEXTURE_WIDTH)), 0
+    const koi_u32_4 t = koi_utexture2d_load(
+        curves, koi_i32_2_make((int)(index % KVG__WIND_TEXTURE_WIDTH), (int)(index / KVG__WIND_TEXTURE_WIDTH)), 0
     );
-    return koi_f32_2_make(t.x, t.y);
+    return koi_f32_2_make(koi_u32_as_f32(t.x), koi_u32_as_f32(t.y));
 }
 
-__host__ __device__ static unsigned kvg__slug_band(koi_utexture2d bands, const unsigned index)
+__host__ __device__ static unsigned kvg__wind_row(koi_utexture2d rows, const unsigned index)
 {
     const unsigned texel = index >> 1u;
     const koi_u32_4 t = koi_utexture2d_load(
-        bands, koi_i32_2_make((int)(texel % KVG__SLUG_TEXTURE_WIDTH), (int)(texel / KVG__SLUG_TEXTURE_WIDTH)), 0
+        rows, koi_i32_2_make((int)(texel % KVG__WIND_TEXTURE_WIDTH), (int)(texel / KVG__WIND_TEXTURE_WIDTH)), 0
     );
     return (index & 1u) != 0u ? t.y : t.x;
 }
 #else
-static koi_f32_2 kvg__slug_point(koi_texture2d curves, const unsigned index)
+static koi_f32_2 kvg__wind_point(koi_utexture2d curves, const unsigned index)
 {
     (void)curves;
-    if (kvg__host_slug.points == KVG_NULL) return koi_f32_2_make(0.0f, 0.0f);
-    return koi_f32_2_make(kvg__host_slug.points[index * 2u], kvg__host_slug.points[index * 2u + 1u]);
+    if (kvg__host_wind.points == KVG_NULL) return koi_f32_2_make(0.0f, 0.0f);
+    return koi_f32_2_make(kvg__host_wind.points[index * 2u], kvg__host_wind.points[index * 2u + 1u]);
 }
 
-static unsigned kvg__slug_band(koi_utexture2d bands, const unsigned index)
+static unsigned kvg__wind_row(koi_utexture2d rows, const unsigned index)
 {
-    (void)bands;
-    return kvg__host_slug.bands == KVG_NULL ? 0u : kvg__host_slug.bands[index];
+    (void)rows;
+    return kvg__host_wind.rows == KVG_NULL ? 0u : kvg__host_wind.rows[index];
 }
 #endif
 
-// which of a quadratic's two roots cross (bit 0: the first, bit 8: the
-// second), from the signs of its control points' y
-__host__ __device__ static unsigned kvg__slug_root_code(const float y1, const float y2, const float y3)
+// the exact integral of (x(t) + hx) y'(t) over [ta, tb], about the midpoint
+__host__ __device__ static float kvg__wind_inside(
+    const koi_f32_2 a2, const koi_f32_2 a1, const float x0, const float ta, const float tb, const float hx
+)
 {
-    const unsigned i1 = koi_f32_as_u32(y1) >> 31u;
-    const unsigned i2 = koi_f32_as_u32(y2) >> 30u;
-    const unsigned i3 = koi_f32_as_u32(y3) >> 29u;
-    const unsigned shift = i1 | (i2 & 2u) | (i3 & 4u);
-    return (0x2E74u >> shift) & 0x0101u;
+    if (tb <= ta) return 0.0f;
+    const float tm = 0.5f * (ta + tb);
+    const float d = 0.5f * (tb - ta);
+    const float x_mid = (a2.x * tm + a1.x) * tm + x0 + hx;
+    const float dx = 2.0f * a2.x * tm + a1.x;
+    const float dy = 2.0f * a2.y * tm + a1.y;
+    return 2.0f * d * x_mid * dy + (2.0f * d * d * d / 3.0f) * (a2.x * dy + 2.0f * a2.y * dx);
 }
 
-// x at the curve's crossings of y = 0
-__host__ __device__ static koi_f32_2 kvg__slug_roots(const koi_f32_2 p1, const koi_f32_2 p2, const koi_f32_2 p3)
+// t of a2 t^2 + a1 t + e0 = v on a monotone component, saturating at the ends
+__host__ __device__ static float kvg__wind_root(
+    const float a2, const float a1, const float e0, const float e1, const float v, const kvg_bool rising
+)
 {
-    const koi_f32_2 a = koi_f32_2_make(p1.x - p2.x * 2.0f + p3.x, p1.y - p2.y * 2.0f + p3.y);
-    const koi_f32_2 b = koi_f32_2_make(p1.x - p2.x, p1.y - p2.y);
-    const float d = sqrtf(fmaxf(b.y * b.y - a.y * p1.y, 0.0f));
-    float t1 = (b.y - d) / a.y;
-    float t2 = (b.y + d) / a.y;
-    if (fabsf(a.y) < 1.0f / 65536.0f)
+    const float sg = rising ? 1.0f : -1.0f;
+    const float c = e0 - v;
+    if (c * sg >= 0.0f) return 0.0f;
+    if ((e1 - v) * sg <= 0.0f) return 1.0f;
+    const float sq = sqrtf(fmaxf(a1 * a1 - 4.0f * a2 * c, 0.0f));
+    const float qq = -0.5f * (a1 + (a1 >= 0.0f ? sq : -sq));
+    const kvg_bool use_r1 = (a1 < 0.0f) == rising;
+    const float num = use_r1 ? qq : c;
+    const float den = use_r1 ? a2 : qq;
+    return den != 0.0f ? fminf(fmaxf(num / den, 0.0f), 1.0f) : 0.0f;
+}
+
+// a piece's integral of clamp(x, -hx, hx) + hx over the y-window [lo, hi]:
+// 0 left of the box, exact inside, full width right of it
+__host__ __device__ static float kvg__wind_piece(
+    const koi_f32_2 q1, const koi_f32_2 q2, const koi_f32_2 q3, const float lo, const float hi, const float hx
+)
+{
+    const koi_f32_2 a2 = koi_f32_2_make(q1.x - 2.0f * q2.x + q3.x, q1.y - 2.0f * q2.y + q3.y);
+    const koi_f32_2 a1 = koi_f32_2_make(2.0f * (q2.x - q1.x), 2.0f * (q2.y - q1.y));
+    const kvg_bool y_rising = q3.y >= q1.y;
+    const kvg_bool x_rising = q3.x >= q1.x;
+    const float ta = kvg__wind_root(a2.y, a1.y, q1.y, q3.y, y_rising ? lo : hi, y_rising);
+    const float tb = kvg__wind_root(a2.y, a1.y, q1.y, q3.y, y_rising ? hi : lo, y_rising);
+    if (tb <= ta) return 0.0f;
+    const float tl = fminf(fmaxf(kvg__wind_root(a2.x, a1.x, q1.x, q3.x, -hx, x_rising), ta), tb);
+    const float tr = fminf(fmaxf(kvg__wind_root(a2.x, a1.x, q1.x, q3.x, hx, x_rising), ta), tb);
+    const float t1 = x_rising ? tl : tr;
+    const float t2 = fmaxf(x_rising ? tr : tl, t1);
+    float acc = kvg__wind_inside(a2, a1, q1.x, t1, t2, hx);
+    const float ra = x_rising ? t2 : ta;
+    const float rb = x_rising ? tb : t1;
+    const float tm = 0.5f * (ra + rb);
+    acc += fmaxf(rb - ra, 0.0f) * (2.0f * a2.y * tm + a1.y) * (2.0f * hx);
+    return acc;
+}
+
+__host__ __device__ static float kvg__wind_clipped_dy(const float y1, const float y3, const float lo, const float hi)
+{
+    return fminf(fmaxf(y3, lo), hi) - fminf(fmaxf(y1, lo), hi);
+}
+
+// a band's pieces over the p-relative y-window [lo, hi], box width sx
+__host__ __device__ static float kvg__wind_band(
+    koi_utexture2d curves,
+    const unsigned first,
+    const unsigned count,
+    const koi_f32_2 p,
+    const float lo,
+    const float hi,
+    const float sx
+)
+{
+    float acc = 0.0f;
+    const float hx = sx * 0.5f;
+    const kvg_bool sorted = count > WINDZ_SORT_MIN;
+    const float coord_ulp = fmaxf(fabsf(p.x), fabsf(p.y)) * 1.2e-7f;
+    for (unsigned i = 0u; i < count; i++)
     {
-        t1 = p1.y * 0.5f / b.y;
-        t2 = t1;
+        const unsigned base = (first + i) * 3u;
+        const koi_f32_2 e1 = kvg__wind_point(curves, base);
+        const koi_f32_2 q1 = koi_f32_2_make(e1.x - p.x, e1.y - p.y);
+        const koi_f32_2 e3 = kvg__wind_point(curves, base + 2u);
+        const koi_f32_2 q3 = koi_f32_2_make(e3.x - p.x, e3.y - p.y);
+        const float x_max = fmaxf(q1.x, q3.x);
+        if (x_max <= -hx)
+        {
+            if (sorted) break;
+            continue;
+        }
+        const float y_lo = fminf(q1.y, q3.y);
+        const float y_hi = fmaxf(q1.y, q3.y);
+        const float wlo = fmaxf(lo, y_lo);
+        const float whi = fminf(hi, y_hi);
+        if (whi <= wlo) continue;
+        const float x_min = fminf(q1.x, q3.x);
+        if (x_min >= hx)
+        {
+            acc += sx * kvg__wind_clipped_dy(q1.y, q3.y, lo, hi);
+            continue;
+        }
+        if (x_max - x_min + (y_hi - y_lo) <= coord_ulp * 16.0f)
+        {
+            acc += (fminf(fmaxf((q1.x + q3.x) * 0.5f, -hx), hx) + hx) * kvg__wind_clipped_dy(q1.y, q3.y, lo, hi);
+            continue;
+        }
+        const koi_f32_2 e2 = kvg__wind_point(curves, base + 1u);
+        acc += kvg__wind_piece(q1, koi_f32_2_make(e2.x - p.x, e2.y - p.y), q3, wlo, whi, hx);
     }
-    return koi_f32_2_make((a.x * t1 - b.x * 2.0f) * t1 + p1.x, (a.x * t2 - b.x * 2.0f) * t2 + p1.x);
+    return acc;
 }
 
-__host__ __device__ static float kvg__slug_coverage(
-    koi_texture2d curves,
-    koi_utexture2d bands,
+__host__ __device__ static unsigned kvg__wind_band_index(const float dy, const float inv_h, const unsigned bands)
+{
+    return (unsigned)fminf(fmaxf(floorf(dy * inv_h), 0.0f), (float)bands - 1.0f);
+}
+
+// shape: rows_index, bands_len, curves_index; band: band height, its inverse
+// (0 for one band); s: the pixel's footprint in shape units
+__host__ __device__ static float kvg__wind_coverage(
+    koi_utexture2d curves,
+    koi_utexture2d rows,
     const koi_u32_4 shape,
     const koi_f32_4 bounds,
-    const koi_f32_2 em,
-    const koi_f32_2 ems_per_pixel,
+    const koi_f32_4 band,
+    const koi_f32_2 p,
+    const koi_f32_2 s,
     const kvg_bool even_odd
 )
 {
-    const koi_f32_2 ppe = koi_f32_2_make(1.0f / ems_per_pixel.x, 1.0f / ems_per_pixel.y);
-    const unsigned bands_index = shape.x;
-    const unsigned lens_x = shape.y & 0xffffu;
-    const unsigned lens_y = shape.y >> 16u;
-    const float adv_x = (em.x - bounds.x) * ((float)lens_x / (bounds.z - bounds.x));
-    const float adv_y = (em.y - bounds.y) * ((float)lens_y / (bounds.w - bounds.y));
-    const unsigned band_x = (unsigned)fminf(fmaxf(adv_x, 0.0f), (float)lens_x - 1.0f);
-    const unsigned band_y = (unsigned)fminf(fmaxf(adv_y, 0.0f), (float)lens_y - 1.0f);
-    const unsigned header_x = kvg__slug_band(bands, bands_index + band_y);
-    const unsigned header_y = kvg__slug_band(bands, bands_index + lens_x + band_x);
-
-    float xcov = 0.0f;
-    float xwgt = 0.0f;
-    for (unsigned i = 0u; i < (header_x & 0xffffu); i++)
+    const unsigned bands = shape.y;
+    const float band_h = band.x;
+    const float inv_h = band.y;
+    float f = 0.0f;
+    if (s.x * KVG__WIND_GUARD_PX >= bounds.z - bounds.x && s.y * KVG__WIND_GUARD_PX >= bounds.w - bounds.y)
     {
-        const unsigned c = kvg__slug_band(bands, bands_index + (header_x >> 16u) + i);
-        const koi_f32_2 q1 = kvg__slug_point(curves, c);
-        const koi_f32_2 q2 = kvg__slug_point(curves, c + 1u);
-        const koi_f32_2 q3 = kvg__slug_point(curves, c + 2u);
-        const koi_f32_2 p1 = koi_f32_2_make((q1.x - em.x) * ppe.x, (q1.y - em.y) * ppe.y);
-        const koi_f32_2 p2 = koi_f32_2_make((q2.x - em.x) * ppe.x, (q2.y - em.y) * ppe.y);
-        const koi_f32_2 p3 = koi_f32_2_make((q3.x - em.x) * ppe.x, (q3.y - em.y) * ppe.y);
-        if (fmaxf(fmaxf(p1.x, p2.x), p3.x) < -0.5f) break;
-        const unsigned code = kvg__slug_root_code(p1.y, p2.y, p3.y);
-        if (code != 0u)
+        // minified: each band's winding density over its overlap with the pixel
+        const koi_f32_2 lo = koi_f32_2_make(p.x - s.x * 0.5f, p.y - s.y * 0.5f);
+        const koi_f32_2 hi = koi_f32_2_make(p.x + s.x * 0.5f, p.y + s.y * 0.5f);
+        if (fminf(hi.x, bounds.z) - fmaxf(lo.x, bounds.x) > 0.0f)
         {
-            const koi_f32_2 r = kvg__slug_roots(p1, p2, p3);
-            if ((code & 1u) != 0u) xcov += fminf(fmaxf(r.x + 0.5f, 0.0f), 1.0f);
-            if ((code >> 1u) != 0u) xcov -= fminf(fmaxf(r.y + 0.5f, 0.0f), 1.0f);
-            xwgt = fmaxf(xwgt, fminf(fmaxf(1.0f - fabsf(r.x) * 2.0f, 0.0f), 1.0f));
-            xwgt = fmaxf(xwgt, fminf(fmaxf(1.0f - fabsf(r.y) * 2.0f, 0.0f), 1.0f));
+            const unsigned r0 = kvg__wind_band_index(lo.y - bounds.y, inv_h, bands);
+            const unsigned r1 = kvg__wind_band_index(hi.y - bounds.y, inv_h, bands);
+            for (unsigned ri = r0; ri <= r1; ri++)
+            {
+                const unsigned row = (shape.x + ri) * WINDZ_ROW_STRIDE;
+                const float e0 = bounds.y + (float)ri * band_h;
+                const float oy = fmaxf(fminf(hi.y, e0 + band_h) - fmaxf(lo.y, e0), 0.0f);
+                const float ox = fmaxf(
+                    fminf(hi.x, koi_u32_as_f32(kvg__wind_row(rows, row + WINDZ_ROW_X_MAX))) -
+                        fmaxf(lo.x, koi_u32_as_f32(kvg__wind_row(rows, row + WINDZ_ROW_X_MIN))),
+                    0.0f
+                );
+                f += koi_u32_as_f32(kvg__wind_row(rows, row + WINDZ_ROW_DENSITY)) * oy * ox;
+            }
         }
     }
-
-    float ycov = 0.0f;
-    float ywgt = 0.0f;
-    for (unsigned i = 0u; i < (header_y & 0xffffu); i++)
+    else
     {
-        const unsigned c = kvg__slug_band(bands, bands_index + (header_y >> 16u) + i);
-        const koi_f32_2 q1 = kvg__slug_point(curves, c);
-        const koi_f32_2 q2 = kvg__slug_point(curves, c + 1u);
-        const koi_f32_2 q3 = kvg__slug_point(curves, c + 2u);
-        // the vertical band's crossings: x and y swapped
-        const koi_f32_2 p1 = koi_f32_2_make((q1.y - em.y) * ppe.y, (q1.x - em.x) * ppe.x);
-        const koi_f32_2 p2 = koi_f32_2_make((q2.y - em.y) * ppe.y, (q2.x - em.x) * ppe.x);
-        const koi_f32_2 p3 = koi_f32_2_make((q3.y - em.y) * ppe.y, (q3.x - em.x) * ppe.x);
-        if (fmaxf(fmaxf(p1.x, p2.x), p3.x) < -0.5f) break;
-        const unsigned code = kvg__slug_root_code(p1.y, p2.y, p3.y);
-        if (code != 0u)
+        const float sy2 = s.y * 0.5f;
+        const float dy0 = bounds.y - p.y;
+        const unsigned r0 = kvg__wind_band_index(-dy0 - sy2, inv_h, bands);
+        const unsigned r1 = kvg__wind_band_index(-dy0 + sy2, inv_h, bands);
+        for (unsigned ri = r0; ri <= r1; ri++)
         {
-            const koi_f32_2 r = kvg__slug_roots(p1, p2, p3);
-            if ((code & 1u) != 0u) ycov -= fminf(fmaxf(r.x + 0.5f, 0.0f), 1.0f);
-            if ((code >> 1u) != 0u) ycov += fminf(fmaxf(r.y + 0.5f, 0.0f), 1.0f);
-            ywgt = fmaxf(ywgt, fminf(fmaxf(1.0f - fabsf(r.x) * 2.0f, 0.0f), 1.0f));
-            ywgt = fmaxf(ywgt, fminf(fmaxf(1.0f - fabsf(r.y) * 2.0f, 0.0f), 1.0f));
+            float lo = -sy2;
+            float hi = sy2;
+            if (bands > 1u)
+            {
+                lo = fmaxf(lo, dy0 + (float)ri * band_h);
+                hi = fminf(hi, dy0 + ((float)ri + 1.0f) * band_h);
+            }
+            if (hi <= lo) continue;
+            const unsigned row = (shape.x + ri) * WINDZ_ROW_STRIDE;
+            f += kvg__wind_band(
+                curves, shape.z + kvg__wind_row(rows, row + WINDZ_ROW_START), kvg__wind_row(rows, row + WINDZ_ROW_COUNT),
+                p, lo, hi, s.x
+            );
         }
     }
-
-    const float coverage = fmaxf(
-        fabsf(xcov * xwgt + ycov * ywgt) / fmaxf(xwgt + ywgt, 1.0f / 65536.0f),
-        fminf(fabsf(xcov), fabsf(ycov))
-    );
-    if (even_odd)
-    {
-        const float h = coverage * 0.5f;
-        return 1.0f - fabsf((h - floorf(h)) * 2.0f - 1.0f);
-    }
-    return fminf(fmaxf(coverage, 0.0f), 1.0f);
+    f /= s.x * s.y;
+    if (even_odd) return 1.0f - fabsf(1.0f - (f - 2.0f * floorf(f * 0.5f)));
+    return fminf(fabsf(f), 1.0f);
 }
 
 typedef struct kvg__host_coverage_copy
@@ -8990,8 +9072,8 @@ __host__ __device__ static float kvg__analytic_coverage(
     const unsigned offset,
     const koi_f32_2 p,
     koi_texture2d masks,
-    koi_texture2d slug_curves,
-    koi_utexture2d slug_bands
+    koi_utexture2d wind_curves,
+    koi_utexture2d wind_rows
 )
 {
     const koi_f32_4 m = kvg__u32_4_as_f32_4(kvg__coverage_word(coverage, offset + 1u));
@@ -9034,12 +9116,13 @@ __host__ __device__ static float kvg__analytic_coverage(
     {
         c = kvg__mask_coverage(masks, kvg__u32_4_as_f32_4(kvg__coverage_word(coverage, params)), (flags >> 8u) & 3u, local);
     }
-    else if (kind == kvg__coverage_tag_slug)
+    else if (kind == kvg__coverage_tag_wind)
     {
-        c = kvg__slug_coverage(
-            slug_curves, slug_bands,
+        c = kvg__wind_coverage(
+            wind_curves, wind_rows,
             kvg__coverage_word(coverage, params), kvg__u32_4_as_f32_4(kvg__coverage_word(coverage, params + 1u)),
-            local, koi_f32_2_make(fabsf(m.x) + fabsf(m.z), fabsf(m.y) + fabsf(m.w)),
+            kvg__u32_4_as_f32_4(kvg__coverage_word(coverage, params + 2u)),
+            local, koi_f32_2_make(fmaxf(fabsf(m.x) + fabsf(m.z), 1e-9f), fmaxf(fabsf(m.y) + fabsf(m.w), 1e-9f)),
             (flags & KVG__ANALYTIC_EVEN_ODD) != 0u
         );
     }
@@ -9379,21 +9462,21 @@ KVG_EXPORT kvg_result kvg_draw_mask(const kvg_mask * const mask)
     return kvg__api_mask(api, mask, kvg_false);
 }
 
-KVG_EXPORT slugz_bundle * kvg_get_slug_bundle()
+KVG_EXPORT windz_bundle * kvg_get_wind_bundle()
 {
     kvg_api * const api = kvg_get_api();
-    return api == KVG_NULL ? KVG_NULL : api->slugs;
+    return api == KVG_NULL ? KVG_NULL : api->winds;
 }
 
-static kvg_result kvg__api_slug(kvg_api * const api, const kvg_slug * const slug, const kvg_bool clip)
+static kvg_result kvg__api_wind(kvg_api * const api, const kvg_wind * const wind, const kvg_bool clip)
 {
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
 
-    if (slug->id == SLUGZ_EMPTY_PATH) return clip ? kvg__api_empty_clip(api) : kvg_ok;
-    const slugz_shape * const shape = slugz_bundle_get_shape(api->slugs, slug->id);
+    if (wind->id == WINDZ_EMPTY_PATH) return clip ? kvg__api_empty_clip(api) : kvg_ok;
+    const windz_shape * const shape = windz_bundle_get_shape(api->winds, wind->id);
     KVG_ENSURE_GUARD(api, kvg_error, shape != KVG_NULL);
     // drawing a shape keeps it in the bundle
-    slugz_bundle_touch_shape(api->slugs, slug->id);
+    windz_bundle_touch_shape(api->winds, wind->id);
 
     const kvg__scope * const scope = kvg__api_get_current_scope();
     if (!clip && !kvg__scope_has_fill(scope)) return kvg_ok;
@@ -9402,8 +9485,8 @@ static kvg_result kvg__api_slug(kvg_api * const api, const kvg_slug * const slug
     kvg_transform transform, brush_transform;
     kvg__api_draw_transforms(api, &transform, &brush_transform);
     kvg_transform to_target = transform;
-    if (slug->transform != KVG_NULL) kvg_transform_mul(&to_target, slug->transform);
-    kvg_transform_mul(&to_target, &(kvg_transform)KVG_TRANSLATE(slug->x, slug->y));
+    if (wind->transform != KVG_NULL) kvg_transform_mul(&to_target, wind->transform);
+    kvg_transform_mul(&to_target, &(kvg_transform)KVG_TRANSLATE(wind->x, wind->y));
     kvg_transform to_local = to_target;
     kvg_transform_inverse(&to_local);
 
@@ -9411,95 +9494,60 @@ static kvg_result kvg__api_slug(kvg_api * const api, const kvg_slug * const slug
     kvg_bounds_init(&bounds, shape->bounds.min.x, shape->bounds.min.y, shape->bounds.max.x, shape->bounds.max.y);
     kvg_bounds_transform_in_place(&bounds, &to_target);
 
-    const kvg_u32 flags = kvg__coverage_tag_slug |
+    const kvg_u32 flags = kvg__coverage_tag_wind |
         (scope->fill == kvg_fill_even_odd ? KVG__ANALYTIC_EVEN_ODD : 0u);
-    koi_u32_4 record[KVG__ANALYTIC_HEADER + 2u];
+    koi_u32_4 record[KVG__ANALYTIC_HEADER + 3u];
     kvg__analytic_header(record, &bounds, &to_local, flags);
-    record[KVG__ANALYTIC_HEADER] = (koi_u32_4){
-        shape->bands_index,
-        (shape->horizontal_bands_len & 0xffffu) | (shape->vertical_bands_len << 16u),
-        0u,
-        0u,
-    };
+    record[KVG__ANALYTIC_HEADER] = (koi_u32_4){ shape->rows_index, shape->bands_len, shape->curves_index, 0u };
     record[KVG__ANALYTIC_HEADER + 1u] = kvg__f32_4_bits(shape->bounds.min.x, shape->bounds.min.y, shape->bounds.max.x, shape->bounds.max.y);
+    record[KVG__ANALYTIC_HEADER + 2u] = kvg__f32_4_bits(shape->band_height, shape->inv_band_height, 0.0f, 0.0f);
 
     const kvg_size analytic_n = api->encoder.analytic_n;
     KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
-        &api->encoder, kvg__coverage_tag_slug, record, KVG__ANALYTIC_HEADER + 2u,
+        &api->encoder, kvg__coverage_tag_wind, record, KVG__ANALYTIC_HEADER + 3u,
         scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity, clip
     ));
-    if (api->encoder.analytic_n > analytic_n) api->encoder.slug_n++;
+    if (api->encoder.analytic_n > analytic_n) api->encoder.wind_n++;
     return kvg_ok;
 }
 
-KVG_EXPORT kvg_result kvg_draw_slug(const kvg_slug * const slug)
+KVG_EXPORT kvg_result kvg_draw_wind(const kvg_wind * const wind)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    return kvg__api_slug(api, slug, kvg_false);
+    return kvg__api_wind(api, wind, kvg_false);
 }
 
-// a point of the bundle's curves (two halves a point)
-static kvg_point kvg__slug_curve_point(const hwsimd_f16x4 * const curves, const kvg_size i)
-{
-    const kvg_u16 * const halves = (const kvg_u16 *)(const void *)(curves + i / 2u) + (i & 1u) * 2u;
-    return (kvg_point){ kvg__half_to_float(halves[0]), kvg__half_to_float(halves[1]) };
-}
-
-// The shape's curves, from its bands (each lists the first points of the
-// curves crossing it): a contour's curves follow each other two points
-// apart, so a gap starts the next contour.
-KVG_EXPORT kvg_result kvg_draw_path_from_slug(const kvg_slug * const slug)
+// The shape's outline pieces, in contour order: a piece not starting where
+// the last ended starts the next contour.
+KVG_EXPORT kvg_result kvg_draw_path_from_wind(const kvg_wind * const wind)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
-    KVG_ENSURE_GUARD(api, kvg_error, slug != KVG_NULL);
-    if (slug->id == SLUGZ_EMPTY_PATH) return kvg_ok;
-    const slugz_shape * const shape = slugz_bundle_get_shape(api->slugs, slug->id);
+    KVG_ENSURE_GUARD(api, kvg_error, wind != KVG_NULL);
+    if (wind->id == WINDZ_EMPTY_PATH) return kvg_ok;
+    const windz_shape * const shape = windz_bundle_get_shape(api->winds, wind->id);
     KVG_ENSURE_GUARD(api, kvg_error, shape != KVG_NULL);
-    slugz_bundle_touch_shape(api->slugs, slug->id);
+    windz_bundle_touch_shape(api->winds, wind->id);
 
-    slugz_size curves_len, curves_capacity, bands_len, bands_capacity;
-    const hwsimd_f16x4 * const curves = slugz_bundle_get_curves(api->slugs, &curves_len, &curves_capacity);
-    const slugz_u32 * const bands = slugz_bundle_get_bands(api->slugs, &bands_len, &bands_capacity);
-
-    // the shape's points, and which start a curve
-    const kvg_size first = (kvg_size)shape->curves_index * 2u;
-    const kvg_size points_n = (kvg_size)shape->curves_len * 2u;
-    kvg_u8 * const starts = (kvg_u8 *)mems_allocator_alloc(&api->frame_allocator, 1u, points_n + 1u);
-    KVG_ENSURE_GUARD(api, kvg_alloc, starts != KVG_NULL);
-    KVG_MEMSET(starts, 0, points_n + 1u);
-    const kvg_size bands_n = (kvg_size)shape->horizontal_bands_len + shape->vertical_bands_len;
-    for (kvg_size b = 0; b < bands_n; b++)
-    {
-        const slugz_u32 header = bands[shape->bands_index + b];
-        for (slugz_u32 i = 0; i < (header & 0xffffu); i++)
-        {
-            const kvg_size c = bands[shape->bands_index + (header >> 16u) + i];
-            if (c >= first && c - first + 2u < points_n) starts[c - first] = 1u;
-        }
-    }
+    windz_size curves_len, curves_capacity;
+    const windz_piece * const pieces = windz_bundle_get_curves(api->winds, &curves_len, &curves_capacity) + shape->curves_index;
 
     KVG_TRY(kvg_begin_path());
-    if (slug->transform != KVG_NULL) KVG_TRY(kvg_mul_transform(slug->transform));
-    KVG_TRY(kvg_mul_transform(&(kvg_transform)KVG_TRANSLATE(slug->x, slug->y)));
-    kvg_bool open = kvg_false;
-    for (kvg_size i = 0; i < points_n; i++)
+    if (wind->transform != KVG_NULL) KVG_TRY(kvg_mul_transform(wind->transform));
+    KVG_TRY(kvg_mul_transform(&(kvg_transform)KVG_TRANSLATE(wind->x, wind->y)));
+    for (windz_u32 i = 0; i < shape->outline_len; i++)
     {
-        if (!starts[i]) continue;
-        const kvg_point p0 = kvg__slug_curve_point(curves, first + i);
-        const kvg_point p1 = kvg__slug_curve_point(curves, first + i + 1u);
-        const kvg_point p2 = kvg__slug_curve_point(curves, first + i + 2u);
-        if (!open || i < 2u || !starts[i - 2u])
+        const windz_piece * const p = pieces + i;
+        if (i == 0u || p->p0.x != pieces[i - 1u].p2.x || p->p0.y != pieces[i - 1u].p2.y)
         {
-            if (open) KVG_TRY(kvg_close());
-            KVG_TRY(kvg_move_to(p0.x, p0.y));
-            open = kvg_true;
+            if (i > 0u) KVG_TRY(kvg_close());
+            KVG_TRY(kvg_move_to(p->p0.x, p->p0.y));
         }
-        KVG_TRY(kvg_quad_to(p1.x, p1.y, p2.x, p2.y));
+        KVG_TRY(kvg_quad_to(p->p1.x, p->p1.y, p->p2.x, p->p2.y));
     }
-    if (open) KVG_TRY(kvg_close());
+    if (shape->outline_len > 0u) KVG_TRY(kvg_close());
     return kvg_end_path();
 }
 
@@ -10005,7 +10053,7 @@ static kvg_bool kvg__api_cache_valid(
 )
 {
     if (state->kind != kind || state->is_stroke != stroke) return kvg_false;
-    if (kind == kvg_cache_slug) return state->id != KVG__CACHE_EMPTY && slugz_bundle_touch_shape(api->slugs, state->id);
+    if (kind == kvg_cache_wind) return state->id != KVG__CACHE_EMPTY && windz_bundle_touch_shape(api->winds, state->id);
     if (state->strike != strike) return kvg_false;
     return state->id == KVG__CACHE_EMPTY || kvg__mask_cache_touch(api, state->id);
 }
@@ -10027,9 +10075,9 @@ static kvg_bool kvg__api_cache_begin(
     kvg_api * const api = kvg_get_api();
     if (api == KVG_NULL || api->last_error != kvg_ok) return kvg_false;
     if (kvg__api_get_state() != kvg__api_state_frame || state == KVG_NULL || !(scale > 0.0f) ||
-        (kind != kvg_cache_mask && kind != kvg_cache_slug) ||
-        // a slug is a fill
-        (kind == kvg_cache_slug && stroke) ||
+        (kind != kvg_cache_mask && kind != kvg_cache_wind) ||
+        // a wind is a fill
+        (kind == kvg_cache_wind && stroke) ||
         // a mask is drawn through the mask target
         (kind == kvg_cache_mask && api->target_kind != kvg_target_main))
     {
@@ -10046,8 +10094,8 @@ static kvg_bool kvg__api_cache_begin(
     kvg__api_get_current_scope()->transform = (kvg_transform)KVG_IDENTITY;
     api->cache = state;
     api->cache_strike = strike;
-    if (kind == kvg_cache_slug &&
-        (slugz_begin(api->slug_builder, api->slugs) != slugz_ok || slugz_begin_shape(api->slug_builder) != slugz_ok))
+    if (kind == kvg_cache_wind &&
+        (windz_begin(api->wind_builder, api->winds) != windz_ok || windz_begin_shape(api->wind_builder) != windz_ok))
     {
         api->last_error = kvg_error;
         return kvg_false;
@@ -10065,7 +10113,7 @@ KVG_EXPORT kvg_bool kvg_cache_stroke(const kvg_cache_kind kind, const float scal
     return kvg__api_cache_begin(kind, scale, state, kvg_true);
 }
 
-// kvg_end_path of a cache's path: the slug shape, or the mask drawn
+// kvg_end_path of a cache's path: the wind shape, or the mask drawn
 static kvg_result kvg__api_end_cache(kvg_api * const api)
 {
     kvg_cache_state * const state = api->cache;
@@ -10073,11 +10121,11 @@ static kvg_result kvg__api_end_cache(kvg_api * const api)
     kvg__api_set_state(kvg__api_state_frame);
     kvg__api_set_draw_state(kvg__api_state_draw_init);
 
-    if (state->kind == kvg_cache_slug)
+    if (state->kind == kvg_cache_wind)
     {
-        slugz_u64 id = 0;
-        KVG_ENSURE_GUARD(api, kvg_error, slugz_end_shape(api->slug_builder, &id) == slugz_ok);
-        KVG_ENSURE_GUARD(api, kvg_error, slugz_end(api->slug_builder) == slugz_ok);
+        windz_u64 id = 0;
+        KVG_ENSURE_GUARD(api, kvg_error, windz_end_shape(api->wind_builder, &id) == windz_ok);
+        KVG_ENSURE_GUARD(api, kvg_error, windz_end(api->wind_builder) == windz_ok);
         state->id = id;
         return kvg_ok;
     }
@@ -10158,7 +10206,7 @@ KVG_EXPORT kvg_result kvg_draw_cache(const kvg_cache * const cache)
 
     kvg_transform m = cache->transform != KVG_NULL ? *cache->transform : (kvg_transform)KVG_IDENTITY;
     kvg_transform_mul(&m, &(kvg_transform)KVG_TRANSLATE(cache->x, cache->y));
-    if (state->kind == kvg_cache_slug) return kvg_draw_slug(&(kvg_slug){ .transform = &m, .id = state->id });
+    if (state->kind == kvg_cache_wind) return kvg_draw_wind(&(kvg_wind){ .transform = &m, .id = state->id });
     
 
     // mask pixels back to the path's units
@@ -10279,7 +10327,7 @@ static kvg_bool kvg__transform_bitmap_allowed(const kvg_transform * const t)
 
 // A glyph at (x, y) (its pen, text pixels), font units scaled by scale:
 // its fill and outline from masks (an axis-aligned transform: crisp at
-// the strike), else a slug (fill) and a path (outline).
+// the strike), else a wind (fill) and a path (outline).
 static kvg_result kvg__text_glyph(
     kvg_api * const api,
     const stbtt_fontinfo * const info,
@@ -10303,7 +10351,7 @@ static kvg_result kvg__text_glyph(
 
     if (fill)
     {
-        const kvg_cache_kind kind = masks ? kvg_cache_mask : kvg_cache_slug;
+        const kvg_cache_kind kind = masks ? kvg_cache_mask : kvg_cache_wind;
         const kvg__glyph_key key = { .font_id = font_id, .glyph_id = glyph_id, .kind = kind, .strike = masks ? strike : 0.0f };
         kvg_cache_state * const state = kvg__glyph_cache(api, key);
         KVG_ENSURE_GUARD(api, kvg_alloc, state != KVG_NULL);
@@ -10513,13 +10561,13 @@ KVG_EXPORT kvg_result kvg_clip_blur(const kvg_blur * const blur)
     return kvg__api_blur(api, blur, kvg_true);
 }
 
-KVG_EXPORT kvg_result kvg_clip_slug(const kvg_slug * const slug)
+KVG_EXPORT kvg_result kvg_clip_wind(const kvg_wind * const wind)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
     KVG_TRY(kvg__api_push_scope_kind(api, kvg__scope_kind_clip));
-    return kvg__api_slug(api, slug, kvg_true);
+    return kvg__api_wind(api, wind, kvg_true);
 }
 
 KVG_EXPORT kvg_result kvg_clip_mask(const kvg_mask * const mask)
@@ -12318,8 +12366,8 @@ __fragment__ koi_f32_4 kvg__strip_fs(
     koi_texture2d ramp,
     koi_texture2d_array atlas,
     koi_texture2d masks,
-    koi_texture2d slug_curves,
-    koi_utexture2d slug_bands
+    koi_utexture2d wind_curves,
+    koi_utexture2d wind_rows
 )
 {
     const unsigned dx = (unsigned)in.tex_coord.x;
@@ -12327,7 +12375,7 @@ __fragment__ koi_f32_4 kvg__strip_fs(
     float a = 1.0f;
     if ((in.paint_and_coverage_flag & KVG__PAINT_COVERAGE_RECT) != 0u)
     {
-        a = kvg__analytic_coverage(coverage, in.col_idx_or_coverage, in.scene_at, masks, slug_curves, slug_bands);
+        a = kvg__analytic_coverage(coverage, in.col_idx_or_coverage, in.scene_at, masks, wind_curves, wind_rows);
     }
     else if (dx < in.dense_end)
     {
@@ -13192,8 +13240,8 @@ __device__ static koi_f32_4 kvg__fine_coverage(
     koi_utexture2d alphas,
     koi_utexture2d coverage,
     koi_texture2d masks,
-    koi_texture2d slug_curves,
-    koi_utexture2d slug_bands
+    koi_utexture2d wind_curves,
+    koi_utexture2d wind_rows
 )
 {
     float a[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -13211,7 +13259,7 @@ __device__ static koi_f32_4 kvg__fine_coverage(
             {
                 const unsigned row = py + r;
                 if (row < y || row >= y + height || row >= target_height) continue;
-                a[r] = kvg__analytic_coverage(coverage, strip.alpha, koi_f32_2_make((float)px + 0.5f, (float)row + 0.5f), masks, slug_curves, slug_bands);
+                a[r] = kvg__analytic_coverage(coverage, strip.alpha, koi_f32_2_make((float)px + 0.5f, (float)row + 0.5f), masks, wind_curves, wind_rows);
             }
             break;
         }
@@ -13277,8 +13325,8 @@ void kvg__fine(
     koi_texture2d ramp,
     koi_texture2d_array atlas,
     koi_texture2d masks,
-    koi_texture2d slug_curves,
-    koi_utexture2d slug_bands,
+    koi_utexture2d wind_curves,
+    koi_utexture2d wind_rows,
     koi_texture2d target,
     koi_texture2d_array target_layers,
     __texture_format__(rgba16float) koi_storage_texture2d scratch,
@@ -13371,7 +13419,7 @@ void kvg__fine(
             koi_f32_4 c = koi_f32_4_make(1.0f, 1.0f, 1.0f, 1.0f);
             if ((command & KVG__CMD_LAYER_CLIP) != 0u)
             {
-                c = kvg__fine_coverage(strips, ptcl[at + 2u], ptcl[at + 3u], px, py, target_height, alphas, coverage, masks, slug_curves, slug_bands);
+                c = kvg__fine_coverage(strips, ptcl[at + 2u], ptcl[at + 3u], px, py, target_height, alphas, coverage, masks, wind_curves, wind_rows);
             }
             at += 6u;
             const koi_u32_4 t0 = kvg__paint_texel(paints, end, 0u);
@@ -13410,7 +13458,7 @@ void kvg__fine(
             continue;
         }
         const unsigned draw = ptcl[at + 1u];
-        const koi_f32_4 a = kvg__fine_coverage(strips, ptcl[at + 2u], ptcl[at + 3u], px, py, target_height, alphas, coverage, masks, slug_curves, slug_bands);
+        const koi_f32_4 a = kvg__fine_coverage(strips, ptcl[at + 2u], ptcl[at + 3u], px, py, target_height, alphas, coverage, masks, wind_curves, wind_rows);
         at += 4u;
         if (a.x == 0.0f && a.y == 0.0f && a.z == 0.0f && a.w == 0.0f) continue;
 
@@ -13762,7 +13810,7 @@ static kvg_result kvg__device_write_frame(
     const kvg__encoder * const encoder,
     kvg__gradient_cache * const gradients,
     const kvg__viewport viewport,
-    slugz_bundle * const slugs
+    windz_bundle * const winds
 )
 {
     KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len);
@@ -13841,7 +13889,7 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(kvg__brush_data_write_gpu(&encoder->coverage_data, b->coverage_data, 0));
     if (encoder->coverage_data.len > 0) KVG_TRY(kvg__device_coverage_upload(device, &encoder->coverage_data));
     b->analytic_n = (kvg_u32)encoder->analytic_n;
-    if (encoder->slug_n > 0u) KVG_TRY(kvg__device_upload_slugs(device, slugs));
+    if (encoder->wind_n > 0u) KVG_TRY(kvg__device_upload_winds(device, winds));
     b->schedules_n = (kvg_u32)schedules_n;
     b->schedule_textures = &encoder->scheduler.span_textures;
     b->schedule_span_draws = &encoder->scheduler.span_draws;
@@ -14179,36 +14227,36 @@ static kvg_result kvg__device_masks_reserve(kvg__device * const device, const kv
 
 
 
-static kvg_result kvg__device_slugs_reserve(kvg__device * const device, const kvg_size points_n, const kvg_size band_texels_n)
+static kvg_result kvg__device_winds_reserve(kvg__device * const device, const kvg_size points_n, const kvg_size row_texels_n)
 {
     KVG_TRY(kvg__device_row_texture(
-        &device->slug_curves, &device->slug_curves_rows, KVG__SLUG_TEXTURE_WIDTH,
-        (kvg_u32)((points_n + KVG__SLUG_TEXTURE_WIDTH - 1u) / KVG__SLUG_TEXTURE_WIDTH), KOI_FORMAT_RG16_FLOAT, 0u
+        &device->wind_curves, &device->wind_curves_rows, KVG__WIND_TEXTURE_WIDTH,
+        (kvg_u32)((points_n + KVG__WIND_TEXTURE_WIDTH - 1u) / KVG__WIND_TEXTURE_WIDTH), KOI_FORMAT_RG32_UINT, 0u
     ));
     return kvg__device_row_texture(
-        &device->slug_bands, &device->slug_bands_rows, KVG__SLUG_TEXTURE_WIDTH,
-        (kvg_u32)((band_texels_n + KVG__SLUG_TEXTURE_WIDTH - 1u) / KVG__SLUG_TEXTURE_WIDTH), KOI_FORMAT_RG32_UINT, 0u
+        &device->wind_rows, &device->wind_rows_rows, KVG__WIND_TEXTURE_WIDTH,
+        (kvg_u32)((row_texels_n + KVG__WIND_TEXTURE_WIDTH - 1u) / KVG__WIND_TEXTURE_WIDTH), KOI_FORMAT_RG32_UINT, 0u
     );
 }
 
-// the whole bundle: curves as one point (f16x2) a texel, bands two u32 a texel
-static kvg_result kvg__device_upload_slugs(kvg__device * const device, slugz_bundle * const bundle)
+// the whole bundle: curves as one point's float bits a texel, rows two u32 a texel
+static kvg_result kvg__device_upload_winds(kvg__device * const device, windz_bundle * const bundle)
 {
-    slugz_size curves_len, curves_capacity, bands_len, bands_capacity;
-    const hwsimd_f16x4 * const curves = slugz_bundle_get_curves(bundle, &curves_len, &curves_capacity);
-    const slugz_u32 * const bands = slugz_bundle_get_bands(bundle, &bands_len, &bands_capacity);
-    const kvg_size points_n = (kvg_size)curves_len * 2u;
-    const kvg_size band_texels_n = ((kvg_size)bands_len + 1u) / 2u;
-    KVG_TRY(kvg__device_slugs_reserve(device, points_n, band_texels_n));
-    KVG_TRY(kvg__device_row_write(device->slug_curves, KVG__SLUG_TEXTURE_WIDTH, curves, points_n, 4u));
-    KVG_TRY(kvg__device_row_write(device->slug_bands, KVG__SLUG_TEXTURE_WIDTH, bands, bands_len / 2u, 8u));
-    if ((bands_len & 1u) != 0u)
+    windz_size curves_len, curves_capacity, rows_len, rows_capacity;
+    const windz_piece * const curves = windz_bundle_get_curves(bundle, &curves_len, &curves_capacity);
+    const windz_u32 * const rows = windz_bundle_get_rows(bundle, &rows_len, &rows_capacity);
+    const kvg_size points_n = (kvg_size)curves_len * 3u;
+    const kvg_size row_texels_n = ((kvg_size)rows_len + 1u) / 2u;
+    KVG_TRY(kvg__device_winds_reserve(device, points_n, row_texels_n));
+    KVG_TRY(kvg__device_row_write(device->wind_curves, KVG__WIND_TEXTURE_WIDTH, curves, points_n, 8u));
+    KVG_TRY(kvg__device_row_write(device->wind_rows, KVG__WIND_TEXTURE_WIDTH, rows, rows_len / 2u, 8u));
+    if ((rows_len & 1u) != 0u)
     {
-        const kvg_u32 last[2] = { bands[bands_len - 1u], 0u };
-        const kvg_size t = bands_len / 2u;
+        const kvg_u32 last[2] = { rows[rows_len - 1u], 0u };
+        const kvg_size t = rows_len / 2u;
         if (koi_texture_write_extent(
-            device->slug_bands, 0, 0,
-            koi_texture_extent(.x = (kvg_u32)(t % KVG__SLUG_TEXTURE_WIDTH), .y = (kvg_u32)(t / KVG__SLUG_TEXTURE_WIDTH), .width = 1, .height = 1),
+            device->wind_rows, 0, 0,
+            koi_texture_extent(.x = (kvg_u32)(t % KVG__WIND_TEXTURE_WIDTH), .y = (kvg_u32)(t / KVG__WIND_TEXTURE_WIDTH), .width = 1, .height = 1),
             last, 0
         ) != KOI_SUCCESS) return kvg_error;
     }
@@ -14420,7 +14468,7 @@ static kvg_result kvg__device_fine(kvg__device * device, const kvg_options * opt
 static kvg_result kvg__device_draw_reserve(kvg__device * const device, const kvg_options * const options)
 {
     KVG_TRY(kvg__device_target_reserve(device, options));
-    KVG_TRY(kvg__device_slugs_reserve(device, 1u, 1u));
+    KVG_TRY(kvg__device_winds_reserve(device, 1u, 1u));
     KVG_TRY(kvg__device_alphas_reserve(device, 1u));
     KVG_TRY(kvg__device_paints_reserve(device, 1u));
     KVG_TRY(kvg__device_row_texture(&device->coverage, &device->coverage_rows, KVG__COVERAGE_TEXTURE_WIDTH, 1u, KOI_FORMAT_RGBA32_UINT, 0u));
@@ -14468,8 +14516,8 @@ static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options
                 device->ramp,
                 texture,
                 t.masks,
-                device->slug_curves,
-                device->slug_bands
+                device->wind_curves,
+                device->wind_rows
             )
         );
         if (result != KOI_SUCCESS) return kvg_error;
@@ -14620,7 +14668,7 @@ static kvg_result kvg__device_fine(
         device->alphas, device->coverage, device->paints, device->ramp,
         texture != KVG_NULL ? texture : t.atlas,
         t.masks,
-        device->slug_curves, device->slug_bands,
+        device->wind_curves, device->wind_rows,
         t.mode == KVG__FINE_TARGET_LAYER ? device->target : t.texture,
         t.mode == KVG__FINE_TARGET_LAYER ? t.texture : device->atlas_empty,
         device->coarse_scratch,
@@ -14733,12 +14781,12 @@ static void kvg__device_release(kvg__device * const device)
     device->masks = KVG_NULL;
     if (device->masks_empty != KVG_NULL) koi_texture_destroy(device->masks_empty);
     device->masks_empty = KVG_NULL;
-    if (device->slug_curves != KVG_NULL) koi_texture_destroy(device->slug_curves);
-    device->slug_curves = KVG_NULL;
-    if (device->slug_bands != KVG_NULL) koi_texture_destroy(device->slug_bands);
-    device->slug_bands = KVG_NULL;
-    device->slug_curves_rows = 0;
-    device->slug_bands_rows = 0;
+    if (device->wind_curves != KVG_NULL) koi_texture_destroy(device->wind_curves);
+    device->wind_curves = KVG_NULL;
+    if (device->wind_rows != KVG_NULL) koi_texture_destroy(device->wind_rows);
+    device->wind_rows = KVG_NULL;
+    device->wind_curves_rows = 0;
+    device->wind_rows_rows = 0;
     kvg__device_alphas_free(device);
     if (device->paints != KVG_NULL) koi_texture_destroy(device->paints);
     device->paints = KVG_NULL;
@@ -14759,7 +14807,7 @@ static kvg_result kvg__api_write_frame(kvg_api * const api)
         &api->encoder.scheduler, &api->encoder.allocator, (kvg_u32)api->encoder.draw_tags.len, api->device.force_coarse
     );
     if (built != kvg_ok) return built;
-    return kvg__device_write_frame(&api->device, &api->encoder, &api->gradients, api->viewport, api->slugs);
+    return kvg__device_write_frame(&api->device, &api->encoder, &api->gradients, api->viewport, api->winds);
 }
 
 /************** FRAME DRIVER ****************/
