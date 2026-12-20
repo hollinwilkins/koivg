@@ -193,6 +193,64 @@ static void scene_dashes(const float t)
     kvg_pop_scope();
 }
 
+// backdrop filters: frosted glass (a rounded clip, moving), a backdrop
+// inside a clip (its root), one in a blurred layer, one under opacity
+static void scene_backdrops(const float t)
+{
+    for (int i = 0; i < 8; i++)
+    {
+        fill_with(kvg_fill_non_zero, rgba(i & 1 ? 0.9f : 0.1f, (float)i / 8.0f, i & 2 ? 0.8f : 0.2f, 1));
+        rect_path((float)i * 128.0f, 0, (float)(i + 1) * 128.0f, 1024);
+    }
+    fill_with(kvg_fill_non_zero, rgba(1, 1, 0.2f, 1));
+    circle_path(400, 300, 120);
+
+    const float cx = 440.0f + 60.0f * sinf(t);
+    kvg_begin_clip();
+    const float r = 180.0f, k = KAPPA * r;
+    kvg_move_to(cx + r, 320);
+    kvg_cubic_to(cx + r, 320 + k, cx + k, 320 + r, cx, 320 + r);
+    kvg_cubic_to(cx - k, 320 + r, cx - r, 320 + k, cx - r, 320);
+    kvg_cubic_to(cx - r, 320 - k, cx - k, 320 - r, cx, 320 - r);
+    kvg_cubic_to(cx + k, 320 - r, cx + r, 320 - k, cx + r, 320);
+    kvg_close();
+    kvg_end_clip();
+    const kvg_filter frost[] = {
+        { .kind = kvg_filter_blur, .amount = 16.0f },
+        { .kind = kvg_filter_saturate, .amount = 1.6f },
+    };
+    kvg_set_layer_backdrop_filters(frost, 2);
+    fill_with(kvg_fill_non_zero, rgba(1, 1, 1, 0.2f));
+    rect_path(0, 0, 1024, 1024);
+    kvg_pop_clip();
+
+    kvg_clip_rect(600, 80, 400, 400);
+    fill_with(kvg_fill_non_zero, rgba(0.9f, 0.3f, 0.1f, 1));
+    circle_path(760, 240, 100);
+    kvg_clip_rect(680, 120, 240, 240);
+    kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 6.0f });
+    kvg_pop_clip();
+    kvg_pop_clip();
+
+    kvg_push_layer();
+    kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 4.0f });
+    fill_with(kvg_fill_non_zero, rgba(0.1f, 0.8f, 0.4f, 1));
+    rect_path(120, 600, 440, 840);
+    kvg_clip_rect(200, 640, 160, 160);
+    kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_invert, .amount = 1.0f });
+    kvg_pop_clip();
+    kvg_pop_layer();
+
+    kvg_clip_rect(560, 560, 360, 320);
+    kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 24.0f });
+    kvg_set_layer_opacity(0.7f);
+    fill_with(kvg_fill_non_zero, rgba(0, 0, 0.3f, 0.3f));
+    circle_path(740, 720, 80);
+    kvg_pop_clip();
+    fill_with(kvg_fill_non_zero, rgba(1, 0, 1, 1));
+    rect_path(600, 840, 680, 920);
+}
+
 // a few huge circles: more lines and tiles than the buffers start with
 static void scene_big(const float t)
 {
@@ -716,6 +774,7 @@ const harness_scene harness_scenes[] = {
     { "circles", "400 small circles across tile edges", scene_circles },
     { "strokes", "stroked curves: joins, caps, widths", scene_strokes },
     { "dashes", "dashed strokes: patterns, dots, offsets (marching), closed paths, a fill under an opacity", scene_dashes },
+    { "backdrops", "backdrop filters: frosted glass (moving), in a clip, in a blurred layer, under opacity", scene_backdrops },
     { "big", "huge circles that overflow the first buffer sizes", scene_big },
     { "hdr", "colors above 1 (an RGBA8 target clamps them)", scene_hdr },
     { "images", "an atlas image at each quality and extend mode, tinted and rotated", scene_images },

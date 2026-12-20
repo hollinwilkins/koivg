@@ -50,6 +50,7 @@ static test_api make_api_sized(const kvg_backend backend, const kvg_bool threade
         .path_capacity = 1024 * 1024,
         .frame_capacity = 32 * 1024 * 1024,
         .max_scopes = 16,
+        .max_filter_layers = 8,
     };
     test_api t = {0};
     kvg_size size = 0;
@@ -411,6 +412,7 @@ void test_pool_runs_each_once(void)
 static koi_context * gpu;
 
 static void circle(float cx, float cy, float r);
+static void fill_color(float r, float g, float b, float a);
 
 // external textures: an 8-bit 2-layer array (layer 1) and a float one, as
 // koi textures on the GPU and kvg_cpu_texture on the CPU
@@ -534,6 +536,134 @@ void test_cpu_dashed_line(void)
             TEST_ASSERT_EQUAL_FLOAT(in ? 1.0f : 0.0f, c[0]);
         }
     }
+}
+
+static const float * pixel_at(const float * const px, const kvg_u32 x, const kvg_u32 y)
+{
+    return &px[((kvg_size)y * 512u + x) * 4u];
+}
+
+static void assert_pixel(const float * const px, const kvg_u32 x, const kvg_u32 y, const float r, const float g, const float b, const float a)
+{
+    const float * const p = pixel_at(px, x, y);
+    char message[96];
+    snprintf(message, sizeof(message), "(%u, %u): %.4f %.4f %.4f %.4f", x, y, p[0], p[1], p[2], p[3]);
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2e-3f, r, p[0], message);
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2e-3f, g, p[1], message);
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2e-3f, b, p[2], message);
+    TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2e-3f, a, p[3], message);
+}
+
+// red left of x 256, blue right
+static void halves(void)
+{
+    fill_color(1, 0, 0, 1);
+    ok(kvg_draw_rect(0, 0, 256, 512));
+    fill_color(0, 0, 1, 1);
+    ok(kvg_draw_rect(256, 0, 256, 512));
+}
+
+// inside its clip, the target blurred (a truncated gaussian, as the
+// filters'); outside, untouched; a draw after it, on top
+void test_cpu_backdrop_blur(void)
+{
+    kvg_set_api(cpu_api.api);
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    halves();
+    ok(kvg_clip_rect(156, 100, 200, 200));
+    ok(kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 10.0f }));
+    ok(kvg_pop_clip());
+    fill_color(0, 1, 0, 1);
+    ok(kvg_draw_rect(250, 140, 4, 4));
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+
+    // across the edge (each row's the same): red's share at x
+    double weights[61], total = 0.0;
+    for (int i = -30; i <= 30; i++) total += weights[i + 30] = exp(-0.5 * (double)(i * i) / 100.0);
+    for (kvg_u32 x = 200; x < 312; x += 3)
+    {
+        double red = 0.0;
+        for (int i = -30; i <= 30; i++) if ((int)x + i < 256) red += weights[i + 30];
+        red /= total;
+        assert_pixel(px, x, 200, (float)red, 0, (float)(1.0 - red), 1);
+    }
+    assert_pixel(px, 150, 200, 1, 0, 0, 1);
+    assert_pixel(px, 360, 200, 0, 0, 1, 1);
+    assert_pixel(px, 251, 141, 0, 1, 0, 1);
+}
+
+// The root: a clip around it (the green under that not in its backdrop),
+// else (a plain layer's dropped) the target. brightness(0) makes the backdrop black where it's opaque.
+static void root_scene(const kvg_bool root, const float opacity)
+{
+    kvg_set_api(cpu_api.api);
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    fill_color(0, 1, 0, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    ok(root ? kvg_clip_rect(0, 0, 512, 512) : kvg_push_layer());
+    fill_color(1, 0, 0, 1);
+    ok(kvg_draw_rect(100, 100, 100, 100));
+    ok(kvg_clip_rect(150, 150, 150, 100));
+    ok(kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_brightness, .amount = 0.0f }));
+    ok(kvg_set_layer_opacity(opacity));
+    ok(kvg_pop_clip());
+    ok(root ? kvg_pop_clip() : kvg_pop_layer());
+    ok(kvg_end_frame());
+}
+
+void test_cpu_backdrop_root(void)
+{
+    root_scene(kvg_true, 1.0f);
+    const float * px = cpu_pixels();
+    // over the red, black; past it, the layer's transparent: green shows
+    assert_pixel(px, 175, 175, 0, 0, 0, 1);
+    assert_pixel(px, 250, 175, 0, 1, 0, 1);
+    assert_pixel(px, 120, 120, 1, 0, 0, 1);
+
+    root_scene(kvg_false, 1.0f);
+    px = cpu_pixels();
+    assert_pixel(px, 175, 175, 0, 0, 0, 1);
+    assert_pixel(px, 250, 175, 0, 0, 0, 1);
+    assert_pixel(px, 320, 175, 0, 1, 0, 1);
+}
+
+// the layer's opacity fades its backdrop too
+void test_cpu_backdrop_opacity(void)
+{
+    root_scene(kvg_false, 0.25f);
+    const float * const px = cpu_pixels();
+    assert_pixel(px, 250, 175, 0, 0.75f, 0, 1);
+    assert_pixel(px, 175, 175, 0.75f, 0, 0, 1);
+}
+
+// layers' backdrops in turn: the second sees the first's
+void test_cpu_backdrops_nest_and_follow(void)
+{
+    kvg_set_api(cpu_api.api);
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    halves();
+    ok(kvg_clip_rect(200, 100, 100, 100));
+    ok(kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_invert, .amount = 1.0f }));
+    // inside it, another: its root is the first (a clip), whose contents so
+    // far are its backdrop inverted
+    ok(kvg_clip_rect(220, 120, 20, 20));
+    ok(kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_invert, .amount = 1.0f }));
+    ok(kvg_pop_clip());
+    ok(kvg_pop_clip());
+    ok(kvg_clip_rect(240, 300, 40, 40));
+    ok(kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_grayscale, .amount = 1.0f }));
+    ok(kvg_pop_clip());
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    assert_pixel(px, 210, 110, 0, 1, 1, 1);
+    assert_pixel(px, 290, 110, 1, 1, 0, 1);
+    assert_pixel(px, 225, 125, 1, 0, 0, 1);
+    assert_pixel(px, 250, 320, 0.2126f, 0.2126f, 0.2126f, 1);
+    assert_pixel(px, 270, 320, 0.0722f, 0.0722f, 0.0722f, 1);
 }
 
 // a triangle's coverage adds up to its area
@@ -886,6 +1016,63 @@ static void dashes_scene(const kvg_u32 frame)
 }
 
 
+// frosted glass (a rounded clip), a backdrop in a clip and one in a
+// blurred layer's stream, one under opacity, and draws after them
+static void backdrops_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    for (int i = 0; i < 8; i++)
+    {
+        fill_color(i & 1 ? 0.9f : 0.1f, (float)i / 8.0f, i & 2 ? 0.8f : 0.2f, 1);
+        ok(kvg_draw_rect((float)i * 64.0f, 0, 64, 512));
+    }
+    fill_color(1, 1, 0.2f, 1);
+    circle(200, 150, 60);
+
+    // frosted: blurred, saturated, tinted
+    ok(kvg_begin_clip());
+    circle_commands(220, 160, 90);
+    ok(kvg_end_clip());
+    const kvg_filter frost[] = {
+        { .kind = kvg_filter_blur, .amount = 8.0f },
+        { .kind = kvg_filter_saturate, .amount = 1.6f },
+    };
+    ok(kvg_set_layer_backdrop_filters(frost, 2));
+    fill_color(1, 1, 1, 0.2f);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    ok(kvg_pop_clip());
+
+    // a clip's a root: its own contents only
+    ok(kvg_clip_rect(300, 40, 200, 200));
+    fill_color(0.9f, 0.3f, 0.1f, 1);
+    circle(380, 120, 50);
+    ok(kvg_clip_rect(340, 60, 120, 120));
+    ok(kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 3.0f }));
+    ok(kvg_pop_clip());
+    ok(kvg_pop_clip());
+
+    // in a blurred layer: its root's that layer's slice
+    ok(kvg_push_layer());
+    ok(kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 2.0f }));
+    fill_color(0.1f, 0.8f, 0.4f, 1);
+    ok(kvg_draw_rect(60, 300, 160, 120));
+    ok(kvg_clip_rect(100, 320, 80, 80));
+    ok(kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_invert, .amount = 1.0f }));
+    ok(kvg_pop_clip());
+    ok(kvg_pop_layer());
+
+    // under opacity, then a draw over it
+    ok(kvg_clip_rect(280, 280, 180, 160));
+    ok(kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 12.0f }));
+    ok(kvg_set_layer_opacity(0.7f));
+    fill_color(0, 0, 0.3f, 0.3f);
+    circle(370, 360, 40);
+    ok(kvg_pop_clip());
+    fill_color(1, 0, 1, 1);
+    ok(kvg_draw_rect(300, 420, 40, 40));
+}
+
+
 // a scene's frames drawn by the GPU and the CPU, the last's pixels compared
 static void compare_with_gpu(void (* const scene)(kvg_u32), const kvg_u32 frames, const double worst_allowed)
 {
@@ -942,6 +1129,7 @@ void test_cpu_text(void) { compare_with_gpu(text_scene, 1u, 0.05); }
 void test_cpu_filters(void) { compare_with_gpu(filters_scene, 1u, 0.02); }
 void test_cpu_textures(void) { compare_with_gpu(textures_scene, 1u, 0.02); }
 void test_cpu_dashes(void) { compare_with_gpu(dashes_scene, 1u, 0.02); }
+void test_cpu_backdrops(void) { compare_with_gpu(backdrops_scene, 1u, 0.02); }
 
 int main(void)
 {
@@ -959,6 +1147,10 @@ int main(void)
     RUN_TEST(test_cpu_triangle_area);
     RUN_TEST(test_cpu_clear);
     RUN_TEST(test_cpu_dashed_line);
+    RUN_TEST(test_cpu_backdrop_blur);
+    RUN_TEST(test_cpu_backdrop_root);
+    RUN_TEST(test_cpu_backdrop_opacity);
+    RUN_TEST(test_cpu_backdrops_nest_and_follow);
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
     if (getenv("KOI_BACKEND") == KVG_NULL && koi_init(gpu_order, &gpu) == KOI_SUCCESS)
     {
@@ -975,6 +1167,7 @@ int main(void)
     RUN_TEST(test_cpu_filters);
     RUN_TEST(test_cpu_textures);
     RUN_TEST(test_cpu_dashes);
+    RUN_TEST(test_cpu_backdrops);
     if (gpu != KVG_NULL) koi_context_destroy(gpu);
     kvg_cpu_pool_destroy(pool);
     koi_context_destroy(host);

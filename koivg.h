@@ -1067,8 +1067,9 @@ typedef struct kvg_options
     kvg_size max_wind_shapes;
     kvg_size max_wind_curves;
     kvg_size max_wind_rows;
-    // filtered layers a frame (kvg_set_layer_filter), each a target-sized
-    // RGBA16F slice; at most KVG__MAX_FILTER_LAYERS
+    // filtered layers and backdrops a frame (kvg_set_layer_filter,
+    // kvg_set_layer_backdrop_filter), each a target-sized RGBA16F slice; at
+    // most KVG__MAX_FILTER_LAYERS
     kvg_size max_filter_layers;
 
     // the CPU backend's jobs (see kvg_start_jobs_fn), and its arena: a
@@ -1229,6 +1230,18 @@ typedef struct kvg_filter
 // kvg_push_target.
 KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * filters, kvg_size filters_n);
 KVG_EXPORT kvg_result kvg_set_layer_filter(const kvg_filter * filter);
+
+// Filters the innermost layer's backdrop, as CSS's backdrop-filter (the
+// filters as kvg_set_layer_filters'). Its backdrop root is the innermost
+// layer around it that draws as itself (a clip, a blend, opacity below 1,
+// filters), else the target: what that has drawn when this is called, filtered, is the layer's first contents, over the layer's
+// clip's bounds (a clip layer's; else all of the root). Its clip, blend and
+// opacity apply to it as to the rest. Call it once, right after the push (a
+// layer's or a clip's), before the layer draws; not with
+// kvg_set_layer_filters, or inside kvg_push_target. Each uses a slice as a
+// filtered layer does, and pauses rendering while it's filtered.
+KVG_EXPORT kvg_result kvg_set_layer_backdrop_filters(const kvg_filter * filters, kvg_size filters_n);
+KVG_EXPORT kvg_result kvg_set_layer_backdrop_filter(const kvg_filter * filter);
 #define KVG_MAX_FILTERS 16
 
 KVG_EXPORT kvg_result kvg_begin_path();
@@ -1524,6 +1537,9 @@ typedef enum kvg__draw_tag_enum
     kvg__draw_tag_external_texture = 6u,
     kvg__draw_tag_begin_layer = 7u,
     kvg__draw_tag_end_layer = 8u,
+    // a backdrop's capture: the pixels under its layer (its coverage's) into
+    // its slice; its paint word the backdrop's filter layer
+    kvg__draw_tag_capture = 9u,
     kvg__draw_tag_kind_mask = 0xfu,
 
     // bits 4-7 - flags
@@ -1546,7 +1562,11 @@ typedef enum kvg__draw_tag_enum
     // bit 19 - an end whose layer has a color filter (13 more paint words)
     kvg__draw_tag_filter = 1u << 19u,
 
-    // bits 20-23 - reserved
+    // bit 20 - a layer whose backdrop is filtered (its begin): coarse visits
+    // all of its capture, even where its clip covers nothing
+    kvg__draw_tag_backdrop = 1u << 20u,
+
+    // bits 21-23 - reserved
 
     // bits 24-31 - blend: mix in 24-27, compose in 28-31. 0 = normal +
     // src-over, the only blend the fast path supports.
@@ -1577,6 +1597,8 @@ __host__ __device__ static kvg_u32 kvg__draw_tag_paint_size(const kvg__draw_tag 
         // a layer begin's opacity; an end's begin draw index, then its color
         // filter's k and rows
         case kvg__draw_tag_begin_layer: return 1;
+        // a capture's backdrop, its words' offset and its rect
+        case kvg__draw_tag_capture: return 4;
         case kvg__draw_tag_end_layer: return (tag & kvg__draw_tag_filter) != 0u ? 14 : 1;
         case kvg__draw_tag_none: return opacity;
         case kvg__draw_tag_solid: return ((tag & kvg__draw_tag_hdr) ? 2 : 1) + opacity;
@@ -1752,6 +1774,8 @@ typedef struct kvg__paint
 // layers: t0.y an end's begin draw, t0.z the opacity (f32 bits)
 #define KVG__PAINT_BEGIN_LAYER 5u
 #define KVG__PAINT_END_LAYER 6u
+// a capture: t0.y its backdrop (filter layer), t1 its words' offset and rect
+#define KVG__PAINT_CAPTURE 7u
 #define KVG__PAINT_KIND_MASK 7u
 #define KVG__PAINT_HDR (1u << 3u)
 #define KVG__PAINT_IMAGE_MASK_TINT (1u << 9u)
@@ -1761,6 +1785,8 @@ typedef struct kvg__paint
 #define KVG__PAINT_LAYER_CLIP (1u << 8u)
 // an end's color filter: t0.w its alpha scale (f32 bits), t1 to t3 its rows
 #define KVG__PAINT_LAYER_FILTER (1u << 11u)
+// a begin whose layer's backdrop is filtered
+#define KVG__PAINT_LAYER_BACKDROP (1u << 12u)
 // a coarse draw (the fast path skips it) and its mix (kvg_mix)
 #define KVG__PAINT_MIX_SHIFT 24u
 #define KVG__PAINT_MIX_MASK (0xfu << 24u)
@@ -2147,6 +2173,9 @@ typedef struct kvg__layer
     // a layer inside composed (not src-over): this one's its backdrop, so
     // it's kept even with nothing of its own to apply
     kvg_bool keep;
+    // its backdrop filtered starts its contents; a clip's bounds (target pixels)
+    kvg_bool backdrop;
+    kvg_bounds clip_bounds;
     kvg__color_matrix matrix;
 } kvg__layer;
 
@@ -2189,6 +2218,8 @@ typedef struct kvg__pass
     // a coarse pass that continues the one before it in draw order: a range
     // split where its texture changes, its layers open across the split
     kvg_bool continues;
+    // a backdrop's capture ends it: its filter layer + 1, filtered after it
+    kvg_u32 backdrop;
 } kvg__pass;
 
 #define HWDS_SEGMENT_LIST_DECLARATION
@@ -2214,6 +2245,8 @@ typedef struct kvg__scheduler
     kvg__span_uses span_uses;
     kvg__draw_ranges coarse;
     kvg__target_runs targets;
+    // backdrops' captures: their draw, and their filter layer
+    kvg__draw_ranges captures;
     // the frame's, built by kvg__scheduler_build
     kvg__passes passes;
 } kvg__scheduler;
@@ -2294,6 +2327,10 @@ typedef struct kvg__filter_layer
     // how far the steps reach past its contents
     kvg_i32 reach_x, reach_y;
     kvg_i32 x0, y0, x1, y1;
+    // a backdrop: the root's pixels captured into the slice mid-stream (at
+    // its capture draw), filtered before the stream goes on
+    kvg_bool backdrop;
+    kvg_u32 capture_offset;
 } kvg__filter_layer;
 
 typedef struct kvg__path_builder
@@ -2555,6 +2592,13 @@ typedef struct kvg__frame_buffers
     // coarse's grid covers the largest target the frame draws into
     kvg_u32 grid_width;
     kvg_u32 grid_height;
+    // backdrops' captures (halves, each its rect's rows), and whether fine
+    // runs in the render pass (not with captures: blurs between its passes
+    // end the render pass, and its pixel-local storage)
+    koi_dptr(kvg_u32) captures;
+    kvg_u32 captures_words;
+    const kvg__filter_layer * filter_layers;
+    kvg_bool pls;
 } kvg__frame_buffers;
 
 typedef struct kvg__device
@@ -2788,6 +2832,10 @@ typedef struct kvg__cpu_frame
     struct kvg__cpu_command * commands;
     // what fine samples (the GPU's textures)
     kvg__cpu_textures textures;
+    // backdrops' captures: their filter layers, and the slices' pixels
+    const kvg__filter_layer * filter_layers;
+    float * filter_pixels[2];
+    kvg_u32 filter_width, filter_height;
 } kvg__cpu_frame;
 
 struct kvg__cpu
@@ -2878,6 +2926,8 @@ struct kvg_api
     // the frame's filtered layers, and the open ones (innermost last)
     kvg__filter_layer filter_layers[KVG__MAX_FILTER_LAYERS];
     kvg_u32 filter_layers_n;
+    // the words of the frame's backdrops' captures
+    kvg_u32 capture_words;
     kvg_u32 filter_slices[2];
     kvg_u32 filter_stack[KVG__MAX_FILTER_DEPTH];
     kvg_u32 filter_depth;
@@ -4201,6 +4251,7 @@ KVG_EXPORT kvg_result kvg_begin_frame()
     for (kvg_u32 i = 0; i < 2u + KVG__MAX_FILTER_DEPTH; i++) kvg__encoder_init(&api->target_encoders[i], &api->frame_allocator);
     api->target_kind = kvg_target_main;
     api->filter_layers_n = 0;
+    api->capture_words = 0;
     api->filter_slices[0] = api->filter_slices[1] = 0;
     api->filter_depth = 0;
     if (api->backend == kvg_backend_cpu) kvg__cpu_begin(api);
@@ -6332,6 +6383,7 @@ static kvg_result kvg__scheduler_build(
     hwds_size run = 0;
     kvg_u32 at = 0;
     hwds_size r = 0;
+    hwds_size capture = 0;
     while (at < draws_n)
     {
         const kvg__draw_range * const range = !force_coarse && r < scheduler->coarse.len ? kvg__draw_ranges_get(&scheduler->coarse, r) : KVG_NULL;
@@ -6347,15 +6399,25 @@ static kvg_result kvg__scheduler_build(
                 koi_texture * texture;
                 kvg_u32 cut;
                 kvg__scheduler_range_cut(scheduler, from, end, &texture, &cut);
+                // a capture ends its pass: its backdrop's filtered after it
+                kvg_u32 backdrop = 0u;
+                while (capture < scheduler->captures.len && kvg__draw_ranges_get(&scheduler->captures, capture)->first < from) capture++;
+                if (capture < scheduler->captures.len && kvg__draw_ranges_get(&scheduler->captures, capture)->first < cut)
+                {
+                    const kvg__draw_range * const c = kvg__draw_ranges_get(&scheduler->captures, capture);
+                    cut = c->first + 1u;
+                    backdrop = c->last + 1u;
+                }
                 kvg__pass * const last = kvg__passes_get_last(segments);
                 kvg_bool joined = kvg_false;
-                if (from == at && last != KVG_NULL && last->coarse && last->target == target)
+                if (from == at && last != KVG_NULL && last->coarse && last->target == target && last->backdrop == 0u)
                 {
                     // the joined range must still bind one texture
                     koi_texture * both;
                     if (kvg__scheduler_range_texture(scheduler, last->first, cut, &both) == kvg_ok)
                     {
                         last->texture = both;
+                        last->backdrop = backdrop;
                         joined = kvg_true;
                     }
                 }
@@ -6363,6 +6425,7 @@ static kvg_result kvg__scheduler_build(
                 {
                     KVG_TRY(kvg__scheduler_append(segments, allocator, from, kvg_true, texture, target));
                     kvg__passes_get_last(segments)->continues = from != at;
+                    kvg__passes_get_last(segments)->backdrop = backdrop;
                 }
                 from = cut;
             }
@@ -10121,6 +10184,8 @@ __host__ __device__ static void kvg__draw_clip_at(
         const unsigned last = e - 1u;
         if ((events[last] & KVG__LAYER_EVENT_BEGIN) != 0u) begin = last;
         else if (links[last] != KVG__NOT_FOUND) begin = links[links[last]];
+        // a capture reads under its layer: bounded as that layer is, not by its clip
+        if ((draw_tags[i] & kvg__draw_tag_kind_mask) == kvg__draw_tag_capture && begin != KVG__NOT_FOUND) begin = links[begin];
     }
 
     // layers around a target's draws (its push) don't reach into it
@@ -11013,9 +11078,14 @@ static kvg_result kvg__encoder_push_analytic(
     }
     encoder->analytic_n++;
 
-    if (clip) return kvg__encoder_begin_layer(encoder, kvg_true);
     float b[4];
     KVG_MEMCPY(b, &record[0], sizeof(b));
+    if (clip)
+    {
+        KVG_TRY(kvg__encoder_begin_layer(encoder, kvg_true));
+        kvg__encoder_top_layer(encoder)->clip_bounds = (kvg_bounds){ { b[0], b[1] }, { b[2], b[3] } };
+        return kvg_ok;
+    }
     kvg_bounds_extend_point_in_place(&encoder->bounds, (kvg_point){ b[0], b[1] });
     kvg_bounds_extend_point_in_place(&encoder->bounds, (kvg_point){ b[2], b[3] });
     return kvg__encoder_push_draw(encoder, brush, brush_transform, mix, opacity < 1.0f ? opacity : 1.0f);
@@ -11798,33 +11868,21 @@ static kvg__color_matrix kvg__color_matrix_then(const kvg__color_matrix * const 
     return out;
 }
 
-KVG_EXPORT kvg_result kvg_set_layer_filter(const kvg_filter * const filter)
+// The steps on a slice (blurs, shadows), the color filters folded between
+// them, along the target's axes; the color filters after the last step in
+// its post (none: in m)
+static void kvg__filter_steps_build(
+    const kvg_filter * const filters,
+    const kvg_size filters_n,
+    const kvg_transform * const t,
+    kvg__filter_step * const steps,
+    kvg_u32 * const steps_count,
+    kvg__color_matrix * const m_out,
+    kvg_bool * const has_m_out
+)
 {
-    return kvg_set_layer_filters(filter, 1u);
-}
-
-KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * const filters, const kvg_size filters_n)
-{
-    kvg_api * const api = kvg_get_api();
-    KVG_GUARD(api);
-    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
-    KVG_ENSURE_GUARD(api, kvg_error, filters != KVG_NULL && filters_n > 0u && filters_n <= KVG_MAX_FILTERS);
-    for (kvg_size i = 0; i < filters_n; i++)
-    {
-        KVG_ENSURE_GUARD(api, kvg_error, filters[i].kind >= kvg_filter_blur && filters[i].kind <= kvg_filter_drop_shadow);
-    }
-    KVG_ENSURE_GUARD(api, kvg_error, api->scopes.len > 1 && kvg__api_get_current_scope()->kind == kvg__scope_kind_layer);
-    // once a layer, before it draws
-    KVG_ENSURE_GUARD(api, kvg_error, kvg__api_current_filter(api) == KVG_NULL);
-    kvg__layer * const layer = kvg__encoder_top_layer(&api->encoder);
-    KVG_ENSURE_GUARD(api, kvg_error, layer != KVG_NULL && !layer->clip && !layer->filter && layer->begin + 1u == api->encoder.draw_tags.len);
-
-    // the steps on a slice (blurs, shadows), the color filters folded
-    // between them; along the target's axes
-    const kvg_transform * const t = &kvg__api_get_current_scope()->transform;
     const float scale_x = sqrtf(t->c[0] * t->c[0] + t->c[2] * t->c[2]);
     const float scale_y = sqrtf(t->c[1] * t->c[1] + t->c[3] * t->c[3]);
-    kvg__filter_step steps[KVG_MAX_FILTERS];
     kvg_u32 steps_n = 0;
     kvg__color_matrix m = kvg__color_matrix_identity();
     kvg_bool has_m = kvg_false;
@@ -11868,6 +11926,42 @@ KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * const filters, co
         has_m = kvg_false;
         steps[steps_n++] = step;
     }
+    if (steps_n > 0)
+    {
+        steps[steps_n - 1u].post = m;
+        steps[steps_n - 1u].has_post = has_m;
+    }
+    *steps_count = steps_n;
+    *m_out = m;
+    *has_m_out = has_m;
+}
+
+KVG_EXPORT kvg_result kvg_set_layer_filter(const kvg_filter * const filter)
+{
+    return kvg_set_layer_filters(filter, 1u);
+}
+
+KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * const filters, const kvg_size filters_n)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ENSURE_GUARD(api, kvg_error, filters != KVG_NULL && filters_n > 0u && filters_n <= KVG_MAX_FILTERS);
+    for (kvg_size i = 0; i < filters_n; i++)
+    {
+        KVG_ENSURE_GUARD(api, kvg_error, filters[i].kind >= kvg_filter_blur && filters[i].kind <= kvg_filter_drop_shadow);
+    }
+    KVG_ENSURE_GUARD(api, kvg_error, api->scopes.len > 1 && kvg__api_get_current_scope()->kind == kvg__scope_kind_layer);
+    // once a layer, before it draws
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__api_current_filter(api) == KVG_NULL);
+    kvg__layer * const layer = kvg__encoder_top_layer(&api->encoder);
+    KVG_ENSURE_GUARD(api, kvg_error, layer != KVG_NULL && !layer->clip && !layer->filter && !layer->backdrop && layer->begin + 1u == api->encoder.draw_tags.len);
+
+    kvg__filter_step steps[KVG_MAX_FILTERS];
+    kvg_u32 steps_n;
+    kvg__color_matrix m;
+    kvg_bool has_m;
+    kvg__filter_steps_build(filters, filters_n, &kvg__api_get_current_scope()->transform, steps, &steps_n, &m, &has_m);
 
     // color filters alone: applied as the layer ends
     if (steps_n == 0)
@@ -11876,8 +11970,6 @@ KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * const filters, co
         layer->matrix = m;
         return kvg_ok;
     }
-    steps[steps_n - 1u].post = m;
-    steps[steps_n - 1u].has_post = has_m;
 
     KVG_ENSURE_GUARD(api, kvg_error, api->target_kind == kvg_target_main);
     KVG_ENSURE_GUARD(api, kvg_error, api->filter_depth < KVG__MAX_FILTER_DEPTH);
@@ -11968,6 +12060,150 @@ static kvg_result kvg__api_end_filter(kvg_api * const api, kvg__filter_layer * c
     return kvg_ok;
 }
 
+KVG_EXPORT kvg_result kvg_set_layer_backdrop_filter(const kvg_filter * const filter)
+{
+    return kvg_set_layer_backdrop_filters(filter, 1u);
+}
+
+// The capture (the root's pixels, over the region and as far as the steps
+// reach, into a slice the stream pauses to filter) and the slice drawn over
+// the region as the layer's first contents.
+KVG_EXPORT kvg_result kvg_set_layer_backdrop_filters(const kvg_filter * const filters, const kvg_size filters_n)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ENSURE_GUARD(api, kvg_error, filters != KVG_NULL && filters_n > 0u && filters_n <= KVG_MAX_FILTERS);
+    for (kvg_size i = 0; i < filters_n; i++)
+    {
+        KVG_ENSURE_GUARD(api, kvg_error, filters[i].kind >= kvg_filter_blur && filters[i].kind <= kvg_filter_drop_shadow);
+    }
+    const kvg_u32 kind = kvg__api_get_current_scope()->kind;
+    KVG_ENSURE_GUARD(api, kvg_error, api->scopes.len > 1 && (kind == kvg__scope_kind_layer || kind == kvg__scope_kind_clip));
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__api_current_filter(api) == KVG_NULL);
+    kvg__layer * const layer = kvg__encoder_top_layer(&api->encoder);
+    KVG_ENSURE_GUARD(api, kvg_error, layer != KVG_NULL && !layer->filter && !layer->backdrop && layer->begin + 1u == api->encoder.draw_tags.len);
+    KVG_ENSURE_GUARD(api, kvg_error, api->target_kind == kvg_target_main);
+    layer->backdrop = kvg_true;
+    // the layer is drawn even when it changes nothing else
+    layer->keep = kvg_true;
+
+    kvg__filter_step steps[KVG_MAX_FILTERS];
+    kvg_u32 steps_n;
+    kvg__color_matrix m;
+    kvg_bool has_m;
+    kvg__filter_steps_build(filters, filters_n, &kvg__api_get_current_scope()->transform, steps, &steps_n, &m, &has_m);
+    if (steps_n == 0)
+    {
+        // nothing filters it
+        if (!has_m) return kvg_ok;
+        // color filters alone: a blur of one tap
+        steps[0] = (kvg__filter_step){ .kind = kvg_filter_blur, .pre = m, .has_pre = kvg_true, .post = kvg__color_matrix_identity() };
+        steps_n = 1u;
+    }
+
+    // the region: the clip's bounds, else the root's (the viewport)
+    const float vx0 = (float)api->viewport.x;
+    const float vy0 = (float)api->viewport.y;
+    const float vx1 = vx0 + (float)api->viewport.width;
+    const float vy1 = vy0 + (float)api->viewport.height;
+    kvg_bounds region = { { vx0, vy0 }, { vx1, vy1 } };
+    if (layer->clip)
+    {
+        const kvg_bounds c = layer->clip_bounds;
+        region.min.x = fmaxf(region.min.x, floorf(c.min.x) - 1.0f);
+        region.min.y = fmaxf(region.min.y, floorf(c.min.y) - 1.0f);
+        region.max.x = fminf(region.max.x, ceilf(c.max.x) + 1.0f);
+        region.max.y = fminf(region.max.y, ceilf(c.max.y) + 1.0f);
+    }
+    if (!(region.min.x < region.max.x) || !(region.min.y < region.max.y)) return kvg_ok;
+
+    KVG_ENSURE_GUARD(api, kvg_error, api->filter_layers_n < api->options.max_filter_layers);
+    KVG_ENSURE_GUARD(api, kvg_error, api->device.active || api->backend == kvg_backend_cpu);
+    const kvg_u32 index = api->filter_layers_n++;
+    // the texture this stream samples (it draws into the other)
+    const kvg_u32 texture = (api->filter_depth + 1u) & 1u;
+    kvg__filter_layer * const f = &api->filter_layers[index];
+    *f = (kvg__filter_layer){
+        .texture = texture,
+        .slice = api->filter_slices[texture]++,
+        .depth = api->filter_depth,
+        .steps_n = steps_n,
+        .backdrop = kvg_true,
+    };
+    for (kvg_u32 i = 0; i < steps_n; i++)
+    {
+        f->steps[i] = steps[i];
+        f->reach_x += steps[i].radius_x + (steps[i].dx < 0 ? -steps[i].dx : steps[i].dx);
+        f->reach_y += steps[i].radius_y + (steps[i].dy < 0 ? -steps[i].dy : steps[i].dy);
+    }
+    f->x0 = (kvg_i32)fmaxf(region.min.x - (float)f->reach_x, vx0);
+    f->y0 = (kvg_i32)fmaxf(region.min.y - (float)f->reach_y, vy0);
+    f->x1 = (kvg_i32)fminf(region.max.x + (float)f->reach_x, vx1);
+    f->y1 = (kvg_i32)fminf(region.max.y + (float)f->reach_y, vy1);
+
+    // the capture: a rect's coverage, the backdrop its paint word
+    const kvg_bounds capture = { { (float)f->x0, (float)f->y0 }, { (float)f->x1, (float)f->y1 } };
+    koi_u32_4 record[KVG__ANALYTIC_HEADER + 1u];
+    kvg__analytic_header(record, &capture, &(kvg_transform)KVG_IDENTITY, kvg__coverage_tag_rectangle);
+    record[KVG__ANALYTIC_HEADER] = kvg__f32_4_bits(capture.min.x, capture.min.y, capture.max.x, capture.max.y);
+    kvg__encoder * const encoder = &api->encoder;
+    kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(&encoder->coverage_tags, &encoder->allocator);
+    KVG_ENSURE_GUARD(api, kvg_alloc, coverage_tag != KVG_NULL);
+    *coverage_tag = kvg__coverage_tag_rectangle | kvg__coverage_tag_fill;
+    for (kvg_u32 i = 0; i < KVG__ANALYTIC_HEADER + 1u; i++)
+    {
+        koi_u32_4 * const word = kvg__brush_data_append_alloc(&encoder->coverage_data, &encoder->allocator);
+        KVG_ENSURE_GUARD(api, kvg_alloc, word != KVG_NULL);
+        *word = record[i];
+    }
+    encoder->analytic_n++;
+    kvg__draw_tag * const draw_tag = kvg__draw_tags_append_alloc(&encoder->draw_tags, &encoder->allocator);
+    KVG_ENSURE_GUARD(api, kvg_alloc, draw_tag != KVG_NULL);
+    *draw_tag = kvg__draw_tag_capture | kvg__draw_tag_coarse | encoder->target;
+    f->capture_offset = api->capture_words;
+    api->capture_words += (kvg_u32)((f->x1 - f->x0) * (f->y1 - f->y0)) * 2u;
+    const kvg_u32 words[4] = {
+        index, f->capture_offset,
+        (kvg_u32)f->x0 | (kvg_u32)f->y0 << 16u, (kvg_u32)f->x1 | (kvg_u32)f->y1 << 16u,
+    };
+    KVG_TRY_GUARD(api, kvg__encoder_push_paint_words(encoder, 4, words));
+    kvg__draw_range * const capture_at = kvg__draw_ranges_append_alloc(&encoder->scheduler.captures, &encoder->allocator);
+    KVG_ENSURE_GUARD(api, kvg_alloc, capture_at != KVG_NULL);
+    *capture_at = (kvg__draw_range){ (kvg_u32)(encoder->draw_tags.len - 1u), index };
+    *layer->begin_tag |= kvg__draw_tag_backdrop;
+
+    // the filtered slice over the region
+    kvg_brush brush;
+    if (api->backend == kvg_backend_cpu)
+    {
+        kvg_cpu_texture * const slices = &api->cpu.filters[texture];
+        *slices = (kvg_cpu_texture){
+            .format = kvg_pixel_format_rgba32f,
+            .width = api->cpu.width,
+            .height = api->cpu.height,
+            .layers = api->filter_slices[texture],
+            .pixels = slices,
+        };
+        KVG_TRY_GUARD(api, kvg_create_texture_brush(&(kvg_texture){ .cpu = slices, .layer = f->slice, .quality = kvg_quality_low }, &brush));
+    }
+    else
+    {
+        KVG_TRY_GUARD(api, kvg__device_filters_reserve(&api->device, texture));
+        KVG_TRY_GUARD(api, kvg_create_texture_brush(
+            &(kvg_texture){ .texture = api->device.filters[texture], .layer = f->slice, .quality = kvg_quality_low },
+            &brush
+        ));
+    }
+    kvg__analytic_header(record, &region, &(kvg_transform)KVG_IDENTITY, kvg__coverage_tag_rectangle);
+    record[KVG__ANALYTIC_HEADER] = kvg__f32_4_bits(region.min.x, region.min.y, region.max.x, region.max.y);
+    KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
+        encoder, kvg__coverage_tag_rectangle, record, KVG__ANALYTIC_HEADER + 1u,
+        brush, &(kvg_transform)KVG_IDENTITY, kvg_mix_normal, 1.0f, kvg_false
+    ));
+    return kvg_ok;
+}
+
 // a clip path's builder, without a scope
 static kvg_result kvg__api_begin_clip_path(kvg_api * const api)
 {
@@ -11996,6 +12232,13 @@ static kvg_result kvg__api_end_clip_path(kvg_api * const api)
     KVG_TRY_GUARD(api, kvg__encoder_begin_clip_path(&api->encoder, &transform, fill));
     KVG_TRY_GUARD(api, kvg__path_builder_finish(&api->path_builder));
     KVG_TRY_GUARD(api, kvg__encoder_push_path(&api->encoder, api->path_builder.tags, api->path_builder.points));
+    kvg_bounds bounds = { { INFINITY, INFINITY }, { -INFINITY, -INFINITY } };
+    for (hwds_size i = 0; i < api->path_builder.points->len; i++)
+    {
+        kvg_bounds_extend_point_in_place(&bounds, *kvg__points_get(api->path_builder.points, i));
+    }
+    kvg_bounds_transform_in_place(&bounds, &transform);
+    kvg__encoder_top_layer(&api->encoder)->clip_bounds = bounds;
     return kvg_ok;
 }
 
@@ -14688,7 +14931,8 @@ __host__ __device__ static kvg__paint kvg__paint_decode(
         const unsigned layer = KVG__PAINT_COARSE |
             ((tag & kvg__draw_tag_mix_mask) >> kvg__draw_tag_mix_shift) << KVG__PAINT_MIX_SHIFT |
             ((tag & kvg__draw_tag_compose_mask) >> kvg__draw_tag_compose_shift) << KVG__PAINT_COMPOSE_SHIFT |
-            ((tag & kvg__draw_tag_clip) != 0u ? KVG__PAINT_LAYER_CLIP : 0u);
+            ((tag & kvg__draw_tag_clip) != 0u ? KVG__PAINT_LAYER_CLIP : 0u) |
+            ((tag & kvg__draw_tag_backdrop) != 0u ? KVG__PAINT_LAYER_BACKDROP : 0u);
         const unsigned word = draw_paints[monoid.paint_offset];
         if (kind == kvg__draw_tag_begin_layer)
         {
@@ -14707,6 +14951,14 @@ __host__ __device__ static kvg__paint kvg__paint_decode(
                 out.t3 = koi_u32_4_make(draw_paints[at + 9u], draw_paints[at + 10u], draw_paints[at + 11u], draw_paints[at + 12u]);
             }
         }
+        return out;
+    }
+    if (kind == kvg__draw_tag_capture)
+    {
+        // (an opaque white tint: never culled)
+        out.t0 = koi_u32_4_make(KVG__PAINT_CAPTURE | KVG__PAINT_COARSE, draw_paints[monoid.paint_offset], koi_f32_as_u32(1.0f), 0xffffffffu);
+        // its words' offset, rect (x0 | y0 << 16, x1 | y1 << 16)
+        out.t1 = koi_u32_4_make(draw_paints[monoid.paint_offset + 1u], draw_paints[monoid.paint_offset + 2u], draw_paints[monoid.paint_offset + 3u], 0u);
         return out;
     }
     if (kind == kvg__draw_tag_solid)
@@ -15463,6 +15715,7 @@ typedef char kvg__coarse_wg_check[KVG__BIN_TILES_X * KVG__BIN_TILES_Y == KVG__CO
 #define KVG__COARSE_END 32u
 #define KVG__COARSE_CLIP 64u
 #define KVG__COARSE_DESTRUCTIVE 128u
+#define KVG__COARSE_BACKDROP 256u
 
 // Coarse draws (the draws of the coarse passes) are numbered without the
 // fast ones: c. The pass table holds each coarse pass's first draw and
@@ -15964,6 +16217,7 @@ void kvg__coarse(
                 flags |= kind == KVG__PAINT_BEGIN_LAYER ? KVG__COARSE_BEGIN : KVG__COARSE_END;
                 if ((t0.x & KVG__PAINT_LAYER_CLIP) != 0u) flags |= KVG__COARSE_CLIP;
                 if (kvg__compose_destructive((t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT)) flags |= KVG__COARSE_DESTRUCTIVE;
+                if ((t0.x & KVG__PAINT_LAYER_BACKDROP) != 0u) flags |= KVG__COARSE_BACKDROP;
             }
             else
             {
@@ -16048,7 +16302,7 @@ void kvg__coarse(
                 {
                     depth++;
                     // inside a clip that covers none of it, nothing shows
-                    if ((flags & (KVG__COARSE_CLIP | KVG__COARSE_DESTRUCTIVE)) == KVG__COARSE_CLIP && count == 0u)
+                    if ((flags & (KVG__COARSE_CLIP | KVG__COARSE_DESTRUCTIVE | KVG__COARSE_BACKDROP)) == KVG__COARSE_CLIP && count == 0u)
                     {
                         clip_zero = depth;
                         continue;
@@ -16283,6 +16537,7 @@ void kvg__fine(
     _Atomic unsigned * const bump,
     const unsigned * const ptcl,
     unsigned * const blend_spill,
+    unsigned * const captures,
     const kvg__strip * const strips,
     koi_utexture2d alphas,
     koi_utexture2d coverage,
@@ -16456,6 +16711,25 @@ void kvg__fine(
             x1 = kvg__u32_4_as_f32_4(kvg__paint_texel(paints, draw, 3u));
         }
         const float ar[4] = { a.x, a.y, a.z, a.w };
+        if ((t0.x & KVG__PAINT_KIND_MASK) == KVG__PAINT_CAPTURE)
+        {
+            // a capture: the layer under its own, into its words
+            const koi_u32_4 t1 = kvg__paint_texel(paints, draw, 1u);
+            const unsigned cx0 = t1.y & 0xffffu;
+            const unsigned cy0 = t1.y >> 16u;
+            const unsigned cx1 = t1.z & 0xffffu;
+            const unsigned cy1 = t1.z >> 16u;
+            for (unsigned r = 0u; r < 4u && depth > 0u; r++)
+            {
+                const unsigned row = py + r;
+                if (ar[r] == 0.0f || px < cx0 || px >= cx1 || row < cy0 || row >= cy1) continue;
+                const unsigned level = depth - 1u;
+                const koi_f32_4 under = level < KVG__BLEND_STACK_SPLIT ?
+                    stack[level * 4u + r] : kvg__fine_spill_load(blend_spill, kvg__fine_spill_at(spill, level, column, r));
+                kvg__fine_spill_store(captures, t1.x + ((row - cy0) * (cx1 - cx0) + (px - cx0)) * 2u, under);
+            }
+            continue;
+        }
         for (unsigned r = 0u; r < 4u; r++)
         {
             if (ar[r] == 0.0f) continue;
@@ -16489,6 +16763,23 @@ void kvg__fine(
 /************** GPU: FILTERS ****************/
 
 #define KVG__BLUR_WG 16u
+
+// a backdrop's capture (its rect's halves, from offset) into its slice
+__compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
+void kvg__capture_copy(
+    const unsigned * const captures,
+    __texture_format__(rgba16float) koi_storage_texture2d_array filters,
+    const unsigned slice,
+    const unsigned offset,
+    const int x0, const int y0, const int x1, const int y1
+)
+{
+    const int x = x0 + (int)koi_global_id.x;
+    const int y = y0 + (int)koi_global_id.y;
+    if (x >= x1 || y >= y1) return;
+    const koi_f32_4 v = kvg__fine_spill_load(captures, offset + (unsigned)((y - y0) * (x1 - x0) + (x - x0)) * 2u);
+    koi_storage_texture2d_array_store(filters, koi_i32_2_make(x, y), (int)slice, v);
+}
 
 // A filtered layer's steps over its rect [x0, x1) x [y0, y1): a separable
 // gaussian along x from its slice into scratch, then along y back into the
@@ -16872,6 +17163,7 @@ __device__ static koi_f32_4 kvg__fine_pixel(
         at += 4u;
         if (a == 0.0f) continue;
         const koi_u32_4 t0 = kvg__paint_texel(paints, draw, 0u);
+        if ((t0.x & KVG__PAINT_KIND_MASK) == KVG__PAINT_CAPTURE) continue;
         const kvg_bool rgba8 = (t0.x & (KVG__PAINT_KIND_MASK | KVG__PAINT_HDR)) == KVG__PAINT_SOLID;
         const unsigned payload = rgba8 ? t0.y : draw;
         const unsigned mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
@@ -17202,10 +17494,13 @@ static kvg_result kvg__device_write_frame(
     const kvg__encoder * const encoder,
     kvg__gradient_cache * const gradients,
     const kvg__viewport viewport,
-    windz_bundle * const winds
+    windz_bundle * const winds,
+    const kvg_u32 captures_words,
+    const kvg__filter_layer * const filter_layers
 )
 {
     KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len);
+    device->buffers.filter_layers = filter_layers;
 
     kvg__frame_buffers * const b = &device->buffers;
     kvg__frame_info info = kvg__frame_info_from(encoder, gradients, viewport);
@@ -17288,6 +17583,11 @@ static kvg_result kvg__device_write_frame(
     b->schedule_textures = &encoder->scheduler.span_textures;
     b->schedule_span_draws = &encoder->scheduler.span_draws;
     b->passes = &encoder->scheduler.passes;
+    b->pls = device->pls && encoder->scheduler.captures.len == 0;
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->captures, KVG_MAX(captures_words, 1u) * sizeof(kvg_u32), KVG_NULL));
+    b->captures_words = captures_words;
+    // what fine doesn't reach stays transparent
+    if (encoder->scheduler.captures.len > 0 && koi_memset(b->captures, 0, captures_words * sizeof(kvg_u32)) != KOI_SUCCESS) return kvg_error;
     {
         kvg_u32 * const firsts = (kvg_u32 *)mems_allocator_alloc(&encoder->allocator, KVG_ALIGNOF(kvg_u32), schedules_n * 2u * sizeof(kvg_u32));
         if (firsts == KVG_NULL) return kvg_alloc;
@@ -18174,6 +18474,19 @@ static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options
         if (segment.coarse)
         {
             KVG_TRY(kvg__device_fine(device, options, &segment));
+            if (segment.backdrop != 0u)
+            {
+                // its capture into its slice, filtered there before the next pass
+                const kvg__filter_layer * const f = &b->filter_layers[segment.backdrop - 1u];
+                if (f->x0 >= f->x1 || f->y0 >= f->y1) continue;
+                const kvg_u32 w = (kvg_u32)(f->x1 - f->x0);
+                const kvg_u32 h = (kvg_u32)(f->y1 - f->y0);
+                if (koi_launch(
+                    kvg__capture_copy, koi_dim3_make((w + KVG__BLUR_WG - 1u) / KVG__BLUR_WG, (h + KVG__BLUR_WG - 1u) / KVG__BLUR_WG, 1),
+                    (koi_dptr(const unsigned))b->captures, device->filters[f->texture], f->slice, f->capture_offset, f->x0, f->y0, f->x1, f->y1
+                ) != KOI_SUCCESS) return kvg_error;
+                KVG_TRY(kvg__device_filter(device, f));
+            }
             continue;
         }
         kvg__pass_target t;
@@ -18304,7 +18617,7 @@ static kvg_result kvg__device_coarse_prepare(kvg__device * const device)
         n, passes_n, g.wide_width, g.wide_height, g.wide_width * KVG__WIDE_TILE_WIDTH,
         (unsigned)KVG_MIN(ptcl_bytes / sizeof(kvg_u32), (kvg_size)0xffffffffu),
         (unsigned)KVG_MIN(blend_bytes / sizeof(kvg_u32), (kvg_size)0xffffffffu),
-        device->pls ? 1u : 0u
+        b->pls ? 1u : 0u
     ));
     return kvg_ok;
 }
@@ -18325,7 +18638,7 @@ static kvg_result kvg__device_fine(
     koi_texture * const texture = pass->texture;
     const unsigned unorm = (options->target_format == kvg_target_format_rgba8 && kvg__draw_tag_target_kind(pass->target) != KVG__TARGET_FILTER) ||
         t.mode == KVG__FINE_TARGET_MASK ? 1u : 0u;
-    if (device->pls)
+    if (b->pls)
     {
         const kvg__coarse_grid g = kvg__coarse_grid_of(device);
         KVG__COARSE_TRY(koi_draw(
@@ -18373,7 +18686,7 @@ static kvg_result kvg__device_fine(
     if (wide_height > KOI_ALGO_MAX_GROUPS) return kvg_error;
     KVG__COARSE_TRY(koi_launch(
         kvg__fine, koi_dim3_make(wide_width, wide_height, 1),
-        (koi_dptr(void))b->bump, b->ptcl, b->coarse_blend, b->strips,
+        (koi_dptr(void))b->bump, b->ptcl, b->coarse_blend, b->captures, b->strips,
         device->alphas, device->coverage, device->paints, device->ramp,
         texture != KVG_NULL ? texture : t.atlas,
         t.masks,
@@ -18489,6 +18802,7 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->coarse_bitmaps,
         (koi_dptr(void) *)&b->ptcl,
         (koi_dptr(void) *)&b->coarse_blend,
+        (koi_dptr(void) *)&b->captures,
         (koi_dptr(void) *)&b->coarse_passes,
     };
     for (kvg_size i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
@@ -18536,7 +18850,7 @@ static kvg_result kvg__api_write_frame(kvg_api * const api)
         &api->encoder.scheduler, &api->encoder.allocator, (kvg_u32)api->encoder.draw_tags.len, api->device.force_coarse
     );
     if (built != kvg_ok) return built;
-    return kvg__device_write_frame(&api->device, &api->encoder, &api->gradients, api->viewport, api->winds);
+    return kvg__device_write_frame(&api->device, &api->encoder, &api->gradients, api->viewport, api->winds, api->capture_words, api->filter_layers);
 }
 
 /************** FRAME DRIVER ****************/
@@ -19836,6 +20150,7 @@ typedef enum kvg__cpu_command_kind_enum
     kvg__cpu_command_strips = 0u,
     kvg__cpu_command_begin = 1u,
     kvg__cpu_command_end = 2u,
+    kvg__cpu_command_capture = 3u,
 } kvg__cpu_command_kind_enum;
 
 typedef struct kvg__cpu_command
@@ -19996,12 +20311,13 @@ static void kvg__cpu_bin_draws(kvg__cpu_binning * const bin, const kvg_u32 first
             continue;
         }
         if (kvg__paint_color(f->paints[(kvg_size)d * KVG__PAINT_TEXELS]).w == 0.0f) continue;
+        const kvg_u32 command = kind == KVG__PAINT_CAPTURE ? kvg__cpu_command_capture : kvg__cpu_command_strips;
         for (kvg_u32 i = f->draw_strips[d]; i < f->draw_strips[d + 1u]; i++)
         {
             const kvg__wide_box box = kvg__cpu_strip_box(f, f->strips[i]);
             for (kvg_u32 wy = box.y0; wy < box.y1; wy++)
             {
-                for (kvg_u32 wx = box.x0; wx < box.x1; wx++) kvg__cpu_bin(bin, wy * f->wide_columns + wx, (kvg__cpu_command){ kvg__cpu_command_strips, d, i, 1u });
+                for (kvg_u32 wx = box.x0; wx < box.x1; wx++) kvg__cpu_bin(bin, wy * f->wide_columns + wx, (kvg__cpu_command){ command, d, i, 1u });
             }
         }
     }
@@ -20372,11 +20688,49 @@ static void kvg__cpu_fine_end(
 }
 
 
+// a wide tile paused at a backdrop's capture: its next command, and (with
+// layers open) its stack then its pixels
+typedef struct kvg__cpu_wide_state
+{
+    kvg_bool started;
+    kvg_u32 next;
+    kvg_u32 depth;
+    kvg__cpu_wide_pixels * levels;
+} kvg__cpu_wide_state;
+
+// a capture: the pixels under its layer, in its rect, into its slice
+static void kvg__cpu_fine_capture(
+    const kvg__cpu_frame * const f, const kvg__cpu_wide_pixels * const under,
+    const kvg__cpu_command command, const kvg_u32 x0, const kvg_u32 y0, const kvg_u32 w, const kvg_u32 h
+)
+{
+    const kvg__filter_layer * const b = &f->filter_layers[f->paints[(kvg_size)command.draw * KVG__PAINT_TEXELS].y];
+    const kvg_size stride = (kvg_size)f->filter_width * 4u;
+    float * const slice = f->filter_pixels[b->texture] + (kvg_size)b->slice * stride * f->filter_height;
+    const kvg_i32 cx0 = KVG_MAX((kvg_i32)x0, b->x0);
+    const kvg_i32 cx1 = KVG_MIN((kvg_i32)(x0 + w), b->x1);
+    for (kvg_i32 x = cx0; x < cx1; x++)
+    {
+        for (kvg_u32 r = 0; r < h; r++)
+        {
+            const kvg_i32 y = (kvg_i32)(y0 + r);
+            if (y < b->y0 || y >= b->y1) continue;
+            const koi_f32_4 p = kvg__cpu_pixel(under->c[x - (kvg_i32)x0], r);
+            float * const at = &slice[(kvg_size)y * stride + (kvg_size)x * 4u];
+            at[0] = p.x;
+            at[1] = p.y;
+            at[2] = p.z;
+            at[3] = p.w;
+        }
+    }
+}
+
 // one wide tile's commands over its pixels (from the surface, or its pending
-// clear color, and back), with a stack of layers' backdrops
+// clear color, and back), with a stack of layers' backdrops: those up to
+// draw `limit`, pausing (state) when it's a capture
 static void kvg__cpu_fine_wide(
     kvg__cpu * const cpu, const kvg__cpu_frame * const f, const kvg__cpu_surface surface,
-    kvg__cpu_wide_pixels * const stack, const kvg_u32 wide
+    kvg__cpu_wide_pixels * const stack, const kvg_u32 wide, const kvg_u32 limit, kvg__cpu_wide_state * const state
 )
 {
     kvg__cpu_wide_pixels px;
@@ -20387,26 +20741,53 @@ static void kvg__cpu_fine_wide(
     const kvg__cpu_command * const commands = f->commands + f->wide_offsets[wide];
     const kvg_u32 commands_n = f->wide_offsets[wide + 1u] - f->wide_offsets[wide];
 
-    // the last command, outside layers, that covers the tile with an opaque
-    // solid: what's under it doesn't show
-    kvg_u32 first = 0u;
-    kvg_bool covered = kvg_false;
+    kvg_u32 n = 0u;
+    kvg_u32 depth = 0u;
+    kvg_bool load = kvg_true;
+    kvg_bool clear = cpu->clear_pending && surface.data == cpu->target;
+    if (state != KVG_NULL && state->started)
     {
-        kvg_u32 depth = 0u;
-        for (kvg_u32 n = 0; n < commands_n; n++)
+        n = state->next;
+        depth = state->depth;
+        clear = kvg_false;
+        if (depth > 0u)
         {
-            const kvg__cpu_command c = commands[n];
-            if (c.kind == kvg__cpu_command_begin) depth++;
-            else if (c.kind == kvg__cpu_command_end) depth--;
-            else if (depth == 0u && c.count == 1u && surface.channels == 4u && kvg__cpu_strip_covers(f, f->strips[c.first], x0, w, h))
+            KVG_MEMCPY(stack, state->levels, (kvg_size)depth * sizeof(kvg__cpu_wide_pixels));
+            px = state->levels[depth];
+            load = kvg_false;
+        }
+    }
+    else
+    {
+        // the last command, outside layers, that covers the tile with an
+        // opaque solid: what's under it doesn't show (after any capture,
+        // which reads what's under it)
+        kvg_u32 d = 0u;
+        for (kvg_u32 i = 0; i < commands_n; i++)
+        {
+            const kvg__cpu_command c = commands[i];
+            if (c.kind == kvg__cpu_command_begin) d++;
+            else if (c.kind == kvg__cpu_command_end) d--;
+            else if (c.kind == kvg__cpu_command_capture)
             {
-                first = n;
-                covered = kvg_true;
+                n = 0u;
+                load = kvg_true;
+            }
+            else if (d == 0u && c.count == 1u && surface.channels == 4u && kvg__cpu_strip_covers(f, f->strips[c.first], x0, w, h))
+            {
+                n = i;
+                load = kvg_false;
+            }
+        }
+        if (!load)
+        {
+            for (kvg_u32 x = 0; x < w; x++)
+            {
+                for (kvg_u32 k = 0; k < 4u; k++) px.c[x][k] = kvg__f4_splat(0.0f);
             }
         }
     }
-    const kvg_bool clear = cpu->clear_pending && surface.data == cpu->target;
-    if (!covered)
+    if (load)
     {
         for (kvg_u32 x = 0; x < w; x++)
         {
@@ -20425,8 +20806,7 @@ static void kvg__cpu_fine_wide(
         }
     }
 
-    kvg_u32 depth = 0u;
-    for (kvg_u32 n = first; n < commands_n; n++)
+    for (; n < commands_n && commands[n].draw <= limit; n++)
     {
         const kvg__cpu_command c = commands[n];
         if (c.kind == kvg__cpu_command_begin)
@@ -20443,7 +20823,33 @@ static void kvg__cpu_fine_wide(
             kvg__cpu_fine_end(f, &px, &stack[--depth], c, x0, y0, w, h);
             continue;
         }
+        if (c.kind == kvg__cpu_command_capture)
+        {
+            // (a capture's layer is open wherever its rect is)
+            if (depth > 0u) kvg__cpu_fine_capture(f, &stack[depth - 1u], c, x0, y0, w, h);
+            continue;
+        }
         kvg__cpu_fine_strips(f, &px, c, x0, y0, w, h);
+    }
+
+    if (state != KVG_NULL)
+    {
+        state->started = kvg_true;
+        state->next = n;
+        state->depth = depth;
+        // its layers wait for the next pass; with none, its pixels go out
+        if (n < commands_n && depth > 0u)
+        {
+            if (state->levels == KVG_NULL) state->levels = KVG__CPU_NEW(cpu, kvg__cpu_wide_pixels, f->max_depth + 1u);
+            if (state->levels == KVG_NULL)
+            {
+                cpu->failed = kvg_true;
+                return;
+            }
+            KVG_MEMCPY(state->levels, stack, (kvg_size)depth * sizeof(kvg__cpu_wide_pixels));
+            state->levels[depth] = px;
+            return;
+        }
     }
 
     for (kvg_u32 x = 0; x < w; x++)
@@ -20463,6 +20869,7 @@ static void kvg__cpu_fine_wide(
         }
     }
 }
+
 
 // a wide tile with nothing on it, cleared: its rows filled
 static void kvg__cpu_fill_wide(kvg__cpu * const cpu, const kvg__cpu_frame * const f, const kvg_u32 wide)
@@ -20488,6 +20895,10 @@ typedef struct kvg__cpu_fine_job
     const kvg__cpu_frame * f;
     kvg__cpu_surface surface;
     kvg_bool failed;
+    // the pass: its last draw, whether it's the first, the tiles' states
+    kvg_u32 limit;
+    kvg_bool first;
+    kvg__cpu_wide_state * states;
 } kvg__cpu_fine_job;
 
 static void kvg__cpu_fine_band(void * const job, const kvg_u32 band)
@@ -20509,10 +20920,24 @@ static void kvg__cpu_fine_band(void * const job, const kvg_u32 band)
     const kvg_u32 end = KVG_MIN((band + 1u) * KVG__CPU_FINE_BAND, f->wide_rows) * f->wide_columns;
     for (kvg_u32 i = first; i < end; i++)
     {
-        if (f->wide_offsets[i] != f->wide_offsets[i + 1u]) kvg__cpu_fine_wide(j->cpu, f, j->surface, stack, i);
-        else if (clear) kvg__cpu_fill_wide(j->cpu, f, i);
+        const kvg_u32 commands_n = f->wide_offsets[i + 1u] - f->wide_offsets[i];
+        if (commands_n == 0u)
+        {
+            if (clear && j->first) kvg__cpu_fill_wide(j->cpu, f, i);
+            continue;
+        }
+        kvg__cpu_wide_state * const state = j->states != KVG_NULL ? &j->states[i] : KVG_NULL;
+        if (state != KVG_NULL)
+        {
+            // done, or nothing in this pass
+            const kvg_u32 next = state->started ? state->next : 0u;
+            if (next >= commands_n || f->commands[f->wide_offsets[i] + next].draw > j->limit) continue;
+        }
+        kvg__cpu_fine_wide(j->cpu, f, j->surface, stack, i, j->limit, state);
     }
 }
+
+static kvg_result kvg__cpu_filter(kvg_api * api, const kvg__filter_layer * f, float * scratch, float * scratch2);
 
 static kvg_result kvg__cpu_fine(kvg_api * const api, kvg__cpu_frame * const f)
 {
@@ -20520,9 +20945,38 @@ static kvg_result kvg__cpu_fine(kvg_api * const api, kvg__cpu_frame * const f)
     f->textures = cpu->textures;
     f->textures.paints = f->paints;
     f->textures.coverage = f->coverage_data;
-    kvg__cpu_fine_job job = { .cpu = cpu, .f = f, .surface = f->surface };
-    kvg__cpu_run(cpu, kvg__cpu_fine_band, &job, (f->wide_rows + KVG__CPU_FINE_BAND - 1u) / KVG__CPU_FINE_BAND);
-    if (job.failed) return kvg_alloc;
+    f->filter_layers = api->filter_layers;
+    f->filter_width = cpu->width;
+    f->filter_height = cpu->height;
+    for (kvg_u32 i = 0; i < 2u; i++) f->filter_pixels[i] = (float *)cpu->filters[i].pixels;
+    kvg__cpu_fine_job job = { .cpu = cpu, .f = f, .surface = f->surface, .limit = 0xffffffffu, .first = kvg_true };
+    const kvg_u32 bands = (f->wide_rows + KVG__CPU_FINE_BAND - 1u) / KVG__CPU_FINE_BAND;
+
+    // a pass up to each backdrop's capture, then its filter
+    kvg_bool captures = kvg_false;
+    for (kvg_u32 d = f->first_draw; d < f->end_draw && !captures; d++) captures = kvg__cpu_paint_kind(f, d) == KVG__PAINT_CAPTURE;
+    if (captures)
+    {
+        const kvg_size wides_n = (kvg_size)f->wide_columns * f->wide_rows;
+        const kvg_size layer_floats = (kvg_size)cpu->width * cpu->height * 4u;
+        job.states = KVG__CPU_NEW(cpu, kvg__cpu_wide_state, wides_n);
+        float * const scratch = KVG__CPU_NEW(cpu, float, layer_floats);
+        float * const scratch2 = KVG__CPU_NEW(cpu, float, layer_floats);
+        if (job.states == KVG_NULL || scratch == KVG_NULL || scratch2 == KVG_NULL) return kvg_alloc;
+        KVG_MEMSET(job.states, 0, wides_n * sizeof(kvg__cpu_wide_state));
+        for (kvg_u32 d = f->first_draw; d < f->end_draw; d++)
+        {
+            if (kvg__cpu_paint_kind(f, d) != KVG__PAINT_CAPTURE) continue;
+            job.limit = d;
+            kvg__cpu_run(cpu, kvg__cpu_fine_band, &job, bands);
+            if (job.failed || cpu->failed) return kvg_alloc;
+            job.first = kvg_false;
+            KVG_TRY(kvg__cpu_filter(api, &api->filter_layers[f->paints[(kvg_size)d * KVG__PAINT_TEXELS].y], scratch, scratch2));
+        }
+        job.limit = 0xffffffffu;
+    }
+    kvg__cpu_run(cpu, kvg__cpu_fine_band, &job, bands);
+    if (job.failed || cpu->failed) return kvg_alloc;
     if (f->surface.data == cpu->target) cpu->clear_pending = kvg_false;
     return kvg_ok;
 }
@@ -20800,7 +21254,7 @@ static kvg_result kvg__cpu_render_filters(kvg_api * const api)
         }
         for (kvg_u32 i = 0; i < api->filter_layers_n; i++)
         {
-            if (api->filter_layers[i].depth == depth) KVG_TRY(kvg__cpu_filter(api, &api->filter_layers[i], scratch, scratch2));
+            if (api->filter_layers[i].depth == depth && !api->filter_layers[i].backdrop) KVG_TRY(kvg__cpu_filter(api, &api->filter_layers[i], scratch, scratch2));
         }
     }
     return kvg_ok;
@@ -20908,7 +21362,7 @@ static kvg_result kvg__api_render_targets(kvg_api * const api)
         }
         for (kvg_u32 i = 0; i < api->filter_layers_n; i++)
         {
-            if (api->filter_layers[i].depth == depth) KVG_TRY(kvg__device_filter(&api->device, &api->filter_layers[i]));
+            if (api->filter_layers[i].depth == depth && !api->filter_layers[i].backdrop) KVG_TRY(kvg__device_filter(&api->device, &api->filter_layers[i]));
         }
     }
     return kvg_ok;

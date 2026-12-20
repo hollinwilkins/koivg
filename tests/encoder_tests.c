@@ -380,7 +380,7 @@ static void assert_stream_invariants(void)
             (kind != kvg__draw_tag_none && !is_layer) || clip_begin,
             "draw kind disagrees with its coverage entry"
         );
-        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tag & 0x00fffe00u, "reserved draw tag bits set");
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, tag & (0x00fffe00u & ~(kvg_u32)kvg__draw_tag_backdrop), "reserved draw tag bits set");
         if (!is_layer) TEST_ASSERT_FALSE_MESSAGE(tag & kvg__draw_tag_clip, "CLIP on a draw that isn't a layer");
         paint_n += kvg__draw_tag_paint_size(tag);
 
@@ -400,7 +400,7 @@ static void assert_stream_invariants(void)
             TEST_ASSERT_TRUE_MESSAGE(begin < i, "end_layer's begin after it");
             const kvg_u32 begin_tag = draw_tag_at(begin);
             TEST_ASSERT_EQUAL_HEX32_MESSAGE(
-                kvg__draw_tag_begin_layer | (tag & ~kvg__draw_tag_kind_mask), begin_tag, "end_layer's begin disagrees"
+                kvg__draw_tag_begin_layer | (tag & ~kvg__draw_tag_kind_mask), begin_tag & ~(kvg_u32)kvg__draw_tag_backdrop, "end_layer's begin disagrees"
             );
         }
         if (kind == kvg__draw_tag_solid)
@@ -408,9 +408,9 @@ static void assert_stream_invariants(void)
             TEST_ASSERT_FALSE_MESSAGE(tag & kvg__draw_tag_opacity, "solid with OPACITY: it belongs in the alpha");
         }
         TEST_ASSERT_EQUAL_MESSAGE(
-            is_layer || mix != 0,
+            is_layer || mix != 0 || kind == kvg__draw_tag_capture,
             (tag & kvg__draw_tag_coarse) != 0,
-            "coarse bit disagrees with the mix or layer"
+            "coarse bit disagrees with the mix, layer or capture"
         );
 
         if (kind == kvg__draw_tag_begin_layer) layer_depth++;
@@ -1576,6 +1576,40 @@ void test_layers_must_balance(void)
 // The scheduler's passes: fast runs, and coarse ranges (a mix draw, a
 // layer that blends, a mix inside a layer joins it); adjacent coarse ranges
 // join; a trivial layer stays fast.
+// a clip and its contents always go to coarse; a backdrop's capture ends its
+// pass (its filter between), the rest of its clip continuing it
+void test_clips_are_coarse_and_backdrops_cut_passes(void)
+{
+    set_fill(kvg_fill_non_zero);
+    triangle(0.0f);                                                // 0 fast
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(0.0f, 0.0f, 10.0f, 10.0f)); // 1 coarse..
+    triangle(1.0f);                                                // 2
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());                     // ..3
+    triangle(2.0f);                                                // 4 fast
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(0.0f, 0.0f, 10.0f, 10.0f)); // 5 coarse
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 2.0f })); // 6 capture, 7 its slice
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());                     // 8
+
+    kvg__scheduler * const scheduler = &api->encoder.scheduler;
+    TEST_ASSERT_EQUAL_UINT64(9, api->encoder.draw_tags.len);
+    TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_capture, draw_tag_at(6) & kvg__draw_tag_kind_mask);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__scheduler_build(scheduler, &api->encoder.allocator, 9u, kvg_false));
+    const kvg_u32 firsts[] = { 0, 1, 4, 5, 7 };
+    const kvg_bool coarse[] = { kvg_false, kvg_true, kvg_false, kvg_true, kvg_true };
+    const kvg_u32 backdrop[] = { 0, 0, 0, 1, 0 };
+    const kvg_bool continues[] = { kvg_false, kvg_false, kvg_false, kvg_false, kvg_true };
+    TEST_ASSERT_EQUAL_UINT64(5, scheduler->passes.len);
+    for (kvg_u32 i = 0; i < 5; i++)
+    {
+        const kvg__pass * const pass = kvg__passes_get(&scheduler->passes, i);
+        TEST_ASSERT_EQUAL_UINT32(firsts[i], pass->first);
+        TEST_ASSERT_EQUAL(coarse[i], pass->coarse);
+        TEST_ASSERT_EQUAL_UINT32(backdrop[i], pass->backdrop);
+        TEST_ASSERT_EQUAL(continues[i], pass->continues);
+    }
+    assert_stream_invariants();
+}
+
 void test_schedule_passes(void)
 {
     set_fill(kvg_fill_non_zero);
@@ -1800,6 +1834,7 @@ int main(void)
     RUN_TEST(test_layer_around_mix_is_dropped);
     RUN_TEST(test_layers_must_balance);
     RUN_TEST(test_schedule_passes);
+    RUN_TEST(test_clips_are_coarse_and_backdrops_cut_passes);
     RUN_TEST(test_targets);
     RUN_TEST(test_brush_transforms_are_deduped);
     RUN_TEST(test_draw_without_fill_or_stroke_pushes_nothing);
