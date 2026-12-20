@@ -583,5 +583,9 @@ const harness_scene * harness_find_scene(const char * const name)
     {
         if (strcmp(harness_scenes[i].name, name) == 0) return &harness_scenes[i];
     }
+    for (int i = 0; i < harness_tiger_scenes_n; i++)
+    {
+        if (strcmp(harness_tiger_scenes[i].name, name) == 0) return &harness_tiger_scenes[i];
+    }
     return KVG_NULL;
 }

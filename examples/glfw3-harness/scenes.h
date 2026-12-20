@@ -21,4 +21,9 @@ extern const int harness_scenes_n;
 
 const harness_scene * harness_find_scene(const char * name);
 
+// the tiger scenes (tiger.c): an SVG file, given with --svg; not in "all"
+extern const harness_scene harness_tiger_scenes[];
+extern const int harness_tiger_scenes_n;
+void harness_set_svg(const char * path);
+
 #endif

@@ -16,6 +16,15 @@
 //                     headless default rerun, so every saved frame is whole)
 //   --format rgba16f|rgba8
 //                     the backing texture (default rgba16f)
+//   --svg FILE        the SVG the tiger scenes draw (the Ghostscript tiger)
+//   --bench N         headless: after 30 frames to warm up, time N frames
+//                     and print the median encode (kvg_begin_frame to the
+//                     scene drawn) and submit + GPU (kvg_end_frame, then
+//                     koi_device_synchronize) times; overflow policy
+//                     next-frame
+//   --coarse          every draw by coarse rendering
+//   --kernel-fine     coarse's fine as a kernel and a copy, even where it
+//                     could run in the render pass
 //
 // Scenes animate with t, the time in seconds: the clock when windowed,
 // frame / 60 when headless, so headless images are the same every run.
@@ -36,6 +45,8 @@
 #include "koivg.h"
 
 #include "scenes.h"
+
+#include <time.h>
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -280,7 +291,11 @@ static void list_scenes(void)
 {
     for (int i = 0; i < harness_scenes_n; i++)
     {
-        printf("%-10s %s\n", harness_scenes[i].name, harness_scenes[i].description);
+        printf("%-12s %s\n", harness_scenes[i].name, harness_scenes[i].description);
+    }
+    for (int i = 0; i < harness_tiger_scenes_n; i++)
+    {
+        printf("%-12s %s\n", harness_tiger_scenes[i].name, harness_tiger_scenes[i].description);
     }
 }
 
@@ -295,6 +310,7 @@ typedef struct harness
     kvg_target_format format;
     long frames;
     const char * out;
+    long bench;
     GLFWwindow * window;
     blitter blit;
 } harness;
@@ -314,8 +330,62 @@ static int present(harness * const h)
 
 // draws a scene for the frames asked for (windowed: or until the window
 // closes), then writes its PNG
+static double now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static int compare_doubles(const void * const a, const void * const b)
+{
+    const double x = *(const double *)a, y = *(const double *)b;
+    return x < y ? -1 : x > y;
+}
+
+// a scene's frames timed (see --bench)
+static int bench_scene(harness * const h, const harness_scene * const scene)
+{
+    const kvg_color background = { .c = { 1.0f, 1.0f, 1.0f, 1.0f } };
+    const long warm = 30;
+    double * const encode = malloc((size_t)h->bench * sizeof(double));
+    double * const gpu = malloc((size_t)h->bench * sizeof(double));
+    double * const total = malloc((size_t)h->bench * sizeof(double));
+    for (long frame = 0; frame < warm + h->bench; frame++)
+    {
+        const double t0 = now_ms();
+        if (kvg_begin_frame() != kvg_ok || kvg_clear(background) != kvg_ok) return 0;
+        scene->draw((float)frame / 60.0f);
+        const double t1 = now_ms();
+        if (kvg_end_frame() != kvg_ok)
+        {
+            fprintf(stderr, "glfw3-harness: %s: kvg_end_frame failed (%s)\n", scene->name, koi_get_error_string());
+            return 0;
+        }
+        if (koi_device_synchronize() != KOI_SUCCESS) return 0;
+        const double t2 = now_ms();
+        if (frame < warm) continue;
+        encode[frame - warm] = t1 - t0;
+        gpu[frame - warm] = t2 - t1;
+        total[frame - warm] = t2 - t0;
+    }
+    kvg_frame_stats stats;
+    kvg_get_frame_stats(&stats);
+    qsort(encode, (size_t)h->bench, sizeof(double), compare_doubles);
+    qsort(gpu, (size_t)h->bench, sizeof(double), compare_doubles);
+    qsort(total, (size_t)h->bench, sizeof(double), compare_doubles);
+    const long m = h->bench / 2;
+    printf("%-12s encode %7.3f ms   submit+gpu %7.3f ms   frame %7.3f ms (median of %ld; overflowed %u)\n",
+        scene->name, encode[m], gpu[m], total[m], h->bench, (unsigned)stats.overflowed_frames);
+    free(encode);
+    free(gpu);
+    free(total);
+    return 1;
+}
+
 static int run_scene(harness * const h, const harness_scene * const scene)
 {
+    if (h->bench > 0) return bench_scene(h, scene);
     const kvg_color background = { .c = { 1.0f, 1.0f, 1.0f, 1.0f } };
     kvg_frame_stats stats;
     kvg_get_frame_stats(&stats);
@@ -365,6 +435,7 @@ int main(int argc, char ** argv)
     const harness_scene * scenes[MAX_SCENES];
     int scenes_n = 0;
     kvg_overflow_policy policy = kvg_overflow_policy_default;
+    kvg_bool coarse = kvg_false, kernel_fine = kvg_false;
     for (int i = 1; i < argc; i++)
     {
         if (strcmp(argv[i], "--list") == 0)
@@ -398,6 +469,23 @@ int main(int argc, char ** argv)
         {
             h.out = argv[++i];
         }
+        else if (strcmp(argv[i], "--svg") == 0 && i + 1 < argc)
+        {
+            harness_set_svg(argv[++i]);
+        }
+        else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc)
+        {
+            h.bench = strtol(argv[++i], NULL, 10);
+            h.headless = kvg_true;
+        }
+        else if (strcmp(argv[i], "--coarse") == 0)
+        {
+            coarse = kvg_true;
+        }
+        else if (strcmp(argv[i], "--kernel-fine") == 0)
+        {
+            kernel_fine = kvg_true;
+        }
         else if (strcmp(argv[i], "all") == 0)
         {
             for (int s = 0; s < harness_scenes_n && scenes_n < MAX_SCENES; s++) scenes[scenes_n++] = &harness_scenes[s];
@@ -425,6 +513,7 @@ int main(int argc, char ** argv)
     }
     if (h.frames < 0) h.frames = h.headless ? 1 : 0;
     if (h.headless && h.frames == 0) h.frames = 1;
+    if (h.bench > 0 && policy == kvg_overflow_policy_default) policy = kvg_overflow_policy_next_frame;
     if (h.headless && policy == kvg_overflow_policy_default) policy = kvg_overflow_policy_rerun;
 
     const char * const backend_env = getenv("KOI_BACKEND");
@@ -485,8 +574,11 @@ int main(int argc, char ** argv)
         return 1;
     }
     kvg_set_api(api);
-    printf("glfw3-harness: %s, %s target, %s\n", koi_backend_name(backend),
-        h.format == kvg_target_format_rgba8 ? "rgba8" : "rgba16f", h.headless ? "headless" : "windowed");
+    api->device.force_coarse = coarse;
+    if (kernel_fine) api->device.pls = kvg_false;
+    printf("glfw3-harness: %s, %s target, %s%s%s\n", koi_backend_name(backend),
+        h.format == kvg_target_format_rgba8 ? "rgba8" : "rgba16f", h.headless ? "headless" : "windowed",
+        coarse ? ", all coarse" : "", api->device.pls ? ", fine in the render pass" : "");
 
     int status = 0;
     if (!h.headless) blitter_init(&h.blit, h.format == kvg_target_format_rgba16f);
