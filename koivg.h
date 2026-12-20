@@ -502,6 +502,7 @@ KVG_INLINE kvg_size kvg__strlen(const char * const str)
 #include "hw_simd.h"
 #include "hw_rectpack.h"
 #include "slugz.h"
+#include "scripz.h"
 
 typedef enum kvg_result_enum
 {
@@ -834,6 +835,52 @@ typedef struct kvg_mask
     kvg_bool invert;
 } kvg_mask;
 
+// A paint, as a text style keeps it: what a brush is made from. Its
+// pointers (transform, stops, tint, rect) are copied in.
+typedef enum kvg_paint_kind_enum
+{
+    kvg_paint_none = 0,
+    kvg_paint_color = 1,
+    kvg_paint_linear_gradient = 2,
+    kvg_paint_radial_gradient = 3,
+    kvg_paint_sweep_gradient = 4,
+    kvg_paint_image = 5,
+    kvg_paint_texture = 6,
+} kvg_paint_kind_enum;
+typedef kvg_u32 kvg_paint_kind;
+
+typedef struct kvg_paint
+{
+    kvg_paint_kind kind;
+    union
+    {
+        kvg_color color;
+        kvg_linear_gradient linear_gradient;
+        kvg_radial_gradient radial_gradient;
+        kvg_sweep_gradient sweep_gradient;
+        kvg_image image;
+        kvg_texture texture; // its koi_texture must outlive the style
+    } data;
+} kvg_paint;
+
+// a part of styled text: filled, and stroked when stroke isn't none
+typedef struct kvg_text_part
+{
+    kvg_paint fill;
+    kvg_paint stroke;
+    kvg_stroke stroke_style;
+} kvg_text_part;
+
+// A text style: the glyphs (fill and outline), underline and strikethrough.
+// A persistent resource: its id is the tag scripz spans carry (0: no
+// style, the scope's brushes), kept through kvg_set_text_style.
+typedef struct kvg_text_style
+{
+    kvg_text_part text;
+    kvg_text_part underline;
+    kvg_text_part strike;
+} kvg_text_style;
+
 // Caching a path: kvg_cache_fill / kvg_cache_stroke return true when the
 // cache needs building; the caller then draws the path (move_to ...
 // kvg_end_path, in the path's own units) and kvg_end_path builds it instead
@@ -952,6 +999,12 @@ typedef struct kvg_options
 
     // masks: a single-channel atlas
     kvg_size max_masks;
+    kvg_size max_text_styles;
+
+    // text: the fonts library and the builder (scripz), and the glyphs cached
+    scripz_fonts_options fonts_options;
+    scripz_options text_options;
+    kvg_size max_glyphs;
     kvg_point_u16 mask_atlas_dimensions;
 
     // the slug bundle (kvg_get_slug_bundle)
@@ -971,6 +1024,11 @@ typedef struct kvg_memory
     kvg_size slugs_bytes;
     kvg_size slug_builder_bytes;
     kvg_size mask_cache_bytes;
+    kvg_size text_styles_bytes;
+    kvg_size fonts_bytes;
+    kvg_size text_builder_bytes;
+    kvg_size display_iter_bytes;
+    kvg_size glyphs_bytes;
 } kvg_memory;
 
 KVG_EXPORT void kvg_options_init(kvg_options * options);
@@ -1060,6 +1118,35 @@ KVG_EXPORT kvg_bool kvg_cache_stroke(kvg_cache_kind kind, float scale, kvg_cache
 KVG_EXPORT kvg_result kvg_draw_cache(const kvg_cache * cache);
 // frees what the cache holds (a mask's allocation); it's kvg_cache_none after
 KVG_EXPORT kvg_result kvg_release_cache(kvg_cache_state * state);
+
+// Where text sits relative to (x, y) in kvg_draw_text.
+typedef enum kvg_anchor_enum
+{
+    kvg_anchor_top_left = 0,
+    kvg_anchor_top_center = 1,
+    kvg_anchor_top_right = 2,
+    kvg_anchor_center_left = 3,
+    kvg_anchor_center = 4,
+    kvg_anchor_center_right = 5,
+    kvg_anchor_bottom_left = 6,
+    kvg_anchor_bottom_center = 7,
+    kvg_anchor_bottom_right = 8,
+} kvg_anchor_enum;
+typedef kvg_u32 kvg_anchor;
+
+// Text: the api owns the fonts and a scripz builder. Build scripz_text with
+// kvg_get_text_builder (scripz_begin ... scripz_end; scripz_set_tag with a
+// text style's id), flow it, then kvg_draw_text draws it with the scope's
+// transform: each span's text style, or the scope's brushes for tag 0.
+KVG_EXPORT kvg_result kvg_add_font(const void * ttf, kvg_size ttf_len);
+KVG_EXPORT kvg_result kvg_set_default_font_family(const char * name);
+KVG_EXPORT scripz_api * kvg_get_text_builder(void);
+KVG_EXPORT kvg_result kvg_draw_text(const scripz_text * text, float x, float y, kvg_anchor anchor, scripz_align align);
+
+// Text styles keep their gradients' ramps pinned in the gradient cache.
+KVG_EXPORT kvg_result kvg_create_text_style(const kvg_text_style * style, kvg_u32 * out_id);
+KVG_EXPORT kvg_result kvg_set_text_style(kvg_u32 id, const kvg_text_style * style);
+KVG_EXPORT kvg_result kvg_delete_text_style(kvg_u32 id);
 KVG_EXPORT kvg_result kvg_clip_rect(float x, float y, float width, float height);
 KVG_EXPORT kvg_result kvg_clip_blur(const kvg_blur * blur);
 KVG_EXPORT kvg_result kvg_clip_slug(const kvg_slug * slug);
@@ -1668,12 +1755,18 @@ typedef struct kvg__gradient_cache
     kvg__gradient_cache_map map;
     kvg_size * ramp_epochs;
     kvg__gradient_ramp * ramps;
+    // pins (a count per ramp): a pinned ramp isn't evicted. A pin slot
+    // follows its ramp as maintenance moves it: pin_ramps[slot] = its index
+    kvg_u32 * ramp_pins;
+    kvg_u32 * ramp_pin_slots;
+    kvg_u32 * pin_ramps;
     kvg__color_stops stops;
     kvg__u8_list colors;
     kvg_size colors_dirty_from;
 } kvg__gradient_cache;
 
 #define KVG__CLEAN ((kvg_size)0 - 1)
+#define KVG__GRADIENT_UNPINNED 0xffffffffu
 
 /************** IMAGE ATLAS ****************/
 
@@ -1963,6 +2056,66 @@ typedef struct kvg__scope
     kvg_u32 kind;
 } kvg__scope;
 
+// A stored paint: its pointers aimed at copies here; a gradient's stops
+// are its pinned ramp's (pin).
+typedef struct kvg__stored_paint
+{
+    kvg_paint paint;
+    kvg_transform transform;
+    kvg_tint tint;
+    kvg_bounds_u16 rect;
+    kvg_u32 pin;
+} kvg__stored_paint;
+
+#define KVG__TEXT_STYLE_PAINTS 6u
+#define KVG__TEXT_STYLE_MAX_DASHES 8u
+
+// a text style's slot: its paints (fill, stroke for text, underline, strike),
+// strokes, and the brushes made from them this frame
+typedef struct kvg__text_style_slot
+{
+    kvg_u32 generation;
+    kvg_bool used;
+    kvg__stored_paint paints[KVG__TEXT_STYLE_PAINTS];
+    kvg_stroke strokes[3];
+    float dashes[3][KVG__TEXT_STYLE_MAX_DASHES];
+    kvg_size brushes_epoch;
+    kvg_brush brushes[KVG__TEXT_STYLE_PAINTS];
+} kvg__text_style_slot;
+
+// a glyph's cache: by font, glyph, mask or slug, fill or stroke, strike and
+// stroke style
+typedef struct kvg__glyph_key
+{
+    kvg_u32 font_id;
+    kvg_u32 glyph_id;
+    kvg_u32 kind;
+    kvg_u32 is_stroke;
+    float strike;
+    float width;
+    float miter_limit;
+    kvg_u32 joins_caps;
+} kvg__glyph_key;
+
+static kvg_u32 kvg__glyph_key_hash(const kvg__glyph_key key)
+{
+    return hwds_jenkins32(&key, sizeof(key));
+}
+
+static kvg_bool kvg__glyph_key_equal(const kvg__glyph_key a, const kvg__glyph_key b)
+{
+    return KVG_MEMCMP(&a, &b, sizeof(a)) == 0;
+}
+
+#define HWDS_HM_DECLARATION
+#define HWDS_HM_IMPLEMENTATION
+#define HWDS_NAME kvg__glyph_cache_map
+#define HWDS_KEY kvg__glyph_key
+#define HWDS_VALUE kvg_cache_state
+#define HWDS_HASH kvg__glyph_key_hash
+#define HWDS_EQUAL kvg__glyph_key_equal
+#include "hw_ds.h"
+
 // a cached mask: its mask, generation (in its cache ids) and the frame it
 // was last used
 struct kvg__mask_cache_entry
@@ -2207,6 +2360,13 @@ struct kvg_api
     kvg_cache_state * cache;
     // cached masks (options.max_masks entries): evicted unused for 60 frames
     struct kvg__mask_cache_entry * mask_cache;
+    // text styles (options.max_text_styles slots)
+    kvg__text_style_slot * text_styles;
+    // text: fonts, the builder, the display iterator, cached glyphs
+    scripz_fonts * fonts;
+    scripz_api * text_builder;
+    scripz_display_iter * display_iter;
+    kvg__glyph_cache_map glyphs;
     float cache_strike;
     slugz_api * slug_builder;
     kvg__scopes scopes;
@@ -2535,6 +2695,16 @@ KVG_EXPORT kvg_result kvg_api_init(
     slugz_bundle * slugs_dry = KVG_NULL;
     KVG_ENSURE(slugz_bundle_init(&slugs_dry, &slug_options, 0, KVG_NULL, &memory.slugs_bytes) == slugz_alloc);
     memory.mask_cache_bytes = options2.max_masks * sizeof(struct kvg__mask_cache_entry);
+    memory.text_styles_bytes = options2.max_text_styles * sizeof(kvg__text_style_slot);
+    {
+        scripz_fonts * fonts_dry = KVG_NULL;
+        scripz_api * builder_dry = KVG_NULL;
+        scripz_display_iter * iter_dry = KVG_NULL;
+        KVG_ENSURE(scripz_fonts_init(&fonts_dry, &options2.fonts_options, 0, KVG_NULL, &memory.fonts_bytes) == scripz_alloc);
+        KVG_ENSURE(scripz_api_init(&builder_dry, &options2.text_options, KVG_NULL, 0, KVG_NULL, &memory.text_builder_bytes) == scripz_alloc);
+        KVG_ENSURE(scripz_display_iter_init(&iter_dry, 0, KVG_NULL, &memory.display_iter_bytes) == scripz_alloc);
+        KVG_ENSURE(kvg__glyph_cache_map_init(KVG_NULL, options2.max_glyphs * 2u, options2.max_glyphs, 0, KVG_NULL, &memory.glyphs_bytes) == hwds_alloc);
+    }
     slugz_options builder_options = {0};
     slugz_options_init(&builder_options);
     slugz_api * builder_dry = KVG_NULL;
@@ -2560,6 +2730,16 @@ KVG_EXPORT kvg_result kvg_api_init(
     *required_size += memory.slug_builder_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
     *required_size += memory.mask_cache_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
+    *required_size += memory.text_styles_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
+    *required_size += memory.fonts_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
+    *required_size += memory.text_builder_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
+    *required_size += memory.display_iter_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
+    *required_size += memory.glyphs_bytes;
 
     if (buffer_len < *required_size) return kvg_alloc;
 
@@ -2680,6 +2860,24 @@ KVG_EXPORT kvg_result kvg_api_init(
         (*api)->mask_cache[i] = (struct kvg__mask_cache_entry){ .mask_id = KVG__MASK_CACHE_FREE };
     }
     buffer_offset += memory.mask_cache_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
+
+    (*api)->text_styles = (kvg__text_style_slot *)((mems_ptr)buffer + buffer_offset);
+    KVG_MEMSET((*api)->text_styles, 0, memory.text_styles_bytes);
+    buffer_offset += memory.text_styles_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
+
+    KVG_ENSURE(scripz_fonts_init(&(*api)->fonts, &options2.fonts_options, memory.fonts_bytes, (void *)((mems_ptr)buffer + buffer_offset), &memory.fonts_bytes) == scripz_ok);
+    buffer_offset += memory.fonts_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
+    KVG_ENSURE(scripz_api_init(&(*api)->text_builder, &options2.text_options, (*api)->fonts, memory.text_builder_bytes, (void *)((mems_ptr)buffer + buffer_offset), &memory.text_builder_bytes) == scripz_ok);
+    buffer_offset += memory.text_builder_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
+    KVG_ENSURE(scripz_display_iter_init(&(*api)->display_iter, memory.display_iter_bytes, (void *)((mems_ptr)buffer + buffer_offset), &memory.display_iter_bytes) == scripz_ok);
+    buffer_offset += memory.display_iter_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
+    KVG_ENSURE(kvg__glyph_cache_map_init(&(*api)->glyphs, options2.max_glyphs * 2u, options2.max_glyphs, memory.glyphs_bytes, (void *)((mems_ptr)buffer + buffer_offset), &memory.glyphs_bytes) == hwds_ok);
+    buffer_offset += memory.glyphs_bytes;
     KVG_ASSERT(buffer_offset == *required_size);
 
     if (kvg__device_init(&(*api)->device, &options2) != kvg_ok)
@@ -3044,12 +3242,16 @@ KVG_EXPORT void kvg_bounds_extend_point_in_place(kvg_bounds * bounds, const kvg_
     bounds->max = kvg_point_max(bounds->max, point);
 }
 
+// the box around all four transformed corners (a rotation moves the other two)
 KVG_EXPORT void kvg_bounds_transform_in_place(kvg_bounds * const bounds, const kvg_transform * const transform)
 {
     const kvg_point p0 = kvg_point_transform(bounds->min, transform);
     const kvg_point p1 = kvg_point_transform(bounds->max, transform);
+    const kvg_point p2 = kvg_point_transform((kvg_point){ bounds->min.x, bounds->max.y }, transform);
+    const kvg_point p3 = kvg_point_transform((kvg_point){ bounds->max.x, bounds->min.y }, transform);
 
-    kvg_bounds_init(bounds, p0.x, p0.y, p1.x, p1.y);
+    bounds->min = kvg_point_min(kvg_point_min(p0, p1), kvg_point_min(p2, p3));
+    bounds->max = kvg_point_max(kvg_point_max(p0, p1), kvg_point_max(p2, p3));
 }
 
 KVG_EXPORT void kvg_bounds_inflate_in_place(kvg_bounds * const bounds, const kvg_point point)
@@ -3968,6 +4170,12 @@ KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * const texture)
 #ifndef KVG_OPTIONS_DEFAULT_MAX_MASKS
 #   define KVG_OPTIONS_DEFAULT_MAX_MASKS 256
 #endif
+#ifndef KVG_OPTIONS_DEFAULT_MAX_TEXT_STYLES
+#   define KVG_OPTIONS_DEFAULT_MAX_TEXT_STYLES 64
+#endif
+#ifndef KVG_OPTIONS_DEFAULT_MAX_GLYPHS
+#   define KVG_OPTIONS_DEFAULT_MAX_GLYPHS 2048
+#endif
 #ifndef KVG_OPTIONS_DEFAULT_MASK_ATLAS_WIDTH
 #   define KVG_OPTIONS_DEFAULT_MASK_ATLAS_WIDTH 1024
 #endif
@@ -4003,6 +4211,10 @@ KVG_EXPORT void kvg_options_init(kvg_options * options)
     options->atlas_dimensions.x = options->atlas_dimensions.x == 0 ? KVG_OPTIONS_DEFAULT_ATLAS_WIDTH : options->atlas_dimensions.x;
     options->atlas_dimensions.y = options->atlas_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_ATLAS_HEIGHT : options->atlas_dimensions.y;
     options->max_masks = options->max_masks == 0 ? KVG_OPTIONS_DEFAULT_MAX_MASKS : options->max_masks;
+    options->max_text_styles = options->max_text_styles == 0 ? KVG_OPTIONS_DEFAULT_MAX_TEXT_STYLES : options->max_text_styles;
+    if (!options->fonts_options.is_initialized) scripz_fonts_options_init(&options->fonts_options);
+    if (!options->text_options.is_initialized) scripz_options_init(&options->text_options);
+    options->max_glyphs = options->max_glyphs == 0 ? KVG_OPTIONS_DEFAULT_MAX_GLYPHS : options->max_glyphs;
     options->mask_atlas_dimensions.x = options->mask_atlas_dimensions.x == 0 ? KVG_OPTIONS_DEFAULT_MASK_ATLAS_WIDTH : options->mask_atlas_dimensions.x;
     options->mask_atlas_dimensions.y = options->mask_atlas_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_MASK_ATLAS_HEIGHT : options->mask_atlas_dimensions.y;
     options->max_slug_shapes = options->max_slug_shapes == 0 ? KVG_OPTIONS_DEFAULT_MAX_SLUG_SHAPES : options->max_slug_shapes;
@@ -5154,6 +5366,7 @@ static kvg_result kvg__gradient_cache_init(
     kvg_size required_cache_map_size;
     const kvg_size required_ramp_epochs_size = capacity * sizeof(kvg_size);
     const kvg_size required_ramps_size = capacity * sizeof(kvg__gradient_ramp);
+    const kvg_size required_pins_size = capacity * 3u * sizeof(kvg_u32);
     kvg_size required_stops_size;
     kvg_size required_colors_size;
 
@@ -5188,6 +5401,8 @@ static kvg_result kvg__gradient_cache_init(
     *required_size += required_ramp_epochs_size;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGNOF(kvg__gradient_ramp));
     *required_size += required_ramps_size;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGNOF(kvg_u32));
+    *required_size += required_pins_size;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGNOF(kvg_color_stop));
     *required_size += required_stops_size;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGNOF(kvg_u32));
@@ -5218,6 +5433,17 @@ static kvg_result kvg__gradient_cache_init(
     kvg__gradient_ramp * const ramps = (kvg__gradient_ramp *)((kvg_u8 *)buffer + buffer_offset);
 
     buffer_offset += required_ramps_size;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGNOF(kvg_u32));
+
+    kvg_u32 * const pins = (kvg_u32 *)((kvg_u8 *)buffer + buffer_offset);
+    for (kvg_size i = 0; i < capacity; i++)
+    {
+        pins[i] = 0u;
+        pins[capacity + i] = KVG__GRADIENT_UNPINNED;
+        pins[capacity * 2u + i] = KVG__GRADIENT_UNPINNED;
+    }
+
+    buffer_offset += required_pins_size;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGNOF(kvg_color_stop));
 
     KVG_ENSURE(kvg__color_stops_init(
@@ -5245,6 +5471,9 @@ static kvg_result kvg__gradient_cache_init(
     cache->capacity = capacity;
     cache->ramp_epochs = ramp_epochs;
     cache->ramps = ramps;
+    cache->ramp_pins = pins;
+    cache->ramp_pin_slots = pins + capacity;
+    cache->pin_ramps = pins + capacity * 2u;
 
     return kvg_ok;
 }
@@ -5388,7 +5617,7 @@ static kvg_bool kvg__gradient_cache_maintain(
         const kvg_size ramp_epoch = *(ramp_epochs + i);
         kvg__gradient_ramp * const ramp = ramps + i;
 
-        if (ramp_epoch <= epoch_cutoff)
+        if (ramp_epoch <= epoch_cutoff && cache->ramp_pins[i] == 0u)
         {
             if (removed_count == 0 && colors_offset < cache->colors_dirty_from)
             {
@@ -5416,6 +5645,11 @@ static kvg_bool kvg__gradient_cache_maintain(
 
             *(ramps + ramp_offset) = *ramp;
             *(ramp_epochs + ramp_offset) = ramp_epoch;
+            const kvg_u32 pins = cache->ramp_pins[i];
+            const kvg_u32 slot = cache->ramp_pin_slots[i];
+            cache->ramp_pins[ramp_offset] = pins;
+            cache->ramp_pin_slots[ramp_offset] = slot;
+            if (slot != KVG__GRADIENT_UNPINNED) cache->pin_ramps[slot] = (kvg_u32)ramp_offset;
 
             ramp_offset += 1;
             stops_offset += ramp->stops->len;
@@ -5473,6 +5707,8 @@ static kvg_result kvg__gradient_cache_expand(
 
         cache->ramp_epochs[ramp_index] = cache->epoch;
         cache->ramps[ramp_index] = expansion_ramp;
+        cache->ramp_pins[ramp_index] = 0u;
+        cache->ramp_pin_slots[ramp_index] = KVG__GRADIENT_UNPINNED;
 
         cache->len += 1;
     }
@@ -5487,6 +5723,48 @@ static kvg_result kvg__gradient_cache_expand(
     }
 
     return kvg_ok;
+}
+
+// The ramp of stops pinned (kept through maintenance) and its pin slot,
+// which finds it wherever maintenance moves it. kvg_alloc: no room.
+static kvg_result kvg__gradient_cache_pin(kvg__gradient_cache * const cache, const kvg_stops stops, kvg_u32 * const slot)
+{
+    if (stops.len < 2 || stops.stops == KVG_NULL || stops.stops[0].offset != 0.0f) return kvg_error;
+    if (kvg__gradient_cache_map_get(&cache->map, stops) == KVG_NULL && cache->len >= cache->capacity) return kvg_alloc;
+    KVG_TRY(kvg__gradient_cache_expand(cache, stops, KVG_NULL));
+    const kvg_u32 ramp = *kvg__gradient_cache_map_get(&cache->map, stops);
+    if (cache->ramp_pins[ramp] == 0u)
+    {
+        kvg_u32 free_slot = KVG__GRADIENT_UNPINNED;
+        for (kvg_size i = 0; i < cache->capacity && free_slot == KVG__GRADIENT_UNPINNED; i++)
+        {
+            if (cache->pin_ramps[i] == KVG__GRADIENT_UNPINNED) free_slot = (kvg_u32)i;
+        }
+        if (free_slot == KVG__GRADIENT_UNPINNED) return kvg_alloc;
+        cache->pin_ramps[free_slot] = ramp;
+        cache->ramp_pin_slots[ramp] = free_slot;
+    }
+    cache->ramp_pins[ramp]++;
+    *slot = cache->ramp_pin_slots[ramp];
+    return kvg_ok;
+}
+
+// one pin let go; the last leaves the ramp to age out as usual
+static void kvg__gradient_cache_unpin(kvg__gradient_cache * const cache, const kvg_u32 slot)
+{
+    if (slot == KVG__GRADIENT_UNPINNED) return;
+    const kvg_u32 ramp = cache->pin_ramps[slot];
+    KVG_ASSERT(ramp != KVG__GRADIENT_UNPINNED && cache->ramp_pins[ramp] > 0u);
+    cache->ramp_epochs[ramp] = cache->epoch;
+    if (--cache->ramp_pins[ramp] > 0u) return;
+    cache->ramp_pin_slots[ramp] = KVG__GRADIENT_UNPINNED;
+    cache->pin_ramps[slot] = KVG__GRADIENT_UNPINNED;
+}
+
+// a pin's stops (the cache's, until the next maintenance)
+static kvg_stops kvg__gradient_cache_pinned_stops(const kvg__gradient_cache * const cache, const kvg_u32 slot)
+{
+    return *cache->ramps[cache->pin_ramps[slot]].stops;
 }
 
 /************** IMAGE ATLAS ****************/
@@ -9225,6 +9503,216 @@ KVG_EXPORT kvg_result kvg_draw_path_from_slug(const kvg_slug * const slug)
     return kvg_end_path();
 }
 
+/************** TEXT STYLES ****************/
+
+// ids: slot + 1 in the low 16 bits (0 is no style), generation above
+static kvg__text_style_slot * kvg__text_style_get(kvg_api * const api, const kvg_u32 id)
+{
+    const kvg_u32 slot = id & 0xffffu;
+    if (slot == 0u || slot > api->options.max_text_styles) return KVG_NULL;
+    kvg__text_style_slot * const s = &api->text_styles[slot - 1u];
+    return s->used && s->generation == (id >> 16u) ? s : KVG_NULL;
+}
+
+static kvg_stops * kvg__paint_stops(kvg_paint * const paint)
+{
+    switch (paint->kind)
+    {
+        case kvg_paint_linear_gradient: return &paint->data.linear_gradient.stops;
+        case kvg_paint_radial_gradient: return &paint->data.radial_gradient.stops;
+        case kvg_paint_sweep_gradient: return &paint->data.sweep_gradient.stops;
+        default: return KVG_NULL;
+    }
+}
+
+static const kvg_transform ** kvg__paint_transform(kvg_paint * const paint)
+{
+    switch (paint->kind)
+    {
+        case kvg_paint_linear_gradient: return &paint->data.linear_gradient.transform;
+        case kvg_paint_radial_gradient: return &paint->data.radial_gradient.transform;
+        case kvg_paint_sweep_gradient: return &paint->data.sweep_gradient.transform;
+        case kvg_paint_image: return &paint->data.image.transform;
+        case kvg_paint_texture: return &paint->data.texture.transform;
+        default: return KVG_NULL;
+    }
+}
+
+// a paint copied in (its gradient's ramp pinned); on error nothing is kept
+static kvg_result kvg__stored_paint_set(kvg_api * const api, kvg__stored_paint * const stored, const kvg_paint * const paint)
+{
+    KVG_ENSURE(paint->kind <= kvg_paint_texture);
+    *stored = (kvg__stored_paint){ .paint = *paint, .pin = KVG__GRADIENT_UNPINNED };
+    kvg_paint * const p = &stored->paint;
+    const kvg_transform ** const transform = kvg__paint_transform(p);
+    if (transform != KVG_NULL && *transform != KVG_NULL)
+    {
+        stored->transform = **transform;
+        *transform = &stored->transform;
+    }
+    const kvg_tint ** tint = p->kind == kvg_paint_image ? &p->data.image.tint : p->kind == kvg_paint_texture ? &p->data.texture.tint : KVG_NULL;
+    const kvg_bounds_u16 ** rect = p->kind == kvg_paint_image ? &p->data.image.rect : p->kind == kvg_paint_texture ? &p->data.texture.rect : KVG_NULL;
+    if (tint != KVG_NULL && *tint != KVG_NULL)
+    {
+        stored->tint = **tint;
+        *tint = &stored->tint;
+    }
+    if (rect != KVG_NULL && *rect != KVG_NULL)
+    {
+        stored->rect = **rect;
+        *rect = &stored->rect;
+    }
+    if (p->kind == kvg_paint_texture && p->data.texture.texture == KVG_NULL) return kvg_error;
+    kvg_stops * const stops = kvg__paint_stops(p);
+    if (stops != KVG_NULL)
+    {
+        const kvg_result pinned = kvg__gradient_cache_pin(&api->gradients, *stops, &stored->pin);
+        if (pinned != kvg_ok) return pinned;
+        *stops = (kvg_stops){0};
+    }
+    return kvg_ok;
+}
+
+static void kvg__text_style_release(kvg_api * const api, kvg__text_style_slot * const slot)
+{
+    for (kvg_u32 i = 0; i < KVG__TEXT_STYLE_PAINTS; i++) kvg__gradient_cache_unpin(&api->gradients, slot->paints[i].pin);
+}
+
+// the style's parts copied into the slot; on error the slot keeps nothing
+static kvg_result kvg__text_style_store(kvg_api * const api, kvg__text_style_slot * const slot, const kvg_text_style * const style)
+{
+    const kvg_text_part * const parts[3] = { &style->text, &style->underline, &style->strike };
+    kvg__text_style_slot next = { .generation = slot->generation, .used = kvg_true };
+    for (kvg_u32 i = 0; i < KVG__TEXT_STYLE_PAINTS; i++) next.paints[i].pin = KVG__GRADIENT_UNPINNED;
+    for (kvg_u32 part = 0; part < 3u; part++)
+    {
+        const kvg_text_part * const t = parts[part];
+        if (t->stroke_style.dashes_len > KVG__TEXT_STYLE_MAX_DASHES)
+        {
+            kvg__text_style_release(api, &next);
+            return kvg_error;
+        }
+        next.strokes[part] = t->stroke_style;
+        if (t->stroke_style.dashes_len > 0u)
+        {
+            KVG_MEMCPY(next.dashes[part], t->stroke_style.dashes, t->stroke_style.dashes_len * sizeof(float));
+        }
+        const kvg_paint * const paints[2] = { &t->fill, &t->stroke };
+        for (kvg_u32 k = 0; k < 2u; k++)
+        {
+            const kvg_result stored = kvg__stored_paint_set(api, &next.paints[part * 2u + k], paints[k]);
+            if (stored != kvg_ok)
+            {
+                kvg__text_style_release(api, &next);
+                return stored;
+            }
+        }
+    }
+    *slot = next;
+    // the dashes and paints point into the slot, not into `next`
+    for (kvg_u32 part = 0; part < 3u; part++)
+    {
+        slot->strokes[part].dashes = slot->strokes[part].dashes_len > 0u ? slot->dashes[part] : KVG_NULL;
+    }
+    for (kvg_u32 i = 0; i < KVG__TEXT_STYLE_PAINTS; i++)
+    {
+        kvg__stored_paint * const stored = &slot->paints[i];
+        kvg_paint * const p = &stored->paint;
+        const kvg_transform ** const transform = kvg__paint_transform(p);
+        if (transform != KVG_NULL && *transform != KVG_NULL) *transform = &stored->transform;
+        if (p->kind == kvg_paint_image)
+        {
+            if (p->data.image.tint != KVG_NULL) p->data.image.tint = &stored->tint;
+            if (p->data.image.rect != KVG_NULL) p->data.image.rect = &stored->rect;
+        }
+        if (p->kind == kvg_paint_texture)
+        {
+            if (p->data.texture.tint != KVG_NULL) p->data.texture.tint = &stored->tint;
+            if (p->data.texture.rect != KVG_NULL) p->data.texture.rect = &stored->rect;
+        }
+    }
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_create_text_style(const kvg_text_style * const style, kvg_u32 * const out_id)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, style != KVG_NULL && out_id != KVG_NULL);
+    for (kvg_size i = 0; i < api->options.max_text_styles && i < 0xffffu; i++)
+    {
+        kvg__text_style_slot * const slot = &api->text_styles[i];
+        if (slot->used) continue;
+        const kvg_result stored = kvg__text_style_store(api, slot, style);
+        KVG_ENSURE_GUARD(api, stored, stored == kvg_ok);
+        *out_id = (kvg_u32)(i + 1u) | (slot->generation & 0xffffu) << 16u;
+        return kvg_ok;
+    }
+    KVG_SET_ERROR(api, kvg_alloc);
+}
+
+KVG_EXPORT kvg_result kvg_set_text_style(const kvg_u32 id, const kvg_text_style * const style)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, style != KVG_NULL);
+    kvg__text_style_slot * const slot = kvg__text_style_get(api, id);
+    KVG_ENSURE_GUARD(api, kvg_error, slot != KVG_NULL);
+    // the new paints are pinned before the old ones are let go: a ramp in both stays
+    kvg__text_style_slot old = *slot;
+    const kvg_result stored = kvg__text_style_store(api, slot, style);
+    KVG_ENSURE_GUARD(api, stored, stored == kvg_ok);
+    kvg__text_style_release(api, &old);
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_delete_text_style(const kvg_u32 id)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    kvg__text_style_slot * const slot = kvg__text_style_get(api, id);
+    KVG_ENSURE_GUARD(api, kvg_error, slot != KVG_NULL);
+    kvg__text_style_release(api, slot);
+    const kvg_u32 generation = (slot->generation + 1u) & 0xffffu;
+    *slot = (kvg__text_style_slot){ .generation = generation };
+    return kvg_ok;
+}
+
+// a stored paint as a brush for this frame
+static kvg_result kvg__stored_paint_brush(kvg_api * const api, const kvg__stored_paint * const stored, kvg_brush * const brush)
+{
+    kvg_paint p = stored->paint;
+    kvg_stops * const stops = kvg__paint_stops(&p);
+    if (stops != KVG_NULL) *stops = kvg__gradient_cache_pinned_stops(&api->gradients, stored->pin);
+    switch (p.kind)
+    {
+        case kvg_paint_color: *brush = (kvg_brush){ .kind = kvg_brush_kind_color, .data.color = p.data.color }; return kvg_ok;
+        case kvg_paint_linear_gradient: return kvg_create_linear_gradient_brush(&p.data.linear_gradient, brush);
+        case kvg_paint_radial_gradient: return kvg_create_radial_gradient_brush(&p.data.radial_gradient, brush);
+        case kvg_paint_sweep_gradient: return kvg_create_sweep_gradient_brush(&p.data.sweep_gradient, brush);
+        case kvg_paint_image: return kvg_create_image_brush(&p.data.image, brush);
+        case kvg_paint_texture: return kvg_create_texture_brush(&p.data.texture, brush);
+        default: return kvg_ok;
+    }
+}
+
+// The style's brushes this frame (made once a frame), its slot; NULL for no
+// style (a stale id or 0).
+static const kvg__text_style_slot * kvg__text_style_brushes(kvg_api * const api, const kvg_u32 id)
+{
+    kvg__text_style_slot * const slot = kvg__text_style_get(api, id);
+    if (slot == KVG_NULL) return KVG_NULL;
+    if (slot->brushes_epoch != api->epoch)
+    {
+        for (kvg_u32 i = 0; i < KVG__TEXT_STYLE_PAINTS; i++)
+        {
+            if (kvg__stored_paint_brush(api, &slot->paints[i], &slot->brushes[i]) != kvg_ok) return KVG_NULL;
+        }
+        slot->brushes_epoch = api->epoch;
+    }
+    return slot;
+}
+
 /************** LAYERS AND CLIPS ****************/
 
 // a copy of the current scope, pushed by a layer or clip
@@ -9701,6 +10189,302 @@ KVG_EXPORT kvg_result kvg_release_cache(kvg_cache_state * const state)
     KVG_ENSURE_GUARD(api, kvg_error, state != KVG_NULL);
     kvg__api_cache_free(api, state);
     return kvg_ok;
+}
+
+/************** TEXT ****************/
+
+KVG_EXPORT kvg_result kvg_add_font(const void * const ttf, const kvg_size ttf_len)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, ttf != KVG_NULL);
+    KVG_ENSURE_GUARD(api, kvg_error, scripz_fonts_add_font(api->fonts, ttf_len, ttf) == scripz_ok);
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_set_default_font_family(const char * const name)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, name != KVG_NULL);
+    KVG_ENSURE_GUARD(api, kvg_error, scripz_fonts_set_default_family(api->fonts, name) == scripz_ok);
+    return kvg_ok;
+}
+
+KVG_EXPORT scripz_api * kvg_get_text_builder(void)
+{
+    kvg_api * const api = kvg_get_api();
+    return api == KVG_NULL ? KVG_NULL : api->text_builder;
+}
+
+// the glyph's outline, in font units (y up), into the path being built;
+// kvg_false for a glyph without one
+static kvg_bool kvg__text_outline(const stbtt_fontinfo * const info, const kvg_u32 glyph_id)
+{
+    stbtt_vertex * verts = KVG_NULL;
+    const int n = stbtt_GetGlyphShape(info, (int)glyph_id, &verts);
+    kvg_bool open = kvg_false;
+    for (int i = 0; i < n; i++)
+    {
+        const stbtt_vertex v = verts[i];
+        switch (v.type)
+        {
+            case STBTT_vmove:
+                if (open) kvg_close();
+                kvg_move_to((float)v.x, (float)v.y);
+                open = kvg_true;
+                break;
+            case STBTT_vline: kvg_line_to((float)v.x, (float)v.y); break;
+            case STBTT_vcurve: kvg_quad_to((float)v.cx, (float)v.cy, (float)v.x, (float)v.y); break;
+            case STBTT_vcubic: kvg_cubic_to((float)v.cx, (float)v.cy, (float)v.cx1, (float)v.cy1, (float)v.x, (float)v.y); break;
+            default: break;
+        }
+    }
+    if (open) kvg_close();
+    if (verts != KVG_NULL) stbtt_FreeShape(info, verts);
+    return n > 0;
+}
+
+// a glyph's cache state, found or made
+static kvg_cache_state * kvg__glyph_cache(kvg_api * const api, const kvg__glyph_key key)
+{
+    kvg__glyph_cache_map_gop_result gop;
+    if (kvg__glyph_cache_map_get_or_put(&api->glyphs, key, &gop) != hwds_ok)
+    {
+        // full: start over (the dropped masks age out of the mask cache)
+        kvg__glyph_cache_map_reset(&api->glyphs);
+        if (kvg__glyph_cache_map_get_or_put(&api->glyphs, key, &gop) != hwds_ok) return KVG_NULL;
+    }
+    if (!gop.found_existing) *gop.value = (kvg_cache_state){0};
+    return gop.value;
+}
+
+// The scope's fill and stroke set to a text style's part (0 text, 1
+// underline, 2 strike); no style leaves the scope's.
+static void kvg__text_part_scope(kvg__scope * const scope, const kvg__text_style_slot * const style, const kvg_u32 part)
+{
+    if (style == KVG_NULL) return;
+    const kvg_bool fill = style->paints[part * 2u].paint.kind != kvg_paint_none;
+    const kvg_bool stroke = style->paints[part * 2u + 1u].paint.kind != kvg_paint_none;
+    scope->fill = fill ? kvg_fill_non_zero : kvg_fill_none;
+    scope->brushes[0] = style->brushes[part * 2u];
+    scope->stroke = stroke ? style->strokes[part] : (kvg_stroke){0};
+    scope->brushes[1] = style->brushes[part * 2u + 1u];
+}
+
+static kvg_bool kvg__transform_bitmap_allowed(const kvg_transform * const t)
+{
+    return t->c[0] > 0.0f && t->c[3] > 0.0f && fabsf(t->c[1]) <= 1e-6f && fabsf(t->c[2]) <= 1e-6f;
+}
+
+// A glyph at (x, y) (its pen, text pixels), font units scaled by scale:
+// its fill and outline from masks (an axis-aligned transform: crisp at
+// the strike), else a slug (fill) and a path (outline).
+static kvg_result kvg__text_glyph(
+    kvg_api * const api,
+    const stbtt_fontinfo * const info,
+    const kvg_u32 font_id,
+    const kvg_u32 glyph_id,
+    const float scale,
+    const float x, const float y
+)
+{
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    const kvg_bool fill = scope->fill != kvg_fill_none;
+    const kvg_bool stroke = kvg__scope_has_stroke(scope);
+    if (!fill && !stroke) return kvg_ok;
+
+    // font units (y up) to text pixels (y down)
+    kvg_transform place;
+    kvg_transform_init_translate(&place, x, y);
+    kvg_transform_mul(&place, &(kvg_transform){ { scale, 0.0f, 0.0f, -scale, 0.0f, 0.0f } });
+    const kvg_bool masks = kvg__transform_bitmap_allowed(&scope->transform);
+    const float strike = kvg__cache_strike(&scope->transform, scale);
+
+    if (fill)
+    {
+        const kvg_cache_kind kind = masks ? kvg_cache_mask : kvg_cache_slug;
+        const kvg__glyph_key key = { .font_id = font_id, .glyph_id = glyph_id, .kind = kind, .strike = masks ? strike : 0.0f };
+        kvg_cache_state * const state = kvg__glyph_cache(api, key);
+        KVG_ENSURE_GUARD(api, kvg_alloc, state != KVG_NULL);
+        const kvg_fill_kind fill_kind = scope->fill;
+        scope->fill = kvg_fill_non_zero;
+        if (kvg__api_cache_begin(kind, scale, state, kvg_false))
+        {
+            kvg__text_outline(info, glyph_id);
+            KVG_TRY(kvg_end_path());
+        }
+        KVG_TRY(kvg_draw_cache(&(kvg_cache){ .transform = &place, .state = state }));
+        scope->fill = fill_kind;
+    }
+    if (stroke)
+    {
+        // the outline's width in font units
+        const kvg_stroke style = scope->stroke;
+        kvg_stroke font_style = style;
+        font_style.width = style.width / scale;
+        if (masks)
+        {
+            const kvg__glyph_key key = {
+                .font_id = font_id, .glyph_id = glyph_id, .kind = kvg_cache_mask, .is_stroke = 1u, .strike = strike,
+                .width = font_style.width, .miter_limit = style.miter_limit,
+                .joins_caps = style.join | style.start_cap << 8u | style.end_cap << 16u,
+            };
+            kvg_cache_state * const state = kvg__glyph_cache(api, key);
+            KVG_ENSURE_GUARD(api, kvg_alloc, state != KVG_NULL);
+            scope->stroke = font_style;
+            if (kvg__api_cache_begin(kvg_cache_mask, scale, state, kvg_true))
+            {
+                kvg__text_outline(info, glyph_id);
+                KVG_TRY(kvg_end_path());
+            }
+            scope->stroke = style;
+            KVG_TRY(kvg_draw_cache(&(kvg_cache){ .transform = &place, .state = state }));
+        }
+        else
+        {
+            KVG_TRY(kvg_begin_path());
+            kvg__scope * const path = kvg__api_get_current_scope();
+            path->fill = kvg_fill_none;
+            path->stroke = font_style;
+            kvg_transform_mul(&path->transform, &place);
+            kvg__text_outline(info, glyph_id);
+            KVG_TRY(kvg_end_path());
+        }
+    }
+    return kvg_ok;
+}
+
+// an underline or strikethrough run: merged across segments while its style
+// and line stay the same
+typedef struct kvg__text_decoration
+{
+    kvg_bool active;
+    kvg_u32 tag;
+    float x0, x1, y, size;
+} kvg__text_decoration;
+
+static kvg_result kvg__text_decoration_flush(kvg_api * const api, kvg__text_decoration * const d, const kvg_u32 part)
+{
+    if (!d->active) return kvg_ok;
+    d->active = kvg_false;
+    if (!(d->x1 > d->x0) || !(d->size > 0.0f)) return kvg_ok;
+    KVG_TRY(kvg_push_scope());
+    kvg__text_part_scope(kvg__api_get_current_scope(), kvg__text_style_brushes(api, d->tag), part);
+    const kvg_result drawn = kvg__api_rect(api, d->x0, d->y, d->x1 - d->x0, d->size, kvg_false);
+    KVG_TRY(kvg_pop_scope());
+    return drawn;
+}
+
+static kvg_result kvg__text_decoration_feed(
+    kvg_api * const api,
+    kvg__text_decoration * const d,
+    const kvg_u32 part,
+    const kvg_bool on,
+    const kvg_u32 tag,
+    const float x0, const float x1,
+    const float y, const float size
+)
+{
+    if (on && size > 0.0f && d->active && d->tag == tag && d->y == y && d->size == size)
+    {
+        d->x1 = x1;
+        return kvg_ok;
+    }
+    KVG_TRY(kvg__text_decoration_flush(api, d, part));
+    if (on && size > 0.0f) *d = (kvg__text_decoration){ kvg_true, tag, x0, x1, y, size };
+    return kvg_ok;
+}
+
+static kvg_result kvg__text_segment_decorations(
+    kvg_api * const api,
+    kvg__text_decoration * const underline,
+    kvg__text_decoration * const strike,
+    const scripz_display_segment * const segment,
+    const float line_y,
+    const float x0, const float x1
+)
+{
+    KVG_TRY(kvg__text_decoration_feed(
+        api, underline, 1u, (segment->flags & scripz_run_flag_underline) != 0u, segment->tag,
+        x0, x1, line_y + segment->underline_y, segment->underline_size
+    ));
+    return kvg__text_decoration_feed(
+        api, strike, 2u, (segment->flags & scripz_run_flag_strike) != 0u, segment->tag,
+        x0, x1, line_y + segment->strike_y, segment->strike_size
+    );
+}
+
+KVG_EXPORT kvg_result kvg_draw_text(
+    const scripz_text * const text,
+    const float at_x, const float at_y,
+    const kvg_anchor anchor,
+    const scripz_align align
+)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ENSURE_GUARD(api, kvg_error, text != KVG_NULL && anchor <= kvg_anchor_bottom_right);
+
+    float width = 0.0f, height = 0.0f;
+    KVG_ENSURE_GUARD(api, kvg_error, scripz_text_measure(text, &width, &height) == scripz_ok);
+    const float fx = (float)(anchor % 3u) * 0.5f;
+    const float fy = (float)(anchor / 3u) * 0.5f;
+    const float x = at_x - width * fx;
+    const float y = at_y - height * fy;
+    KVG_ENSURE_GUARD(api, kvg_error, scripz_display_iter_begin(api->display_iter, text, align) == scripz_ok);
+
+    kvg__text_decoration underline = {0}, strike = {0};
+    scripz_display_line line = {0};
+    scripz_display_segment segment = { .id = (scripz_u32)-1 };
+    stbtt_fontinfo * info = KVG_NULL;
+    float pen_x = 0.0f;
+    kvg_bool scoped = kvg_false;
+    scripz_display display;
+    while (scripz_display_iter_next(api->display_iter, &display))
+    {
+        switch (display.kind)
+        {
+            case scripz_display_kind_line:
+                if (segment.id != (scripz_u32)-1)
+                {
+                    KVG_TRY(kvg__text_segment_decorations(api, &underline, &strike, &segment, y + line.y, x + segment.x, pen_x - line.trailing));
+                }
+                KVG_TRY(kvg__text_decoration_flush(api, &underline, 1u));
+                KVG_TRY(kvg__text_decoration_flush(api, &strike, 2u));
+                line = display.data.line;
+                segment.id = (scripz_u32)-1;
+                break;
+            case scripz_display_kind_segment:
+                if (segment.id != (scripz_u32)-1)
+                {
+                    KVG_TRY(kvg__text_segment_decorations(api, &underline, &strike, &segment, y + line.y, x + segment.x, x + display.data.segment.x));
+                }
+                segment = display.data.segment;
+                KVG_ENSURE_GUARD(api, kvg_error, scripz_fonts_get_font_info(api->fonts, segment.font_id, &info) == scripz_ok);
+                // the segment's style for its glyphs
+                if (scoped) KVG_TRY(kvg_pop_scope());
+                KVG_TRY(kvg_push_scope());
+                scoped = kvg_true;
+                kvg__text_part_scope(kvg__api_get_current_scope(), kvg__text_style_brushes(api, segment.tag), 0u);
+                break;
+            case scripz_display_kind_glyph:
+            {
+                const scripz_display_glyph glyph = display.data.glyph;
+                KVG_TRY(kvg__text_glyph(api, info, segment.font_id, glyph.id, segment.scale, x + glyph.x + glyph.offset_x, y + glyph.y + glyph.offset_y));
+                pen_x = x + glyph.x + glyph.advance_x;
+            } break;
+            default: break;
+        }
+    }
+    if (scoped) KVG_TRY(kvg_pop_scope());
+    if (segment.id != (scripz_u32)-1)
+    {
+        KVG_TRY(kvg__text_segment_decorations(api, &underline, &strike, &segment, y + line.y, x + segment.x, pen_x - line.trailing));
+    }
+    KVG_TRY(kvg__text_decoration_flush(api, &underline, 1u));
+    return kvg__text_decoration_flush(api, &strike, 2u);
 }
 
 // the rect made transparent, in draw order: a clip whose compose is clear

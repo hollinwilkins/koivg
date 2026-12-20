@@ -8,11 +8,15 @@
 #define HWDS_IMPLEMENTATION
 #define HWRP_IMPLEMENTATION
 #define SLUGZ_IMPLEMENTATION
+#define SCRIPZ_IMPLEMENTATION
+#define KB_TEXT_SHAPE_IMPLEMENTATION
+#define STB_TRUETYPE_IMPLEMENTATION
 
 #include "koivg.h"
 
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 // The fast path's draw (kvg__strip_vs, kvg__strip_fs, kvg__device_draw):
 // frames run on the device from the scans to the strips, then draw one
@@ -2046,6 +2050,118 @@ void test_cache(void)
     TEST_ASSERT_EQUAL(kvg_cache_none, fill.kind);
 }
 
+/************** text ****************/
+
+static void * read_asset(const char * const name, kvg_size * const len)
+{
+    // next to this file
+    char path[1024];
+    const char * const file = __FILE__;
+    const char * const slash = strrchr(file, '/');
+    snprintf(path, sizeof(path), "%.*s/assets/%s", (int)(slash != KVG_NULL ? slash - file : 1), slash != KVG_NULL ? file : ".", name);
+    FILE * const f = fopen(path, "rb");
+    TEST_ASSERT_NOT_NULL_MESSAGE(f, path);
+    fseek(f, 0, SEEK_END);
+    *len = (kvg_size)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    void * const data = malloc(*len);
+    TEST_ASSERT_EQUAL(*len, fread(data, 1, *len, f));
+    fclose(f);
+    return data;
+}
+
+static kvg_u32 count_pixels(const float * const pixels, const int x0, const int y0, const int x1, const int y1, const float r, const float g, const float b)
+{
+    kvg_u32 n = 0;
+    for (int y = y0; y < y1; y++)
+    {
+        for (int x = x0; x < x1; x++)
+        {
+            const float * const p = &pixels[((size_t)y * target_w + x) * 4];
+            if (p[3] > 0.5f && fabsf(p[0] - r) < 0.2f && fabsf(p[1] - g) < 0.2f && fabsf(p[2] - b) < 0.2f) n++;
+        }
+    }
+    return n;
+}
+
+// Text: a span with a style (red glyphs, a green underline), a span with
+// none (the scope's blue fill); upright (glyph masks) and rotated (slugs).
+void test_text(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    kvg_size len;
+    void * const ttf = read_asset("fonts/IBM_Plex_Mono/IBMPlexMono-Regular.ttf", &len);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_add_font(ttf, len));
+    free(ttf);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_default_font_family("IBM Plex Mono"));
+
+    kvg_u32 style;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_text_style(&(kvg_text_style){
+        .text = { .fill = { .kind = kvg_paint_color, .data.color = rgba(1.0f, 0.0f, 0.0f, 1.0f) } },
+        .underline = { .fill = { .kind = kvg_paint_color, .data.color = rgba(0.0f, 1.0f, 0.0f, 1.0f) } },
+    }, &style));
+    // outlined, not filled
+    kvg_u32 outline;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_text_style(&(kvg_text_style){
+        .text = {
+            .stroke = { .kind = kvg_paint_color, .data.color = rgba(1.0f, 0.0f, 1.0f, 1.0f) },
+            .stroke_style = { .width = 2.0f, .join = kvg_join_round },
+        },
+    }, &outline));
+
+    scripz_size required = 0;
+    scripz_text * text = KVG_NULL;
+    TEST_ASSERT_EQUAL(scripz_alloc, scripz_text_init(&text, 64 * 1024, 0, KVG_NULL, &required));
+    void * const text_buffer = malloc(required);
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_init(&text, 64 * 1024, required, text_buffer, &required));
+    scripz_api * const sz = kvg_get_text_builder();
+    TEST_ASSERT_NOT_NULL(sz);
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_size(sz, 40.0f));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_push_scope(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_tag(sz, style));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_underline(sz, scripz_true));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, "HI"));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_pop_scope(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, " ok"));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_push_scope(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_tag(sz, outline));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, " W"));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_pop_scope(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_end(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_flow(text, 0.0f));
+
+    no_stroke();
+    fill_with(rgba(0.0f, 0.0f, 1.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_text(text, 10.0f, 10.0f, kvg_anchor_top_left, scripz_align_left));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(180.0f, 140.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_rotate(0.3f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_text(text, 0.0f, 0.0f, kvg_anchor_center, scripz_align_left));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+
+    float * const pixels = read_target();
+    // upright: red "HI", a green underline under it, blue "ok"
+    const kvg_u32 red = count_pixels(pixels, 0, 0, 220, 80, 1.0f, 0.0f, 0.0f);
+    const kvg_u32 green = count_pixels(pixels, 0, 0, 220, 80, 0.0f, 1.0f, 0.0f);
+    const kvg_u32 blue = count_pixels(pixels, 0, 0, 220, 80, 0.0f, 0.0f, 1.0f);
+    const kvg_u32 magenta = count_pixels(pixels, 0, 0, 220, 80, 1.0f, 0.0f, 1.0f);
+    TEST_ASSERT_TRUE(red > 150u);
+    TEST_ASSERT_TRUE(green > 30u);
+    TEST_ASSERT_TRUE(blue > 150u);
+    TEST_ASSERT_TRUE(magenta > 60u);
+    // rotated: the same colors through slugs (fills) and paths (outlines)
+    TEST_ASSERT_TRUE(count_pixels(pixels, 60, 80, 320, 200, 1.0f, 0.0f, 0.0f) > 150u);
+    TEST_ASSERT_TRUE(count_pixels(pixels, 60, 80, 320, 200, 0.0f, 0.0f, 1.0f) > 150u);
+    TEST_ASSERT_TRUE(count_pixels(pixels, 60, 80, 320, 200, 1.0f, 0.0f, 1.0f) > 60u);
+    free(pixels);
+    free(text_buffer);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
 // Coarse over several bins (KVG__BIN_TILES_X x KVG__BIN_TILES_Y wide tiles)
 // and chunks of draws: translucent shapes everywhere, hundreds piled on one
 // spot (their wide tiles' commands jump to more words, and those grow), and
@@ -2225,6 +2341,7 @@ int main(void)
         RUN_TEST(test_render_targets);
         RUN_TEST(test_end_frame_targets);
         RUN_TEST(test_cache);
+        RUN_TEST(test_text);
         RUN_TEST(test_coarse_one_texture);
         RUN_TEST(test_end_frame_coarse_reruns);
         RUN_TEST(test_analytic_takes_no_alphas);

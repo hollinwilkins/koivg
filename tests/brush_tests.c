@@ -8,6 +8,9 @@
 #define HWDS_IMPLEMENTATION
 #define HWRP_IMPLEMENTATION
 #define SLUGZ_IMPLEMENTATION
+#define SCRIPZ_IMPLEMENTATION
+#define KB_TEXT_SHAPE_IMPLEMENTATION
+#define STB_TRUETYPE_IMPLEMENTATION
 
 #include "koivg.h"
 
@@ -701,6 +704,101 @@ void test_indexed_brush_with_opacity_adds_a_word(void)
     TEST_ASSERT_EQUAL_UINT32(0, paint_at(2));
 }
 
+/************** text styles ****************/
+
+static kvg_color_stop style_green_white[] = {
+    { .offset = 0.0f, .color = { .s = { 0.0f, 1.0f, 0.0f, 1.0f } } },
+    { .offset = 1.0f, .color = { .s = { 1.0f, 1.0f, 1.0f, 1.0f } } },
+};
+
+static kvg_paint gradient_paint(kvg_color_stop * const stops, const kvg_transform * const transform)
+{
+    return (kvg_paint){
+        .kind = kvg_paint_linear_gradient,
+        .data.linear_gradient = {
+            .transform = transform,
+            .stops = { .len = 2, .stops = stops },
+            .line = { { 0.0f, 0.0f }, { 10.0f, 0.0f } },
+        },
+    };
+}
+
+static void frames(const int n)
+{
+    for (int i = 0; i < n; i++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    }
+}
+
+// A text style keeps its paints (copies of what pointed elsewhere) and pins
+// its gradients' ramps: maintenance keeps them while it uses them, and lets
+// them go after it changes or is deleted.
+void test_text_style_pins_its_gradients(void)
+{
+    kvg_transform moved = KVG_IDENTITY;
+    kvg_transform_init_translate(&moved, 5.0f, 0.0f);
+    kvg_text_style style = {
+        .text = { .fill = gradient_paint(red_blue, &moved) },
+        .underline = { .fill = { .kind = kvg_paint_color, .data.color = rgba(0, 0, 1, 1) } },
+    };
+    kvg_u32 id;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_text_style(&style, &id));
+    TEST_ASSERT_NOT_EQUAL(0u, id & 0xffffu);
+    moved.c[4] = 99.0f;
+    TEST_ASSERT_EQUAL(1, api->gradients.len);
+
+    // a hundred and thirty frames: its ramp stays, an unpinned one goes
+    kvg_brush unused;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_linear_gradient_brush(&(kvg_linear_gradient){
+        .stops = { .len = 2, .stops = style_green_white }, .line = { { 0, 0 }, { 1, 0 } } }, &unused));
+    TEST_ASSERT_EQUAL(2, api->gradients.len);
+    frames(130);
+    TEST_ASSERT_EQUAL(1, api->gradients.len);
+    TEST_ASSERT_NOT_NULL(kvg__gradient_cache_map_get(&api->gradients.map, (kvg_stops){ .len = 2, .stops = red_blue }));
+
+    // this frame's brushes: the gradient's, made with its copied transform
+    const kvg__text_style_slot * const slot = kvg__text_style_brushes(api, id);
+    TEST_ASSERT_NOT_NULL(slot);
+    TEST_ASSERT_EQUAL(kvg_brush_kind_index, slot->brushes[0].kind);
+    TEST_ASSERT_EQUAL_FLOAT(5.0f, slot->paints[0].transform.c[4]);
+    TEST_ASSERT_EQUAL(kvg_brush_kind_color, slot->brushes[4].kind);
+    TEST_ASSERT_NULL(kvg__text_style_brushes(api, 0u));
+
+    // changed to another gradient: the first is let go, the second kept
+    style.text.fill = gradient_paint(style_green_white, KVG_NULL);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_text_style(id, &style));
+    frames(130);
+    TEST_ASSERT_EQUAL(1, api->gradients.len);
+    TEST_ASSERT_NOT_NULL(kvg__gradient_cache_map_get(&api->gradients.map, (kvg_stops){ .len = 2, .stops = style_green_white }));
+
+    // deleted: its id goes stale, its ramp ages out
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_delete_text_style(id));
+    TEST_ASSERT_NULL(kvg__text_style_brushes(api, id));
+    TEST_ASSERT_EQUAL(kvg_error, kvg_set_text_style(id, &style));
+    api->last_error = kvg_ok;
+    frames(130);
+    TEST_ASSERT_EQUAL(0, api->gradients.len);
+
+    // the slot's next style has a new id
+    kvg_u32 again;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_text_style(&style, &again));
+    TEST_ASSERT_EQUAL(id & 0xffffu, again & 0xffffu);
+    TEST_ASSERT_NOT_EQUAL(id, again);
+}
+
+// a style that can't pin (bad stops) keeps nothing
+void test_text_style_rejects_bad_stops(void)
+{
+    kvg_color_stop one[] = { { .offset = 0.0f, .color = { .s = { 1, 1, 1, 1 } } } };
+    const kvg_text_style style = { .text = { .fill = { .kind = kvg_paint_linear_gradient, .data.linear_gradient = { .stops = { .len = 1, .stops = one } } } } };
+    kvg_u32 id;
+    TEST_ASSERT_EQUAL(kvg_error, kvg_create_text_style(&style, &id));
+    api->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(0, api->gradients.len);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -731,6 +829,8 @@ int main(void)
     RUN_TEST(test_scheduler_first_texture_span_starts_at_draw_zero);
 
     RUN_TEST(test_indexed_brush_with_opacity_adds_a_word);
+    RUN_TEST(test_text_style_pins_its_gradients);
+    RUN_TEST(test_text_style_rejects_bad_stops);
 
     return UNITY_END();
 }
