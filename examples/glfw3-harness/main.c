@@ -876,6 +876,15 @@ int main(int argc, char ** argv)
         .backend = harness_cpu ? kvg_backend_cpu : kvg_backend_koi,
         // the CPU's frame work: Paris 30k's batches and strips
         .cpu_frame_capacity = harness_cpu ? (kvg_size)1024 * 1024 * 1024 : 0,
+        // the noto scenes: Noto Color Emoji (24 MB), its glyphs' scenes and
+        // their gradients
+        .fonts_options = { .capacity = (scripz_size)64 << 20 },
+        .gradients_capacity = 8192,
+        .gradient_color_stops_capacity = 1u << 17,
+        .gradient_colors_capacity = (kvg_size)16 << 20,
+        .max_color_glyphs = 4096,
+        .max_color_scenes = 4096,
+        .color_scenes_capacity = (kvg_size)64 << 20,
     };
     kvg_api * api = NULL;
     if (kvg_api_init_alloc(&api, &options, &mems_system_allocator) != kvg_ok)

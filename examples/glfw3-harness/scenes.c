@@ -952,6 +952,105 @@ static void scene_colr_turned(const float t)
     colr_turn = 0.0f;
 }
 
+// Noto Color Emoji (COLRv1): its single-codepoint color glyphs (those its
+// cmap maps to a glyph with color), as texts at three sizes
+#define NOTO_MAX 2048
+static kvg_u32 noto_codepoints[NOTO_MAX];
+static kvg_size noto_n;
+static scripz_text * noto_texts[3][NOTO_MAX];
+static const float noto_sizes[3] = { 24.0f, 96.0f, 48.0f };
+
+static kvg_bool noto_text(scripz_text ** const text, const kvg_u32 c, const float size)
+{
+    if (scripz_text_init_alloc(text, 4096, &mems_system_allocator) != scripz_ok) return kvg_false;
+    char utf8[5] = {0};
+    if (c < 0x800) { utf8[0] = (char)(0xC0 | (c >> 6)); utf8[1] = (char)(0x80 | (c & 0x3F)); }
+    else if (c < 0x10000) { utf8[0] = (char)(0xE0 | (c >> 12)); utf8[1] = (char)(0x80 | ((c >> 6) & 0x3F)); utf8[2] = (char)(0x80 | (c & 0x3F)); }
+    else
+    {
+        utf8[0] = (char)(0xF0 | (c >> 18));
+        utf8[1] = (char)(0x80 | ((c >> 12) & 0x3F));
+        utf8[2] = (char)(0x80 | ((c >> 6) & 0x3F));
+        utf8[3] = (char)(0x80 | (c & 0x3F));
+    }
+    scripz_api * const sz = kvg_get_text_builder();
+    scripz_begin(sz, *text);
+    scripz_set_family(sz, "Noto Color Emoji");
+    scripz_set_size(sz, size);
+    scripz_write(sz, utf8);
+    return scripz_end(sz) == scripz_ok && scripz_text_flow(*text, 1000.0f) == scripz_ok;
+}
+
+static kvg_bool noto_init(void)
+{
+    if (noto_n > 0) return kvg_true;
+    FILE * const file = fopen("tests/assets/fonts/noto-color-emoji/NotoColorEmoji-COLRv1.ttf", "rb");
+    if (file == KVG_NULL) return kvg_false;
+    fseek(file, 0, SEEK_END);
+    const long size = ftell(file);
+    fseek(file, 0, SEEK_SET);
+    void * const ttf = malloc((size_t)size);
+    const kvg_bool read = ttf != KVG_NULL && fread(ttf, (size_t)size, 1, file) == 1;
+    fclose(file);
+    hwotf_font font;
+    kvg_bool ok = read && hwotf_font_init(&font, ttf, (hwotf_size)size, 0) == hwotf_ok;
+    for (kvg_u32 c = 0x80; ok && c < 0x110000 && noto_n < NOTO_MAX; c++)
+    {
+        const hwotf_u32 glyph = hwotf_glyph_index(&font, c);
+        if (glyph != 0 && hwotf_glyph_has_color(&font, glyph)) noto_codepoints[noto_n++] = c;
+    }
+    ok = ok && kvg_add_font(ttf, (kvg_size)size) == kvg_ok;
+    free(ttf);
+    for (kvg_size i = 0; ok && i < noto_n; i++)
+    {
+        for (int k = 0; ok && k < 3; k++) ok = noto_text(&noto_texts[k][i], noto_codepoints[i], noto_sizes[k]);
+    }
+    if (!ok) noto_n = 0;
+    return ok && noto_n > 0;
+}
+
+// size k's glyphs (every step-th) in cols x cols cells, turned about them
+static void noto_grid(const int k, const kvg_size step, const int cols, const float turn)
+{
+    fill_with(kvg_fill_non_zero, rgba(1, 1, 1, 1));
+    kvg_draw_rect(0, 0, HARNESS_SIZE, HARNESS_SIZE);
+    if (!noto_init()) return;
+    const float cell = (float)HARNESS_SIZE / (float)cols;
+    const float size = noto_sizes[k];
+    kvg_push_scope();
+    kvg_set_fill_color(rgba(0, 0, 0, 1));
+    for (kvg_size i = 0, n = 0; i < noto_n && n < (kvg_size)(cols * cols); i += step, n++)
+    {
+        kvg_push_scope();
+        kvg_translate((float)(n % (kvg_size)cols) * cell + cell * 0.5f, (float)(n / (kvg_size)cols) * cell + cell * 0.5f);
+        kvg_rotate(turn);
+        kvg_draw_text(noto_texts[k][i], -size * 0.5f, -size * 0.5f, kvg_anchor_top_left, scripz_align_margin_left);
+        kvg_pop_scope();
+    }
+    kvg_pop_scope();
+}
+
+// all of them at 24 px
+static void scene_noto(const float t)
+{
+    (void)t;
+    noto_grid(0, 1, 39, 0.0f);
+}
+
+// every 14th at 96 px: their gradients and fine shapes
+static void scene_noto_large(const float t)
+{
+    (void)t;
+    noto_grid(1, 14, 10, 0.0f);
+}
+
+// every 6th at 48 px, turned
+static void scene_noto_turned(const float t)
+{
+    (void)t;
+    noto_grid(2, 6, 17, 0.3f);
+}
+
 const harness_scene harness_scenes[] = {
     { "blend", "translucent rectangles in draw order", scene_blend },
     { "stars", "nonzero and even-odd stars (spinning)", scene_stars },
@@ -970,6 +1069,9 @@ const harness_scene harness_scenes[] = {
     { "colr", "COLRv1 test glyphs (Google color-fonts), from their scenes", scene_colr },
     { "colr-bitmaps", "COLRv1 test glyphs from color atlas bitmaps (quarter pixel phases)", scene_colr_bitmaps },
     { "colr-turned", "COLRv1 test glyphs turned: from their scenes", scene_colr_turned },
+    { "noto", "Noto Color Emoji (COLRv1): every single-codepoint emoji at 24 px", scene_noto },
+    { "noto-large", "Noto Color Emoji: every 14th at 96 px", scene_noto_large },
+    { "noto-turned", "Noto Color Emoji: every 6th at 48 px, turned", scene_noto_turned },
     { "layers", "layers: every mix and compose mode, opacity, color filters, path and rect clips", scene_layers },
     { "layers-mix", "layers: the mix modes", scene_layers_mix },
     { "layers-compose", "layers: the compose modes", scene_layers_compose },

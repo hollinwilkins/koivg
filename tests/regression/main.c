@@ -386,7 +386,15 @@ static kvg_api * start_api(const runner * const r, const kvg_u32 size)
         .max_filter_layers = 16,
         .backend = r->cpu ? kvg_backend_cpu : kvg_backend_koi,
         .cpu_frame_capacity = r->cpu ? (kvg_size)512 * 1024 * 1024 : 0,
-        .fonts_options = { .capacity = (kvg_size)64 * 1024 * 1024 },
+        // the text scenes' fonts, and Noto Color Emoji (24 MB): its glyphs'
+        // scenes and their gradients
+        .fonts_options = { .capacity = (kvg_size)128 * 1024 * 1024 },
+        .gradients_capacity = 8192,
+        .gradient_color_stops_capacity = 1u << 17,
+        .gradient_colors_capacity = (kvg_size)16 * 1024 * 1024,
+        .max_color_glyphs = 4096,
+        .max_color_scenes = 4096,
+        .color_scenes_capacity = (kvg_size)64 * 1024 * 1024,
         // the text scenes: three scripts at eight sizes, a mask a glyph and size
         .max_masks = 4096,
         .max_glyphs = 8192,
