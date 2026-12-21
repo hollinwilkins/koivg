@@ -11,7 +11,7 @@
 //                     window closes; headless default 1)
 //   --out DIR         after the last frame, write each scene's backing
 //                     texture as DIR/<scene>.png
-//   --policy next-frame|rerun
+//   --policy next-frame|rerun|none
 //                     kvg's overflow policy (windowed default next-frame,
 //                     headless default rerun, so every saved frame is whole)
 //   --format rgba16f|rgba8|rgba8_srgb
@@ -21,11 +21,16 @@
 //                     tests/assets/svg/Ghostscript_Tiger.svg)
 //   --svg-size S      draw the SVG's (0, 0) to (S, S) (an SVG without a
 //                     viewBox, like Paris 30k: 1096.25)
-//   --bench N         headless: after 30 frames to warm up, time N frames
-//                     and print the median encode (kvg_begin_frame to the
-//                     scene drawn) and submit + GPU (kvg_end_frame, then
-//                     koi_device_synchronize; of it, submit: kvg_end_frame)
-//                     times; overflow policy next-frame
+//   --bench N         headless: after 30 frames to warm up, time N frames,
+//                     2 in flight (nothing waits for a frame's GPU work but
+//                     the frame two later), and print the median encode
+//                     (kvg_begin_frame to the scene drawn) and submit
+//                     (kvg_end_frame) times and the frame time (the N
+//                     frames' wall time / N); overflow policy next-frame
+//                     while warming up, then none (nothing read back)
+//   --sync            with --bench: wait for each frame's GPU work before
+//                     the next, and print the median submit + GPU time
+//                     (kvg_end_frame, then koi_device_synchronize)
 //   --profile N       with --bench: then GPU-time N frames (koi_profile_begin)
 //                     and print each kernel's and render pass's time a
 //                     frame, slowest first
@@ -352,7 +357,7 @@ static void usage(void)
         "usage: glfw3-harness [options] <scene>\n"
         "       glfw3-harness --headless [options] <scene>... | all\n"
         "       glfw3-harness --list\n"
-        "options: --frames N  --out DIR  --policy next-frame|rerun  --format rgba16f|rgba8|rgba8_srgb\n");
+        "options: --frames N  --out DIR  --policy next-frame|rerun|none  --format rgba16f|rgba8|rgba8_srgb\n");
 }
 
 static void list_scenes(void)
@@ -383,6 +388,8 @@ typedef struct harness
     kvg_bool raw;
     const char * diff;
     long bench;
+    // --sync: each benchmarked frame waited for before the next
+    kvg_bool sync;
     long profile;
     GLFWwindow * window;
     blitter blit;
@@ -538,6 +545,10 @@ static int profile_scene(harness * const h, const harness_scene * const scene, c
     return 1;
 }
 
+// frames in flight while benchmarking: the GPU is never left idle waiting
+// for the CPU (an idle GPU between frames keeps Apple GPUs at a low clock)
+#define BENCH_IN_FLIGHT 2
+
 // a scene's frames timed (see --bench)
 static int bench_scene(harness * const h, const harness_scene * const scene)
 {
@@ -547,8 +558,14 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
     double * const gpu = malloc((size_t)h->bench * sizeof(double));
     double * const submit = malloc((size_t)h->bench * sizeof(double));
     double * const total = malloc((size_t)h->bench * sizeof(double));
+    koi_event * in_flight[BENCH_IN_FLIGHT] = {0};
+    double timed_from = 0.0;
     for (long frame = 0; frame < warm + h->bench; frame++)
     {
+        // warmed up under next frame (the buffers grown to fit), the timed
+        // frames read nothing back
+        if (frame == warm && kvg_set_overflow_policy(kvg_overflow_policy_none) != kvg_ok) return 0;
+        if (frame == warm) timed_from = now_ms();
         const double t0 = now_ms();
         if (kvg_begin_frame() != kvg_ok || kvg_clear(background) != kvg_ok) return 0;
         scene->draw((float)frame / 60.0f);
@@ -559,7 +576,22 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
             return 0;
         }
         const double ts = now_ms();
-        if (koi_device_synchronize() != KOI_SUCCESS) return 0;
+        if (h->sync)
+        {
+            if (koi_device_synchronize() != KOI_SUCCESS) return 0;
+        }
+        else
+        {
+            // submitted; waits only for the frame BENCH_IN_FLIGHT back
+            koi_event ** const slot = &in_flight[frame % BENCH_IN_FLIGHT];
+            if (*slot != NULL)
+            {
+                if (koi_event_wait(*slot) != KOI_SUCCESS) return 0;
+                koi_event_destroy(*slot);
+                *slot = NULL;
+            }
+            if (koi_submit() != KOI_SUCCESS || koi_event_record(slot) != KOI_SUCCESS) return 0;
+        }
         const double t2 = now_ms();
         if (frame < warm) continue;
         encode[frame - warm] = t1 - t0;
@@ -567,6 +599,15 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
         gpu[frame - warm] = t2 - t1;
         total[frame - warm] = t2 - t0;
     }
+    for (int i = 0; i < BENCH_IN_FLIGHT; i++)
+    {
+        if (in_flight[i] == NULL) continue;
+        if (koi_event_wait(in_flight[i]) != KOI_SUCCESS) return 0;
+        koi_event_destroy(in_flight[i]);
+    }
+    if (koi_device_synchronize() != KOI_SUCCESS) return 0;
+    const double per_frame = (now_ms() - timed_from) / (double)h->bench;
+    if (kvg_set_overflow_policy(kvg_overflow_policy_default) != kvg_ok) return 0;
     kvg_frame_stats stats;
     kvg_get_frame_stats(&stats);
     qsort(encode, (size_t)h->bench, sizeof(double), compare_doubles);
@@ -574,8 +615,16 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
     qsort(submit, (size_t)h->bench, sizeof(double), compare_doubles);
     qsort(total, (size_t)h->bench, sizeof(double), compare_doubles);
     const long m = h->bench / 2;
-    printf("%-12s encode %7.3f ms   submit+gpu %7.3f ms (submit %.3f)   frame %7.3f ms (median of %ld; overflowed %u)\n",
-        scene->name, encode[m], gpu[m], submit[m], total[m], h->bench, (unsigned)stats.overflowed_frames);
+    if (h->sync)
+    {
+        printf("%-12s encode %7.3f ms   submit+gpu %7.3f ms (submit %.3f)   frame %7.3f ms (median of %ld, synchronized; overflowed %u)\n",
+            scene->name, encode[m], gpu[m], submit[m], total[m], h->bench, (unsigned)stats.overflowed_frames);
+    }
+    else
+    {
+        printf("%-12s encode %7.3f ms   submit %7.3f ms   frame %7.3f ms (%ld frames, %d in flight; overflowed %u)\n",
+            scene->name, encode[m], submit[m], per_frame, h->bench, BENCH_IN_FLIGHT, (unsigned)stats.overflowed_frames);
+    }
     free(encode);
     free(gpu);
     free(submit);
@@ -719,6 +768,7 @@ int main(int argc, char ** argv)
             const char * const p = argv[++i];
             if (strcmp(p, "rerun") == 0) policy = kvg_overflow_policy_rerun;
             else if (strcmp(p, "next-frame") == 0) policy = kvg_overflow_policy_next_frame;
+            else if (strcmp(p, "none") == 0) policy = kvg_overflow_policy_none;
             else return usage(), 2;
         }
         else if (strcmp(argv[i], "--format") == 0 && i + 1 < argc)
@@ -749,6 +799,10 @@ int main(int argc, char ** argv)
         {
             h.bench = strtol(argv[++i], NULL, 10);
             h.headless = kvg_true;
+        }
+        else if (strcmp(argv[i], "--sync") == 0)
+        {
+            h.sync = kvg_true;
         }
         else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc)
         {

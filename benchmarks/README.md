@@ -1,29 +1,79 @@
 # koivg benchmarks
 
 `run.sh` times koivg's benchmark scenes with the glfw3 harness: headless,
-a 1024×1024 rgba8 target, 30 frames to warm up, then the median of 200
-frames. It reports:
+a 1024×1024 rgba8 target, and 30 frames to warm up before the timed ones.
+It reports:
 
-- **encode:** `kvg_begin_frame` to the scene drawn;
-- **submit+gpu:** `kvg_end_frame` and `koi_device_synchronize`;
-- **frame:** the sum of the two.
+- **encode:** `kvg_begin_frame` to the scene drawn, the median.
+- **submit:** `kvg_end_frame`, the median.
+- **frame:** the timed frames' wall time divided by their number. Two frames
+  are in flight, and nothing waits for a frame's GPU work except the frame
+  two later.
 
-It then GPU-profiles 20 frames and lists each kernel's and render pass's time per frame.
+It then GPU-profiles 20 frames and lists each kernel's and render pass's time
+per frame. While warming up, frames use the next-frame overflow policy, so
+the buffers grow to fit. The timed frames use `kvg_overflow_policy_none`,
+which reads nothing back.
 
 ```sh
 cmake --build <build> --target glfw3-harness
-KOI_BACKEND=metal benchmarks/run.sh <build>               # all of them
-KOI_BACKEND=metal benchmarks/run.sh <build> fast-path     # one
+KOI_BACKEND=metal benchmarks/run.sh <build>                 # all of them
+KOI_BACKEND=metal benchmarks/run.sh <build> fast-path       # one
+KOI_BACKEND=metal SYNC=1 PIN=Maximum benchmarks/run.sh <build>   # latency, GPU pinned
 ```
 
 `FRAMES` and `PROFILE_FRAMES` set how many frames are timed and profiled.
+
+## The GPU's clock
+
+Apple GPUs choose their clock themselves, from the work they see. The policy
+is Apple's firmware's and isn't documented, and no API can ask for a clock.
+
+A frame that is waited for before the next leaves the GPU idle between
+frames. koivg submits one command buffer per frame, and with that pattern the
+GPU stays at its lowest clock. The result is up to 5× slower, and it changes
+from run to run.
+
+So there are two ways to get numbers worth comparing:
+
+- **Throughput, the default:** frames are pipelined as an app runs them, and
+  the GPU stays busy.
+- **Latency:** `SYNC=1` waits for each frame. Use it with `PIN=STATE`, which
+  holds the GPU at a fixed performance state with Apple's tools. Each run is
+  recorded with Instruments (`xctrace`) using a template that induces that
+  state. `benchmarks/gpu_state.py` then checks the trace's GPU performance
+  state track and fails the run unless the state held for 99% of it (it takes
+  a moment to apply). The traces
+  are kept in `<build>/benchmark-traces`, and Instruments opens them.
+
+### Pinning the GPU: the template
+
+`benchmarks/gpu-maximum.tracetemplate` is a Metal System Trace template
+made in Instruments, because `xctrace` has no option for the state. To make
+it again, or to make another state's template:
+
+1. Open Instruments (in Xcode, *Xcode → Open Developer Tool → Instruments*)
+   and choose the **Metal System Trace** template.
+2. In the **Metal Application** instrument's settings, set the GPU
+   performance state to **Maximum**. Keep **GPU**, which records the
+   performance state track the check reads. Remove **Metal Resource Events**
+   and the display instruments.
+3. Save it as a template (*File → Save as Template…*) to
+   `benchmarks/gpu-maximum.tracetemplate`. Save `gpu-medium.tracetemplate`
+   or `gpu-minimum.tracetemplate` for `PIN=Medium` or `PIN=Minimum`.
+
+Recording has a cost that can't be turned off, because the state is set by
+the tracing instrument. It adds CPU time to every Metal call: about 0.1–0.2 ms
+to koivg's `kvg_end_frame`, and 0.25–0.3 ms to a synchronized frame of
+Vello's. GPU-bound frames barely change. Compare pinned numbers only with
+pinned numbers.
 
 ## The benchmarks
 
 | Benchmark | Harness scene | What it draws |
 |---|---|---|
 | `tiger` | `tiger` | The Ghostscript tiger (`tests/assets/svg`), filling the target. |
-| `tigers` | `tigers` | Sixteen tigers, turning. |
+| `tigers` | `tigers` | Sixteen tigers, turning: the tiger recorded once as a `kvg_scene` and appended 16 times. |
 | `paris30k` | `paris` | Paris 30k: about 30k paths, many of them abutting. |
 | `fast-path` | `fast-path`, then the same with `--coarse`, and `fast-path-paths` | A UI: 30 panels with about 3,700 rects, 60 rect clips (nested scroll views, scrolling) and 60 blurred shadows. |
 
@@ -43,17 +93,10 @@ for each, and they match within rounding.
 
 ## Results
 
-Apple M2 Max, Metal, 2026-12-21 (100 frames timed). The frame column is the
-median frame time; the GPU column is the GPU time busy per frame, from profiling.
+Apple M2 Max, Metal, pipelined (2 frames in flight), 400 frames, 2026-12-21.
 
-| Benchmark | Encode | Submit+GPU | Frame | GPU |
-|---|---:|---:|---:|---:|
-| tiger | 0.11 ms | 3.35 ms | 3.45 ms | 2.48 ms |
-| tigers | 0.96 ms | 4.54 ms | 5.54 ms | 3.56 ms |
-| paris30k | 11.75 ms | 6.13 ms | 17.88 ms | 7.26 ms |
-| fast-path | 0.25 ms | 2.73 ms | 2.97 ms | 1.66 ms |
-| fast-path, coarse rendering | 0.42 ms | 6.06 ms | 6.47 ms | 3.08 ms |
-| fast-path, as paths | 0.47 ms | 10.45 ms | 10.91 ms | 10.10 ms |
-
-On the UI scene, the fast path's frame is 2.2× faster than coarse rendering
-and 3.7× faster than drawing the same shapes as paths.
+| Benchmark | Encode | Submit | Frame |
+|---|---:|---:|---:|
+| tiger | 0.06 ms | 0.21 ms | 0.74 ms |
+| tigers | 0.22 ms | 0.28 ms | 1.06 ms |
+| fast-path | 0.15 ms | 0.26 ms | 0.48 ms |

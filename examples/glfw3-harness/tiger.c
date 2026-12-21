@@ -522,14 +522,31 @@ static void scene_tiger(const float t)
     tiger_draw(&tiger_doc, 0.0f, 0.0f, HARNESS_SIZE, 0.0f, kvg_false);
 }
 
+// the tiger recorded once as a scene (its viewBox from (0, 0) to (size, size)),
+// appended for each of the sixteen
+static kvg_scene * tiger_scene;
+
 // sixteen tigers, turning
 static void scene_tigers(const float t)
 {
     if (!tiger_load(&tiger_doc)) return;
+    const float d = tiger_doc.size;
+    if (tiger_scene == KVG_NULL)
+    {
+        if (kvg_begin_scene() != kvg_ok) return;
+        tiger_draw(&tiger_doc, 0.0f, 0.0f, d, 0.0f, kvg_false);
+        if (kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &tiger_scene) != kvg_ok) return;
+    }
+    const float size = HARNESS_SIZE / 4.0f;
     for (int i = 0; i < 16; i++)
     {
-        const float size = HARNESS_SIZE / 4.0f;
-        tiger_draw(&tiger_doc, (float)(i % 4) * size, (float)(i / 4) * size, size, t * 0.5f + (float)i * 0.3f, kvg_false);
+        kvg_push_scope();
+        kvg_translate((float)(i % 4) * size + size * 0.5f, (float)(i / 4) * size + size * 0.5f);
+        kvg_rotate(t * 0.5f + (float)i * 0.3f);
+        kvg_scale_uniform(size / d);
+        kvg_translate(-d * 0.5f, -d * 0.5f);
+        kvg_draw_scene(tiger_scene);
+        kvg_pop_scope();
     }
 }
 

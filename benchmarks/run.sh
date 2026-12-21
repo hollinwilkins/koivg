@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs koivg's benchmarks with the glfw3 harness (headless, 1024x1024 rgba8)
-# and prints each one's median encode, submit + GPU and frame times, then
-# its GPU time by kernel and render pass.
+# and prints each one's median encode and submit times and its frame time,
+# then its GPU time by kernel and render pass.
 #
 #   benchmarks/run.sh BUILD_DIR [BENCHMARK...]
 #
@@ -9,19 +9,30 @@
 # BUILD_DIR/examples/glfw3-harness/glfw3-harness). The benchmarks, all by
 # default:
 #   tiger            the Ghostscript tiger
-#   tigers           sixteen tigers, turning
+#   tigers           sixteen tigers, turning (one kvg_scene appended 16 times)
 #   paris30k         Paris 30k (about 30k paths, many abutting)
 #   fast-path        a UI of rects, rect clips and blurs (fast path), against
 #                    the same scene by coarse rendering (--coarse) and with
 #                    its rects and clips as paths (fast-path-paths)
 #
-# Run it from anywhere; the assets are the repository's (tests/assets/svg).
-# KOI_BACKEND picks the GPU backend (metal, vulkan or webgpu). FRAMES (default
-# 200) and PROFILE_FRAMES (default 20) set the frames timed and profiled.
+# Environment:
+#   KOI_BACKEND      the GPU backend (metal, vulkan or webgpu)
+#   FRAMES           frames timed (default 200); PROFILE_FRAMES profiled (20)
+#   SYNC=1           wait for each frame before the next (--sync): frame
+#                    latency, not throughput. Pin the GPU's state with it.
+#   PIN=STATE        macOS: record each run with Instruments (xctrace), the
+#                    GPU held at STATE (Minimum, Medium or Maximum) by the
+#                    template benchmarks/gpu-<state>.tracetemplate, and fail
+#                    unless the trace shows STATE for 99% of the run. The traces are
+#                    kept in BUILD_DIR/benchmark-traces.
+#
+# Apple GPUs pick their clock from the work they see: frames waited for one
+# at a time leave the GPU idle between them, and it stays at a low clock.
+# Unpinned, SYNC=1 measures that policy as much as the renderer.
 set -eu
 
 if [ $# -lt 1 ]; then
-    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 fi
 build=$1
@@ -35,13 +46,37 @@ if [ ! -x "$harness" ]; then
 fi
 frames=${FRAMES:-200}
 profile=${PROFILE_FRAMES:-20}
+sync=
+[ "${SYNC:-0}" = 1 ] && sync=--sync
+pin=${PIN:-}
+template=
+if [ -n "$pin" ]; then
+    lower=$(printf %s "$pin" | tr '[:upper:]' '[:lower:]')
+    template=$root/benchmarks/gpu-$lower.tracetemplate
+    if [ ! -f "$template" ]; then
+        echo "run.sh: no template $template (see benchmarks/README.md: pinning the GPU)" >&2
+        exit 1
+    fi
+    traces=$build/benchmark-traces
+    mkdir -p "$traces"
+fi
 [ $# -gt 0 ] || set -- tiger tigers paris30k fast-path
 
 cd "$root"
 bench() {
-    echo "== $1"
+    name=$1
     shift
-    "$harness" --bench "$frames" --profile "$profile" --format rgba8 "$@"
+    echo "== $name${sync:+ (synchronized)}${pin:+ (GPU pinned at $pin)}"
+    if [ -z "$pin" ]; then
+        "$harness" --bench "$frames" --profile "$profile" --format rgba8 $sync "$@"
+    else
+        trace=$traces/$(printf %s "$name" | tr -c 'A-Za-z0-9-' '_').trace
+        rm -rf "$trace"
+        xcrun xctrace record --quiet --no-prompt --template "$template" --output "$trace" \
+            --target-stdout - ${KOI_BACKEND:+--env} ${KOI_BACKEND:+"KOI_BACKEND=$KOI_BACKEND"} \
+            --launch -- "$harness" --bench "$frames" --profile "$profile" --format rgba8 $sync "$@"
+        python3 -I "$root/benchmarks/gpu_state.py" "$trace" --expect "$pin"
+    fi
     echo
 }
 for b in "$@"; do
