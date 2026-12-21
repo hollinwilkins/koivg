@@ -1,6 +1,8 @@
 #include "scenes.h"
 
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define KAPPA 0.5522847498f
@@ -848,6 +850,85 @@ static void scene_layers_compose(const float t) { layers_part = 2; scene_layers(
 static void scene_layers_clip(const float t) { layers_part = 4; scene_layers(t); layers_part = 15; }
 static void scene_layers_filter(const float t) { layers_part = 8; scene_layers(t); layers_part = 15; }
 
+/************** COLRv1: Google's color-fonts test glyphs ****************/
+
+// test_glyphs-glyf_colr_1.ttf's color glyphs, in code point order
+static const kvg_u32 colr_codepoints[] = {
+    0xf0100, 0xf0101, 0xf0102, 0xf0103, 0xf0200, 0xf0201, 0xf0202, 0xf0203, 0xf0204, 0xf0205,
+    0xf0206, 0xf0207, 0xf0208, 0xf0209, 0xf020a, 0xf020b, 0xf020c, 0xf020d, 0xf020e, 0xf020f,
+    0xf0210, 0xf0211, 0xf0212, 0xf0213, 0xf0214, 0xf0215, 0xf0216, 0xf0217, 0xf0218, 0xf0219,
+    0xf021a, 0xf021b, 0xf021c, 0xf021d, 0xf021e, 0xf021f, 0xf0220, 0xf0221, 0xf0222, 0xf0223,
+    0xf0224, 0xf0225, 0xf0226, 0xf0227, 0xf0228, 0xf0229, 0xf022a, 0xf022b, 0xf022c, 0xf022d,
+    0xf022e, 0xf022f, 0xf0230, 0xf0231, 0xf0232, 0xf0233, 0xf0234, 0xf0235, 0xf0236, 0xf0237,
+    0xf0238, 0xf0239, 0xf023a, 0xf023b, 0xf023c, 0xf023d, 0xf023e, 0xf023f, 0xf0240, 0xf0241,
+    0xf0242, 0xf0243, 0xf0244, 0xf0245, 0xf0246, 0xf0247, 0xf0300, 0xf0301, 0xf0302, 0xf0303,
+    0xf0304, 0xf0305, 0xf0500, 0xf0501, 0xf0502, 0xf0503, 0xf0504, 0xf0505, 0xf0506, 0xf0507,
+    0xf0508, 0xf0600, 0xf0601, 0xf0602, 0xf0603, 0xf0700, 0xf0701, 0xf0702, 0xf0703, 0xf0704,
+    0xf0705, 0xf0800, 0xf0801, 0xf0802, 0xf0803, 0xf0900, 0xf0901, 0xf0902, 0xf0903, 0xf0904,
+    0xf0905, 0xf0906, 0xf0a00, 0xf0a01, 0xf0a02, 0xf0a03, 0xf0a04, 0xf0a05, 0xf0a06, 0xf0a07,
+    0xf0a08, 0xf0a09, 0xf0a0a, 0xf0a0b, 0xf0a0c, 0xf0a0d, 0xf0a0e, 0xf0a0f, 0xf0a10, 0xf0a11,
+    0xf0a12, 0xf0a13, 0xf0a14, 0xf0a15, 0xf0a16, 0xf0a17, 0xf0a18, 0xf0a19, 0xf0a1a, 0xf0a1b,
+    0xf0b00, 0xf0b01, 0xf0b02, 0xf0b03, 0xf0b04, 0xf0b05, 0xf0b06, 0xf0b07, 0xf0c00, 0xf0c01,
+    0xf0c02, 0xf0c03, 0xf0c04, 0xf0c0a, 0xf0d00, 0xf0e01, 0xf1000, 0xf1100, 0xf1101, 0xf1200,
+    0xf1300, 0xf1301, 0xf1302, 0xf1303, 0xf1304, 0xf1305, 0xf1306, 0xf1307, 0xf1308, 0xf1309,
+    0xf130a, 0xf130b, 0xf130c, 0xf130d, 0xf130e, 0xf130f, 0xf1310, 0xf1311, 0xf1312, 0xf1313,
+    0xf1314, 0xf1315, 0xf1316, 0xf1317, 0xf1400, 0xf1401, 0xf1402, 0xf1403, 0xf1404, 0xf1405,
+    0xf1406, 0xf1407, 0xf1408, 0xf1409, 0xf140a, 0xf140b, 0xf140c, 0xf140d, 0xf140e, 0xf140f,
+};
+#define COLR_N (sizeof(colr_codepoints) / sizeof(colr_codepoints[0]))
+
+static scripz_text * colr_texts[COLR_N];
+
+static kvg_bool colr_init(void)
+{
+    if (colr_texts[0] != KVG_NULL) return kvg_true;
+    FILE * const file = fopen("tests/assets/fonts/colr-test/test_glyphs-glyf_colr_1.ttf", "rb");
+    if (file == KVG_NULL) return kvg_false;
+    fseek(file, 0, SEEK_END);
+    const long size = ftell(file);
+    fseek(file, 0, SEEK_SET);
+    void * const ttf = malloc((size_t)size);
+    const kvg_bool read = ttf != KVG_NULL && fread(ttf, (size_t)size, 1, file) == 1;
+    fclose(file);
+    const kvg_bool added = read && kvg_add_font(ttf, (kvg_size)size) == kvg_ok;
+    free(ttf);
+    if (!added) return kvg_false;
+    scripz_api * const sz = kvg_get_text_builder();
+    for (kvg_size i = 0; i < COLR_N; i++)
+    {
+        if (scripz_text_init_alloc(&colr_texts[i], 4096, &mems_system_allocator) != scripz_ok) return kvg_false;
+        char utf8[5] = {0};
+        const kvg_u32 c = colr_codepoints[i];
+        utf8[0] = (char)(0xF0 | (c >> 18));
+        utf8[1] = (char)(0x80 | ((c >> 12) & 0x3F));
+        utf8[2] = (char)(0x80 | ((c >> 6) & 0x3F));
+        utf8[3] = (char)(0x80 | (c & 0x3F));
+        scripz_begin(sz, colr_texts[i]);
+        scripz_set_family(sz, "COLRv1 Static Test Glyphs");
+        scripz_set_size(sz, 40.0f);
+        scripz_write(sz, utf8);
+        if (scripz_end(sz) != scripz_ok || scripz_text_flow(colr_texts[i], 1000.0f) != scripz_ok) return kvg_false;
+    }
+    return kvg_true;
+}
+
+// 20 x 10 cells of 50 px, each glyph at 40 px on a white background
+static void scene_colr(const float t)
+{
+    (void)t;
+    fill_with(kvg_fill_non_zero, rgba(1, 1, 1, 1));
+    kvg_draw_rect(0, 0, HARNESS_SIZE, HARNESS_SIZE);
+    if (!colr_init()) return;
+    kvg_push_scope();
+    kvg_set_fill_color(rgba(0, 0, 0, 1));
+    for (kvg_size i = 0; i < COLR_N; i++)
+    {
+        const float x = 10.0f + (float)(i % 20u) * 50.0f, y = 10.0f + (float)(i / 20u) * 50.0f;
+        kvg_draw_text(colr_texts[i], x, y, kvg_anchor_top_left, scripz_align_margin_left);
+    }
+    kvg_pop_scope();
+}
+
 const harness_scene harness_scenes[] = {
     { "blend", "translucent rectangles in draw order", scene_blend },
     { "stars", "nonzero and even-odd stars (spinning)", scene_stars },
@@ -863,6 +944,7 @@ const harness_scene harness_scenes[] = {
     { "coverage", "analytic coverage: rects, blurs (a ring, inverted), masks, winds", scene_coverage },
     { "filters", "layer filters: blurs (animated, nested), color filters, a drop shadow", scene_filters },
     { "effects", "filter effects: morphology, color matrices, convolution, lighting", scene_effects },
+    { "colr", "COLRv1 test glyphs (Google color-fonts), drawn from their paint", scene_colr },
     { "layers", "layers: every mix and compose mode, opacity, color filters, path and rect clips", scene_layers },
     { "layers-mix", "layers: the mix modes", scene_layers_mix },
     { "layers-compose", "layers: the compose modes", scene_layers_compose },

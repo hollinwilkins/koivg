@@ -7629,6 +7629,8 @@ static kvg_u16 kvg__gradient_determine_expanded_size(
     for (kvg_u32 i = 1; i < stops->len; i++)
     {
         const kvg_color_stop stop = stops->stops[i];
+        // a hard stop (two at one offset) has no gap to resolve
+        if (!(stop.offset > last_offset)) continue;
         // clamp before narrowing, so a tiny gap can't wrap the u16
         kvg_u16 res = (kvg_u16)KVG_FMINF(
             KVG_CEILF(1.0f / (stop.offset - last_offset)),
@@ -7857,7 +7859,6 @@ static kvg_result kvg__gradient_expand(
     kvg_color_stop previous_stop = stops->stops[0];
     kvg_color previous_color = kvg_color_premultiply(previous_stop.color);
     kvg_color_stop stop = stops->stops[1];
-    KVG_ASSERT(stop.offset != previous_stop.offset);
     kvg_color stop_color = kvg_color_premultiply(stop.color);
     kvg_size stop_i = 2;
 
@@ -7872,20 +7873,20 @@ static kvg_result kvg__gradient_expand(
     {
         const float t = ((float)i) / ((float)(steps - 1));
 
-        if (t > stop.offset)
+        // past hard stops (no width) to the segment holding t
+        while (t > stop.offset && stop_i < stops->len)
         {
             previous_stop = stop;
             previous_color = stop_color;
             previous_raw = stop_raw;
-            KVG_ASSERT(stop_i < stops->len);
             stop = stops->stops[stop_i];
             stop_raw = stop;
-            KVG_ASSERT(stop.offset != previous_stop.offset);
             stop_color = kvg_color_premultiply(stop.color);
             stop_i += 1;
         }
 
-        const float lerp_t = (t - previous_stop.offset) / (stop.offset - previous_stop.offset);
+        // at a hard stop: the later stop's color
+        const float lerp_t = stop.offset > previous_stop.offset ? (t - previous_stop.offset) / (stop.offset - previous_stop.offset) : 1.0f;
         kvg_color ramp_color = plain ? kvg_color_lerp(previous_color, stop_color, lerp_t) :
             kvg__interp_lerp(&interp, stops, previous_raw.color, stop_raw.color, lerp_t);
 
@@ -14574,6 +14575,188 @@ static kvg_result kvg__text_glyph_path(
     return ended != kvg_ok ? ended : outlined;
 }
 
+// A color glyph's paint drawn with the scope (hwotf_glyph_paint's calls as
+// scopes, clips, layers and fills), in font units. A fill covers the clip:
+// a big rect, trimmed by the clips around it.
+typedef struct kvg__colr_draw
+{
+    kvg_api * api;
+    const kvg__text_font * font;
+    kvg_result result;
+} kvg__colr_draw;
+
+#define KVG__COLR_FILL_REACH 65536.0f
+
+static void kvg__colr_note(kvg__colr_draw * const d, const kvg_result result)
+{
+    if (d->result == kvg_ok && result != kvg_ok) d->result = result;
+}
+
+static kvg_color kvg__colr_color(const hwotf_color c)
+{
+    return kvg_color_srgba(c.r, c.g, c.b, c.a);
+}
+
+// the fill as the scope's fill brush, under transform (font units; NULL: none)
+static kvg_result kvg__colr_set_fill(const hwotf_fill * const fill, const float * const transform)
+{
+    if (fill->kind == hwotf_fill_solid) return kvg_set_fill_color(kvg__colr_color(fill->color));
+    kvg_color_stop stops[HWOTF_MAX_COLOR_STOPS];
+    for (hwotf_u32 i = 0; i < fill->stops_len; i++) stops[i] = (kvg_color_stop){ fill->stops[i].offset, kvg__colr_color(fill->stops[i].color) };
+    // COLRv1 interpolates premultiplied colors in sRGB
+    const kvg_stops kstops = { .len = fill->stops_len, .stops = stops, .interpolation = kvg_interpolation_srgb };
+    kvg_transform t;
+    const kvg_transform * const brush = transform != KVG_NULL ? &t : KVG_NULL;
+    if (transform != KVG_NULL) KVG_MEMCPY(t.c, transform, sizeof(t.c));
+    const kvg_extend extend = (kvg_extend)fill->extend;
+    switch (fill->kind)
+    {
+        case hwotf_fill_linear:
+            return kvg_set_fill_linear_gradient(&(kvg_linear_gradient){
+                .transform = brush, .extend = extend, .stops = kstops,
+                .line = { { fill->x0, fill->y0 }, { fill->x1, fill->y1 } },
+            });
+        case hwotf_fill_radial:
+            return kvg_set_fill_radial_gradient(&(kvg_radial_gradient){
+                .transform = brush, .extend = extend, .stops = kstops,
+                .start_center = { fill->x0, fill->y0 }, .start_radius = fill->r0,
+                .end_center = { fill->x1, fill->y1 }, .end_radius = fill->r1,
+            });
+        default:
+            return kvg_set_fill_sweep_gradient(&(kvg_sweep_gradient){
+                .transform = brush, .extend = extend, .stops = kstops,
+                .center = { fill->x0, fill->y0 }, .start_angle = fill->start_angle, .end_angle = fill->end_angle,
+            });
+    }
+}
+
+static void kvg__colr_push_transform(void * const user, const float * const m)
+{
+    kvg__colr_draw * const d = user;
+    kvg__colr_note(d, kvg_push_scope());
+    kvg_transform t;
+    KVG_MEMCPY(t.c, m, sizeof(t.c));
+    kvg__colr_note(d, kvg_mul_transform(&t));
+}
+
+static void kvg__colr_pop_scope(void * const user)
+{
+    kvg__colr_note(user, kvg_pop_scope());
+}
+
+static void kvg__colr_clip_glyph(void * const user, const hwotf_u32 glyph)
+{
+    kvg__colr_draw * const d = user;
+    kvg__colr_note(d, kvg_begin_clip());
+    kvg__colr_note(d, kvg__text_outline(d->api, d->font, glyph));
+    kvg__colr_note(d, kvg_end_clip());
+}
+
+static void kvg__colr_clip_box(void * const user, const hwotf_box * const box)
+{
+    kvg__colr_note(user, kvg_clip_rect(box->x0, box->y0, box->x1 - box->x0, box->y1 - box->y0));
+}
+
+static void kvg__colr_pop_clip(void * const user)
+{
+    kvg__colr_note(user, kvg_pop_clip());
+}
+
+static void kvg__colr_push_group(void * const user, const hwotf_composite mode)
+{
+    kvg__colr_draw * const d = user;
+    static const kvg_compose composes[] = {
+        kvg_compose_clear, kvg_compose_src, kvg_compose_dst, kvg_compose_src_over, kvg_compose_dst_over,
+        kvg_compose_src_in, kvg_compose_dst_in, kvg_compose_src_out, kvg_compose_dst_out,
+        kvg_compose_src_atop, kvg_compose_dst_atop, kvg_compose_xor, kvg_compose_plus,
+    };
+    static const kvg_mix mixes[] = {
+        kvg_mix_screen, kvg_mix_overlay, kvg_mix_darken, kvg_mix_lighten, kvg_mix_color_dodge,
+        kvg_mix_color_burn, kvg_mix_hard_light, kvg_mix_soft_light, kvg_mix_difference, kvg_mix_exclusion,
+        kvg_mix_multiply, kvg_mix_hue, kvg_mix_saturation, kvg_mix_color, kvg_mix_luminosity,
+    };
+    kvg__colr_note(d, kvg_push_layer());
+    if (mode <= hwotf_composite_plus) kvg__colr_note(d, kvg_set_layer_blend(kvg_mix_normal, composes[mode]));
+    else kvg__colr_note(d, kvg_set_layer_blend(mixes[mode - hwotf_composite_screen], kvg_compose_src_over));
+}
+
+static void kvg__colr_pop_group(void * const user)
+{
+    kvg__colr_note(user, kvg_pop_layer());
+}
+
+static void kvg__colr_fill(void * const user, const hwotf_fill * const fill)
+{
+    kvg__colr_draw * const d = user;
+    kvg__colr_note(d, kvg_push_scope());
+    kvg__colr_note(d, kvg_set_stroke(&(kvg_stroke){0}));
+    kvg__colr_note(d, kvg_set_fill(kvg_fill_non_zero));
+    kvg__colr_note(d, kvg__colr_set_fill(fill, KVG_NULL));
+    kvg__colr_note(d, kvg_draw_rect(-KVG__COLR_FILL_REACH, -KVG__COLR_FILL_REACH, 2.0f * KVG__COLR_FILL_REACH, 2.0f * KVG__COLR_FILL_REACH));
+    kvg__colr_note(d, kvg_pop_scope());
+}
+
+static void kvg__colr_fill_glyph(void * const user, const hwotf_u32 glyph, const float * const transform, const hwotf_fill * const fill)
+{
+    kvg__colr_draw * const d = user;
+    kvg__colr_note(d, kvg_push_scope());
+    kvg__colr_note(d, kvg_set_stroke(&(kvg_stroke){0}));
+    kvg__colr_note(d, kvg_set_fill(kvg_fill_non_zero));
+    kvg__colr_note(d, kvg__colr_set_fill(fill, transform));
+    kvg__colr_note(d, kvg_begin_path());
+    kvg__colr_note(d, kvg__text_outline(d->api, d->font, glyph));
+    kvg__colr_note(d, kvg_end_path());
+    kvg__colr_note(d, kvg_pop_scope());
+}
+
+static const hwotf_paint_sink kvg__colr_sink = {
+    .push_transform = kvg__colr_push_transform,
+    .pop_transform = kvg__colr_pop_scope,
+    .push_clip_glyph = kvg__colr_clip_glyph,
+    .push_clip_box = kvg__colr_clip_box,
+    .pop_clip = kvg__colr_pop_clip,
+    .push_group = kvg__colr_push_group,
+    .pop_group = kvg__colr_pop_group,
+    .fill = kvg__colr_fill,
+    .fill_glyph = kvg__colr_fill_glyph,
+};
+
+static float kvg__linear_to_srgb(const float v)
+{
+    return v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f;
+}
+
+// a color glyph drawn from its paint, placed (font units to text pixels)
+static kvg_result kvg__text_color_glyph_direct(
+    kvg_api * const api,
+    const kvg__text_font * const font,
+    const kvg_u32 glyph_id,
+    const kvg_transform * const place
+)
+{
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    hwotf_paint_options options = { .foreground = { 0.0f, 0.0f, 0.0f, 1.0f } };
+    if (scope->brushes[0].kind == kvg_brush_kind_color)
+    {
+        const kvg_color c = scope->brushes[0].data.color;
+        options.foreground = (hwotf_color){ kvg__linear_to_srgb(c.s.r), kvg__linear_to_srgb(c.s.g), kvg__linear_to_srgb(c.s.b), c.s.a };
+    }
+    KVG_TRY(kvg_push_scope());
+    kvg__colr_draw draw = { .api = api, .font = font };
+    kvg__colr_note(&draw, kvg_mul_transform(place));
+    const hwotf_result painted = hwotf_glyph_paint(font->otf, font->coords, glyph_id, &options, &(hwotf_paint_sink){
+        .user = &draw,
+        .push_transform = kvg__colr_sink.push_transform, .pop_transform = kvg__colr_sink.pop_transform,
+        .push_clip_glyph = kvg__colr_sink.push_clip_glyph, .push_clip_box = kvg__colr_sink.push_clip_box,
+        .pop_clip = kvg__colr_sink.pop_clip, .push_group = kvg__colr_sink.push_group,
+        .pop_group = kvg__colr_sink.pop_group, .fill = kvg__colr_sink.fill, .fill_glyph = kvg__colr_sink.fill_glyph,
+    });
+    const kvg_result popped = kvg_pop_scope();
+    if (painted != hwotf_ok) return kvg_error;
+    if (draw.result != kvg_ok) return draw.result;
+    return popped;
+}
+
 // A glyph at (x, y) (its pen, text pixels), font units scaled by scale:
 // its fill and outline from masks (an axis-aligned transform: crisp at
 // the strike), else a wind (fill) and a path (outline). A cache that can't
@@ -14597,6 +14780,11 @@ static kvg_result kvg__text_glyph(
     kvg_transform place;
     kvg_transform_init_translate(&place, x, y);
     kvg_transform_mul(&place, &(kvg_transform){ { scale, 0.0f, 0.0f, -scale, 0.0f, 0.0f } });
+    // a color glyph: its paint (outlines and strokes don't apply)
+    if (fill && font->otf->colr.length > 0u && hwotf_glyph_has_color(font->otf, glyph_id))
+    {
+        return kvg__text_color_glyph_direct(api, font, glyph_id, &place);
+    }
     // a scene holds paths (it's appended at any transform)
     if (api->encoder.scene)
     {

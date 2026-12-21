@@ -19,6 +19,8 @@
 #define CJK "tests/assets/fonts/noto-sans-traditional-chinese/NotoSansCJKtc-Regular.otf"
 #define OPEN_SANS "tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf"
 #define ADOBE_VF "tests/assets/fonts/adobe-vf-prototype/AdobeVFPrototype.otf"
+#define COLR_STATIC "tests/assets/fonts/colr-test/test_glyphs-glyf_colr_1.ttf"
+#define COLR_VARIABLE "tests/assets/fonts/colr-test/test_glyphs-glyf_colr_1_variable.ttf"
 
 typedef struct file
 {
@@ -553,6 +555,126 @@ static void test_cff2_glyphs_match_fonttools(void)
     free(f.data);
 }
 
+/************** color glyphs ****************/
+
+// a paint stream's shape: calls by kind, nesting balanced
+typedef struct paint_count
+{
+    int transforms, clip_glyphs, clip_boxes, groups, fills, fill_glyphs, depth, max_depth;
+    int bad_stops;
+    hwotf_u32 last_composite;
+} paint_count;
+
+static void pc_push(paint_count * c) { if (++c->depth > c->max_depth) c->max_depth = c->depth; }
+static void pc_transform(void * u, const float * m) { (void)m; ((paint_count *)u)->transforms++; pc_push(u); }
+static void pc_pop(void * u) { ((paint_count *)u)->depth--; }
+static void pc_clip_glyph(void * u, hwotf_u32 g) { (void)g; ((paint_count *)u)->clip_glyphs++; pc_push(u); }
+static void pc_clip_box(void * u, const hwotf_box * b) { (void)b; ((paint_count *)u)->clip_boxes++; pc_push(u); }
+static void pc_group(void * u, hwotf_composite m) { ((paint_count *)u)->groups++; ((paint_count *)u)->last_composite = m; pc_push(u); }
+static void pc_check(paint_count * c, const hwotf_fill * f)
+{
+    if (f->kind == hwotf_fill_solid) return;
+    if (f->stops_len < 2u || f->stops[0].offset != 0.0f || f->stops[f->stops_len - 1u].offset != 1.0f) c->bad_stops++;
+    for (hwotf_u32 i = 1; i < f->stops_len; i++)
+    {
+        if (f->stops[i].offset < f->stops[i - 1u].offset) c->bad_stops++;
+    }
+}
+static void pc_fill(void * u, const hwotf_fill * f) { ((paint_count *)u)->fills++; pc_check(u, f); }
+static void pc_fill_glyph(void * u, hwotf_u32 g, const float * t, const hwotf_fill * f) { (void)g; (void)t; ((paint_count *)u)->fill_glyphs++; pc_check(u, f); }
+
+static const hwotf_paint_sink counting_sink = {
+    .push_transform = pc_transform, .pop_transform = pc_pop, .push_clip_glyph = pc_clip_glyph,
+    .push_clip_box = pc_clip_box, .pop_clip = pc_pop, .push_group = pc_group, .pop_group = pc_pop,
+    .fill = pc_fill, .fill_glyph = pc_fill_glyph,
+};
+
+static paint_count paint_of(const hwotf_font * font, const float * coords, hwotf_u32 glyph, hwotf_bool shortcut)
+{
+    paint_count c = {0};
+    hwotf_paint_sink sink = counting_sink;
+    sink.user = &c;
+    if (!shortcut) sink.fill_glyph = NULL;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_glyph_paint(font, coords, glyph, NULL, &sink));
+    TEST_ASSERT_EQUAL_INT(0, c.depth);
+    TEST_ASSERT_EQUAL_INT(0, c.bad_stops);
+    return c;
+}
+
+// every color glyph of Google's COLRv1 test fonts walks, balanced, with good stops
+static void test_colr_glyphs_walk(void)
+{
+    const char * paths[] = { COLR_STATIC, COLR_VARIABLE };
+    for (int p = 0; p < 2; p++)
+    {
+        file f = load(paths[p]);
+        hwotf_font font = init(f);
+        TEST_ASSERT_EQUAL_UINT32(3, hwotf_palette_count(&font));
+        float coords[HWOTF_MAX_AXES] = {0};
+        float user[HWOTF_MAX_AXES] = {0};
+        for (hwotf_u32 a = 0; a < hwotf_axis_count(&font); a++)
+        {
+            hwotf_axis axis;
+            hwotf_get_axis(&font, a, &axis);
+            user[a] = axis.min + 0.7f * (axis.max - axis.min);
+        }
+        hwotf_normalize(&font, user, coords);
+        int colored = 0;
+        for (hwotf_u32 g = 0; g < font.glyph_count; g++)
+        {
+            if (!hwotf_glyph_has_color(&font, g)) continue;
+            colored++;
+            const paint_count direct = paint_of(&font, NULL, g, hwotf_true);
+            const paint_count plain = paint_of(&font, NULL, g, hwotf_false);
+            // without fill_glyph: a clip and a fill each instead (a fill that draws
+            // nothing leaves an empty clip there, and nothing with fill_glyph)
+            TEST_ASSERT_EQUAL_INT(direct.fills + direct.fill_glyphs, plain.fills);
+            TEST_ASSERT_LESS_OR_EQUAL_INT(plain.clip_glyphs, direct.clip_glyphs + direct.fill_glyphs);
+            if (hwotf_axis_count(&font) > 0u) paint_of(&font, coords, g, hwotf_true);
+            hwotf_box box;
+            TEST_ASSERT_EQUAL(hwotf_ok, hwotf_glyph_paint_box(&font, NULL, g, &box));
+        }
+        TEST_ASSERT_GREATER_THAN(190, colored);
+        TEST_ASSERT_FALSE(hwotf_glyph_has_color(&font, 0));
+        paint_count none = {0};
+        hwotf_paint_sink sink = counting_sink;
+        sink.user = &none;
+        TEST_ASSERT_EQUAL(hwotf_unsupported, hwotf_glyph_paint(&font, NULL, 0, NULL, &sink));
+        free(f.data);
+    }
+}
+
+// CPAL: BGRA records as sRGB floats; foreground and overrides
+static void test_colr_palettes(void)
+{
+    file f = load(COLR_STATIC);
+    hwotf_font font = init(f);
+    TEST_ASSERT_EQUAL_UINT32(14, hwotf_palette_size(&font));
+    hwotf_color c;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_palette_color(&font, 0, 0, &c));
+    TEST_ASSERT_TRUE(c.a > 0.0f);
+    TEST_ASSERT_EQUAL(hwotf_error, hwotf_palette_color(&font, 0, 14, &c));
+    // an out of range palette is palette 0
+    hwotf_color c99;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_palette_color(&font, 99, 0, &c99));
+    TEST_ASSERT_EQUAL_FLOAT(c.r, c99.r);
+    free(f.data);
+}
+
+// a cycle of PaintColrGlyph draws nothing for that branch, the rest stays
+static void test_colr_cycles(void)
+{
+    file f = load(COLR_STATIC);
+    hwotf_font font = init(f);
+    // paintcolrglyph_cycle_first / _second
+    const hwotf_u32 first = hwotf_glyph_index(&font, 0xF1100), second = hwotf_glyph_index(&font, 0xF1101);
+    TEST_ASSERT_TRUE(hwotf_glyph_has_color(&font, first));
+    TEST_ASSERT_TRUE(hwotf_glyph_has_color(&font, second));
+    paint_of(&font, NULL, first, hwotf_true);
+    paint_of(&font, NULL, second, hwotf_true);
+    free(f.data);
+}
+
 static void sink_nothing(void * user, float x, float y) { (void)user; (void)x; (void)y; }
 static void sink_quad_nothing(void * user, float cx, float cy, float x, float y) { (void)user; (void)cx; (void)cy; (void)x; (void)y; }
 static void sink_cubic_nothing(void * user, float a, float b, float c, float d, float x, float y)
@@ -605,6 +727,15 @@ static void corrupt(const char * path, int runs)
             }
             hwotf_glyph_box(&font, coords, g, size_hint, buffer, &need, &box);
             hwotf_glyph_advance(&font, coords, g, size_hint, buffer, &need, &advance);
+            if (hwotf_glyph_has_color(&font, g))
+            {
+                paint_count count = {0};
+                hwotf_paint_sink paint = counting_sink;
+                paint.user = &count;
+                hwotf_glyph_paint(&font, coords, g, NULL, &paint);
+                TEST_ASSERT_EQUAL_INT(0, count.depth);
+                hwotf_glyph_paint_box(&font, coords, g, &box);
+            }
             hwotf_glyph_index(&font, (hwotf_u32)rand());
         }
         free(buffer);
@@ -618,6 +749,7 @@ static void test_corrupted_fonts(void)
     corrupt(OPEN_SANS, 300);
     corrupt(ADOBE_VF, 300);
     corrupt(CJK, 30);
+    corrupt(COLR_VARIABLE, 300);
 }
 
 int main(void)
@@ -635,6 +767,9 @@ int main(void)
     RUN_TEST(test_phantom_advances_match_hvar);
     RUN_TEST(test_varied_box);
     RUN_TEST(test_buffer_sizes);
+    RUN_TEST(test_colr_glyphs_walk);
+    RUN_TEST(test_colr_palettes);
+    RUN_TEST(test_colr_cycles);
     RUN_TEST(test_corrupted_fonts);
     free(glyph_buffer);
     return UNITY_END();
