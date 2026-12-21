@@ -40,6 +40,16 @@ endif()
 
 include(KoiVG)
 
+# API reference: cmake --build <dir> --target docs, into build-docs/html
+find_package(Doxygen QUIET)
+if (DOXYGEN_FOUND)
+  add_custom_target(docs
+    COMMAND Doxygen::doxygen docs/Doxyfile
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    COMMENT "Generating the API reference into build-docs/html"
+    VERBATIM)
+endif()
+
 # not under Emscripten: the harness opens a desktop window
 if (KOIVG_INCLUDE_ALL_EXAMPLES AND NOT EMSCRIPTEN)
   add_subdirectory("examples/glfw3-harness")

@@ -1,0 +1,42 @@
+# Run from the repository root: doxygen docs/Doxyfile (or the CMake target docs).
+# Pages are .dox files: Doxygen 1.18.0 sometimes crashes parsing .md input
+# (a read before its buffer in the comment scanner).
+# Only what's documented with /// or /** */ appears; plain // comments are
+# notes for readers of the source.
+
+PROJECT_NAME           = koivg
+PROJECT_BRIEF          = "GPU vector graphics in one C99 header"
+OUTPUT_DIRECTORY       = build-docs
+GENERATE_LATEX         = NO
+
+INPUT                  = koivg.h docs
+FILE_PATTERNS          = *.h *.dox
+EXCLUDE                = docs/doxygen-awesome
+
+OPTIMIZE_OUTPUT_FOR_C  = YES
+MARKDOWN_SUPPORT       = YES
+AUTOLINK_SUPPORT       = YES
+TYPEDEF_HIDES_STRUCT   = YES
+EXTRACT_ALL            = NO
+EXTRACT_STATIC         = NO
+SHOW_INCLUDE_FILES     = NO
+VERBATIM_HEADERS       = NO
+SOURCE_BROWSER         = NO
+
+# The implementation half (KOIVG_IMPLEMENTATION) and internals stay out.
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = YES
+EXPAND_ONLY_PREDEF     = YES
+PREDEFINED             = KVG_EXPORT= KVG_INLINE=inline
+EXCLUDE_SYMBOLS        = kvg__* KVG__* koi__*
+
+GENERATE_TREEVIEW      = YES
+DISABLE_INDEX          = NO
+FULL_SIDEBAR           = NO
+HTML_COLORSTYLE        = AUTO_LIGHT
+HTML_EXTRA_STYLESHEET  = docs/doxygen-awesome/doxygen-awesome.css \
+                         docs/doxygen-awesome/doxygen-awesome-sidebar-only.css
+
+QUIET                  = YES
+WARN_IF_UNDOCUMENTED   = NO
+WARN_LOGFILE           = build-docs/warnings.log
