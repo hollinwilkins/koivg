@@ -51,6 +51,14 @@ enum
     XFORM = kvg__coverage_tag_transform,
 };
 
+// a frame whose paths draw only what each test sets (the default fill is
+// nonzero)
+static void begin_frame(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_none));
+}
+
 void setUp(void)
 {
     const kvg_options options = {
@@ -67,7 +75,7 @@ void setUp(void)
     kvg_set_api(api);
     stroke = (kvg_stroke){ 0 };
 
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    begin_frame();
 }
 
 void tearDown(void)
@@ -502,6 +510,17 @@ void test_unstyled_path_is_dropped(void)
 {
     triangle(0.0f);
     assert_empty_encoding();
+}
+
+// a frame's paths fill nonzero until told otherwise, as scriblz's and a
+// canvas's do
+void test_default_fill_is_nonzero(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    TEST_ASSERT_EQUAL_UINT32(kvg_fill_non_zero, kvg__api_get_current_scope()->fill);
+    triangle(0.0f);
+    ASSERT_TAGS(PATH, TRI);
 }
 
 void test_empty_path_is_dropped(void)
@@ -1114,7 +1133,7 @@ void test_new_frame_starts_a_fresh_encoding(void)
     triangle(0.0f);
     TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
 
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    begin_frame();
     set_fill(kvg_fill_non_zero);
     set_stroke_width(2.0f);
     triangle(0.0f);
@@ -1835,6 +1854,7 @@ int main(void)
     RUN_TEST(test_fill_and_stroke_path_shares_geometry);
 
     RUN_TEST(test_unstyled_path_is_dropped);
+    RUN_TEST(test_default_fill_is_nonzero);
     RUN_TEST(test_empty_path_is_dropped);
     RUN_TEST(test_move_to_only_path_is_dropped);
     RUN_TEST(test_dropped_path_does_not_disturb_next_path);

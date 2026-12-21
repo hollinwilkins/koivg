@@ -16,3 +16,6 @@ build-*/
 .clangd
 
 __pycache__/
+
+# the regression runner's failed images
+tests/regression/failures/

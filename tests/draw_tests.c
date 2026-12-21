@@ -39,6 +39,8 @@ static kvg_bool use_compute_fine;
 static int target_w = 320;
 static kvg_u32 atlas_layers = 1;
 static int target_h = 200;
+// with a glyph fallback test: this few masks (0: the default)
+static kvg_size max_masks;
 #define MAX_DRAWS 1024
 
 // each draw's color, premultiplied, as the encoder quantizes it
@@ -89,6 +91,7 @@ static kvg_options options_for(const kvg_target_format format)
         .atlas_layers = atlas_layers,
         .mask_atlas_dimensions = { .x = 256, .y = 256 },
         .max_filter_layers = 8,
+        .max_masks = max_masks,
     };
 }
 
@@ -2964,6 +2967,74 @@ void test_text(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
 }
 
+// "ABCDEFGH" upright, red, outlined in green when stroked, with masks for
+// two glyphs only: what kvg_draw_text says
+static kvg_result draw_glyphs_past_masks(const kvg_feature features, const kvg_bool stroked)
+{
+    release_api();
+    max_masks = 2;
+    init_api(default_format);
+    max_masks = 0;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    kvg_size len;
+    void * const ttf = read_asset("fonts/IBM_Plex_Mono/IBMPlexMono-Regular.ttf", &len);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_add_font(ttf, len));
+    free(ttf);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_default_font_family("IBM Plex Mono"));
+    scripz_size required = 0;
+    scripz_text * text = KVG_NULL;
+    TEST_ASSERT_EQUAL(scripz_alloc, scripz_text_init(&text, 16 * 1024, 0, KVG_NULL, &required));
+    void * const text_buffer = malloc(required);
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_init(&text, 16 * 1024, required, text_buffer, &required));
+    scripz_api * const sz = kvg_get_text_builder();
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_size(sz, 40.0f));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, "ABCDEFGH"));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_end(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_flow(text, 0.0f));
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_feature(features, kvg_true));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_color(rgba(1.0f, 0.0f, 0.0f, 1.0f)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = stroked ? 2.0f : 0.0f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(0.0f, 1.0f, 0.0f, 1.0f)));
+    const kvg_result drawn = kvg_draw_text(text, 10.0f, 10.0f, kvg_anchor_top_left, scripz_align_left);
+    free(text_buffer);
+    return drawn;
+}
+
+// Glyphs past the mask atlas: an error by default (no abort, the frame
+// says so); drawn from windfoils (fills) or as paths (fills and outlines)
+// when the scope's features allow it.
+void test_text_glyph_fallbacks(void)
+{
+    TEST_ASSERT_NOT_EQUAL(kvg_ok, draw_glyphs_past_masks(0u, kvg_false));
+    TEST_ASSERT_NOT_EQUAL(kvg_ok, api->last_error);
+    api->last_error = kvg_ok;
+
+    // windfoils for fills, but an outline has no fallback to them
+    TEST_ASSERT_EQUAL(kvg_ok, draw_glyphs_past_masks(kvg_feature_glyph_fallback_wind, kvg_false));
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
+    float * pixels = read_target();
+    const kvg_u32 wind_red = count_pixels(pixels, 0, 0, 320, 80, 1.0f, 0.0f, 0.0f);
+    TEST_ASSERT_TRUE(wind_red > 400u);
+    free(pixels);
+    TEST_ASSERT_NOT_EQUAL(kvg_ok, draw_glyphs_past_masks(kvg_feature_glyph_fallback_wind, kvg_true));
+    api->last_error = kvg_ok;
+
+    // paths for both
+    TEST_ASSERT_EQUAL(kvg_ok, draw_glyphs_past_masks(kvg_feature_glyph_fallback_path, kvg_true));
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
+    pixels = read_target();
+    TEST_ASSERT_TRUE(count_pixels(pixels, 0, 0, 320, 80, 1.0f, 0.0f, 0.0f) > 200u);
+    TEST_ASSERT_TRUE(count_pixels(pixels, 0, 0, 320, 80, 0.0f, 1.0f, 0.0f) > 200u);
+    // the last glyph (past the masks) is there too
+    TEST_ASSERT_TRUE(count_pixels(pixels, 150, 0, 320, 80, 1.0f, 0.0f, 0.0f) > 40u);
+    free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
 // Coarse over several bins (KVG__BIN_TILES_X x KVG__BIN_TILES_Y wide tiles)
 // and chunks of draws: translucent shapes everywhere, hundreds piled on one
 // spot (their wide tiles' commands jump to more words, and those grow), and
@@ -3183,6 +3254,7 @@ int main(void)
         RUN_TEST(test_layer_filter_lighting);
         RUN_TEST(test_cache);
         RUN_TEST(test_text);
+        RUN_TEST(test_text_glyph_fallbacks);
         RUN_TEST(test_coarse_textures);
         RUN_TEST(test_end_frame_coarse_reruns);
         RUN_TEST(test_analytic_takes_no_alphas);

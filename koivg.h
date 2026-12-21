@@ -969,6 +969,19 @@ typedef kvg_u32 kvg_cache_kind;
 
 // a cache's state: zeroed to start (kvg_cache_none). A mask's id names its
 // entry in the api's mask cache (slot | generation << 32); a wind's, its shape.
+// A scope's features (kvg_set_feature), off by default. A glyph whose cache
+// can't be made (the mask atlas or the windfoil bundle is full) is an error
+// unless a fallback is on: the fallbacks draw it slower.
+// - glyph_fallback_wind: an upright glyph's fill from a windfoil, not a mask
+// - glyph_fallback_path: a glyph drawn as its path (its outline encoded each
+//   time), not a mask or windfoil
+typedef enum kvg_feature_enum
+{
+    kvg_feature_glyph_fallback_wind = 1u << 0,
+    kvg_feature_glyph_fallback_path = 1u << 1,
+} kvg_feature_enum;
+typedef kvg_u32 kvg_feature;
+
 typedef struct kvg_cache_state
 {
     kvg_cache_kind kind;
@@ -1326,6 +1339,8 @@ KVG_EXPORT kvg_result kvg_pop_scope();
 
 KVG_EXPORT kvg_result kvg_set_object_opacity(float opacity);
 KVG_EXPORT kvg_result kvg_set_object_mix(kvg_mix mix);
+// turns a feature (kvg_feature) on or off for the scope and those in it
+KVG_EXPORT kvg_result kvg_set_feature(kvg_feature feature, kvg_bool enabled);
 
 KVG_EXPORT kvg_result kvg_set_name(const char * name);
 KVG_EXPORT kvg_result kvg_set_transform(const kvg_transform * transform);
@@ -1618,8 +1633,11 @@ KVG_EXPORT kvg_color kvg_color_shsla(float h, float s, float l, float a);
 KVG_EXPORT kvg_u32 kvg_color_equal(kvg_color a, kvg_color b);
 KVG_EXPORT kvg_bool kvg_color_is_hdr(kvg_color color);
 KVG_EXPORT kvg_bool kvg_color_is_opaque(kvg_color color);
+KVG_EXPORT kvg_bool kvg_color_is_transparent(kvg_color color);
 KVG_EXPORT kvg_color kvg_color_premultiply(kvg_color color);
 KVG_EXPORT kvg_color kvg_color_lerp(kvg_color a, kvg_color b, float t);
+// color times scale, alpha kept (an HDR brightness)
+KVG_EXPORT kvg_color kvg_color_scale_rgb(kvg_color color, float scale);
 KVG_EXPORT kvg_u32 kvg_color_stop_equal(kvg_color_stop a, kvg_color_stop b);
 KVG_EXPORT kvg_bool kvg_color_stop_is_hdr(kvg_color_stop stop);
 KVG_EXPORT kvg_rgba8 kvg_color_to_rgba8(kvg_color color);
@@ -2673,6 +2691,7 @@ typedef struct kvg__scope
     float object_opacity;
     kvg_u32 hit_id;
     kvg_bool hit_only;
+    kvg_feature features;
     // what pushed this scope: kvg__scope_kind
     kvg_u32 kind;
 } kvg__scope;
@@ -4041,6 +4060,16 @@ KVG_EXPORT kvg_color kvg_color_lerp(const kvg_color a, const kvg_color b, const 
     return color;
 }
 
+KVG_EXPORT kvg_bool kvg_color_is_transparent(const kvg_color color)
+{
+    return color.s.a <= 0.0f;
+}
+
+KVG_EXPORT kvg_color kvg_color_scale_rgb(const kvg_color color, const float scale)
+{
+    return kvg_color_rgba(color.s.r * scale, color.s.g * scale, color.s.b * scale, color.s.a);
+}
+
 KVG_EXPORT kvg_u32 kvg_color_stop_equal(const kvg_color_stop a, const kvg_color_stop b)
 {
     if (a.offset != b.offset) return kvg_false;
@@ -4639,6 +4668,7 @@ KVG_EXPORT kvg_result kvg_begin_frame()
 
     *scope = (kvg__scope){
         .transform = (kvg_transform)KVG_IDENTITY,
+        .fill = kvg_fill_non_zero,
         .object_opacity = 1.0f,
     };
 
@@ -4774,6 +4804,16 @@ KVG_EXPORT kvg_result kvg_set_object_opacity(const float opacity)
 
     kvg__api_get_current_scope()->object_opacity = opacity;
 
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_set_feature(const kvg_feature feature, const kvg_bool enabled)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    scope->features = enabled ? scope->features | feature : scope->features & ~feature;
     return kvg_ok;
 }
 
@@ -13518,9 +13558,22 @@ static kvg_bool kvg__api_cache_begin(
     kvg__api_get_current_scope()->transform = (kvg_transform)KVG_IDENTITY;
     api->cache = state;
     api->cache_strike = strike;
-    if (kind == kvg_cache_wind &&
-        (windz_begin(api->wind_builder, api->winds) != windz_ok || windz_begin_shape(api->wind_builder) != windz_ok))
+    if (kind == kvg_cache_wind && windz_begin(api->wind_builder, api->winds) != windz_ok)
     {
+        api->cache = KVG_NULL;
+        api->scopes.len--;
+        kvg__api_set_state(kvg__api_state_frame);
+        kvg__api_set_draw_state(kvg__api_state_draw_init);
+        api->last_error = kvg_error;
+        return kvg_false;
+    }
+    if (kind == kvg_cache_wind && windz_begin_shape(api->wind_builder) != windz_ok)
+    {
+        windz_end(api->wind_builder);
+        api->cache = KVG_NULL;
+        api->scopes.len--;
+        kvg__api_set_state(kvg__api_state_frame);
+        kvg__api_set_draw_state(kvg__api_state_draw_init);
         api->last_error = kvg_error;
         return kvg_false;
     }
@@ -13547,9 +13600,11 @@ static kvg_result kvg__api_end_cache(kvg_api * const api)
 
     if (state->kind == kvg_cache_wind)
     {
+        // ended either way, so the builder can begin again (a full bundle)
         windz_u64 id = 0;
-        KVG_ENSURE_GUARD(api, kvg_error, windz_end_shape(api->wind_builder, &id) == windz_ok);
-        KVG_ENSURE_GUARD(api, kvg_error, windz_end(api->wind_builder) == windz_ok);
+        const windz_result shaped = windz_end_shape(api->wind_builder, &id);
+        const windz_result ended = windz_end(api->wind_builder);
+        KVG_ENSURE_GUARD(api, kvg_error, shaped == windz_ok && ended == windz_ok);
         state->id = id;
         return kvg_ok;
     }
@@ -13749,9 +13804,60 @@ static kvg_bool kvg__transform_bitmap_allowed(const kvg_transform * const t)
     return t->c[0] > 0.0f && t->c[3] > 0.0f && fabsf(t->c[1]) <= 1e-6f && fabsf(t->c[2]) <= 1e-6f;
 }
 
+// a glyph's cache, built if it needs it, drawn at place: kvg_ok, or why it
+// couldn't be made (its cache emptied, to try again, and the frame's error
+// cleared, so a fallback can draw it; not if the frame can't go on)
+static kvg_result kvg__text_glyph_cached(
+    kvg_api * const api,
+    const stbtt_fontinfo * const info,
+    const kvg_u32 glyph_id,
+    const kvg_cache_kind kind,
+    const float scale,
+    kvg_cache_state * const state,
+    const kvg_bool stroke,
+    const kvg_transform * const place
+)
+{
+    const kvg_size scopes = api->scopes.len;
+    kvg_result result = kvg_ok;
+    if (kvg__api_cache_begin(kind, scale, state, stroke))
+    {
+        kvg__text_outline(info, glyph_id);
+        result = kvg_end_path();
+    }
+    if (result == kvg_ok) result = api->last_error;
+    if (result == kvg_ok) result = kvg_draw_cache(&(kvg_cache){ .transform = place, .state = state });
+    if (result != kvg_ok && api->scopes.len == scopes && api->cache == KVG_NULL && api->target_kind == kvg_target_main)
+    {
+        api->last_error = kvg_ok;
+        kvg__api_cache_free(api, state);
+    }
+    return result;
+}
+
+// the glyph's outline as a path: filled, or stroked with style
+static kvg_result kvg__text_glyph_path(
+    const stbtt_fontinfo * const info,
+    const kvg_u32 glyph_id,
+    const kvg_transform * const place,
+    const kvg_bool stroke,
+    const kvg_stroke * const style
+)
+{
+    KVG_TRY(kvg_begin_path());
+    kvg__scope * const path = kvg__api_get_current_scope();
+    path->fill = stroke ? kvg_fill_none : kvg_fill_non_zero;
+    path->stroke = stroke ? *style : (kvg_stroke){0};
+    kvg_transform_mul(&path->transform, place);
+    kvg__text_outline(info, glyph_id);
+    return kvg_end_path();
+}
+
 // A glyph at (x, y) (its pen, text pixels), font units scaled by scale:
 // its fill and outline from masks (an axis-aligned transform: crisp at
-// the strike), else a wind (fill) and a path (outline).
+// the strike), else a wind (fill) and a path (outline). A cache that can't
+// be made falls back as the scope's features allow (else it's the error):
+// a mask's fill to a wind, and either to the glyph's path.
 static kvg_result kvg__text_glyph(
     kvg_api * const api,
     const stbtt_fontinfo * const info,
@@ -13765,6 +13871,7 @@ static kvg_result kvg__text_glyph(
     const kvg_bool fill = scope->fill != kvg_fill_none;
     const kvg_bool stroke = kvg__scope_has_stroke(scope);
     if (!fill && !stroke) return kvg_ok;
+    const kvg_feature features = scope->features;
 
     // font units (y up) to text pixels (y down)
     kvg_transform place;
@@ -13775,19 +13882,27 @@ static kvg_result kvg__text_glyph(
 
     if (fill)
     {
-        const kvg_cache_kind kind = masks ? kvg_cache_mask : kvg_cache_wind;
-        const kvg__glyph_key key = { .font_id = font_id, .glyph_id = glyph_id, .kind = kind, .strike = masks ? strike : 0.0f };
-        kvg_cache_state * const state = kvg__glyph_cache(api, key);
-        KVG_ENSURE_GUARD(api, kvg_alloc, state != KVG_NULL);
         const kvg_fill_kind fill_kind = scope->fill;
         scope->fill = kvg_fill_non_zero;
-        if (kvg__api_cache_begin(kind, scale, state, kvg_false))
+        kvg_result drawn = kvg_error;
+        if (masks)
         {
-            kvg__text_outline(info, glyph_id);
-            KVG_TRY(kvg_end_path());
+            const kvg__glyph_key key = { .font_id = font_id, .glyph_id = glyph_id, .kind = kvg_cache_mask, .strike = strike };
+            kvg_cache_state * const state = kvg__glyph_cache(api, key);
+            drawn = state == KVG_NULL ? kvg_alloc : kvg__text_glyph_cached(api, info, glyph_id, kvg_cache_mask, scale, state, kvg_false, &place);
         }
-        KVG_TRY(kvg_draw_cache(&(kvg_cache){ .transform = &place, .state = state }));
+        if (drawn != kvg_ok && (!masks || (features & kvg_feature_glyph_fallback_wind) != 0u) && api->last_error == kvg_ok)
+        {
+            const kvg__glyph_key key = { .font_id = font_id, .glyph_id = glyph_id, .kind = kvg_cache_wind };
+            kvg_cache_state * const state = kvg__glyph_cache(api, key);
+            drawn = state == KVG_NULL ? kvg_alloc : kvg__text_glyph_cached(api, info, glyph_id, kvg_cache_wind, scale, state, kvg_false, &place);
+        }
         scope->fill = fill_kind;
+        if (drawn != kvg_ok)
+        {
+            KVG_ENSURE_GUARD(api, drawn, (features & kvg_feature_glyph_fallback_path) != 0u && api->last_error == kvg_ok);
+            KVG_TRY(kvg__text_glyph_path(info, glyph_id, &place, kvg_false, KVG_NULL));
+        }
     }
     if (stroke)
     {
@@ -13795,6 +13910,7 @@ static kvg_result kvg__text_glyph(
         const kvg_stroke style = scope->stroke;
         kvg_stroke font_style = style;
         font_style.width = style.width / scale;
+        kvg_result drawn = kvg_error;
         if (masks)
         {
             const kvg__glyph_key key = {
@@ -13803,26 +13919,12 @@ static kvg_result kvg__text_glyph(
                 .joins_caps = style.join | style.start_cap << 8u | style.end_cap << 16u,
             };
             kvg_cache_state * const state = kvg__glyph_cache(api, key);
-            KVG_ENSURE_GUARD(api, kvg_alloc, state != KVG_NULL);
             scope->stroke = font_style;
-            if (kvg__api_cache_begin(kvg_cache_mask, scale, state, kvg_true))
-            {
-                kvg__text_outline(info, glyph_id);
-                KVG_TRY(kvg_end_path());
-            }
+            drawn = state == KVG_NULL ? kvg_alloc : kvg__text_glyph_cached(api, info, glyph_id, kvg_cache_mask, scale, state, kvg_true, &place);
             scope->stroke = style;
-            KVG_TRY(kvg_draw_cache(&(kvg_cache){ .transform = &place, .state = state }));
+            KVG_ENSURE_GUARD(api, drawn, drawn == kvg_ok || ((features & kvg_feature_glyph_fallback_path) != 0u && api->last_error == kvg_ok));
         }
-        else
-        {
-            KVG_TRY(kvg_begin_path());
-            kvg__scope * const path = kvg__api_get_current_scope();
-            path->fill = kvg_fill_none;
-            path->stroke = font_style;
-            kvg_transform_mul(&path->transform, &place);
-            kvg__text_outline(info, glyph_id);
-            KVG_TRY(kvg_end_path());
-        }
+        if (drawn != kvg_ok) KVG_TRY(kvg__text_glyph_path(info, glyph_id, &place, kvg_true, &font_style));
     }
     return kvg_ok;
 }
@@ -13944,7 +14046,7 @@ KVG_EXPORT kvg_result kvg_draw_text(
             case scripz_display_kind_glyph:
             {
                 const scripz_display_glyph glyph = display.data.glyph;
-                KVG_TRY(kvg__text_glyph(api, info, segment.font_id, glyph.id, segment.scale, x + glyph.x + glyph.offset_x, y + glyph.y + glyph.offset_y));
+                KVG_TRY_GUARD(api, kvg__text_glyph(api, info, segment.font_id, glyph.id, segment.scale, x + glyph.x + glyph.offset_x, y + glyph.y + glyph.offset_y));
                 pen_x = x + glyph.x + glyph.advance_x;
             } break;
             default: break;

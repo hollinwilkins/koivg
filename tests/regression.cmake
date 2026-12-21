@@ -1,0 +1,22 @@
+# regression: draws scriblz's scenes and the harness's and compares them
+# with their goldens (tests/regression/screenshots); see regression/main.c.
+add_executable(
+  regression
+  regression/main.c
+  regression/scenes.c
+  ${CMAKE_SOURCE_DIR}/examples/glfw3-harness/scenes.c
+  ${CMAKE_SOURCE_DIR}/examples/glfw3-harness/tiger.c
+)
+
+if (NOT TARGET libpng)
+  include(LibPNG)
+endif()
+
+target_include_directories(regression PRIVATE regression ${CMAKE_SOURCE_DIR}/examples/glfw3-harness)
+target_link_libraries(regression PRIVATE koivg_headers libpng)
+
+add_test(
+  NAME regression
+  COMMAND regression
+  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+)
