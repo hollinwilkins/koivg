@@ -352,7 +352,7 @@ static void free_scene(void)
 void test_encoder_stream(void)
 {
     encode_scene();
-    const kvg__encoder * const encoder = &kvg_get_api()->encoder;
+    const kvg_encoder * const encoder = &kvg_get_api()->encoder;
     const kvg_size tags_n = encoder->coverage_tags.len;
     TEST_ASSERT_TRUE(tags_n > KVG__COVERAGE_TAG_SCAN_TAGS_PER_WG * 2);
     TEST_ASSERT_EQUAL_UINT32(SCENE_PATHS, encoder->paths_n);

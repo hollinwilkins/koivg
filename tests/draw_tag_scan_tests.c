@@ -485,7 +485,7 @@ static kvg_brush scene_brush(const int i, const kvg_brush * const gradients)
 void test_encoder_stream(void)
 {
     begin_scene();
-    kvg__encoder * const encoder = &kvg_get_api()->encoder;
+    kvg_encoder * const encoder = &kvg_get_api()->encoder;
 
     kvg_brush gradients[3];
     for (int g = 0; g < 3; g++)

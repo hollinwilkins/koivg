@@ -270,7 +270,7 @@ static double bezier_area(const double * const px, const double * const py, cons
 // at a time (no scans)
 static entry_ref * reference_entries(void)
 {
-    const kvg__encoder * const e = &api->encoder;
+    const kvg_encoder * const e = &api->encoder;
     const kvg_size coverage_n = e->coverage_tags.len;
     entry_ref * const entries = calloc(coverage_n > 0 ? coverage_n : 1, sizeof(entry_ref));
     TEST_ASSERT_NOT_NULL(entries);

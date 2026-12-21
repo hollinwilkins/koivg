@@ -201,7 +201,7 @@ static void assert_tags_written(const kvg_u8 * const expected, const kvg_size ta
 
 static void assert_frame_written(void)
 {
-    const kvg__encoder * const e = &api->encoder;
+    const kvg_encoder * const e = &api->encoder;
     const kvg__frame_buffers * const b = &api->device.buffers;
 
     // the info buffer holds the counts
@@ -468,7 +468,7 @@ void test_scans_run_on_the_written_buffers(void)
 {
     encode_scene(1500, 3);
     write_frame();
-    const kvg__encoder * const e = &api->encoder;
+    const kvg_encoder * const e = &api->encoder;
     const kvg__frame_buffers * const b = &api->device.buffers;
     const kvg__frame_info info = b->info;
 

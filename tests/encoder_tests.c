@@ -268,7 +268,7 @@ static kvg_transform translation(const float x, const float y)
 // encodes something.
 static void assert_stream_invariants(void)
 {
-    const kvg__encoder * const encoder = &api->encoder;
+    const kvg_encoder * const encoder = &api->encoder;
 
     kvg_size path_n = 0;
     kvg_size point_n = 0;
@@ -1752,7 +1752,7 @@ void test_targets(void)
     // the main stream has only its layer's begin; the mask's has its draws
     TEST_ASSERT_EQUAL_UINT64(1, api->encoder.draw_tags.len);
     TEST_ASSERT_EQUAL_UINT64(1, api->encoder.layers.len);
-    const kvg__encoder * const mask = &api->target_encoders[0];
+    const kvg_encoder * const mask = &api->target_encoders[0];
     TEST_ASSERT_EQUAL_UINT64(3, mask->draw_tags.len);
     TEST_ASSERT_EQUAL_HEX32(
         (kvg_u32)kvg_target_mask_atlas << kvg__draw_tag_target_shift,

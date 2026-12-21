@@ -2202,6 +2202,352 @@ void test_cpu_gradients_half16(void) { gradients_in(kvg_gradient_format_half16);
 void test_cpu_gradients_unorm_srgb(void) { gradients_in(kvg_gradient_format_unorm_srgb); }
 void test_cpu_mask_clips(void) { compare_with_gpu(mask_clips_scene, 1u, 0.02); }
 
+/************** scenes ****************/
+
+static kvg_color_stop scene_stops[] = {
+    { 0.0f, { .c = { 0.9f, 0.1f, 0.1f, 1 } } }, { 0.5f, { .c = { 0.95f, 0.8f, 0.1f, 0.7f } } }, { 1.0f, { .c = { 0.1f, 0.2f, 0.9f, 1 } } },
+};
+
+// what the scenes hold: fills, a stroke, gradients, a rect, a rect clip, a
+// path clip, a layer with opacity and a mix, a mix draw; in about 230 x 240
+static void scene_content(void)
+{
+    fill_color(0.9f, 0.2f, 0.1f, 1);
+    circle(60, 60, 40);
+    ok(kvg_set_fill_linear_gradient(&(kvg_linear_gradient){ .line = { { 0, 0 }, { 120, 0 } }, .stops = { .len = 3, .stops = scene_stops } }));
+    ok(kvg_draw_rect(0, 110, 120, 50));
+    ok(kvg_set_fill_radial_gradient(&(kvg_radial_gradient){
+        .start_center = { 170, 60 }, .end_center = { 170, 60 }, .end_radius = 50,
+        .stops = { .len = 3, .stops = scene_stops, .interpolation = kvg_interpolation_oklab },
+    }));
+    ok(kvg_draw_rect(120, 10, 100, 100));
+
+    ok(kvg_set_fill(kvg_fill_none));
+    ok(kvg_set_stroke(&(kvg_stroke){ .width = 6.0f, .join = kvg_join_round }));
+    stroke_color(0.1f, 0.8f, 0.3f, 1);
+    ok(kvg_begin_path());
+    ok(kvg_move_to(130, 120));
+    ok(kvg_quad_to(180, 100, 220, 170));
+    ok(kvg_line_to(140, 160));
+    ok(kvg_end_path());
+
+    ok(kvg_clip_rect(10, 170, 100, 60));
+    fill_color(0.2f, 0.3f, 0.9f, 1);
+    circle(60, 200, 50);
+    ok(kvg_pop_clip());
+
+    ok(kvg_push_layer());
+    ok(kvg_set_layer_opacity(0.6f));
+    ok(kvg_set_layer_blend(kvg_mix_multiply, kvg_compose_src_over));
+    fill_color(0.9f, 0.9f, 0.1f, 1);
+    circle(150, 200, 45);
+    ok(kvg_pop_layer());
+
+    ok(kvg_begin_clip());
+    circle_commands(200, 220, 30);
+    ok(kvg_end_clip());
+    ok(kvg_set_fill_sweep_gradient(&(kvg_sweep_gradient){ .center = { 200, 220 }, .end_angle = 6.2831853f, .stops = { .len = 3, .stops = scene_stops } }));
+    ok(kvg_draw_rect(160, 180, 80, 80));
+    ok(kvg_pop_clip());
+
+    ok(kvg_push_scope());
+    ok(kvg_set_object_mix(kvg_mix_screen));
+    fill_color(0.3f, 0.1f, 0.6f, 1);
+    circle(100, 100, 25);
+    ok(kvg_pop_scope());
+}
+
+// where the content goes: as is, moved, turned and scaled, skewed (each
+// inside a quarter of the target)
+static void scene_place(const int i)
+{
+    switch (i)
+    {
+        case 0: break;
+        case 1: ok(kvg_translate(260.5f, 3.25f)); break;
+        case 2:
+            ok(kvg_translate(120, 270));
+            ok(kvg_rotate(0.4f));
+            ok(kvg_scale(0.8f, 0.9f));
+            break;
+        default: ok(kvg_mul_transform(&(kvg_transform){ { 0.9f, 0.15f, -0.3f, 0.85f, 330, 280 } })); break;
+    }
+}
+
+static void scene_direct(const kvg_u32 frame)
+{
+    (void)frame;
+    fill_color(0.95f, 0.95f, 0.9f, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    for (int i = 0; i < 4; i++)
+    {
+        ok(kvg_push_scope());
+        scene_place(i);
+        scene_content();
+        ok(kvg_pop_scope());
+    }
+}
+
+static kvg_scene * recorded;
+
+static void scene_record(void)
+{
+    if (recorded != KVG_NULL) kvg_scene_deinit_alloc(recorded, &mems_system_allocator);
+    recorded = KVG_NULL;
+    ok(kvg_begin_scene());
+    scene_content();
+    ok(kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &recorded));
+}
+
+static void scene_appended(const kvg_u32 frame)
+{
+    // recorded in the first frame, drawn in each (its gradients expanded again)
+    if (frame == 0u) scene_record();
+    fill_color(0.95f, 0.95f, 0.9f, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    for (int i = 0; i < 4; i++)
+    {
+        ok(kvg_push_scope());
+        scene_place(i);
+        ok(kvg_draw_scene(recorded));
+        ok(kvg_pop_scope());
+    }
+}
+
+static float * render_cpu(void (* const draw)(kvg_u32), const kvg_u32 frames)
+{
+    kvg_set_api(cpu_api.api);
+    for (kvg_u32 f = 0; f < frames; f++)
+    {
+        ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 1 } }));
+        ok(kvg_begin_frame());
+        draw(f);
+        ok(kvg_end_frame());
+    }
+    float * const copy = malloc(512u * 512u * 4u * sizeof(float));
+    TEST_ASSERT_NOT_NULL(copy);
+    memcpy(copy, cpu_pixels(), 512u * 512u * 4u * sizeof(float));
+    return copy;
+}
+
+static void assert_same_pixels(const float * const a, const float * const b, const float tolerance)
+{
+    float worst = 0.0f;
+    kvg_size worst_i = 0, differ = 0;
+    for (kvg_size i = 0; i < 512u * 512u * 4u; i++)
+    {
+        const float d = fabsf(a[i] - b[i]);
+        if (d > tolerance) differ++;
+        if (d > worst) { worst = d; worst_i = i; }
+    }
+    char message[96];
+    snprintf(message, sizeof(message), "worst %f at (%zu, %zu), %zu over", worst, (worst_i / 4u) % 512u, (worst_i / 4u) / 512u, differ);
+    TEST_ASSERT_EQUAL_MESSAGE(0u, differ, message);
+}
+
+// Rects drawn directly on axis use analytic coverage, a scene's are paths
+// (it's appended at any transform): their edge pixels round a little apart.
+#define SCENE_TOLERANCE 0.004f
+
+// a scene drawn at four transforms is its content drawn there
+void test_cpu_scene_matches_direct(void)
+{
+    float * const direct = render_cpu(scene_direct, 1u);
+    float * const appended = render_cpu(scene_appended, 2u);
+    assert_same_pixels(direct, appended, SCENE_TOLERANCE);
+    // something was drawn: not the background everywhere
+    TEST_ASSERT_TRUE(direct[(60u * 512u + 60u) * 4u + 1u] < 0.5f);
+    free(direct);
+    free(appended);
+}
+
+// a scene's block moves: copied elsewhere, it draws the same
+void test_cpu_scene_relocates(void)
+{
+    float * const before = render_cpu(scene_appended, 1u);
+    const kvg_size size = kvg_scene_size(recorded);
+    TEST_ASSERT_GREATER_THAN(sizeof(void *), size);
+    kvg_scene * const moved = (kvg_scene *)mems_allocator_alloc(&mems_system_allocator, 16u, size);
+    memcpy(moved, recorded, size);
+    memset(recorded, 0xAB, size);
+    kvg_scene_deinit_alloc(recorded, &mems_system_allocator);
+    recorded = moved;
+    float * const after = render_cpu(scene_appended, 1u);
+    // (frame 0 records again: draw the moved one by hand instead)
+    free(after);
+    kvg_set_api(cpu_api.api);
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 1 } }));
+    ok(kvg_begin_frame());
+    fill_color(0.95f, 0.95f, 0.9f, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    for (int i = 0; i < 4; i++)
+    {
+        ok(kvg_push_scope());
+        scene_place(i);
+        ok(kvg_draw_scene(moved));
+        ok(kvg_pop_scope());
+    }
+    ok(kvg_end_frame());
+    assert_same_pixels(before, cpu_pixels(), 0.0f);
+    free(before);
+}
+
+static kvg_scene * nested_base;
+
+// scenes in scenes: content as two scenes (the second after the first in one
+// block), and that drawn into a third with draw_scene
+static void scene_nested(const kvg_u32 frame)
+{
+    (void)frame;
+    kvg_scene * first = KVG_NULL;
+    kvg_scene * both = KVG_NULL;
+    kvg_scene * outer = KVG_NULL;
+    ok(kvg_begin_scene());
+    fill_color(0.95f, 0.95f, 0.9f, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    ok(kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &first));
+    ok(kvg_begin_scene());
+    scene_content();
+    ok(kvg_end_scene_alloc(first, &mems_system_allocator, &both));
+    ok(kvg_begin_scene());
+    ok(kvg_draw_scene(both));
+    ok(kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &outer));
+    // the background once, then the content at each place
+    ok(kvg_draw_scene(first));
+    for (int i = 0; i < 4; i++)
+    {
+        ok(kvg_push_scope());
+        scene_place(i);
+        ok(kvg_begin_scene());
+        scene_content();
+        kvg_scene * one = KVG_NULL;
+        ok(kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &one));
+        ok(kvg_draw_scene(one));
+        kvg_scene_deinit_alloc(one, &mems_system_allocator);
+        ok(kvg_pop_scope());
+    }
+    nested_base = outer;
+    kvg_scene_deinit_alloc(first, &mems_system_allocator);
+    kvg_scene_deinit_alloc(both, &mems_system_allocator);
+}
+
+static void scene_nested_outer(const kvg_u32 frame)
+{
+    (void)frame;
+    // the outer scene: background + content at the origin; the rest placed
+    ok(kvg_draw_scene(nested_base));
+    for (int i = 1; i < 4; i++)
+    {
+        ok(kvg_push_scope());
+        scene_place(i);
+        scene_content();
+        ok(kvg_pop_scope());
+    }
+}
+
+void test_cpu_scenes_nest(void)
+{
+    float * const direct = render_cpu(scene_direct, 1u);
+    float * const nested = render_cpu(scene_nested, 1u);
+    assert_same_pixels(direct, nested, SCENE_TOLERANCE);
+    float * const outer = render_cpu(scene_nested_outer, 1u);
+    assert_same_pixels(direct, outer, SCENE_TOLERANCE);
+    kvg_scene_deinit_alloc(nested_base, &mems_system_allocator);
+    nested_base = KVG_NULL;
+    free(direct);
+    free(nested);
+    free(outer);
+}
+
+static void scene_faded(const kvg_u32 frame)
+{
+    if (frame == 0u) scene_record();
+    ok(kvg_push_scope());
+    ok(kvg_translate(100, 100));
+    ok(kvg_set_object_opacity(0.5f));
+    ok(kvg_draw_scene(recorded));
+    ok(kvg_pop_scope());
+}
+
+static void layer_faded(const kvg_u32 frame)
+{
+    (void)frame;
+    ok(kvg_push_scope());
+    ok(kvg_translate(100, 100));
+    ok(kvg_push_layer());
+    ok(kvg_set_layer_opacity(0.5f));
+    scene_content();
+    ok(kvg_pop_layer());
+    ok(kvg_pop_scope());
+}
+
+// a scene's opacity is its whole content's, as a layer's
+void test_cpu_scene_opacity(void)
+{
+    float * const a = render_cpu(layer_faded, 1u);
+    float * const b = render_cpu(scene_faded, 1u);
+    assert_same_pixels(a, b, SCENE_TOLERANCE);
+    free(a);
+    free(b);
+}
+
+// what a scene can't hold, and how it ends
+void test_cpu_scene_errors(void)
+{
+    kvg_set_api(cpu_api.api);
+    ok(kvg_begin_frame());
+    // a dry run sizes it and keeps recording
+    ok(kvg_begin_scene());
+    fill_color(1, 0, 0, 1);
+    circle(10, 10, 5);
+    kvg_size size = 0;
+    kvg_scene * scene = KVG_NULL;
+    TEST_ASSERT_EQUAL(kvg_alloc, kvg_end_scene(KVG_NULL, 0, KVG_NULL, &size, &scene));
+    TEST_ASSERT_GREATER_THAN(0, size);
+    void * const buffer = mems_allocator_alloc(&mems_system_allocator, 16u, size);
+    ok(kvg_end_scene(KVG_NULL, size, buffer, &size, &scene));
+    TEST_ASSERT_EQUAL_PTR(buffer, scene);
+    TEST_ASSERT_FALSE(kvg_scene_is_empty(scene));
+    TEST_ASSERT_EQUAL(size, kvg_scene_size(scene));
+
+    // no nesting recordings, no blurs, no caches, no targets, no filters
+    ok(kvg_begin_scene());
+    TEST_ASSERT_EQUAL(kvg_error, kvg_begin_scene());
+    kvg_get_api()->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_error, kvg_draw_blur(&(kvg_blur){ .rect = { { 0, 0 }, { 10, 10 } }, .stddev = 2 }));
+    kvg_get_api()->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_error, kvg_push_target(kvg_target_image_atlas, 0));
+    kvg_get_api()->last_error = kvg_ok;
+    kvg_cache_state cache = {0};
+    TEST_ASSERT_FALSE(kvg_cache_fill(kvg_cache_mask, 1.0f, &cache));
+    kvg_get_api()->last_error = kvg_ok;
+    ok(kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_error, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 2 }));
+    kvg_get_api()->last_error = kvg_ok;
+    // a layer left open can't end the scene
+    kvg_scene * open = KVG_NULL;
+    TEST_ASSERT_EQUAL(kvg_error, kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &open));
+    kvg_get_api()->last_error = kvg_ok;
+    ok(kvg_pop_layer());
+    ok(kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &open));
+    ok(kvg_draw_scene(open));
+    ok(kvg_draw_scene(scene));
+    ok(kvg_end_frame());
+    kvg_scene_deinit_alloc(open, &mems_system_allocator);
+    mems_allocator_free(&mems_system_allocator, buffer);
+}
+
+static void scenes_for_gpu(const kvg_u32 frame)
+{
+    scene_appended(frame);
+}
+
+// the GPU draws scenes as the CPU does
+void test_gpu_scenes_match_cpu(void)
+{
+    compare_with_gpu(scenes_for_gpu, 2u, 0.02);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -2256,6 +2602,12 @@ int main(void)
     RUN_TEST(test_cpu_matches_gpu);
     RUN_TEST(test_cpu_targets);
     RUN_TEST(test_cpu_caches);
+    RUN_TEST(test_cpu_scene_matches_direct);
+    RUN_TEST(test_cpu_scene_relocates);
+    RUN_TEST(test_cpu_scenes_nest);
+    RUN_TEST(test_cpu_scene_opacity);
+    RUN_TEST(test_cpu_scene_errors);
+    RUN_TEST(test_gpu_scenes_match_cpu);
     RUN_TEST(test_cpu_text);
     RUN_TEST(test_cpu_filters);
     RUN_TEST(test_cpu_filter_effects);
