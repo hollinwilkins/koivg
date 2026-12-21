@@ -24,8 +24,8 @@
 //   --bench N         headless: after 30 frames to warm up, time N frames
 //                     and print the median encode (kvg_begin_frame to the
 //                     scene drawn) and submit + GPU (kvg_end_frame, then
-//                     koi_device_synchronize) times; overflow policy
-//                     next-frame
+//                     koi_device_synchronize; of it, submit: kvg_end_frame)
+//                     times; overflow policy next-frame
 //   --profile N       with --bench: then GPU-time N frames (koi_profile_begin)
 //                     and print each kernel's and render pass's time a
 //                     frame, slowest first
@@ -545,6 +545,7 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
     const long warm = 30;
     double * const encode = malloc((size_t)h->bench * sizeof(double));
     double * const gpu = malloc((size_t)h->bench * sizeof(double));
+    double * const submit = malloc((size_t)h->bench * sizeof(double));
     double * const total = malloc((size_t)h->bench * sizeof(double));
     for (long frame = 0; frame < warm + h->bench; frame++)
     {
@@ -557,10 +558,12 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
             fprintf(stderr, "glfw3-harness: %s: kvg_end_frame failed (%s)\n", scene->name, koi_get_error_string());
             return 0;
         }
+        const double ts = now_ms();
         if (koi_device_synchronize() != KOI_SUCCESS) return 0;
         const double t2 = now_ms();
         if (frame < warm) continue;
         encode[frame - warm] = t1 - t0;
+        submit[frame - warm] = ts - t1;
         gpu[frame - warm] = t2 - t1;
         total[frame - warm] = t2 - t0;
     }
@@ -568,12 +571,14 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
     kvg_get_frame_stats(&stats);
     qsort(encode, (size_t)h->bench, sizeof(double), compare_doubles);
     qsort(gpu, (size_t)h->bench, sizeof(double), compare_doubles);
+    qsort(submit, (size_t)h->bench, sizeof(double), compare_doubles);
     qsort(total, (size_t)h->bench, sizeof(double), compare_doubles);
     const long m = h->bench / 2;
-    printf("%-12s encode %7.3f ms   submit+gpu %7.3f ms   frame %7.3f ms (median of %ld; overflowed %u)\n",
-        scene->name, encode[m], gpu[m], total[m], h->bench, (unsigned)stats.overflowed_frames);
+    printf("%-12s encode %7.3f ms   submit+gpu %7.3f ms (submit %.3f)   frame %7.3f ms (median of %ld; overflowed %u)\n",
+        scene->name, encode[m], gpu[m], submit[m], total[m], h->bench, (unsigned)stats.overflowed_frames);
     free(encode);
     free(gpu);
+    free(submit);
     free(total);
     return h->profile > 0 ? profile_scene(h, scene, warm + h->bench) : 1;
 }

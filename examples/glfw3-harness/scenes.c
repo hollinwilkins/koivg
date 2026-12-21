@@ -850,6 +850,100 @@ static void scene_layers_compose(const float t) { layers_part = 2; scene_layers(
 static void scene_layers_clip(const float t) { layers_part = 4; scene_layers(t); layers_part = 15; }
 static void scene_layers_filter(const float t) { layers_part = 8; scene_layers(t); layers_part = 15; }
 
+/************** FAST PATH: a UI of rects, rect clips and blurs ****************/
+
+// 30 panels like an app's cards: a blurred shadow, the panel and its header,
+// then a scrolling list in a rect clip (rows, icons) with its text bars in a
+// nested rect clip, and a floating button with its own shadow. About 3,700
+// rects, 60 rect clips and 60 blurs, all on koivg's fast path (analytic
+// coverage, no strips or coarse ranges). fast-path-paths draws the same
+// rects and clips as paths, to compare.
+static kvg_bool fast_path_as_paths;
+
+static void fast_rect(const float x, const float y, const float w, const float h)
+{
+    if (fast_path_as_paths) rect_path(x, y, x + w, y + h);
+    else kvg_draw_rect(x, y, w, h);
+}
+
+static void fast_clip(const float x, const float y, const float w, const float h)
+{
+    if (!fast_path_as_paths)
+    {
+        kvg_clip_rect(x, y, w, h);
+        return;
+    }
+    kvg_begin_clip();
+    kvg_move_to(x, y);
+    kvg_line_to(x + w, y);
+    kvg_line_to(x + w, y + h);
+    kvg_line_to(x, y + h);
+    kvg_close();
+    kvg_end_clip();
+}
+
+static void fast_shadow(const float x, const float y, const float w, const float h, const float radius, const float stddev)
+{
+    kvg_set_fill_color(rgba(0, 0, 0, 0.35f));
+    const kvg_blur blur = { .rect = { { x, y }, { x + w, y + h } }, .radius = radius, .stddev = stddev };
+    kvg_draw_blur(&blur);
+}
+
+static void scene_fast_path(const float t)
+{
+    fill_with(kvg_fill_non_zero, rgba(0.93f, 0.94f, 0.96f, 1));
+    fast_rect(0, 0, HARNESS_SIZE, HARNESS_SIZE);
+    const float pw = 150.0f, ph = 180.0f, header = 24.0f, row = 16.0f;
+    const int rows = 30;
+    for (int p = 0; p < 30; p++)
+    {
+        const float x = 12.0f + (float)(p % 6) * 168.0f, y = 12.0f + (float)(p / 6) * 202.0f;
+        fast_shadow(x, y + 4.0f, pw, ph, 8.0f, 6.0f);
+        kvg_set_fill_color(rgba(1, 1, 1, 1));
+        fast_rect(x, y, pw, ph);
+        kvg_set_fill_color(rgba(0.25f, 0.45f + 0.015f * (float)p, 0.85f, 1));
+        fast_rect(x, y, pw, header);
+
+        // the list scrolls; each panel at its own speed, wrapping
+        const float list = ph - header, span = row * (float)rows;
+        const float scroll = fmodf(t * (20.0f + 3.0f * (float)p), span - list);
+        fast_clip(x, y + header, pw, list);
+        for (int r = 0; r < rows; r++)
+        {
+            const float ry = y + header + (float)r * row - scroll;
+            kvg_set_fill_color((r & 1) ? rgba(0.96f, 0.97f, 0.99f, 1) : rgba(1, 1, 1, 1));
+            fast_rect(x, ry, pw, row);
+            kvg_set_fill_color(rgba(0.9f, 0.5f + 0.01f * (float)r, 0.2f, 1));
+            fast_rect(x + 4.0f, ry + 3.0f, 10.0f, 10.0f);
+        }
+        // the text column, clipped again
+        fast_clip(x + 20.0f, y + header, pw - 28.0f, list);
+        for (int r = 0; r < rows; r++)
+        {
+            const float ry = y + header + (float)r * row - scroll;
+            kvg_set_fill_color(rgba(0.2f, 0.22f, 0.25f, 1));
+            fast_rect(x + 20.0f, ry + 4.0f, 40.0f + (float)((r * 37 + p * 11) % 90), 4.0f);
+            kvg_set_fill_color(rgba(0.6f, 0.62f, 0.66f, 1));
+            fast_rect(x + 20.0f, ry + 10.0f, 30.0f + (float)((r * 53 + p * 7) % 70), 3.0f);
+        }
+        kvg_pop_clip();
+        kvg_pop_clip();
+
+        // a floating button
+        const float bx = x + pw - 34.0f, by = y + ph - 34.0f;
+        fast_shadow(bx, by + 3.0f, 26.0f, 26.0f, 6.0f, 4.0f);
+        kvg_set_fill_color(rgba(0.95f, 0.3f, 0.4f, 1));
+        fast_rect(bx, by, 26.0f, 26.0f);
+    }
+}
+
+static void scene_fast_path_paths(const float t)
+{
+    fast_path_as_paths = kvg_true;
+    scene_fast_path(t);
+    fast_path_as_paths = kvg_false;
+}
+
 /************** COLRv1: Google's color-fonts test glyphs ****************/
 
 // test_glyphs-glyf_colr_1.ttf's color glyphs, in code point order
@@ -1077,6 +1171,8 @@ const harness_scene harness_scenes[] = {
     { "layers-compose", "layers: the compose modes", scene_layers_compose },
     { "layers-clip", "layers: clips", scene_layers_clip },
     { "layers-filter", "layers: color filters", scene_layers_filter },
+    { "fast-path", "a UI: 3,700 rects, 60 rect clips, 60 blurs (scrolling), on the fast path", scene_fast_path },
+    { "fast-path-paths", "fast-path's rects and clips as paths", scene_fast_path_paths },
 };
 
 const int harness_scenes_n = (int)(sizeof(harness_scenes) / sizeof(harness_scenes[0]));
