@@ -307,8 +307,8 @@ static float * composite(const kvg__bump bump)
     kvg__paint * const paints = malloc((size_t)api->device.paints_rows * KVG__PAINT_TEXTURE_WIDTH * sizeof(koi_u32_4));
     TEST_ASSERT_NOT_NULL(paints);
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.paints, 0, 0, paints, 0));
-    kvg_size coverage_data_size = 0;
-    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_get_size(b->coverage_data, &coverage_data_size));
+    // (a view into an upload: its size is the encoder's)
+    const kvg_size coverage_data_size = api->encoder.coverage_data.len * sizeof(koi_u32_4);
     koi_u32_4 * const coverage_data = read_back(b->coverage_data, coverage_data_size);
 
     // the ramps as the fragment shader reads them

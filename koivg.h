@@ -2133,16 +2133,17 @@ typedef struct kvg__strip_span
     kvg_u32 range;           // first record's dense part, trimmed: x | end << 16 (by kvg__strip_count)
 } kvg__strip_span;
 
+// (a prefix sum's indirect scan takes three slots)
 typedef enum kvg__dispatch_slot_enum
 {
     kvg__dispatch_slot_sort = 0,
     kvg__dispatch_slot_tiles = 1,
     kvg__dispatch_slot_tiles_scan = 2,
-    kvg__dispatch_slot_locations = 3,
-    kvg__dispatch_slot_locations_scan = 4,
-    kvg__dispatch_slot_spans = 5,
-    kvg__dispatch_slot_spans_scan = 6,
-    kvg__dispatch_slot_n,
+    kvg__dispatch_slot_locations = 5,
+    kvg__dispatch_slot_locations_scan = 6,
+    kvg__dispatch_slot_spans = 9,
+    kvg__dispatch_slot_spans_scan = 10,
+    kvg__dispatch_slot_n = 13,
 } kvg__dispatch_slot_enum;
 
 typedef enum kvg__strip_size_enum
@@ -2970,6 +2971,9 @@ typedef struct kvg__frame_buffers
 {
     kvg__frame_info info;
 
+    // the frame's inputs, an upload per element type; the streams below up
+    // to coverage_data, schedule_draws and coarse_passes are views into them
+    koi_dptr(kvg_u8) uploads[7];
     koi_dptr(kvg__frame_info) info_buffer;
     koi_dptr(kvg_u32) path_tags;
     koi_dptr(kvg_point) points;
@@ -9630,11 +9634,13 @@ static kvg_result kvg__layer_scan_launch(
 /************** GPU: TAG SEARCH ****************/
 
 
+// the tag past the k'th counted one (KVG__NOT_FOUND past the last): a search
+// of the workgroups' first words' (exclusive) monoids, then the words', then
+// the word's bytes
 #define KVG__DEFINE_TAG_SEARCH(NAME, MONOID, FROM_WORD, LANE, WG) \
 __host__ __device__ static unsigned NAME( \
     const unsigned * const tag_words, \
     const MONOID * const word_monoids, \
-    const MONOID * const group_prefixes, \
     const unsigned words_n, \
     const unsigned k \
 ) \
@@ -9646,7 +9652,7 @@ __host__ __device__ static unsigned NAME( \
     while (hi - lo > 1u) \
     { \
         const unsigned mid = (lo + hi) >> 1u; \
-        if (group_prefixes[mid].LANE <= k) lo = mid; \
+        if (word_monoids[mid * (WG)].LANE <= k) lo = mid; \
         else hi = mid; \
     } \
 \
@@ -37922,6 +37928,21 @@ static kvg_result LIST##_write_gpu( \
     return kvg_ok; \
 }
 
+// a list's items copied into host memory, contiguous
+#define KVG__DEFINE_SEGMENTS_COPY(LIST, ITEM) \
+static void LIST##_copy_host(const LIST * const list, kvg_u8 * dst) \
+{ \
+    LIST##_segment_iter iter; \
+    LIST##_segment_iter_init(&iter, list); \
+    hwds_size len; \
+    ITEM * items; \
+    while (LIST##_segment_iter_next(&iter, &len, &items)) \
+    { \
+        KVG_MEMCPY(dst, items, len * sizeof(ITEM)); \
+        dst += len * sizeof(ITEM); \
+    } \
+}
+
 KVG__DEFINE_SEGMENTS_WRITE(kvg__path_tags, kvg__path_tag)
 KVG__DEFINE_SEGMENTS_WRITE(kvg__coverage_tags, kvg__coverage_tag)
 KVG__DEFINE_SEGMENTS_WRITE(kvg__draw_tags, kvg__draw_tag)
@@ -37931,6 +37952,14 @@ KVG__DEFINE_SEGMENTS_WRITE(kvg__transforms, kvg_transform)
 KVG__DEFINE_SEGMENTS_WRITE(kvg__styles, kvg__style)
 KVG__DEFINE_SEGMENTS_WRITE(kvg__brush_data, koi_u32_4)
 KVG__DEFINE_SEGMENTS_WRITE(kvg__span_draws, kvg_u32)
+KVG__DEFINE_SEGMENTS_COPY(kvg__path_tags, kvg__path_tag)
+KVG__DEFINE_SEGMENTS_COPY(kvg__coverage_tags, kvg__coverage_tag)
+KVG__DEFINE_SEGMENTS_COPY(kvg__draw_tags, kvg__draw_tag)
+KVG__DEFINE_SEGMENTS_COPY(kvg__draw_paints, kvg_u32)
+KVG__DEFINE_SEGMENTS_COPY(kvg__points, kvg_point)
+KVG__DEFINE_SEGMENTS_COPY(kvg__transforms, kvg_transform)
+KVG__DEFINE_SEGMENTS_COPY(kvg__styles, kvg__style)
+KVG__DEFINE_SEGMENTS_COPY(kvg__brush_data, koi_u32_4)
 
 static kvg__frame_info kvg__frame_info_from(
     const kvg_encoder * const encoder,
@@ -38083,12 +38112,15 @@ static kvg_result kvg__device_ramp_upload(
     return kvg__device_row_write_at(device->ramp, KVG__RAMP_WIDTH, from, colors + (kvg_size)from * texel_bytes, texels_n - from, texel_bytes);
 }
 
-static kvg_result kvg__device_coverage_upload(kvg__device * const device, const kvg__brush_data * const data)
+// the coverage records into their texture: from contiguous (the packed
+// upload's copy, in as few writes as rows allow), else segment by segment
+static kvg_result kvg__device_coverage_upload(kvg__device * const device, const kvg__brush_data * const data, const void * const contiguous)
 {
     KVG_TRY(kvg__device_row_texture(
         &device->coverage, &device->coverage_rows, KVG__COVERAGE_TEXTURE_WIDTH,
         (kvg_u32)((data->len + KVG__COVERAGE_TEXTURE_WIDTH - 1u) / KVG__COVERAGE_TEXTURE_WIDTH), KOI_FORMAT_RGBA32_UINT, 0u
     ));
+    if (contiguous != KVG_NULL) return kvg__device_row_write_at(device->coverage, KVG__COVERAGE_TEXTURE_WIDTH, 0u, contiguous, data->len, sizeof(koi_u32_4));
     kvg__brush_data_segment_iter iter;
     kvg__brush_data_segment_iter_init(&iter, data);
     hwds_size len;
@@ -38098,6 +38130,184 @@ static kvg_result kvg__device_coverage_upload(kvg__device * const device, const 
     {
         KVG_TRY(kvg__device_row_write_at(device->coverage, KVG__COVERAGE_TEXTURE_WIDTH, first, items, len, sizeof(koi_u32_4)));
         first += len;
+    }
+    return kvg_ok;
+}
+
+// The frame's inputs packed into a few uploads: a buffer per element type
+// (koi binds one allocation as one type in a kernel), each stream a view into
+// its type's at a 256-byte offset (any backend binds a view there). They're
+// copied into frame memory, then each type's written with one copy; if the
+// frame arena can't hold the copy, each stream is written at its offset.
+#define KVG__UPLOAD_ALIGN 256u
+typedef enum kvg__upload_group_enum
+{
+    kvg__upload_group_info = 0,
+    kvg__upload_group_u32,
+    kvg__upload_group_point,
+    kvg__upload_group_transform,
+    kvg__upload_group_style,
+    kvg__upload_group_draw_tag,
+    kvg__upload_group_u32_4,
+    kvg__upload_group_n,
+} kvg__upload_group_enum;
+typedef char kvg__upload_groups_check[sizeof(((kvg__frame_buffers *)0)->uploads) / sizeof(koi_dptr(kvg_u8)) == kvg__upload_group_n ? 1 : -1];
+typedef enum kvg__upload_enum
+{
+    kvg__upload_info = 0,
+    kvg__upload_path_tags,
+    kvg__upload_points,
+    kvg__upload_transforms,
+    kvg__upload_styles,
+    kvg__upload_coverage_tags,
+    kvg__upload_draw_tags,
+    kvg__upload_draw_paints,
+    kvg__upload_brush_transforms,
+    kvg__upload_brush_data,
+    kvg__upload_coverage_data,
+    kvg__upload_schedule_draws,
+    kvg__upload_coarse_passes,
+    kvg__upload_n,
+} kvg__upload_enum;
+
+static kvg_result kvg__device_upload_frame(
+    kvg__device * const device,
+    const kvg_encoder * const encoder,
+    const kvg__frame_info * const info,
+    const kvg_u32 * const schedule_draws,
+    const kvg_size schedule_draws_bytes,
+    const kvg_u32 * const coarse_passes,
+    const kvg_size coarse_passes_bytes
+)
+{
+    kvg__frame_buffers * const b = &device->buffers;
+    const kvg_size fill_styles_bytes = encoder->fill_styles.len * sizeof(kvg__style);
+    kvg_size bytes[kvg__upload_n];
+    bytes[kvg__upload_info] = sizeof(kvg__frame_info);
+    bytes[kvg__upload_path_tags] = kvg__path_tag_prefix_tag_words_n(info->path_tags_n) * sizeof(kvg_u32);
+    bytes[kvg__upload_points] = info->points_n * sizeof(kvg_point);
+    bytes[kvg__upload_transforms] = info->transforms_n * sizeof(kvg_transform);
+    bytes[kvg__upload_styles] = info->styles_n * sizeof(kvg__style);
+    bytes[kvg__upload_coverage_tags] = kvg__coverage_tag_prefix_tag_words_n(info->draws_n) * sizeof(kvg_u32);
+    bytes[kvg__upload_draw_tags] = info->draws_n * sizeof(kvg__draw_tag);
+    bytes[kvg__upload_draw_paints] = info->draw_paints_n * sizeof(kvg_u32);
+    bytes[kvg__upload_brush_transforms] = info->brush_transforms_n * sizeof(kvg_transform);
+    bytes[kvg__upload_brush_data] = info->brush_data_n * sizeof(koi_u32_4);
+    bytes[kvg__upload_coverage_data] = encoder->coverage_data.len * sizeof(koi_u32_4);
+    bytes[kvg__upload_schedule_draws] = schedule_draws_bytes;
+    bytes[kvg__upload_coarse_passes] = coarse_passes_bytes;
+    // each stream's type, in the order its type's buffer holds them
+    static const kvg_u8 group_of[kvg__upload_n] = {
+        [kvg__upload_info] = kvg__upload_group_info,
+        [kvg__upload_path_tags] = kvg__upload_group_u32,
+        [kvg__upload_points] = kvg__upload_group_point,
+        [kvg__upload_transforms] = kvg__upload_group_transform,
+        [kvg__upload_styles] = kvg__upload_group_style,
+        [kvg__upload_coverage_tags] = kvg__upload_group_u32,
+        [kvg__upload_draw_tags] = kvg__upload_group_draw_tag,
+        [kvg__upload_draw_paints] = kvg__upload_group_u32,
+        [kvg__upload_brush_transforms] = kvg__upload_group_transform,
+        [kvg__upload_brush_data] = kvg__upload_group_u32_4,
+        [kvg__upload_coverage_data] = kvg__upload_group_u32_4,
+        [kvg__upload_schedule_draws] = kvg__upload_group_u32,
+        [kvg__upload_coarse_passes] = kvg__upload_group_u32,
+    };
+    // a view's offset is a multiple of 256 and of its element's size (WebGPU
+    // indexes a view from its offset in elements)
+    static const kvg_u32 element_of[kvg__upload_group_n] = {
+        [kvg__upload_group_info] = sizeof(kvg__frame_info),
+        [kvg__upload_group_u32] = sizeof(kvg_u32),
+        [kvg__upload_group_point] = sizeof(kvg_point),
+        [kvg__upload_group_transform] = sizeof(kvg_transform),
+        [kvg__upload_group_style] = sizeof(kvg__style),
+        [kvg__upload_group_draw_tag] = sizeof(kvg__draw_tag),
+        [kvg__upload_group_u32_4] = sizeof(koi_u32_4),
+    };
+    // offsets within the host copy: the groups one after another; a stream's
+    // offset in its buffer is its offset less its group's
+    kvg_size offsets[kvg__upload_n];
+    kvg_size group_from[kvg__upload_group_n + 1u];
+    kvg_size total = 0;
+    for (kvg_u32 g = 0; g < kvg__upload_group_n; g++)
+    {
+        kvg_size align = KVG__UPLOAD_ALIGN;
+        while (align % element_of[g] != 0u) align += KVG__UPLOAD_ALIGN;
+        total = (total + align - 1u) / align * align;
+        group_from[g] = total;
+        for (kvg_u32 i = 0; i < kvg__upload_n; i++)
+        {
+            if (group_of[i] != g) continue;
+            offsets[i] = total;
+            // (an empty stream still a view of its own, inside the buffer)
+            total += (KVG_MAX(bytes[i], (kvg_size)16u) + align - 1u) / align * align;
+        }
+    }
+    group_from[kvg__upload_group_n] = total;
+    for (kvg_u32 g = 0; g < kvg__upload_group_n; g++)
+    {
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->uploads[g], group_from[g + 1u] - group_from[g], KVG_NULL));
+    }
+#define KVG__UPLOAD_VIEW(STREAM) (b->uploads[group_of[STREAM]] + (offsets[STREAM] - group_from[group_of[STREAM]]))
+    b->info_buffer = (koi_dptr(kvg__frame_info))KVG__UPLOAD_VIEW(kvg__upload_info);
+    b->path_tags = (koi_dptr(kvg_u32))KVG__UPLOAD_VIEW(kvg__upload_path_tags);
+    b->points = (koi_dptr(kvg_point))KVG__UPLOAD_VIEW(kvg__upload_points);
+    b->transforms = (koi_dptr(kvg_transform))KVG__UPLOAD_VIEW(kvg__upload_transforms);
+    b->styles = (koi_dptr(kvg__style))KVG__UPLOAD_VIEW(kvg__upload_styles);
+    b->coverage_tags = (koi_dptr(kvg_u32))KVG__UPLOAD_VIEW(kvg__upload_coverage_tags);
+    b->draw_tags = (koi_dptr(kvg__draw_tag))KVG__UPLOAD_VIEW(kvg__upload_draw_tags);
+    b->draw_paints = (koi_dptr(kvg_u32))KVG__UPLOAD_VIEW(kvg__upload_draw_paints);
+    b->brush_transforms = (koi_dptr(kvg_transform))KVG__UPLOAD_VIEW(kvg__upload_brush_transforms);
+    b->brush_data = (koi_dptr(koi_u32_4))KVG__UPLOAD_VIEW(kvg__upload_brush_data);
+    b->coverage_data = (koi_dptr(koi_u32_4))KVG__UPLOAD_VIEW(kvg__upload_coverage_data);
+    b->schedule_draws = (koi_dptr(kvg_u32))KVG__UPLOAD_VIEW(kvg__upload_schedule_draws);
+    b->coarse_passes = (koi_dptr(kvg_u32))KVG__UPLOAD_VIEW(kvg__upload_coarse_passes);
+
+    kvg_u8 * const host = (kvg_u8 *)mems_allocator_alloc(&encoder->allocator, 16u, total);
+    if (host != KVG_NULL)
+    {
+        KVG_MEMSET(host, 0, total);
+        KVG_MEMCPY(host + offsets[kvg__upload_info], info, sizeof(*info));
+        kvg__path_tags_copy_host(&encoder->path_tags, host + offsets[kvg__upload_path_tags]);
+        kvg__points_copy_host(&encoder->points, host + offsets[kvg__upload_points]);
+        kvg__transforms_copy_host(&encoder->transforms, host + offsets[kvg__upload_transforms]);
+        kvg__styles_copy_host(&encoder->fill_styles, host + offsets[kvg__upload_styles]);
+        kvg__styles_copy_host(&encoder->stroke_styles, host + offsets[kvg__upload_styles] + fill_styles_bytes);
+        kvg__coverage_tags_copy_host(&encoder->coverage_tags, host + offsets[kvg__upload_coverage_tags]);
+        kvg__draw_tags_copy_host(&encoder->draw_tags, host + offsets[kvg__upload_draw_tags]);
+        kvg__draw_paints_copy_host(&encoder->draw_paints, host + offsets[kvg__upload_draw_paints]);
+        kvg__transforms_copy_host(&encoder->brush_transforms, host + offsets[kvg__upload_brush_transforms]);
+        kvg__brush_data_copy_host(&encoder->brush_data, host + offsets[kvg__upload_brush_data]);
+        kvg__brush_data_copy_host(&encoder->coverage_data, host + offsets[kvg__upload_coverage_data]);
+        KVG_MEMCPY(host + offsets[kvg__upload_schedule_draws], schedule_draws, schedule_draws_bytes);
+        KVG_MEMCPY(host + offsets[kvg__upload_coarse_passes], coarse_passes, coarse_passes_bytes);
+        for (kvg_u32 g = 0; g < kvg__upload_group_n; g++)
+        {
+            KVG_TRY(kvg__gpu_buffer_write(b->uploads[g], 0, host + group_from[g], group_from[g + 1u] - group_from[g]));
+        }
+    }
+    else
+    {
+#define KVG__UPLOAD_AT(STREAM) b->uploads[group_of[STREAM]], offsets[STREAM] - group_from[group_of[STREAM]]
+        KVG_TRY(kvg__gpu_buffer_write(KVG__UPLOAD_AT(kvg__upload_info), info, sizeof(*info)));
+        KVG_TRY(kvg__path_tags_write_gpu(&encoder->path_tags, KVG__UPLOAD_AT(kvg__upload_path_tags)));
+        KVG_TRY(kvg__points_write_gpu(&encoder->points, KVG__UPLOAD_AT(kvg__upload_points)));
+        KVG_TRY(kvg__transforms_write_gpu(&encoder->transforms, KVG__UPLOAD_AT(kvg__upload_transforms)));
+        KVG_TRY(kvg__styles_write_gpu(&encoder->fill_styles, KVG__UPLOAD_AT(kvg__upload_styles)));
+        KVG_TRY(kvg__styles_write_gpu(&encoder->stroke_styles, b->uploads[kvg__upload_group_style], offsets[kvg__upload_styles] - group_from[kvg__upload_group_style] + fill_styles_bytes));
+        KVG_TRY(kvg__coverage_tags_write_gpu(&encoder->coverage_tags, KVG__UPLOAD_AT(kvg__upload_coverage_tags)));
+        KVG_TRY(kvg__draw_tags_write_gpu(&encoder->draw_tags, KVG__UPLOAD_AT(kvg__upload_draw_tags)));
+        KVG_TRY(kvg__draw_paints_write_gpu(&encoder->draw_paints, KVG__UPLOAD_AT(kvg__upload_draw_paints)));
+        KVG_TRY(kvg__transforms_write_gpu(&encoder->brush_transforms, KVG__UPLOAD_AT(kvg__upload_brush_transforms)));
+        KVG_TRY(kvg__brush_data_write_gpu(&encoder->brush_data, KVG__UPLOAD_AT(kvg__upload_brush_data)));
+        KVG_TRY(kvg__brush_data_write_gpu(&encoder->coverage_data, KVG__UPLOAD_AT(kvg__upload_coverage_data)));
+        KVG_TRY(kvg__gpu_buffer_write(KVG__UPLOAD_AT(kvg__upload_schedule_draws), schedule_draws, schedule_draws_bytes));
+        KVG_TRY(kvg__gpu_buffer_write(KVG__UPLOAD_AT(kvg__upload_coarse_passes), coarse_passes, coarse_passes_bytes));
+#undef KVG__UPLOAD_AT
+    }
+#undef KVG__UPLOAD_VIEW
+    if (encoder->coverage_data.len > 0)
+    {
+        KVG_TRY(kvg__device_coverage_upload(device, &encoder->coverage_data, host != KVG_NULL ? host + offsets[kvg__upload_coverage_data] : KVG_NULL));
     }
     return kvg_ok;
 }
@@ -38126,22 +38336,10 @@ static kvg_result kvg__device_write_frame(
 
     const kvg_size path_words_n = kvg__path_tag_prefix_tag_words_n(info.path_tags_n);
     const kvg_size coverage_words_n = kvg__coverage_tag_prefix_tag_words_n(info.draws_n);
-    const kvg_size fill_styles_bytes = encoder->fill_styles.len * sizeof(kvg__style);
     const kvg_size colors_bytes = gradients->colors.len;
     const kvg_u32 ramp_texels = (kvg_u32)(colors_bytes / gradients->texel_bytes);
 
     kvg_bool ramp_remade;
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->info_buffer, sizeof(kvg__frame_info), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->path_tags, path_words_n * sizeof(kvg_u32), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->points, info.points_n * sizeof(kvg_point), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->transforms, info.transforms_n * sizeof(kvg_transform), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->styles, info.styles_n * sizeof(kvg__style), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_tags, coverage_words_n * sizeof(kvg_u32), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_tags, info.draws_n * sizeof(kvg__draw_tag), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_paints, info.draw_paints_n * sizeof(kvg_u32), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->brush_transforms, info.brush_transforms_n * sizeof(kvg_transform), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->brush_data, info.brush_data_n * sizeof(koi_u32_4), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_data, encoder->coverage_data.len * sizeof(koi_u32_4), KVG_NULL));
     KVG_TRY(kvg__device_paints_reserve(device, info.draws_n));
     KVG_TRY(kvg__device_ramp_reserve(device, (ramp_texels + KVG__RAMP_WIDTH - 1u) / KVG__RAMP_WIDTH, &ramp_remade));
 
@@ -38174,25 +38372,10 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_sizes, kvg__strip_size_n * sizeof(kvg_u32), KVG_NULL));
     // a segment each (none: one, from draw 0)
     const kvg_size schedules_n = encoder->scheduler.passes.len > 0 ? encoder->scheduler.passes.len : 1u;
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->schedule_draws, schedules_n * 2u * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->schedule_firsts, schedules_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_args, schedules_n * 4u * sizeof(kvg_u32), KVG_NULL));
 
-    KVG_TRY(kvg__gpu_buffer_write(b->info_buffer, 0, &info, sizeof(info)));
     b->info = info;
-
-    KVG_TRY(kvg__path_tags_write_gpu(&encoder->path_tags, b->path_tags, 0));
-    KVG_TRY(kvg__points_write_gpu(&encoder->points, b->points, 0));
-    KVG_TRY(kvg__transforms_write_gpu(&encoder->transforms, b->transforms, 0));
-    KVG_TRY(kvg__styles_write_gpu(&encoder->fill_styles, b->styles, 0));
-    KVG_TRY(kvg__styles_write_gpu(&encoder->stroke_styles, b->styles, fill_styles_bytes));
-    KVG_TRY(kvg__coverage_tags_write_gpu(&encoder->coverage_tags, b->coverage_tags, 0));
-    KVG_TRY(kvg__draw_tags_write_gpu(&encoder->draw_tags, b->draw_tags, 0));
-    KVG_TRY(kvg__draw_paints_write_gpu(&encoder->draw_paints, b->draw_paints, 0));
-    KVG_TRY(kvg__transforms_write_gpu(&encoder->brush_transforms, b->brush_transforms, 0));
-    KVG_TRY(kvg__brush_data_write_gpu(&encoder->brush_data, b->brush_data, 0));
-    KVG_TRY(kvg__brush_data_write_gpu(&encoder->coverage_data, b->coverage_data, 0));
-    if (encoder->coverage_data.len > 0) KVG_TRY(kvg__device_coverage_upload(device, &encoder->coverage_data));
     b->analytic_n = (kvg_u32)encoder->analytic_n;
     if (encoder->wind_n > 0u) KVG_TRY(kvg__device_upload_winds(device, winds));
     b->schedules_n = (kvg_u32)schedules_n;
@@ -38212,7 +38395,6 @@ static kvg_result kvg__device_write_frame(
             firsts[i * 2u] = kvg__passes_get(&encoder->scheduler.passes, i)->first;
             firsts[i * 2u + 1u] = kvg__passes_get(&encoder->scheduler.passes, i)->last;
         }
-        KVG_TRY(kvg__gpu_buffer_write(b->schedule_draws, 0, firsts, schedules_n * 2u * sizeof(kvg_u32)));
 
         // the coarse passes' first draws and first coarse draws
         const kvg__passes * const passes = &encoder->scheduler.passes;
@@ -38246,8 +38428,7 @@ static kvg_result kvg__device_write_frame(
         }
         for (kvg_u32 j = 0; j < k; j++) groups[j] = groups[j] != 0u && j > 0u ? groups[j - 1u] : j;
         const kvg_size table_bytes = ((k + 1u) * 2u + k) * sizeof(kvg_u32);
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_passes, table_bytes, KVG_NULL));
-        KVG_TRY(kvg__gpu_buffer_write(b->coarse_passes, 0, table, table_bytes));
+        KVG_TRY(kvg__device_upload_frame(device, encoder, &info, firsts, schedules_n * 2u * sizeof(kvg_u32), table, table_bytes));
         b->coarse_passes_n = k;
         b->coarse_n = c;
         b->grid_width = device->width;
@@ -39438,17 +39619,13 @@ static void kvg__device_release(kvg__device * const device)
 
     kvg__frame_buffers * const b = &device->buffers;
     koi_dptr(void) * const buffers[] = {
-        (koi_dptr(void) *)&b->info_buffer,
-        (koi_dptr(void) *)&b->path_tags,
-        (koi_dptr(void) *)&b->points,
-        (koi_dptr(void) *)&b->transforms,
-        (koi_dptr(void) *)&b->styles,
-        (koi_dptr(void) *)&b->coverage_tags,
-        (koi_dptr(void) *)&b->draw_tags,
-        (koi_dptr(void) *)&b->draw_paints,
-        (koi_dptr(void) *)&b->brush_transforms,
-        (koi_dptr(void) *)&b->brush_data,
-        (koi_dptr(void) *)&b->coverage_data,
+        (koi_dptr(void) *)&b->uploads[0],
+        (koi_dptr(void) *)&b->uploads[1],
+        (koi_dptr(void) *)&b->uploads[2],
+        (koi_dptr(void) *)&b->uploads[3],
+        (koi_dptr(void) *)&b->uploads[4],
+        (koi_dptr(void) *)&b->uploads[5],
+        (koi_dptr(void) *)&b->uploads[6],
         (koi_dptr(void) *)&b->path_monoids,
         (koi_dptr(void) *)&b->path_reduced,
         (koi_dptr(void) *)&b->coverage_monoids,
@@ -39505,7 +39682,6 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->strip_offsets,
         (koi_dptr(void) *)&b->strip_offsets_reduced,
         (koi_dptr(void) *)&b->strips,
-        (koi_dptr(void) *)&b->schedule_draws,
         (koi_dptr(void) *)&b->schedule_firsts,
         (koi_dptr(void) *)&b->draw_args,
         (koi_dptr(void) *)&b->coarse_boxes,
@@ -39522,12 +39698,25 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->hit_chain,
         (koi_dptr(void) *)&b->hit_probes,
         (koi_dptr(void) *)&b->hit_out,
-        (koi_dptr(void) *)&b->coarse_passes,
     };
     for (kvg_size i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
     {
         kvg__gpu_buffer_free(buffers[i]);
     }
+    // the views into the uploads went with them
+    b->info_buffer = KVG_NULL;
+    b->path_tags = KVG_NULL;
+    b->points = KVG_NULL;
+    b->transforms = KVG_NULL;
+    b->styles = KVG_NULL;
+    b->coverage_tags = KVG_NULL;
+    b->draw_tags = KVG_NULL;
+    b->draw_paints = KVG_NULL;
+    b->brush_transforms = KVG_NULL;
+    b->brush_data = KVG_NULL;
+    b->coverage_data = KVG_NULL;
+    b->schedule_draws = KVG_NULL;
+    b->coarse_passes = KVG_NULL;
     device->active = kvg_false;
     device->stats = (kvg_frame_stats){0};
     *b = (kvg__frame_buffers){0};

@@ -157,8 +157,19 @@ static void encode_scene(const int n, const int extra_segments)
 
 /************** reading back ****************/
 
+// the bytes readable from buffer: an allocation's size, or for a stream (a
+// view into an upload buffer), what's left of its upload buffer
 static kvg_size capacity_of(koi_dptr(const void) const buffer)
 {
+    const kvg__frame_buffers * const b = &api->device.buffers;
+    for (kvg_size g = 0; buffer != KVG_NULL && g < kvg__upload_group_n; g++)
+    {
+        size_t size = 0;
+        TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_get_size(b->uploads[g], &size));
+        const kvg_u8 * const base = (const kvg_u8 *)b->uploads[g];
+        const kvg_u8 * const at = (const kvg_u8 *)buffer;
+        if (base != KVG_NULL && at >= base && at < base + size) return size - (kvg_size)(at - base);
+    }
     size_t size = 1;
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_get_size(buffer, &size));
     return size;
@@ -273,11 +284,24 @@ void test_empty_frame(void)
     write_frame();
     const kvg__frame_buffers * const b = &api->device.buffers;
 
-    // every buffer exists, so kernels can bind them
-    koi_dptr(const void) const buffers[] = {
+    // every stream exists, so kernels can bind them: views into the uploads
+    koi_dptr(const void) const streams[] = {
         b->info_buffer, b->path_tags, b->points, b->transforms, b->styles,
         b->coverage_tags, b->draw_tags, b->draw_paints, b->brush_transforms,
         b->brush_data,
+    };
+    for (kvg_size i = 0; i < sizeof(streams) / sizeof(streams[0]); i++)
+    {
+        TEST_ASSERT_NOT_NULL(streams[i]);
+        TEST_ASSERT_TRUE(capacity_of(streams[i]) >= 16u);
+    }
+    for (kvg_size g = 0; g < kvg__upload_group_n; g++)
+    {
+        // (a stream at least 256 bytes: the u32 upload holds five)
+        TEST_ASSERT_TRUE(capacity_of(b->uploads[g]) >= KVG__GPU_BUFFER_MIN_CAPACITY);
+    }
+    // and the other buffers
+    koi_dptr(const void) const buffers[] = {
         b->path_monoids, b->path_reduced, b->coverage_monoids, b->coverage_reduced,
         b->draw_monoids, b->draw_reduced, b->layer_events, b->layer_monoids,
         b->layer_reduced,
@@ -332,14 +356,15 @@ void test_buffers_grow_and_are_reused(void)
 {
     encode_scene(10, 0);
     write_frame();
-    const kvg_size small_capacity = capacity_of(api->device.buffers.points);
+    // (the points: a view into the points' upload)
+    const kvg_size small_capacity = capacity_of(api->device.buffers.uploads[kvg__upload_group_point]);
     next_frame();
 
     encode_scene(2000, 1);
     write_frame();
     assert_frame_written();
-    const kvg_size big_capacity = capacity_of(api->device.buffers.points);
-    koi_dptr(kvg_point) const big_ptr = api->device.buffers.points;
+    const kvg_size big_capacity = capacity_of(api->device.buffers.uploads[kvg__upload_group_point]);
+    koi_dptr(kvg_u8) const big_ptr = api->device.buffers.uploads[kvg__upload_group_point];
     TEST_ASSERT_TRUE(big_capacity > small_capacity);
     TEST_ASSERT_TRUE(big_capacity >= api->encoder.points.len * sizeof(kvg_point));
     next_frame();
@@ -347,8 +372,8 @@ void test_buffers_grow_and_are_reused(void)
     encode_scene(10, 2);
     write_frame();
     assert_frame_written();
-    TEST_ASSERT_EQUAL_UINT32(big_capacity, capacity_of(api->device.buffers.points));
-    TEST_ASSERT_TRUE(big_ptr == api->device.buffers.points);
+    TEST_ASSERT_EQUAL_UINT32(big_capacity, capacity_of(api->device.buffers.uploads[kvg__upload_group_point]));
+    TEST_ASSERT_TRUE(big_ptr == api->device.buffers.uploads[kvg__upload_group_point]);
 }
 
 void test_release_frees_the_buffers(void)
@@ -357,7 +382,8 @@ void test_release_frees_the_buffers(void)
     write_frame();
     kvg_api_release_device(api);
     TEST_ASSERT_NULL(api->device.buffers.points);
-    TEST_ASSERT_EQUAL_UINT32(0, capacity_of(api->device.buffers.points));
+    TEST_ASSERT_NULL(api->device.buffers.uploads[kvg__upload_group_point]);
+    TEST_ASSERT_EQUAL_UINT32(0, capacity_of(api->device.buffers.uploads[kvg__upload_group_point]));
 
     // and the next write starts over
     write_frame();

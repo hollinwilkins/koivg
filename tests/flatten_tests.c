@@ -76,14 +76,13 @@ __compute__ koi_workgroup_size(64, 1, 1)
 void find_paths(
     const unsigned * const tag_words,
     const kvg__coverage_monoid * const word_monoids,
-    const kvg__coverage_monoid * const group_prefixes,
     unsigned * const found,
     const unsigned words_n,
     const unsigned queries_n
 )
 {
     const unsigned k = koi_global_id.x;
-    if (k < queries_n) found[k] = kvg__coverage_find_path(tag_words, word_monoids, group_prefixes, words_n, k);
+    if (k < queries_n) found[k] = kvg__coverage_find_path(tag_words, word_monoids, words_n, k);
 }
 
 // path entries: kind path, not PREVIOUS
@@ -127,13 +126,12 @@ static void check_find_paths(const kvg_u8 * const tags, const kvg_size tags_n)
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_launch(
         find_paths,
         koi_dim3_make((queries_n + 63u) / 64u, 1, 1),
-        d_words, d_monoids, d_reduced, d_found, words_n, queries_n
+        d_words, d_monoids, d_found, words_n, queries_n
     ));
     kvg_u32 * const actual = read_back(d_found, queries_n * sizeof(kvg_u32));
 
     // and on the host, from the read-back scan
     kvg__coverage_monoid * const monoids = read_back(d_monoids, words_n * sizeof(kvg__coverage_monoid));
-    kvg__coverage_monoid * const reduced = read_back(d_reduced, groups_n * sizeof(kvg__coverage_monoid));
 
     char message[128];
     for (kvg_u32 k = 0; k < queries_n; k++)
@@ -142,13 +140,12 @@ static void check_find_paths(const kvg_u8 * const tags, const kvg_size tags_n)
         TEST_ASSERT_EQUAL_UINT32_MESSAGE(expected[k], actual[k], message);
         TEST_ASSERT_EQUAL_UINT32_MESSAGE(
             expected[k],
-            kvg__coverage_find_path(words, monoids, reduced, words_n, k),
+            kvg__coverage_find_path(words, monoids, words_n, k),
             message
         );
     }
 
     free(monoids);
-    free(reduced);
     free(actual);
     free(expected);
     free(words);

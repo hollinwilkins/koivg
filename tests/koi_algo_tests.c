@@ -268,7 +268,7 @@ static MONOID * NAME##_gpu_scan(const INPUT * const inputs, const unsigned n) \
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_reduced, groups_n * sizeof(MONOID))); \
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_monoids, alloc_n * sizeof(MONOID))); \
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_count, sizeof(unsigned))); \
-    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_indirect, sizeof(koi_dispatch_indirect_args))); \
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_indirect, 3u * sizeof(koi_dispatch_indirect_args))); \
     if (n > 0) TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_memcpy(d_inputs, inputs, n * sizeof(INPUT))); \
     TEST_ASSERT_EQUAL(KOI_SUCCESS, NAME##_prefix_sum(d_inputs, d_reduced, d_monoids, n)); \
     MONOID * const monoids = malloc(alloc_n * sizeof(MONOID)); \
@@ -577,7 +577,8 @@ static void check_radix(const unsigned n, const unsigned extra, const unsigned k
 // sizes around the workgroup (256) and past one scan_reduced chunk (256
 // workgroups), where the carry is used
 #define WG 256u
-static const unsigned sizes[] = { 0u, 1u, 2u, WG - 1u, WG, WG + 1u, WG * 37u + 5u, WG * (WG * 2u + 3u) + 7u };
+// (4 workgroups of inputs: the last scanned in one launch)
+static const unsigned sizes[] = { 0u, 1u, 2u, WG - 1u, WG, WG + 1u, WG * 4u, WG * 4u + 1u, WG * 37u + 5u, WG * (WG * 2u + 3u) + 7u };
 #define SIZES_N (sizeof(sizes) / sizeof(sizes[0]))
 
 void test_affine_is_ordered(void)
