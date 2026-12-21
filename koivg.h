@@ -34551,6 +34551,55 @@ void kvg__strip_count(
     counts[s] = first + kvg__strip_extras(kvg__strip_wide_end(tx0), kvg__strip_solid_end(span, clip));
 }
 
+// an analytic draw's one strip, its pixels as a rect
+__device__ static kvg__strip kvg__strip_analytic_rect(
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const koi_u32_4 * const coverage_data,
+    const kvg__bbox clip,
+    const unsigned draw
+)
+{
+    const unsigned offset = kvg__coverage_tag_prefix_tag_monoid(coverage_tag_words, coverage_monoids, draw).data_offset;
+    const kvg__bbox px = kvg__analytic_pixels(coverage_data, offset, clip);
+    kvg__strip rect;
+    rect.xy = (unsigned)px.x0 | ((unsigned)px.y0 << 16u);
+    rect.widths = (unsigned)(px.x1 - px.x0) | ((unsigned)(px.y1 - px.y0) << 16u) | KVG__STRIP_RECT;
+    rect.alpha = offset;
+    rect.coverage_index = draw;
+    return rect;
+}
+
+// a frame without paths: its tiles are analytic draws' (one each), and each
+// is a strip, in their order; the strips' total from the thread past them
+__compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
+void kvg__strip_analytic(
+    const kvg__tile * const tiles,
+    const kvg__frame_info * const info,
+    const unsigned * const draw_clip_indices,
+    const kvg__bbox * const layer_clips,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const koi_u32_4 * const coverage_data,
+    const unsigned * const sizes,
+    _Atomic unsigned * const bump,
+    kvg__strip * const strips,
+    const unsigned strips_capacity
+)
+{
+    const unsigned i = koi_global_id.x;
+    const unsigned tiles_n = sizes[kvg__strip_size_tiles] - 1u;
+    if (i == tiles_n)
+    {
+        atomic_store_explicit(&bump[kvg__bump_slot_strips], tiles_n, memory_order_relaxed);
+        if (tiles_n > strips_capacity) atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_strip, memory_order_relaxed);
+    }
+    if (i >= tiles_n || i >= strips_capacity) return;
+    const unsigned draw = tiles[i].coverage_index;
+    const kvg__bbox clip = kvg__draw_clip_bounds(info[0], draw_clip_indices, layer_clips, draw);
+    strips[i] = kvg__strip_analytic_rect(coverage_tag_words, coverage_monoids, coverage_data, clip, draw);
+}
+
 __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
 void kvg__strip_emit(
     const kvg__tile * const tiles,
@@ -34580,14 +34629,7 @@ void kvg__strip_emit(
     const kvg__bbox clip = kvg__draw_clip_bounds(info[0], draw_clip_indices, layer_clips, tile.coverage_index);
     if (tile.line == KVG__TILE_ANALYTIC)
     {
-        const unsigned offset = kvg__coverage_tag_prefix_tag_monoid(coverage_tag_words, coverage_monoids, tile.coverage_index).data_offset;
-        const kvg__bbox px = kvg__analytic_pixels(coverage_data, offset, clip);
-        kvg__strip rect;
-        rect.xy = (unsigned)px.x0 | ((unsigned)px.y0 << 16u);
-        rect.widths = (unsigned)(px.x1 - px.x0) | ((unsigned)(px.y1 - px.y0) << 16u) | KVG__STRIP_RECT;
-        rect.alpha = offset;
-        rect.coverage_index = tile.coverage_index;
-        if (base < strips_capacity) strips[base] = rect;
+        if (base < strips_capacity) strips[base] = kvg__strip_analytic_rect(coverage_tag_words, coverage_monoids, coverage_data, clip, tile.coverage_index);
         return;
     }
     const unsigned tx0 = kvg__tile_x(tile.xy);
@@ -34712,12 +34754,23 @@ typedef struct kvg__strip_buffers
 
 #define KVG__STRIP_TRY(launch) do { if ((launch) != KOI_SUCCESS) return kvg_error; } while (0)
 
+static kvg_result kvg__strip_schedule_launch(const kvg__strip_buffers b)
+{
+    KVG__STRIP_TRY(koi_launch(
+        kvg__strip_schedule, koi_dim3_make(koi_algo_groups_for(b.schedules_n, KVG__STRIP_WG), 1, 1),
+        (koi_dptr(void))b.bump, b.strips, b.schedule_draws, b.schedule_firsts, b.draw_args, b.schedules_n
+    ));
+    return kvg_ok;
+}
+
+// analytic_only: a frame without paths (see kvg__strip_analytic)
 static kvg_result kvg__strip_launch(
     const kvg__strip_buffers b,
     const kvg_u32 tiles_capacity,
     const kvg_u32 locations_capacity,
     const kvg_u32 alphas_capacity,
-    const kvg_u32 strips_capacity
+    const kvg_u32 strips_capacity,
+    const kvg_bool analytic_only
 )
 {
     if (koi_algo_groups_for(tiles_capacity + 1u, KVG__STRIP_WG) > KOI_ALGO_MAX_GROUPS) return kvg_error;
@@ -34727,6 +34780,15 @@ static kvg_result kvg__strip_launch(
     koi_dptr(kvg_u32) const sizes = b.sizes;
 
     KVG__STRIP_TRY(koi_launch(kvg__strip_setup, koi_dim3_make(1, 1, 1), bump, (koi_dptr(void))b.dispatch, sizes, tiles_capacity));
+    if (analytic_only)
+    {
+        KVG__STRIP_TRY(koi_launch_indirect(
+            kvg__strip_analytic, b.dispatch + kvg__dispatch_slot_tiles,
+            b.tiles, b.info, b.draw_clip_indices, b.layer_clips, b.coverage_tags, b.coverage_monoids, b.coverage_data,
+            sizes, bump, b.strips, strips_capacity
+        ));
+        return kvg__strip_schedule_launch(b);
+    }
     KVG__STRIP_TRY(koi_launch_indirect(kvg__strip_flag, b.dispatch + kvg__dispatch_slot_tiles, b.tiles, sizes, b.location_flags));
     KVG__STRIP_TRY(kvg__u32_sum_prefix_sum_indirect_dispatched(
         b.location_flags, b.location_indices_reduced, b.location_indices, tiles_capacity + 1u,
@@ -34775,11 +34837,7 @@ static kvg_result kvg__strip_launch(
         b.spans, b.offsets, b.strips, strips_capacity
     ));
     KVG__STRIP_TRY(koi_launch(kvg__strip_finish, koi_dim3_make(1, 1, 1), bump, sizes, b.offsets, strips_capacity));
-    KVG__STRIP_TRY(koi_launch(
-        kvg__strip_schedule, koi_dim3_make(koi_algo_groups_for(b.schedules_n, KVG__STRIP_WG), 1, 1),
-        bump, b.strips, b.schedule_draws, b.schedule_firsts, b.draw_args, b.schedules_n
-    ));
-    return kvg_ok;
+    return kvg__strip_schedule_launch(b);
 }
 
 #undef KVG__STRIP_TRY
@@ -38558,7 +38616,9 @@ static kvg_result kvg__device_tile_with(kvg__device * const device, const kvg_si
     {
         return kvg_error;
     }
-    if (koi_launch_indirect(
+    // no paths, no lines: only analytic draws' tiles
+    const kvg_bool lines = b->info.path_tags_n > 0u;
+    if (lines && koi_launch_indirect(
         kvg__tile_count, b->tile_dispatch,
         b->lines, b->info_buffer, b->draw_clip_indices, b->layer_clips, b->tiles, (koi_dptr(void))b->bump,
         b->line_tiles, (koi_dptr(void))b->draw_tiles, lines_cap
@@ -38573,7 +38633,7 @@ static kvg_result kvg__device_tile_with(kvg__device * const device, const kvg_si
         b->info_buffer, (koi_dptr(const unsigned))b->draw_tile_offsets, b->draw_tiles, (koi_dptr(void))b->bump,
         (koi_dptr(void))b->segsort_counts, tiles_cap
     ) != KOI_SUCCESS) return kvg_error;
-    if (koi_launch_indirect(
+    if (lines && koi_launch_indirect(
         kvg__tile_lines, b->tile_dispatch,
         b->lines, b->info_buffer, b->draw_clip_indices, b->layer_clips, b->tiles, (koi_dptr(void))b->bump,
         (koi_dptr(const unsigned))b->line_tiles, (koi_dptr(void))b->draw_tiles, lines_cap, tiles_cap
@@ -38640,7 +38700,8 @@ static kvg_result kvg__device_segsort(kvg__device * const device)
     const kvg_u32 cap = (kvg_u32)KVG_MAX(capacity, (kvg_size)1);
     const kvg_u32 draws_n = b->info.draws_n;
     b->sorted_tiles = b->tiles;
-    if (draws_n == 0u) return kvg_ok;
+    // without paths every draw has at most one tile (an analytic one)
+    if (draws_n == 0u || b->info.path_tags_n == 0u) return kvg_ok;
     const kvg_u32 hybrid_bin = KVG_MIN(device->segsort_hybrid_bin, KVG__SEGSORT_SPILL_BIN);
     const kvg_u32 sorted_bins = hybrid_bin != 0u ? hybrid_bin : KVG__SEGSORT_SPILL_BIN;
     // the spill's merge passes (enough for one segment of every tile), or
@@ -38875,7 +38936,7 @@ static kvg_result kvg__device_strips(kvg__device * const device)
         .draw_args = b->draw_args,
         .schedules_n = b->schedules_n,
     };
-    return kvg__strip_launch(sb, (kvg_u32)tiles_capacity, (kvg_u32)locations_capacity, (kvg_u32)alphas_capacity, (kvg_u32)strips_capacity);
+    return kvg__strip_launch(sb, (kvg_u32)tiles_capacity, (kvg_u32)locations_capacity, (kvg_u32)alphas_capacity, (kvg_u32)strips_capacity, b->info.path_tags_n == 0u);
 }
 
 static koi_format kvg__target_koi_format(const kvg_target_format format)
