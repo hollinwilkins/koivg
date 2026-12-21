@@ -986,6 +986,72 @@ static void wind_clip(const float width, const float height)
     kvg_pop_scope();
 }
 
+/************** variable fonts: weights, widths and other axes ****************/
+
+static scripz_text * text_variable_text;
+
+static void text_variable_init(void)
+{
+    if (text_variable_text != KVG_NULL) return;
+    text_variable_text = text_new();
+    scripz_api * const sz = kvg_get_text_builder();
+    scripz_begin(sz, text_variable_text);
+    scripz_set_size(sz, 22.0f);
+
+    // TrueType (gvar): wght from the weight, wdth set
+    scripz_set_family(sz, "Open Sans");
+    for (kvg_u32 weight = 300; weight <= 800; weight += 100)
+    {
+        scripz_push_scope(sz);
+        scripz_set_weight(sz, weight);
+        scripz_write(sz, "Wght ");
+        scripz_pop_scope(sz);
+    }
+    scripz_write(sz, "\n");
+    for (int width = 75; width <= 100; width += 5)
+    {
+        scripz_push_scope(sz);
+        scripz_set_weight(sz, 600);
+        scripz_set_variation(sz, SCRIPZ_TAG('w', 'd', 't', 'h'), (float)width);
+        scripz_write(sz, "Wdth ");
+        scripz_pop_scope(sz);
+    }
+    scripz_write(sz, "\nÅccénts ﬁt: ÄÖÜ àéîõü\n");
+
+    // CFF2 (blend): wght and the prototype's contrast axis
+    scripz_set_family(sz, "Adobe Variable Font Prototype");
+    for (kvg_u32 weight = 200; weight <= 900; weight += 140)
+    {
+        scripz_push_scope(sz);
+        scripz_set_weight(sz, weight);
+        scripz_write(sz, "Wght ");
+        scripz_pop_scope(sz);
+    }
+    scripz_write(sz, "\n");
+    for (int contrast = 0; contrast <= 100; contrast += 25)
+    {
+        scripz_push_scope(sz);
+        scripz_set_weight(sz, 700);
+        scripz_set_variation(sz, SCRIPZ_TAG('C', 'N', 'T', 'R'), (float)contrast);
+        scripz_write(sz, "Cntr ");
+        scripz_pop_scope(sz);
+    }
+    scripz_write(sz, "\n");
+    text_end(sz);
+}
+
+// upright from masks, then turned a little from winds
+static void text_variable(const float width, const float height)
+{
+    draw_text_block(text_variable_text, width);
+    kvg_push_scope();
+    kvg_translate(width * 0.5f, height * 0.5f);
+    kvg_rotate(-0.08f);
+    kvg_translate(-width * 0.5f, 0.0f);
+    draw_text_block(text_variable_text, width);
+    kvg_pop_scope();
+}
+
 /************** the worm: text flowed around circles ****************/
 
 #define WORM_N 10
@@ -1129,6 +1195,7 @@ const regression_scene regression_scenes[] = {
     { "text_all_winds", text_all_init, text_all_winds },
     { "text_styling", text_styling_init, text_styling },
     { "text_bidi", text_bidi_init, text_bidi },
+    { "text_variable", text_variable_init, text_variable },
 
     { "blurs_rectangle", KVG_NULL, blurs_rectangle },
     { "blurs_rectangle_hdr", KVG_NULL, blurs_rectangle_hdr },

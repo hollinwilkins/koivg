@@ -25,7 +25,6 @@ target_include_directories(
     koivg_headers SYSTEM INTERFACE
     "${CMAKE_SOURCE_DIR}/dependencies/b_stacktrace"
     "${CMAKE_SOURCE_DIR}/dependencies/hw/dependencies/kb"
-    "${CMAKE_SOURCE_DIR}/dependencies/hw/dependencies/stb"
     "${CMAKE_SOURCE_DIR}/dependencies/koicc"
 )
 
@@ -39,7 +38,6 @@ target_include_directories(
     koivg SYSTEM PUBLIC
     "${CMAKE_SOURCE_DIR}/dependencies/b_stacktrace"
     "${CMAKE_SOURCE_DIR}/dependencies/hw/dependencies/kb"
-    "${CMAKE_SOURCE_DIR}/dependencies/hw/dependencies/stb"
     "${CMAKE_SOURCE_DIR}/dependencies/koicc"
 )
 

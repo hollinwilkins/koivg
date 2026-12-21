@@ -1132,6 +1132,9 @@ typedef struct kvg_options
     scripz_options text_options;
     kvg_size max_glyphs;
     kvg_point_u16 mask_atlas_dimensions;
+    // bytes for evaluating one glyph's points (composites, variations); see
+    // hwotf_font_buffer_size
+    kvg_size glyph_outline_capacity;
 
     // the wind bundle (kvg_get_wind_bundle): shapes, pieces and row table u32s
     kvg_size max_wind_shapes;
@@ -1167,6 +1170,7 @@ typedef struct kvg_memory
     kvg_size text_builder_bytes;
     kvg_size display_iter_bytes;
     kvg_size glyphs_bytes;
+    kvg_size glyph_outline_bytes;
     kvg_size cpu_target_bytes;
     kvg_size cpu_frame_bytes;
     kvg_size cpu_atlas_bytes;
@@ -2723,11 +2727,13 @@ typedef struct kvg__text_style_slot
     kvg_brush brushes[KVG__TEXT_STYLE_PAINTS];
 } kvg__text_style_slot;
 
-// a glyph's cache: by font, glyph, mask or wind, fill or stroke, strike and
-// stroke style
+// a glyph's cache: by font and instance, glyph, mask or wind, fill or stroke,
+// strike and stroke style
 typedef struct kvg__glyph_key
 {
     kvg_u32 font_id;
+    // the variable font instance (scripz_display_segment.coords), zeros for the default
+    scripz_i16 coords[SCRIPZ_MAX_AXES];
     kvg_u32 glyph_id;
     kvg_u32 kind;
     kvg_u32 is_stroke;
@@ -3308,6 +3314,8 @@ struct kvg_api
     scripz_api * text_builder;
     scripz_display_iter * display_iter;
     kvg__glyph_cache_map glyphs;
+    void * glyph_outline;
+    kvg_size glyph_outline_capacity;
     float cache_strike;
     windz_api * wind_builder;
     kvg__scopes scopes;
@@ -3687,6 +3695,7 @@ KVG_EXPORT kvg_result kvg_api_init(
         KVG_ENSURE(scripz_api_init(&builder_dry, &options2.text_options, KVG_NULL, 0, KVG_NULL, &memory.text_builder_bytes) == scripz_alloc);
         KVG_ENSURE(scripz_display_iter_init(&iter_dry, 0, KVG_NULL, &memory.display_iter_bytes) == scripz_alloc);
         KVG_ENSURE(kvg__glyph_cache_map_init(KVG_NULL, options2.max_glyphs * 2u, options2.max_glyphs, 0, KVG_NULL, &memory.glyphs_bytes) == hwds_alloc);
+        memory.glyph_outline_bytes = options2.glyph_outline_capacity;
     }
     windz_options builder_options = {0};
     windz_options_init(&builder_options);
@@ -3723,6 +3732,8 @@ KVG_EXPORT kvg_result kvg_api_init(
     *required_size += memory.display_iter_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
     *required_size += memory.glyphs_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
+    *required_size += memory.glyph_outline_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
     *required_size += memory.cpu_target_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
@@ -3874,6 +3885,10 @@ KVG_EXPORT kvg_result kvg_api_init(
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
     KVG_ENSURE(kvg__glyph_cache_map_init(&(*api)->glyphs, options2.max_glyphs * 2u, options2.max_glyphs, memory.glyphs_bytes, (void *)((mems_ptr)buffer + buffer_offset), &memory.glyphs_bytes) == hwds_ok);
     buffer_offset += memory.glyphs_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
+    (*api)->glyph_outline = (void *)((mems_ptr)buffer + buffer_offset);
+    (*api)->glyph_outline_capacity = memory.glyph_outline_bytes;
+    buffer_offset += memory.glyph_outline_bytes;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
     if (options2.backend == kvg_backend_cpu)
     {
@@ -5921,6 +5936,10 @@ KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * const texture)
 #ifndef KVG_OPTIONS_DEFAULT_MAX_TEXT_STYLES
 #   define KVG_OPTIONS_DEFAULT_MAX_TEXT_STYLES 64
 #endif
+#ifndef KVG_OPTIONS_DEFAULT_GLYPH_OUTLINE_CAPACITY
+#   define KVG_OPTIONS_DEFAULT_GLYPH_OUTLINE_CAPACITY (256u * 1024u)
+#endif
+
 #ifndef KVG_OPTIONS_DEFAULT_MAX_GLYPHS
 #   define KVG_OPTIONS_DEFAULT_MAX_GLYPHS 2048
 #endif
@@ -5966,6 +5985,7 @@ KVG_EXPORT void kvg_options_init(kvg_options * options)
     if (!options->fonts_options.is_initialized) scripz_fonts_options_init(&options->fonts_options);
     if (!options->text_options.is_initialized) scripz_options_init(&options->text_options);
     options->max_glyphs = options->max_glyphs == 0 ? KVG_OPTIONS_DEFAULT_MAX_GLYPHS : options->max_glyphs;
+    options->glyph_outline_capacity = options->glyph_outline_capacity == 0 ? KVG_OPTIONS_DEFAULT_GLYPH_OUTLINE_CAPACITY : options->glyph_outline_capacity;
     options->mask_atlas_dimensions.x = options->mask_atlas_dimensions.x == 0 ? KVG_OPTIONS_DEFAULT_MASK_ATLAS_WIDTH : options->mask_atlas_dimensions.x;
     options->mask_atlas_dimensions.y = options->mask_atlas_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_MASK_ATLAS_HEIGHT : options->mask_atlas_dimensions.y;
     options->max_wind_shapes = options->max_wind_shapes == 0 ? KVG_OPTIONS_DEFAULT_MAX_WIND_SHAPES : options->max_wind_shapes;
@@ -13744,32 +13764,42 @@ KVG_EXPORT scripz_api * kvg_get_text_builder(void)
     return api == KVG_NULL ? KVG_NULL : api->text_builder;
 }
 
-// the glyph's outline, in font units (y up), into the path being built;
-// kvg_false for a glyph without one
-static kvg_bool kvg__text_outline(const stbtt_fontinfo * const info, const kvg_u32 glyph_id)
+// a segment's font: its outlines, instance coordinates and cache key part
+typedef struct kvg__text_font
 {
-    stbtt_vertex * verts = KVG_NULL;
-    const int n = stbtt_GetGlyphShape(info, (int)glyph_id, &verts);
-    kvg_bool open = kvg_false;
-    for (int i = 0; i < n; i++)
-    {
-        const stbtt_vertex v = verts[i];
-        switch (v.type)
-        {
-            case STBTT_vmove:
-                if (open) kvg_close();
-                kvg_move_to((float)v.x, (float)v.y);
-                open = kvg_true;
-                break;
-            case STBTT_vline: kvg_line_to((float)v.x, (float)v.y); break;
-            case STBTT_vcurve: kvg_quad_to((float)v.cx, (float)v.cy, (float)v.x, (float)v.y); break;
-            case STBTT_vcubic: kvg_cubic_to((float)v.cx, (float)v.cy, (float)v.cx1, (float)v.cy1, (float)v.x, (float)v.y); break;
-            default: break;
-        }
-    }
-    if (open) kvg_close();
-    if (verts != KVG_NULL) stbtt_FreeShape(info, verts);
-    return n > 0;
+    const hwotf_font * otf;
+    kvg_u32 font_id;
+    // NULL for the default instance
+    const float * coords;
+    float coords_storage[HWOTF_MAX_AXES];
+    scripz_i16 key_coords[SCRIPZ_MAX_AXES];
+} kvg__text_font;
+
+static void kvg__text_sink_move(void * user, float x, float y) { (void)user; kvg_move_to(x, y); }
+static void kvg__text_sink_line(void * user, float x, float y) { (void)user; kvg_line_to(x, y); }
+static void kvg__text_sink_quad(void * user, float cx, float cy, float x, float y) { (void)user; kvg_quad_to(cx, cy, x, y); }
+static void kvg__text_sink_cubic(void * user, float c1x, float c1y, float c2x, float c2y, float x, float y)
+{
+    (void)user;
+    kvg_cubic_to(c1x, c1y, c2x, c2y, x, y);
+}
+static void kvg__text_sink_close(void * user) { (void)user; kvg_close(); }
+
+// the glyph's outline, in font units (y up), into the path being built
+static kvg_result kvg__text_outline(kvg_api * const api, const kvg__text_font * const font, const kvg_u32 glyph_id)
+{
+    static const hwotf_sink sink = {
+        .move_to = kvg__text_sink_move,
+        .line_to = kvg__text_sink_line,
+        .quad_to = kvg__text_sink_quad,
+        .cubic_to = kvg__text_sink_cubic,
+        .close = kvg__text_sink_close,
+    };
+    const hwotf_result result = hwotf_glyph_outline(
+        font->otf, font->coords, glyph_id, &sink, api->glyph_outline_capacity, api->glyph_outline, KVG_NULL
+    );
+    if (result == hwotf_alloc) return kvg_alloc;
+    return result == hwotf_ok ? kvg_ok : kvg_error;
 }
 
 // a glyph's cache state, found or made
@@ -13809,7 +13839,7 @@ static kvg_bool kvg__transform_bitmap_allowed(const kvg_transform * const t)
 // cleared, so a fallback can draw it; not if the frame can't go on)
 static kvg_result kvg__text_glyph_cached(
     kvg_api * const api,
-    const stbtt_fontinfo * const info,
+    const kvg__text_font * const font,
     const kvg_u32 glyph_id,
     const kvg_cache_kind kind,
     const float scale,
@@ -13822,8 +13852,9 @@ static kvg_result kvg__text_glyph_cached(
     kvg_result result = kvg_ok;
     if (kvg__api_cache_begin(kind, scale, state, stroke))
     {
-        kvg__text_outline(info, glyph_id);
+        const kvg_result outlined = kvg__text_outline(api, font, glyph_id);
         result = kvg_end_path();
+        if (result == kvg_ok) result = outlined;
     }
     if (result == kvg_ok) result = api->last_error;
     if (result == kvg_ok) result = kvg_draw_cache(&(kvg_cache){ .transform = place, .state = state });
@@ -13837,7 +13868,8 @@ static kvg_result kvg__text_glyph_cached(
 
 // the glyph's outline as a path: filled, or stroked with style
 static kvg_result kvg__text_glyph_path(
-    const stbtt_fontinfo * const info,
+    kvg_api * const api,
+    const kvg__text_font * const font,
     const kvg_u32 glyph_id,
     const kvg_transform * const place,
     const kvg_bool stroke,
@@ -13849,8 +13881,9 @@ static kvg_result kvg__text_glyph_path(
     path->fill = stroke ? kvg_fill_none : kvg_fill_non_zero;
     path->stroke = stroke ? *style : (kvg_stroke){0};
     kvg_transform_mul(&path->transform, place);
-    kvg__text_outline(info, glyph_id);
-    return kvg_end_path();
+    const kvg_result outlined = kvg__text_outline(api, font, glyph_id);
+    const kvg_result ended = kvg_end_path();
+    return ended != kvg_ok ? ended : outlined;
 }
 
 // A glyph at (x, y) (its pen, text pixels), font units scaled by scale:
@@ -13860,8 +13893,7 @@ static kvg_result kvg__text_glyph_path(
 // a mask's fill to a wind, and either to the glyph's path.
 static kvg_result kvg__text_glyph(
     kvg_api * const api,
-    const stbtt_fontinfo * const info,
-    const kvg_u32 font_id,
+    const kvg__text_font * const font,
     const kvg_u32 glyph_id,
     const float scale,
     const float x, const float y
@@ -13887,21 +13919,23 @@ static kvg_result kvg__text_glyph(
         kvg_result drawn = kvg_error;
         if (masks)
         {
-            const kvg__glyph_key key = { .font_id = font_id, .glyph_id = glyph_id, .kind = kvg_cache_mask, .strike = strike };
+            kvg__glyph_key key = { .font_id = font->font_id, .glyph_id = glyph_id, .kind = kvg_cache_mask, .strike = strike };
+            KVG_MEMCPY(key.coords, font->key_coords, sizeof(key.coords));
             kvg_cache_state * const state = kvg__glyph_cache(api, key);
-            drawn = state == KVG_NULL ? kvg_alloc : kvg__text_glyph_cached(api, info, glyph_id, kvg_cache_mask, scale, state, kvg_false, &place);
+            drawn = state == KVG_NULL ? kvg_alloc : kvg__text_glyph_cached(api, font, glyph_id, kvg_cache_mask, scale, state, kvg_false, &place);
         }
         if (drawn != kvg_ok && (!masks || (features & kvg_feature_glyph_fallback_wind) != 0u) && api->last_error == kvg_ok)
         {
-            const kvg__glyph_key key = { .font_id = font_id, .glyph_id = glyph_id, .kind = kvg_cache_wind };
+            kvg__glyph_key key = { .font_id = font->font_id, .glyph_id = glyph_id, .kind = kvg_cache_wind };
+            KVG_MEMCPY(key.coords, font->key_coords, sizeof(key.coords));
             kvg_cache_state * const state = kvg__glyph_cache(api, key);
-            drawn = state == KVG_NULL ? kvg_alloc : kvg__text_glyph_cached(api, info, glyph_id, kvg_cache_wind, scale, state, kvg_false, &place);
+            drawn = state == KVG_NULL ? kvg_alloc : kvg__text_glyph_cached(api, font, glyph_id, kvg_cache_wind, scale, state, kvg_false, &place);
         }
         scope->fill = fill_kind;
         if (drawn != kvg_ok)
         {
             KVG_ENSURE_GUARD(api, drawn, (features & kvg_feature_glyph_fallback_path) != 0u && api->last_error == kvg_ok);
-            KVG_TRY(kvg__text_glyph_path(info, glyph_id, &place, kvg_false, KVG_NULL));
+            KVG_TRY(kvg__text_glyph_path(api, font, glyph_id, &place, kvg_false, KVG_NULL));
         }
     }
     if (stroke)
@@ -13913,18 +13947,19 @@ static kvg_result kvg__text_glyph(
         kvg_result drawn = kvg_error;
         if (masks)
         {
-            const kvg__glyph_key key = {
-                .font_id = font_id, .glyph_id = glyph_id, .kind = kvg_cache_mask, .is_stroke = 1u, .strike = strike,
+            kvg__glyph_key key = {
+                .font_id = font->font_id, .glyph_id = glyph_id, .kind = kvg_cache_mask, .is_stroke = 1u, .strike = strike,
                 .width = font_style.width, .miter_limit = style.miter_limit,
                 .joins_caps = style.join | style.start_cap << 8u | style.end_cap << 16u,
             };
+            KVG_MEMCPY(key.coords, font->key_coords, sizeof(key.coords));
             kvg_cache_state * const state = kvg__glyph_cache(api, key);
             scope->stroke = font_style;
-            drawn = state == KVG_NULL ? kvg_alloc : kvg__text_glyph_cached(api, info, glyph_id, kvg_cache_mask, scale, state, kvg_true, &place);
+            drawn = state == KVG_NULL ? kvg_alloc : kvg__text_glyph_cached(api, font, glyph_id, kvg_cache_mask, scale, state, kvg_true, &place);
             scope->stroke = style;
             KVG_ENSURE_GUARD(api, drawn, drawn == kvg_ok || ((features & kvg_feature_glyph_fallback_path) != 0u && api->last_error == kvg_ok));
         }
-        if (drawn != kvg_ok) KVG_TRY(kvg__text_glyph_path(info, glyph_id, &place, kvg_true, &font_style));
+        if (drawn != kvg_ok) KVG_TRY(kvg__text_glyph_path(api, font, glyph_id, &place, kvg_true, &font_style));
     }
     return kvg_ok;
 }
@@ -14012,7 +14047,7 @@ KVG_EXPORT kvg_result kvg_draw_text(
     kvg__text_decoration underline = {0}, strike = {0};
     scripz_display_line line = {0};
     scripz_display_segment segment = { .id = (scripz_u32)-1 };
-    stbtt_fontinfo * info = KVG_NULL;
+    kvg__text_font font = {0};
     float pen_x = 0.0f;
     kvg_bool scoped = kvg_false;
     scripz_display display;
@@ -14036,7 +14071,17 @@ KVG_EXPORT kvg_result kvg_draw_text(
                     KVG_TRY(kvg__text_segment_decorations(api, &underline, &strike, &segment, y + line.y, x + segment.x, x + display.data.segment.x));
                 }
                 segment = display.data.segment;
-                KVG_ENSURE_GUARD(api, kvg_error, scripz_fonts_get_font_info(api->fonts, segment.font_id, &info) == scripz_ok);
+                {
+                    hwotf_font * otf = KVG_NULL;
+                    KVG_ENSURE_GUARD(api, kvg_error, scripz_fonts_get_font_otf(api->fonts, segment.font_id, &otf) == scripz_ok);
+                    font = (kvg__text_font){ .otf = otf, .font_id = segment.font_id };
+                    for (kvg_u32 a = 0; a < segment.axis_count && a < SCRIPZ_MAX_AXES; a++)
+                    {
+                        font.key_coords[a] = segment.coords[a];
+                        font.coords_storage[a] = (float)segment.coords[a] / 16384.0f;
+                    }
+                    if (segment.axis_count > 0u) font.coords = font.coords_storage;
+                }
                 // the segment's style for its glyphs
                 if (scoped) KVG_TRY(kvg_pop_scope());
                 KVG_TRY(kvg_push_scope());
@@ -14046,7 +14091,7 @@ KVG_EXPORT kvg_result kvg_draw_text(
             case scripz_display_kind_glyph:
             {
                 const scripz_display_glyph glyph = display.data.glyph;
-                KVG_TRY_GUARD(api, kvg__text_glyph(api, info, segment.font_id, glyph.id, segment.scale, x + glyph.x + glyph.offset_x, y + glyph.y + glyph.offset_y));
+                KVG_TRY_GUARD(api, kvg__text_glyph(api, &font, glyph.id, segment.scale, x + glyph.x + glyph.offset_x, y + glyph.y + glyph.offset_y));
                 pen_x = x + glyph.x + glyph.advance_x;
             } break;
             default: break;

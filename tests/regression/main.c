@@ -29,7 +29,7 @@
 #define WINDZ_IMPLEMENTATION
 #define SCRIPZ_IMPLEMENTATION
 #define KB_TEXT_SHAPE_IMPLEMENTATION
-#define STB_TRUETYPE_IMPLEMENTATION
+#define HWOTF_IMPLEMENTATION
 #include "regression.h"
 #include "scenes.h"
 
@@ -57,6 +57,8 @@ static const char * const fonts[] = {
     "tests/assets/fonts/IBM_Plex_Mono/IBMPlexMono-SemiBold.ttf",
     "tests/assets/fonts/IBM_Plex_Mono/IBMPlexMono-Bold.ttf",
     "tests/assets/fonts/ithaca/ithaca.ttf",
+    "tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf",
+    "tests/assets/fonts/adobe-vf-prototype/AdobeVFPrototype.otf",
     "tests/assets/fonts/noto-sans-arabic/noto-sans-arabic-arabic-400-normal.ttf",
     "tests/assets/fonts/noto-sans-arabic/noto-sans-arabic-latin-400-normal.ttf",
     "tests/assets/fonts/noto-sans-traditional-chinese/NotoSansCJKtc-Regular.otf",
@@ -420,7 +422,16 @@ static kvg_bool frame(void (*draw)(float, float), void (*harness_draw)(float), c
     }
     if (draw != NULL) draw(size, size);
     else harness_draw(0.0f);
-    if (kvg_get_api()->last_error != kvg_ok || kvg_end_frame() != kvg_ok)
+    const kvg_result drawn = kvg_get_api()->last_error;
+    if (drawn != kvg_ok)
+    {
+        // end the frame anyway so the next scene can begin one
+        fprintf(stderr, "%-28s drawing failed (kvg_result %d)\n", name, (int)drawn);
+        kvg_get_api()->last_error = kvg_ok;
+        kvg_end_frame();
+        return kvg_false;
+    }
+    if (kvg_end_frame() != kvg_ok)
     {
         fprintf(stderr, "%-28s drawing failed (%s)\n", name, koi_get_error_string());
         kvg_get_api()->last_error = kvg_ok;
