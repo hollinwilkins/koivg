@@ -2878,7 +2878,18 @@ typedef struct kvg__glyph_key
 
 static kvg_u32 kvg__glyph_key_hash(const kvg__glyph_key key)
 {
-    return hwds_jenkins32(&key, sizeof(key));
+    kvg_u32 words[sizeof(key) / 4u];
+    KVG_MEMCPY(words, &key, sizeof(words));
+    kvg_u32 h = 0x9e3779b9u;
+    for (kvg_size i = 0; i < sizeof(words) / 4u; i++)
+    {
+        kvg_u32 k = words[i] * 0xcc9e2d51u;
+        k = (k << 15) | (k >> 17);
+        h ^= k * 0x1b873593u;
+        h = ((h << 13) | (h >> 19)) * 5u + 0xe6546b64u;
+    }
+    h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u;
+    return h ^ (h >> 16);
 }
 
 static kvg_bool kvg__glyph_key_equal(const kvg__glyph_key a, const kvg__glyph_key b)
