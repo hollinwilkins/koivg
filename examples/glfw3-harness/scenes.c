@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+int harness_size = 1024;
+
 #define KAPPA 0.5522847498f
 #define PI 3.14159265f
 
@@ -889,20 +891,86 @@ static void fast_shadow(const float x, const float y, const float w, const float
     kvg_draw_blur(&blur);
 }
 
-static void scene_fast_path(const float t)
+// fast-path-large's text: words for its rows' titles and details, and the
+// panels' headers, made once (Open Sans)
+#define FAST_TEXTS 64
+static scripz_text * fast_titles[FAST_TEXTS];
+static scripz_text * fast_details[FAST_TEXTS];
+static scripz_text * fast_headers[FAST_TEXTS];
+
+static const char * const fast_words[] = {
+    "inbox", "report", "draft", "meeting", "invoice", "travel", "notes", "budget", "design", "review",
+    "launch", "photos", "summer", "project", "weekly", "update", "server", "backup", "music", "recipe",
+    "garden", "family", "orders", "client", "roadmap", "tickets", "release", "metrics", "chart", "story",
+};
+#define FAST_WORDS (int)(sizeof(fast_words) / sizeof(fast_words[0]))
+
+static kvg_bool fast_text(scripz_text ** const text, const float size, const char * const s)
+{
+    if (scripz_text_init_alloc(text, 4096, &mems_system_allocator) != scripz_ok) return kvg_false;
+    scripz_api * const sz = kvg_get_text_builder();
+    scripz_begin(sz, *text);
+    scripz_set_family(sz, "Open Sans");
+    scripz_set_size(sz, size);
+    scripz_write(sz, s);
+    return scripz_end(sz) == scripz_ok && scripz_text_flow(*text, 0.0f) == scripz_ok;
+}
+
+static kvg_bool fast_texts_init(void)
+{
+    static kvg_bool font_added;
+    if (fast_titles[0] != KVG_NULL) return kvg_true;
+    if (!font_added)
+    {
+        FILE * const file = fopen("tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf", "rb");
+        if (file == KVG_NULL) return kvg_false;
+        fseek(file, 0, SEEK_END);
+        const long size = ftell(file);
+        fseek(file, 0, SEEK_SET);
+        void * const ttf = malloc((size_t)size);
+        const kvg_bool read = ttf != KVG_NULL && fread(ttf, (size_t)size, 1, file) == 1;
+        fclose(file);
+        font_added = read && kvg_add_font(ttf, (kvg_size)size) == kvg_ok;
+        free(ttf);
+        if (!font_added) return kvg_false;
+    }
+    for (int i = 0; i < FAST_TEXTS; i++)
+    {
+        char s[128];
+        const char * const a = fast_words[(i * 7) % FAST_WORDS];
+        const char * const b = fast_words[(i * 13 + 5) % FAST_WORDS];
+        const char * const c = fast_words[(i * 17 + 11) % FAST_WORDS];
+        snprintf(s, sizeof(s), "%c%s %s %d", a[0] - 32, a + 1, b, 100 + i * 37 % 900);
+        if (!fast_text(&fast_titles[i], 10.0f, s)) return kvg_false;
+        snprintf(s, sizeof(s), "%s, %s and %s: %d items", b, c, a, 2 + i * 11 % 40);
+        if (!fast_text(&fast_details[i], 8.0f, s)) return kvg_false;
+        snprintf(s, sizeof(s), "%c%s %s", c[0] - 32, c + 1, a);
+        if (!fast_text(&fast_headers[i], 13.0f, s)) return kvg_false;
+    }
+    return kvg_true;
+}
+
+// fast-path's panels (cols x rows of them); with text, the header's title
+// and each row's two lines are text, not bars
+static void fast_path_panels(const float t, const int cols, const int rows_of_panels, const kvg_bool text)
 {
     fill_with(kvg_fill_non_zero, rgba(0.93f, 0.94f, 0.96f, 1));
     fast_rect(0, 0, HARNESS_SIZE, HARNESS_SIZE);
-    const float pw = 150.0f, ph = 180.0f, header = 24.0f, row = 16.0f;
+    const float pw = 150.0f, ph = 180.0f, header = 24.0f, row = text ? 24.0f : 16.0f;
     const int rows = 30;
-    for (int p = 0; p < 30; p++)
+    for (int p = 0; p < cols * rows_of_panels; p++)
     {
-        const float x = 12.0f + (float)(p % 6) * 168.0f, y = 12.0f + (float)(p / 6) * 202.0f;
+        const float x = 12.0f + (float)(p % cols) * 168.0f, y = 12.0f + (float)(p / cols) * 202.0f;
         fast_shadow(x, y + 4.0f, pw, ph, 8.0f, 6.0f);
         kvg_set_fill_color(rgba(1, 1, 1, 1));
         fast_rect(x, y, pw, ph);
-        kvg_set_fill_color(rgba(0.25f, 0.45f + 0.015f * (float)p, 0.85f, 1));
+        kvg_set_fill_color(rgba(0.25f, 0.45f + 0.015f * (float)(p % 30), 0.85f, 1));
         fast_rect(x, y, pw, header);
+        if (text)
+        {
+            kvg_set_fill_color(rgba(1, 1, 1, 1));
+            kvg_draw_text(fast_headers[p % FAST_TEXTS], x + 8.0f, y + 4.0f, kvg_anchor_top_left, scripz_align_margin_left);
+        }
 
         // the list scrolls; each panel at its own speed, wrapping
         const float list = ph - header, span = row * (float)rows;
@@ -914,11 +982,20 @@ static void scene_fast_path(const float t)
             kvg_set_fill_color((r & 1) ? rgba(0.96f, 0.97f, 0.99f, 1) : rgba(1, 1, 1, 1));
             fast_rect(x, ry, pw, row);
             kvg_set_fill_color(rgba(0.9f, 0.5f + 0.01f * (float)r, 0.2f, 1));
-            fast_rect(x + 4.0f, ry + 3.0f, 10.0f, 10.0f);
+            fast_rect(x + 4.0f, ry + (row - 10.0f) * 0.5f, 10.0f, 10.0f);
         }
         // the text column, clipped again
         fast_clip(x + 20.0f, y + header, pw - 28.0f, list);
-        for (int r = 0; r < rows; r++)
+        for (int r = 0; r < rows && text; r++)
+        {
+            const float ry = y + header + (float)r * row - scroll;
+            const int k = (r * 37 + p * 11) % FAST_TEXTS;
+            kvg_set_fill_color(rgba(0.2f, 0.22f, 0.25f, 1));
+            kvg_draw_text(fast_titles[k], x + 20.0f, ry - 1.0f, kvg_anchor_top_left, scripz_align_margin_left);
+            kvg_set_fill_color(rgba(0.45f, 0.47f, 0.52f, 1));
+            kvg_draw_text(fast_details[(k * 5 + 3) % FAST_TEXTS], x + 20.0f, ry + 11.0f, kvg_anchor_top_left, scripz_align_margin_left);
+        }
+        for (int r = 0; r < rows && !text; r++)
         {
             const float ry = y + header + (float)r * row - scroll;
             kvg_set_fill_color(rgba(0.2f, 0.22f, 0.25f, 1));
@@ -935,6 +1012,18 @@ static void scene_fast_path(const float t)
         kvg_set_fill_color(rgba(0.95f, 0.3f, 0.4f, 1));
         fast_rect(bx, by, 26.0f, 26.0f);
     }
+}
+
+static void scene_fast_path(const float t)
+{
+    fast_path_panels(t, 6, 5, kvg_false);
+}
+
+// as many panels as fit, with text
+static void scene_fast_path_large(const float t)
+{
+    if (!fast_texts_init()) return;
+    fast_path_panels(t, (HARNESS_SIZE - 12) / 168, (HARNESS_SIZE - 12) / 202, kvg_true);
 }
 
 static void scene_fast_path_paths(const float t)
@@ -1173,6 +1262,7 @@ const harness_scene harness_scenes[] = {
     { "layers-filter", "layers: color filters", scene_layers_filter },
     { "fast-path", "a UI: 3,700 rects, 60 rect clips, 60 blurs (scrolling), on the fast path", scene_fast_path },
     { "fast-path-paths", "fast-path's rects and clips as paths", scene_fast_path_paths },
+    { "fast-path-large", "fast-path's UI filling the target (120 panels at 2048), with text: about 7,000 text runs", scene_fast_path_large },
 };
 
 const int harness_scenes_n = (int)(sizeof(harness_scenes) / sizeof(harness_scenes[0]));

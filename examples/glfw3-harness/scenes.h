@@ -7,7 +7,9 @@
 // kvg_end_frame, in the backing texture's pixels (HARNESS_SIZE square).
 // t is the time in seconds since the harness started, for scenes that move.
 
-#define HARNESS_SIZE 1024
+// the backing texture's size (default 1024; the harness's --size)
+extern int harness_size;
+#define HARNESS_SIZE harness_size
 
 typedef struct harness_scene
 {

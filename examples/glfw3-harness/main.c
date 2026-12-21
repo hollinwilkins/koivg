@@ -1,5 +1,5 @@
-// glfw3-harness: draws test scenes with koivg into its 1024x1024 backing
-// texture, shows them in a 512x512 window, and writes them as PNGs.
+// glfw3-harness: draws test scenes with koivg into its 1024x1024 (or
+// --size) backing texture, shows them in a 512x512 window, and writes them as PNGs.
 //
 //   glfw3-harness <scene>              show a scene in a window
 //   glfw3-harness --headless <scene>... | all
@@ -17,6 +17,7 @@
 //   --format rgba16f|rgba8|rgba8_srgb
 //                     the backing texture (default rgba16f; rgba8_srgb stores
 //                     sRGB-encoded bytes, rgba8 linear ones)
+//   --size N          the backing texture's size, N x N (default 1024)
 //   --svg FILE        the SVG the tiger scenes draw (default
 //                     tests/assets/svg/Ghostscript_Tiger.svg)
 //   --svg-size S      draw the SVG's (0, 0) to (S, S) (an SVG without a
@@ -793,6 +794,11 @@ int main(int argc, char ** argv)
             else if (strcmp(f, "rgba8") == 0) h.format = kvg_target_format_rgba8;
             else if (strcmp(f, "rgba8_srgb") == 0) h.format = kvg_target_format_rgba8_srgb;
             else return usage(), 2;
+        }
+        else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc)
+        {
+            harness_size = (int)strtol(argv[++i], NULL, 10);
+            if (harness_size < 16 || harness_size > 16384) return usage(), 2;
         }
         else if (strcmp(argv[i], "--frames") == 0 && i + 1 < argc)
         {

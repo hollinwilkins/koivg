@@ -1,5 +1,6 @@
 #!/bin/sh
-# Runs koivg's benchmarks with the glfw3 harness (headless, 1024x1024 rgba8)
+# Runs koivg's benchmarks with the glfw3 harness (headless, 1024x1024 rgba8;
+# fast-path-large 2048x2048)
 # and prints each one's median encode and submit times and its frame time,
 # then its GPU time by kernel and render pass.
 #
@@ -14,6 +15,7 @@
 #   fast-path        a UI of rects, rect clips and blurs (fast path), against
 #                    the same scene by coarse rendering (--coarse) and with
 #                    its rects and clips as paths (fast-path-paths)
+#   fast-path-large  fast-path's UI at 2048x2048: 120 panels, with text
 #
 # Environment:
 #   KOI_BACKEND      the GPU backend (metal, vulkan or webgpu)
@@ -60,7 +62,7 @@ if [ -n "$pin" ]; then
     traces=$build/benchmark-traces
     mkdir -p "$traces"
 fi
-[ $# -gt 0 ] || set -- tiger tigers paris30k fast-path
+[ $# -gt 0 ] || set -- tiger tigers paris30k fast-path fast-path-large
 
 cd "$root"
 bench() {
@@ -89,6 +91,7 @@ for b in "$@"; do
             bench "fast-path (coarse rendering)" --coarse fast-path
             bench "fast-path (as paths)" fast-path-paths
             ;;
+        fast-path-large) bench "fast-path-large (2048x2048)" --size 2048 fast-path-large ;;
         *) echo "run.sh: no benchmark $b" >&2; exit 2 ;;
     esac
 done

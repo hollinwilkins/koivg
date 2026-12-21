@@ -1,7 +1,7 @@
 # koivg benchmarks
 
 `run.sh` times koivg's benchmark scenes with the glfw3 harness: headless,
-a 1024×1024 rgba8 target, and 30 frames to warm up before the timed ones.
+a 1024×1024 rgba8 target (2048×2048 for fast-path-large), and 30 frames to warm up before the timed ones.
 It reports:
 
 - **encode:** `kvg_begin_frame` to the scene drawn, the median.
@@ -90,6 +90,7 @@ open /tmp/tiger.gputrace
 | `tigers` | `tigers` | Sixteen tigers, turning: the tiger recorded once as a `kvg_scene` and appended 16 times. |
 | `paris30k` | `paris` | Paris 30k: about 30k paths, many of them abutting. |
 | `fast-path` | `fast-path`, then the same with `--coarse`, and `fast-path-paths` | A UI: 30 panels with about 3,700 rects, 60 rect clips (nested scroll views, scrolling) and 60 blurred shadows. |
+| `fast-path-large` | `fast-path-large`, at `--size 2048` | `fast-path`'s UI filling a 2048×2048 target: 120 panels whose headers and rows are text (Open Sans), about 7,200 text runs. |
 
 The three `fast-path` runs quantify koivg's fast path for rects, rect clips
 and blurs:
