@@ -2548,6 +2548,324 @@ void test_gpu_scenes_match_cpu(void)
     compare_with_gpu(scenes_for_gpu, 2u, 0.02);
 }
 
+/************** texture edges ****************/
+
+// a padded texture beyond its edges is its edge texels: red to the left,
+// blue to the right (not the last two texels blended)
+void test_cpu_texture_pad_edges(void)
+{
+    kvg_set_api(cpu_api.api);
+    static const float texels[2 * 4] = { 1, 0, 0, 1, 0, 0, 1, 1 };
+    const kvg_cpu_texture pixels = {
+        .pixels = texels, .format = kvg_pixel_format_rgba32f, .width = 2, .height = 1, .layers = 1,
+        .stride = 2 * 4 * sizeof(float), .layer_stride = 2 * 4 * sizeof(float),
+    };
+    // a texel 40 px wide, the texture at x 200..280
+    const kvg_transform place = { { 40.0f, 0.0f, 0.0f, 40.0f, 200.0f, 100.0f } };
+    for (int quality = kvg_quality_low; quality <= kvg_quality_high; quality++)
+    {
+        ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 1 } }));
+        ok(kvg_begin_frame());
+        ok(kvg_set_stroke(&(kvg_stroke){0}));
+        ok(kvg_set_fill(kvg_fill_non_zero));
+        ok(kvg_set_fill_texture(&(kvg_texture){ .transform = &place, .cpu = &pixels, .quality = (kvg_quality)quality }));
+        ok(kvg_draw_rect(100, 100, 300, 40));
+        ok(kvg_end_frame());
+        const float * const px = cpu_pixels();
+        const float * const left = &px[((kvg_size)120 * 512u + 120u) * 4u];
+        const float * const right = &px[((kvg_size)120 * 512u + 380u) * 4u];
+        TEST_ASSERT_FLOAT_WITHIN(1e-4f, 1.0f, left[0]);
+        TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.0f, left[2]);
+        TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.0f, right[0]);
+        TEST_ASSERT_FLOAT_WITHIN(1e-4f, 1.0f, right[2]);
+    }
+}
+
+/************** color glyphs ****************/
+
+// a CPU api for color glyphs: colors slots and scene bytes (0: defaults)
+static test_api make_color_api(const kvg_size max_color_glyphs, const kvg_size scenes)
+{
+    const kvg_options options = {
+        .cpu_frame_capacity = 256u * 1024u * 1024u,
+        .max_dimensions = { .x = 512, .y = 512 },
+        .backend = kvg_backend_cpu,
+        .path_capacity = 1024 * 1024,
+        .frame_capacity = 32 * 1024 * 1024,
+        .max_scopes = 32,
+        .max_color_glyphs = max_color_glyphs,
+        .color_scenes_capacity = scenes,
+        .atlas_dimensions = { .x = 512, .y = 512 },
+    };
+    test_api t = {0};
+    kvg_size size = 0;
+    TEST_ASSERT_EQUAL(kvg_alloc, kvg_api_init(&t.api, &options, 0, KVG_NULL, &size));
+    t.buffer = malloc(size);
+    TEST_ASSERT_NOT_NULL(t.buffer);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_api_init(&t.api, &options, size, t.buffer, &size));
+    kvg_set_api(t.api);
+    kvg_size len;
+    void * const ttf = read_asset("fonts/colr-test/test_glyphs-glyf_colr_1.ttf", &len);
+    ok(kvg_add_font(ttf, len));
+    free(ttf);
+    return t;
+}
+
+// gradients, sweeps, a composite, transforms, a nested glyph: two rows
+static const kvg_u32 colr_line[] = {
+    0xF0100, 0xF0200, 0xF0300, 0xF0400, 0xF0500, 0xF0600, 0xF0700, 0xF0A0C,
+    0xF0B00, 0xF0C00, 0xF0D00, 0xF1000, 0xF1200, 0xF1300, 0xF1400, 0xF0201,
+};
+
+// solid color glyphs (foreground, colored circles): their ink's center is
+// where they sit (gradients' sharp seams would move it)
+static const kvg_u32 colr_solid_line[] = {
+    0xF0B06, 0xF0E01, 0xF0B06, 0xF0E01, 0xF0B06, 0xF0E01, 0xF0B06, 0xF0E01,
+    0xF0E01, 0xF0B06, 0xF0E01, 0xF0B06, 0xF0E01, 0xF0B06, 0xF0E01, 0xF0B06,
+};
+
+static scripz_text * colr_text_of(const kvg_u32 * const line, const kvg_size line_n)
+{
+    char utf8[32 * 4 + 2] = {0};
+    kvg_size n = 0;
+    TEST_ASSERT_LESS_OR_EQUAL(32u, line_n);
+    for (kvg_size i = 0; i < line_n; i++)
+    {
+        const kvg_u32 c = line[i];
+        utf8[n++] = (char)(0xF0 | (c >> 18));
+        utf8[n++] = (char)(0x80 | ((c >> 12) & 0x3F));
+        utf8[n++] = (char)(0x80 | ((c >> 6) & 0x3F));
+        utf8[n++] = (char)(0x80 | (c & 0x3F));
+        if (i == 7) utf8[n++] = '\n';
+    }
+    scripz_text * text = KVG_NULL;
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_init_alloc(&text, 64 * 1024, &mems_system_allocator));
+    scripz_api * const sz = kvg_get_text_builder();
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+    scripz_set_family(sz, "COLRv1 Static Test Glyphs");
+    scripz_set_size(sz, 48.0f);
+    scripz_write(sz, utf8);
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_end(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_flow(text, 1000.0f));
+    return text;
+}
+
+static scripz_text * colr_text(void)
+{
+    return colr_text_of(colr_line, sizeof(colr_line) / sizeof(colr_line[0]));
+}
+
+// the line drawn (turned by angle) with features; the frame's result
+static kvg_result colr_frame(scripz_text * const text, const float angle, const kvg_feature features, float * const out)
+{
+    ok(kvg_clear((kvg_color){ .c = { 1, 1, 1, 1 } }));
+    ok(kvg_begin_frame());
+    ok(kvg_push_scope());
+    ok(kvg_set_feature(features, kvg_true));
+    ok(kvg_translate(20, 40));
+    if (angle != 0.0f) ok(kvg_rotate(angle));
+    ok(kvg_set_fill_color((kvg_color){ .c = { 0, 0, 0, 1 } }));
+    const kvg_result drawn = kvg_draw_text(text, 0, 0, kvg_anchor_top_left, scripz_align_margin_left);
+    kvg_get_api()->last_error = kvg_ok;
+    ok(kvg_pop_scope());
+    ok(kvg_end_frame());
+    if (out != KVG_NULL) memcpy(out, cpu_pixels(), 512u * 512u * 4u * sizeof(float));
+    return drawn;
+}
+
+static void free_color_api(test_api * const t, scripz_text * const text)
+{
+    scripz_text_deinit_alloc(text, &mems_system_allocator);
+    kvg_set_api(KVG_NULL);
+    free_api(t);
+}
+
+// bitmaps (resampled) against the paint drawn as vectors: the mean is close,
+// no pixel far off
+static void assert_close_mean(const float * const a, const float * const b, const float mean_allowed, const float worst_allowed)
+{
+    double sum = 0.0;
+    float worst = 0.0f;
+    kvg_size inked = 0, worst_i = 0;
+    for (kvg_size i = 0; i < 512u * 512u * 4u; i++)
+    {
+        const float d = fabsf(a[i] - b[i]);
+        sum += d;
+        if (d > worst) { worst = d; worst_i = i; }
+        if (i % 4u == 0u && a[i] < 0.99f) inked++;
+    }
+    char message[128];
+    snprintf(message, sizeof(message), "mean %f worst %f at (%zu, %zu) inked %zu", sum / (512.0 * 512.0 * 4.0), worst, (worst_i / 4u) % 512u, (worst_i / 4u) / 512u, inked);
+    TEST_ASSERT_TRUE_MESSAGE(inked > 5000u, message);
+    TEST_ASSERT_TRUE_MESSAGE(sum / (512.0 * 512.0 * 4.0) < mean_allowed, message);
+    TEST_ASSERT_TRUE_MESSAGE(worst < worst_allowed, message);
+}
+
+// upright color glyphs from scenes (the default), from bitmaps (asked for),
+// and from their paint (no room for scenes, allowed) look the same; bitmaps
+// that can't be made are scenes
+void test_cpu_color_glyph_tiers(void)
+{
+    float * const bitmaps = malloc(512u * 512u * 4u * sizeof(float));
+    float * const scenes = malloc(512u * 512u * 4u * sizeof(float));
+    float * const direct = malloc(512u * 512u * 4u * sizeof(float));
+    float * const some = malloc(512u * 512u * 4u * sizeof(float));
+
+    test_api t = make_color_api(0, 0);
+    scripz_text * text = colr_text();
+    ok(colr_frame(text, 0.0f, 0u, scenes));
+    TEST_ASSERT_EQUAL(0u, t.api->colors.allocations.len);
+    TEST_ASSERT_GREATER_THAN(10u, t.api->color_scene_map.len);
+    ok(colr_frame(text, 0.0f, kvg_feature_color_glyph_bitmaps, bitmaps));
+    // drawn again, from the same bitmaps
+    const kvg_size allocations = t.api->colors.allocations.len;
+    TEST_ASSERT_GREATER_THAN(10u, allocations);
+    ok(colr_frame(text, 0.0f, kvg_feature_color_glyph_bitmaps, KVG_NULL));
+    TEST_ASSERT_EQUAL(allocations, t.api->colors.allocations.len);
+    free_color_api(&t, text);
+
+    // two bitmap slots: the rest are scenes
+    t = make_color_api(2, 0);
+    text = colr_text();
+    ok(colr_frame(text, 0.0f, kvg_feature_color_glyph_bitmaps, some));
+    TEST_ASSERT_GREATER_THAN(0u, t.api->color_scene_map.len);
+    free_color_api(&t, text);
+
+    // no room for scenes: an error, or drawn from the paint when allowed
+    t = make_color_api(0, 64);
+    text = colr_text();
+    TEST_ASSERT_EQUAL(kvg_alloc, colr_frame(text, 0.0f, 0u, KVG_NULL));
+    ok(colr_frame(text, 0.0f, kvg_feature_color_glyph_fallback_direct, direct));
+    free_color_api(&t, text);
+
+    assert_close_mean(direct, scenes, 0.0005f, 0.02f);
+    assert_close_mean(scenes, bitmaps, 0.01f, 0.6f);
+    assert_close_mean(scenes, some, 0.01f, 0.6f);
+    free(bitmaps);
+    free(scenes);
+    free(direct);
+    free(some);
+}
+
+// the ink's (1 - red over white) center in x
+static double ink_center_x(const float * const px)
+{
+    double sum = 0.0, weighted = 0.0;
+    for (kvg_size y = 0; y < 512u; y++)
+    {
+        for (kvg_size x = 0; x < 512u; x++)
+        {
+            const float * const c = &px[(y * 512u + x) * 4u];
+            const double ink = 3.0 - (double)c[0] - (double)c[1] - (double)c[2];
+            sum += ink;
+            weighted += ink * (double)x;
+        }
+    }
+    return sum > 0.0 ? weighted / sum : 0.0;
+}
+
+// a bitmap a quarter pixel phase: a line of two glyphs drawn a quarter pixel
+// further at a time makes each phase's two bitmaps once, and they land where
+// their scenes do
+void test_cpu_color_glyph_phases(void)
+{
+    float * const bitmaps = malloc(512u * 512u * 4u * sizeof(float));
+    float * const scenes = malloc(512u * 512u * 4u * sizeof(float));
+    test_api t = make_color_api(0, 0);
+    scripz_text * text = colr_text_of(colr_solid_line, sizeof(colr_solid_line) / sizeof(colr_solid_line[0]));
+    kvg_size before = 0;
+    double first_drift = 0.0;
+    for (int q = 0; q < 5; q++)
+    {
+        const float dx = 0.25f * (float)q;
+        ok(kvg_clear((kvg_color){ .c = { 1, 1, 1, 1 } }));
+        ok(kvg_begin_frame());
+        ok(kvg_push_scope());
+        ok(kvg_set_feature(kvg_feature_color_glyph_bitmaps, kvg_true));
+        ok(kvg_set_fill_color((kvg_color){ .c = { 0, 0, 0, 1 } }));
+        ok(kvg_draw_text(text, 20.0f + dx, 40.0f, kvg_anchor_top_left, scripz_align_margin_left));
+        ok(kvg_pop_scope());
+        ok(kvg_end_frame());
+        memcpy(bitmaps, cpu_pixels(), 512u * 512u * 4u * sizeof(float));
+        const kvg_size made = t.api->colors.allocations.len - before;
+        before = t.api->colors.allocations.len;
+        // the fifth (a whole pixel on) reuses the first phase's
+        if (q < 4) TEST_ASSERT_EQUAL(2u, made);
+        else TEST_ASSERT_EQUAL(0u, made);
+
+        ok(kvg_clear((kvg_color){ .c = { 1, 1, 1, 1 } }));
+        ok(kvg_begin_frame());
+        ok(kvg_set_fill_color((kvg_color){ .c = { 0, 0, 0, 1 } }));
+        ok(kvg_draw_text(text, 20.0f + dx, 40.0f, kvg_anchor_top_left, scripz_align_margin_left));
+        ok(kvg_end_frame());
+        memcpy(scenes, cpu_pixels(), 512u * 512u * 4u * sizeof(float));
+        // where the ink sits across x against the scene's: the same at every
+        // phase (the pens fall on quarters; whole pixels alone would move it a
+        // quarter to a half), and close (y is sampled, not snapped: rows blur)
+        const double drift = ink_center_x(bitmaps) - ink_center_x(scenes);
+        if (q == 0) first_drift = drift;
+        char message[64];
+        snprintf(message, sizeof(message), "offset %.2f: ink %.4f px off", (double)dx, drift);
+        TEST_ASSERT_TRUE_MESSAGE(drift > -0.08 && drift < 0.08, message);
+        TEST_ASSERT_TRUE_MESSAGE(drift - first_drift > -0.02 && drift - first_drift < 0.02, message);
+        assert_close_mean(scenes, bitmaps, 0.003f, 0.6f);
+    }
+    free_color_api(&t, text);
+    free(bitmaps);
+    free(scenes);
+}
+
+// turned, color glyphs are scenes (no feature needed), kept across frames,
+// and look as their paint does
+void test_cpu_color_glyph_scenes(void)
+{
+    float * const scenes = malloc(512u * 512u * 4u * sizeof(float));
+    float * const direct = malloc(512u * 512u * 4u * sizeof(float));
+    test_api t = make_color_api(0, 0);
+    scripz_text * text = colr_text();
+    ok(colr_frame(text, 0.3f, 0u, scenes));
+    const kvg_size kept = t.api->color_scene_map.len;
+    const kvg_size top = t.api->color_scenes_top;
+    TEST_ASSERT_GREATER_THAN(10u, kept);
+    TEST_ASSERT_EQUAL(0u, t.api->colors.allocations.len);
+    ok(colr_frame(text, 0.3f, 0u, KVG_NULL));
+    TEST_ASSERT_EQUAL(kept, t.api->color_scene_map.len);
+    TEST_ASSERT_EQUAL(top, t.api->color_scenes_top);
+    free_color_api(&t, text);
+
+    t = make_color_api(2, 64);
+    text = colr_text();
+    ok(colr_frame(text, 0.3f, kvg_feature_color_glyph_fallback_direct, direct));
+    free_color_api(&t, text);
+    assert_close_mean(direct, scenes, 0.0005f, 0.02f);
+    free(scenes);
+    free(direct);
+}
+
+// a small scene buffer: frames drawing different glyphs evict and pack it,
+// and what's drawn stays right
+void test_cpu_color_scenes_maintained(void)
+{
+    float * const tight = malloc(512u * 512u * 4u * sizeof(float));
+    float * const roomy = malloc(512u * 512u * 4u * sizeof(float));
+    test_api t = make_color_api(0, 0);
+    scripz_text * text = colr_text();
+    ok(colr_frame(text, 0.3f, 0u, roomy));
+    const kvg_size needed = t.api->color_scenes_top;
+    free_color_api(&t, text);
+
+    // room for about half the line's scenes: each frame packs what it drew
+    t = make_color_api(0, needed / 2u);
+    text = colr_text();
+    TEST_ASSERT_EQUAL(kvg_alloc, colr_frame(text, 0.3f, 0u, KVG_NULL));
+    ok(colr_frame(text, 0.3f, kvg_feature_color_glyph_fallback_direct, tight));
+    TEST_ASSERT_LESS_OR_EQUAL(needed / 2u, t.api->color_scenes_top);
+    free_color_api(&t, text);
+    assert_close_mean(roomy, tight, 0.0005f, 0.02f);
+    free(tight);
+    free(roomy);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -2608,6 +2926,11 @@ int main(void)
     RUN_TEST(test_cpu_scene_opacity);
     RUN_TEST(test_cpu_scene_errors);
     RUN_TEST(test_gpu_scenes_match_cpu);
+    RUN_TEST(test_cpu_texture_pad_edges);
+    RUN_TEST(test_cpu_color_glyph_tiers);
+    RUN_TEST(test_cpu_color_glyph_phases);
+    RUN_TEST(test_cpu_color_glyph_scenes);
+    RUN_TEST(test_cpu_color_scenes_maintained);
     RUN_TEST(test_cpu_text);
     RUN_TEST(test_cpu_filters);
     RUN_TEST(test_cpu_filter_effects);

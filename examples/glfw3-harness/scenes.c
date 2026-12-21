@@ -912,7 +912,11 @@ static kvg_bool colr_init(void)
     return kvg_true;
 }
 
-// 20 x 10 cells of 50 px, each glyph at 40 px on a white background
+static float colr_turn;
+static kvg_bool colr_bitmaps;
+
+// 20 x 10 cells of 50 px, each glyph at 40 px on a white background (turned
+// by colr_turn about its cell; from bitmaps when colr_bitmaps)
 static void scene_colr(const float t)
 {
     (void)t;
@@ -921,12 +925,31 @@ static void scene_colr(const float t)
     if (!colr_init()) return;
     kvg_push_scope();
     kvg_set_fill_color(rgba(0, 0, 0, 1));
+    kvg_set_feature(kvg_feature_color_glyph_bitmaps, colr_bitmaps);
     for (kvg_size i = 0; i < COLR_N; i++)
     {
         const float x = 10.0f + (float)(i % 20u) * 50.0f, y = 10.0f + (float)(i / 20u) * 50.0f;
-        kvg_draw_text(colr_texts[i], x, y, kvg_anchor_top_left, scripz_align_margin_left);
+        kvg_push_scope();
+        kvg_translate(x + 25.0f, y + 25.0f);
+        kvg_rotate(colr_turn);
+        kvg_draw_text(colr_texts[i], -25.0f, -25.0f, kvg_anchor_top_left, scripz_align_margin_left);
+        kvg_pop_scope();
     }
     kvg_pop_scope();
+}
+
+static void scene_colr_bitmaps(const float t)
+{
+    colr_bitmaps = kvg_true;
+    scene_colr(t);
+    colr_bitmaps = kvg_false;
+}
+
+static void scene_colr_turned(const float t)
+{
+    colr_turn = 0.2f;
+    scene_colr(t);
+    colr_turn = 0.0f;
 }
 
 const harness_scene harness_scenes[] = {
@@ -944,7 +967,9 @@ const harness_scene harness_scenes[] = {
     { "coverage", "analytic coverage: rects, blurs (a ring, inverted), masks, winds", scene_coverage },
     { "filters", "layer filters: blurs (animated, nested), color filters, a drop shadow", scene_filters },
     { "effects", "filter effects: morphology, color matrices, convolution, lighting", scene_effects },
-    { "colr", "COLRv1 test glyphs (Google color-fonts), drawn from their paint", scene_colr },
+    { "colr", "COLRv1 test glyphs (Google color-fonts), from their scenes", scene_colr },
+    { "colr-bitmaps", "COLRv1 test glyphs from color atlas bitmaps (quarter pixel phases)", scene_colr_bitmaps },
+    { "colr-turned", "COLRv1 test glyphs turned: from their scenes", scene_colr_turned },
     { "layers", "layers: every mix and compose mode, opacity, color filters, path and rect clips", scene_layers },
     { "layers-mix", "layers: the mix modes", scene_layers_mix },
     { "layers-compose", "layers: the compose modes", scene_layers_compose },

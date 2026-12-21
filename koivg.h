@@ -977,10 +977,19 @@ typedef kvg_u32 kvg_cache_kind;
 // - glyph_fallback_wind: an upright glyph's fill from a windfoil, not a mask
 // - glyph_fallback_path: a glyph drawn as its path (its outline encoded each
 //   time), not a mask or windfoil
+// Color glyphs (COLR) are their paint recorded once as a scene, appended
+// where they're drawn:
+// - color_glyph_bitmaps: upright color glyphs from bitmaps in the color atlas
+//   instead (one a strike and quarter pixel phase); one that can't be made is
+//   its scene
+// - color_glyph_fallback_direct: a color glyph drawn from its paint each time
+//   when its scene can't be kept
 typedef enum kvg_feature_enum
 {
     kvg_feature_glyph_fallback_wind = 1u << 0,
     kvg_feature_glyph_fallback_path = 1u << 1,
+    kvg_feature_color_glyph_bitmaps = 1u << 2,
+    kvg_feature_color_glyph_fallback_direct = 1u << 3,
 } kvg_feature_enum;
 typedef kvg_u32 kvg_feature;
 
@@ -1127,6 +1136,12 @@ typedef struct kvg_options
 
     // masks: a single-channel atlas
     kvg_size max_masks;
+    // color glyphs (COLR): bitmaps in an sRGB RGBA8 atlas of their own, the
+    // image atlas' size, one layer; and their scenes (how many, and bytes),
+    // for rotated text
+    kvg_size max_color_glyphs;
+    kvg_size max_color_scenes;
+    kvg_size color_scenes_capacity;
     kvg_size max_text_styles;
 
     // text: the fonts library and the builder (scripz), and the glyphs cached
@@ -1164,6 +1179,10 @@ typedef struct kvg_memory
     kvg_size gradients_bytes;
     kvg_size atlas_bytes;
     kvg_size masks_bytes;
+    kvg_size colors_bytes;
+    kvg_size color_cache_bytes;
+    kvg_size color_scenes_bytes;
+    kvg_size color_scene_map_bytes;
     kvg_size winds_bytes;
     kvg_size wind_builder_bytes;
     kvg_size mask_cache_bytes;
@@ -1177,6 +1196,7 @@ typedef struct kvg_memory
     kvg_size cpu_frame_bytes;
     kvg_size cpu_atlas_bytes;
     kvg_size cpu_masks_bytes;
+    kvg_size cpu_colors_bytes;
 } kvg_memory;
 
 KVG_EXPORT void kvg_options_init(kvg_options * options);
@@ -1875,6 +1895,8 @@ typedef enum kvg__draw_tag_enum
 // the target kind of a filtered layer's draws (its slice in the target bits'
 // layer): the target's pixels, in a slice of the filter texture
 #define KVG__TARGET_FILTER 3u
+// an image atlas target layer with this bit is the color atlas
+#define KVG__COLOR_ATLAS_LAYER 0x80u
 #define KVG__MAX_FILTER_LAYERS 32u
 // a filtered layer's target layer bits: its slice, its texture in bit 7
 #define KVG__FILTER_TEXTURE_BIT 0x80u
@@ -2850,6 +2872,9 @@ typedef struct kvg__glyph_key
     float width;
     float miter_limit;
     kvg_u32 joins_caps;
+    // a color glyph's: its palette and foreground (sRGB 8 bits, packed)
+    kvg_u32 palette;
+    kvg_u32 foreground;
 } kvg__glyph_key;
 
 static kvg_u32 kvg__glyph_key_hash(const kvg__glyph_key key)
@@ -2867,6 +2892,27 @@ static kvg_bool kvg__glyph_key_equal(const kvg__glyph_key a, const kvg__glyph_ke
 #define HWDS_NAME kvg__glyph_cache_map
 #define HWDS_KEY kvg__glyph_key
 #define HWDS_VALUE kvg_cache_state
+#define HWDS_HASH kvg__glyph_key_hash
+#define HWDS_EQUAL kvg__glyph_key_equal
+#include "hw_ds.h"
+
+// a color glyph's bitmap, as a cache state's kind (its id a color cache slot's)
+#define KVG__CACHE_COLOR 16u
+
+// a color glyph's scene: in the color scenes' buffer at offset, size bytes,
+// last drawn at epoch
+typedef struct kvg__color_scene
+{
+    kvg_size offset;
+    kvg_size size;
+    kvg_size epoch;
+} kvg__color_scene;
+
+#define HWDS_HM_DECLARATION
+#define HWDS_HM_IMPLEMENTATION
+#define HWDS_NAME kvg__color_scene_map
+#define HWDS_KEY kvg__glyph_key
+#define HWDS_VALUE kvg__color_scene
 #define HWDS_HASH kvg__glyph_key_hash
 #define HWDS_EQUAL kvg__glyph_key_equal
 #include "hw_ds.h"
@@ -3071,6 +3117,9 @@ typedef struct kvg__device
     // the mask atlas (R8), made by the first kvg_upload_mask
     koi_texture2d masks;
     koi_texture2d masks_empty;
+    // the color atlas (sRGB RGBA8, one layer the image atlas' size), made by the
+    // first color glyph bitmap
+    koi_texture2d_array colors;
     // the wind bundle's curves and rows, uploaded by frames that draw winds
     koi_utexture2d wind_curves;
     koi_utexture2d wind_rows;
@@ -3339,6 +3388,9 @@ struct kvg__cpu
     // the filtered layers' slices (target-sized, 2 sets as the GPU's: a
     // depth draws its deeper layers back from the other), made each frame
     kvg_cpu_texture filters[2];
+    // the color atlas (rgba, the image atlas' size): color glyph bitmaps
+    float * colors;
+    kvg_cpu_texture colors_texture;
 };
 
 typedef enum kvg__api_state_enum
@@ -3437,6 +3489,13 @@ struct kvg_api
     kvg__gradient_cache gradients;
     kvg__atlas atlas;
     kvg__atlas masks;
+    // color glyph bitmaps (the color atlas) and their cache slots
+    kvg__atlas colors;
+    struct kvg__mask_cache_entry * color_cache;
+    // color glyph scenes: blocks packed in a buffer (top: its end), found by key
+    kvg_u8 * color_scenes;
+    kvg_size color_scenes_top;
+    kvg__color_scene_map color_scene_map;
     windz_bundle * winds;
 
     kvg_result last_error;
@@ -3727,6 +3786,9 @@ static void kvg__cpu_resolve_clear(kvg__cpu * cpu);
 static kvg_result kvg__cpu_render(kvg_api * api);
 static void kvg__cpu_hits(kvg_api * api);
 static void kvg__mask_cache_maintain(kvg_api * api, kvg_size keep_epochs);
+static void kvg__color_cache_maintain(kvg_api * api, kvg_size keep_epochs);
+static void kvg__color_scenes_maintain(kvg_api * api, kvg_size keep_epochs);
+static kvg_result kvg__device_colors_reserve(kvg__device * device, const kvg_options * options);
 
 KVG_EXPORT kvg_result kvg_api_init(
     kvg_api ** const api,
@@ -3739,6 +3801,8 @@ KVG_EXPORT kvg_result kvg_api_init(
     kvg_options options2 = *options;
     kvg_options_init(&options2);
     KVG_ENSURE(options2.backend <= kvg_backend_cpu);
+    // target layers' bit KVG__COLOR_ATLAS_LAYER is the color atlas
+    KVG_ENSURE(options2.atlas_layers < KVG__COLOR_ATLAS_LAYER);
     if (options2.backend == kvg_backend_default)
     {
         options2.backend = koi_context_get_backend(KVG_NULL) == KOI_BACKEND_NONE ? kvg_backend_cpu : kvg_backend_koi;
@@ -3751,6 +3815,7 @@ KVG_EXPORT kvg_result kvg_api_init(
         memory.cpu_frame_bytes = options2.cpu_frame_capacity;
         memory.cpu_atlas_bytes = (kvg_size)options2.atlas_layers * options2.atlas_dimensions.x * options2.atlas_dimensions.y * 4u * sizeof(float);
         memory.cpu_masks_bytes = (kvg_size)options2.mask_atlas_dimensions.x * options2.mask_atlas_dimensions.y * sizeof(float);
+        memory.cpu_colors_bytes = (kvg_size)options2.atlas_dimensions.x * options2.atlas_dimensions.y * 4u * sizeof(float);
     }
 
     memory.path_bytes = options2.path_capacity;
@@ -3794,6 +3859,19 @@ KVG_EXPORT kvg_result kvg_api_init(
         &memory.masks_bytes
     ) == kvg_alloc);
 
+    KVG_ENSURE(kvg__atlas_init(
+        KVG_NULL,
+        options2.max_color_glyphs,
+        1u,
+        options2.atlas_dimensions.x, options2.atlas_dimensions.y,
+        0,
+        KVG_NULL,
+        &memory.colors_bytes
+    ) == kvg_alloc);
+    memory.color_cache_bytes = options2.max_color_glyphs * sizeof(struct kvg__mask_cache_entry);
+    memory.color_scenes_bytes = MEMS_ALIGN_FORWARD(options2.color_scenes_capacity, 16u);
+    KVG_ENSURE(kvg__color_scene_map_init(KVG_NULL, options2.max_color_scenes * 2u, options2.max_color_scenes, 0, KVG_NULL, &memory.color_scene_map_bytes) == hwds_alloc);
+
     const windz_bundle_options wind_options = {
         .max_shapes = options2.max_wind_shapes,
         .max_curves = options2.max_wind_curves,
@@ -3832,6 +3910,14 @@ KVG_EXPORT kvg_result kvg_api_init(
     *required_size += memory.atlas_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
     *required_size += memory.masks_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
+    *required_size += memory.colors_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
+    *required_size += memory.color_cache_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
+    *required_size += memory.color_scenes_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, MEMS_ALIGN_DEFAULT);
+    *required_size += memory.color_scene_map_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
     *required_size += memory.winds_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
@@ -3858,6 +3944,8 @@ KVG_EXPORT kvg_result kvg_api_init(
     *required_size += memory.cpu_atlas_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
     *required_size += memory.cpu_masks_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
+    *required_size += memory.cpu_colors_bytes;
 
     if (buffer_len < *required_size) return kvg_alloc;
 
@@ -3953,6 +4041,34 @@ KVG_EXPORT kvg_result kvg_api_init(
     ) == kvg_ok);
 
     buffer_offset += memory.masks_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
+
+    KVG_ENSURE(kvg__atlas_init(
+        &(*api)->colors,
+        options2.max_color_glyphs,
+        1u,
+        options2.atlas_dimensions.x, options2.atlas_dimensions.y,
+        memory.colors_bytes,
+        (void *)((mems_ptr)buffer + buffer_offset),
+        &memory.colors_bytes
+    ) == kvg_ok);
+    buffer_offset += memory.colors_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
+
+    (*api)->color_cache = (struct kvg__mask_cache_entry *)((mems_ptr)buffer + buffer_offset);
+    for (kvg_size i = 0; i < options2.max_color_glyphs; i++)
+    {
+        (*api)->color_cache[i] = (struct kvg__mask_cache_entry){ .mask_id = KVG__MASK_CACHE_FREE };
+    }
+    buffer_offset += memory.color_cache_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
+
+    (*api)->color_scenes = (kvg_u8 *)((mems_ptr)buffer + buffer_offset);
+    (*api)->color_scenes_top = 0u;
+    buffer_offset += memory.color_scenes_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, MEMS_ALIGN_DEFAULT);
+    KVG_ENSURE(kvg__color_scene_map_init(&(*api)->color_scene_map, options2.max_color_scenes * 2u, options2.max_color_scenes, memory.color_scene_map_bytes, (void *)((mems_ptr)buffer + buffer_offset), &memory.color_scene_map_bytes) == hwds_ok);
+    buffer_offset += memory.color_scene_map_bytes;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
 
     KVG_ENSURE(windz_bundle_init(
@@ -4047,6 +4163,20 @@ KVG_EXPORT kvg_result kvg_api_init(
         (*api)->cpu.textures.mask_height = options2.mask_atlas_dimensions.y;
     }
     buffer_offset += memory.cpu_masks_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
+    if (options2.backend == kvg_backend_cpu)
+    {
+        float * const colors = (float *)((mems_ptr)buffer + buffer_offset);
+        KVG_MEMSET(colors, 0, memory.cpu_colors_bytes);
+        (*api)->cpu.colors = colors;
+        (*api)->cpu.colors_texture = (kvg_cpu_texture){
+            .pixels = colors, .format = kvg_pixel_format_rgba32f,
+            .width = options2.atlas_dimensions.x, .height = options2.atlas_dimensions.y, .layers = 1u,
+            .stride = (kvg_size)options2.atlas_dimensions.x * 4u * sizeof(float),
+            .layer_stride = memory.cpu_colors_bytes,
+        };
+    }
+    buffer_offset += memory.cpu_colors_bytes;
     KVG_ASSERT(buffer_offset == *required_size);
 
     if (options2.backend == kvg_backend_cpu) return kvg_ok;
@@ -4787,6 +4917,8 @@ KVG_EXPORT kvg_result kvg_begin_frame()
     {
         kvg__gradient_cache_maintain(&api->gradients, 60);
         kvg__mask_cache_maintain(api, 60);
+        kvg__color_cache_maintain(api, 60);
+        kvg__color_scenes_maintain(api, 60);
         windz_bundle_maintain(api->winds, 60);
     }
     api->epoch++;
@@ -6047,6 +6179,18 @@ KVG_EXPORT kvg_result kvg_set_stroke_texture(const kvg_texture * const texture)
 #ifndef KVG_OPTIONS_DEFAULT_ATLAS_HEIGHT
 #   define KVG_OPTIONS_DEFAULT_ATLAS_HEIGHT 2048
 #endif
+#ifndef KVG_OPTIONS_DEFAULT_MAX_COLOR_GLYPHS
+#   define KVG_OPTIONS_DEFAULT_MAX_COLOR_GLYPHS 512
+#endif
+
+#ifndef KVG_OPTIONS_DEFAULT_MAX_COLOR_SCENES
+#   define KVG_OPTIONS_DEFAULT_MAX_COLOR_SCENES 512
+#endif
+
+#ifndef KVG_OPTIONS_DEFAULT_COLOR_SCENES_CAPACITY
+#   define KVG_OPTIONS_DEFAULT_COLOR_SCENES_CAPACITY (1024u * 1024u)
+#endif
+
 #ifndef KVG_OPTIONS_DEFAULT_MAX_MASKS
 #   define KVG_OPTIONS_DEFAULT_MAX_MASKS 256
 #endif
@@ -6098,6 +6242,9 @@ KVG_EXPORT void kvg_options_init(kvg_options * options)
     options->atlas_dimensions.x = options->atlas_dimensions.x == 0 ? KVG_OPTIONS_DEFAULT_ATLAS_WIDTH : options->atlas_dimensions.x;
     options->atlas_dimensions.y = options->atlas_dimensions.y == 0 ? KVG_OPTIONS_DEFAULT_ATLAS_HEIGHT : options->atlas_dimensions.y;
     options->max_masks = options->max_masks == 0 ? KVG_OPTIONS_DEFAULT_MAX_MASKS : options->max_masks;
+    options->max_color_glyphs = options->max_color_glyphs == 0 ? KVG_OPTIONS_DEFAULT_MAX_COLOR_GLYPHS : options->max_color_glyphs;
+    options->max_color_scenes = options->max_color_scenes == 0 ? KVG_OPTIONS_DEFAULT_MAX_COLOR_SCENES : options->max_color_scenes;
+    options->color_scenes_capacity = options->color_scenes_capacity == 0 ? KVG_OPTIONS_DEFAULT_COLOR_SCENES_CAPACITY : options->color_scenes_capacity;
     options->max_text_styles = options->max_text_styles == 0 ? KVG_OPTIONS_DEFAULT_MAX_TEXT_STYLES : options->max_text_styles;
     if (!options->fonts_options.is_initialized) scripz_fonts_options_init(&options->fonts_options);
     if (!options->text_options.is_initialized) scripz_options_init(&options->text_options);
@@ -13538,7 +13685,7 @@ static kvg_result kvg__api_push_target(kvg_api * const api, const kvg_target_kin
     // targets don't nest, and aren't in scenes
     KVG_ENSURE_GUARD(api, kvg_error, api->target_kind == kvg_target_main && !api->encoder.scene);
     KVG_ENSURE_GUARD(api, kvg_error, target == kvg_target_mask_atlas || target == kvg_target_image_atlas);
-    KVG_ENSURE_GUARD(api, kvg_error, target == kvg_target_mask_atlas ? layer == 0u : layer < api->options.atlas_layers);
+    KVG_ENSURE_GUARD(api, kvg_error, target == kvg_target_mask_atlas ? layer == 0u : (layer < api->options.atlas_layers || layer == KVG__COLOR_ATLAS_LAYER));
     KVG_ENSURE_GUARD(api, kvg_error, layer <= 0xffu);
 
     // the default scope
@@ -13564,6 +13711,8 @@ KVG_EXPORT kvg_result kvg_push_target(const kvg_target_kind target, const kvg_u3
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    // the color atlas is koivg's
+    KVG_ENSURE_GUARD(api, kvg_error, layer < api->options.atlas_layers || target != kvg_target_image_atlas);
     return kvg__api_push_target(api, target, layer);
 }
 
@@ -14212,6 +14361,89 @@ static void kvg__mask_cache_maintain(kvg_api * const api, const kvg_size keep_ep
     }
 }
 
+// the color atlas' slots: as the mask cache's
+static struct kvg__mask_cache_entry * kvg__color_cache_get(kvg_api * const api, const kvg_u64 id)
+{
+    const kvg_size slot = (kvg_size)(id & 0xffffffffu);
+    if (id == KVG__CACHE_EMPTY || slot >= api->options.max_color_glyphs) return KVG_NULL;
+    struct kvg__mask_cache_entry * const entry = &api->color_cache[slot];
+    if (entry->mask_id == KVG__MASK_CACHE_FREE || entry->generation != (kvg_u32)(id >> 32u)) return KVG_NULL;
+    return entry;
+}
+
+static void kvg__color_cache_free(kvg_api * const api, const kvg_u64 id)
+{
+    struct kvg__mask_cache_entry * const entry = kvg__color_cache_get(api, id);
+    if (entry == KVG_NULL) return;
+    kvg__atlas_free(&api->colors, entry->mask_id);
+    entry->mask_id = KVG__MASK_CACHE_FREE;
+    entry->generation++;
+}
+
+static kvg_u64 kvg__color_cache_add(kvg_api * const api, const kvg_u32 bitmap_id)
+{
+    for (kvg_size slot = 0; slot < api->options.max_color_glyphs; slot++)
+    {
+        struct kvg__mask_cache_entry * const entry = &api->color_cache[slot];
+        if (entry->mask_id != KVG__MASK_CACHE_FREE) continue;
+        entry->mask_id = bitmap_id;
+        entry->epoch = api->epoch;
+        return (kvg_u64)slot | (kvg_u64)entry->generation << 32u;
+    }
+    return KVG__CACHE_EMPTY;
+}
+
+static void kvg__color_cache_maintain(kvg_api * const api, const kvg_size keep_epochs)
+{
+    for (kvg_size slot = 0; slot < api->options.max_color_glyphs; slot++)
+    {
+        struct kvg__mask_cache_entry * const entry = &api->color_cache[slot];
+        if (entry->mask_id == KVG__MASK_CACHE_FREE || entry->epoch + keep_epochs >= api->epoch) continue;
+        kvg__atlas_free(&api->colors, entry->mask_id);
+        entry->mask_id = KVG__MASK_CACHE_FREE;
+        entry->generation++;
+    }
+}
+
+static int kvg__color_scene_compare(const void * const a, const void * const b)
+{
+    const kvg__color_scene * const x = *(kvg__color_scene * const *)a;
+    const kvg__color_scene * const y = *(kvg__color_scene * const *)b;
+    return x->offset < y->offset ? -1 : x->offset > y->offset ? 1 : 0;
+}
+
+// color glyph scenes unused for keep_epochs frames dropped, the rest packed
+// to the buffer's start (scenes move: they're offsets, not pointers)
+static void kvg__color_scenes_maintain(kvg_api * const api, const kvg_size keep_epochs)
+{
+    kvg__color_scene_map * const map = &api->color_scene_map;
+    if (map->len == 0u) { api->color_scenes_top = 0u; return; }
+    kvg__glyph_key * const stale = (kvg__glyph_key *)mems_allocator_alloc(&api->frame_allocator, MEMS_ALIGNOF(kvg__glyph_key), map->len * sizeof(kvg__glyph_key));
+    kvg__color_scene ** const kept = (kvg__color_scene **)mems_allocator_alloc(&api->frame_allocator, MEMS_ALIGNOF(kvg__color_scene *), map->len * sizeof(kvg__color_scene *));
+    if (stale == KVG_NULL || kept == KVG_NULL) return;
+    kvg_size stale_n = 0;
+    kvg__color_scene_map_iter iter;
+    kvg__color_scene_map_entry_ptr entry;
+    kvg__color_scene_map_iter_init(&iter, map);
+    while (kvg__color_scene_map_iter_next(&iter, &entry))
+    {
+        if (entry.value->epoch + keep_epochs < api->epoch) stale[stale_n++] = *entry.key;
+    }
+    for (kvg_size i = 0; i < stale_n; i++) kvg__color_scene_map_remove(map, stale[i], KVG_NULL);
+    kvg_size kept_n = 0;
+    kvg__color_scene_map_iter_init(&iter, map);
+    while (kvg__color_scene_map_iter_next(&iter, &entry)) kept[kept_n++] = entry.value;
+    KVG_QSORT(kept, kept_n, sizeof(kept[0]), kvg__color_scene_compare);
+    kvg_size top = 0;
+    for (kvg_size i = 0; i < kept_n; i++)
+    {
+        if (kept[i]->offset != top) KVG_MEMMOVE(api->color_scenes + top, api->color_scenes + kept[i]->offset, kept[i]->size);
+        kept[i]->offset = top;
+        top = MEMS_ALIGN_FORWARD(top + kept[i]->size, 16u);
+    }
+    api->color_scenes_top = top;
+}
+
 static kvg_bool kvg__api_cache_valid(
     kvg_api * const api,
     const kvg_cache_state * const state,
@@ -14229,6 +14461,7 @@ static kvg_bool kvg__api_cache_valid(
 static void kvg__api_cache_free(kvg_api * const api, kvg_cache_state * const state)
 {
     if (state->kind == kvg_cache_mask) kvg__mask_cache_free(api, state->id);
+    if (state->kind == KVG__CACHE_COLOR) kvg__color_cache_free(api, state->id);
     *state = (kvg_cache_state){0};
 }
 
@@ -14726,35 +14959,271 @@ static float kvg__linear_to_srgb(const float v)
     return v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1.0f / 2.4f) - 0.055f;
 }
 
-// a color glyph drawn from its paint, placed (font units to text pixels)
-static kvg_result kvg__text_color_glyph_direct(
-    kvg_api * const api,
-    const kvg__text_font * const font,
-    const kvg_u32 glyph_id,
-    const kvg_transform * const place
-)
+// the paint's options: the palette, and the text's solid fill as its foreground
+static hwotf_paint_options kvg__colr_options(const kvg__scope * const scope)
 {
-    const kvg__scope * const scope = kvg__api_get_current_scope();
     hwotf_paint_options options = { .foreground = { 0.0f, 0.0f, 0.0f, 1.0f } };
     if (scope->brushes[0].kind == kvg_brush_kind_color)
     {
         const kvg_color c = scope->brushes[0].data.color;
         options.foreground = (hwotf_color){ kvg__linear_to_srgb(c.s.r), kvg__linear_to_srgb(c.s.g), kvg__linear_to_srgb(c.s.b), c.s.a };
     }
-    KVG_TRY(kvg_push_scope());
+    return options;
+}
+
+static kvg_u32 kvg__colr_pack(const hwotf_color c)
+{
+    const float v[4] = { c.r, c.g, c.b, c.a };
+    kvg_u32 packed = 0;
+    for (int i = 0; i < 4; i++)
+    {
+        const float x = v[i] < 0.0f ? 0.0f : v[i] > 1.0f ? 1.0f : v[i];
+        packed |= (kvg_u32)(x * 255.0f + 0.5f) << (8 * i);
+    }
+    return packed;
+}
+
+// a color glyph's paint drawn into the current scope, in font units
+static kvg_result kvg__colr_paint(kvg_api * const api, const kvg__text_font * const font, const kvg_u32 glyph_id, const hwotf_paint_options * const options)
+{
     kvg__colr_draw draw = { .api = api, .font = font };
-    kvg__colr_note(&draw, kvg_mul_transform(place));
-    const hwotf_result painted = hwotf_glyph_paint(font->otf, font->coords, glyph_id, &options, &(hwotf_paint_sink){
-        .user = &draw,
-        .push_transform = kvg__colr_sink.push_transform, .pop_transform = kvg__colr_sink.pop_transform,
-        .push_clip_glyph = kvg__colr_sink.push_clip_glyph, .push_clip_box = kvg__colr_sink.push_clip_box,
-        .pop_clip = kvg__colr_sink.pop_clip, .push_group = kvg__colr_sink.push_group,
-        .pop_group = kvg__colr_sink.pop_group, .fill = kvg__colr_sink.fill, .fill_glyph = kvg__colr_sink.fill_glyph,
-    });
-    const kvg_result popped = kvg_pop_scope();
+    hwotf_paint_sink sink = kvg__colr_sink;
+    sink.user = &draw;
+    const hwotf_result painted = hwotf_glyph_paint(font->otf, font->coords, glyph_id, options, &sink);
     if (painted != hwotf_ok) return kvg_error;
-    if (draw.result != kvg_ok) return draw.result;
-    return popped;
+    return draw.result;
+}
+
+// a color glyph drawn from its paint, placed (font units to text pixels)
+static kvg_result kvg__text_color_glyph_direct(
+    kvg_api * const api,
+    const kvg__text_font * const font,
+    const kvg_u32 glyph_id,
+    const kvg_transform * const place,
+    const hwotf_paint_options * const options
+)
+{
+    KVG_TRY(kvg_push_scope());
+    kvg_result result = kvg_mul_transform(place);
+    if (result == kvg_ok) result = kvg__colr_paint(api, font, glyph_id, options);
+    const kvg_result popped = kvg_pop_scope();
+    return result != kvg_ok ? result : popped;
+}
+
+static kvg__glyph_key kvg__colr_key(const kvg__text_font * const font, const kvg_u32 glyph_id, const kvg_u32 kind, const float strike, const hwotf_paint_options * const options)
+{
+    kvg__glyph_key key = { .font_id = font->font_id, .glyph_id = glyph_id, .kind = kind, .strike = strike };
+    KVG_MEMCPY(key.coords, font->key_coords, sizeof(key.coords));
+    key.palette = options->palette;
+    key.foreground = kvg__colr_pack(options->foreground);
+    return key;
+}
+
+// An upright color glyph from its bitmap in the color atlas: rendered once a
+// strike and quarter pixel phase (its pen's fraction of a target pixel, in x),
+// placed on whole target pixels. kvg_alloc when there's no room for one.
+static kvg_result kvg__text_color_bitmap(
+    kvg_api * const api,
+    const kvg__text_font * const font,
+    const kvg_u32 glyph_id,
+    const float scale,
+    const float x, const float y,
+    const hwotf_paint_options * const options
+)
+{
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    const float strike = kvg__cache_strike(&scope->transform, scale);
+    // the pen on the target (the transform is axis-aligned): its x phase, and
+    // the whole pixel it's drawn from (y stays where it is, sampled)
+    kvg_transform to_target = scope->transform;
+    kvg__api_to_target(api, &to_target);
+    const float pen_x = to_target.c[0] * x + to_target.c[4];
+    const float quarters = floorf((pen_x - floorf(pen_x)) * 4.0f + 0.5f);
+    const kvg_u32 phase = (kvg_u32)quarters & 3u;
+    const float whole_x = floorf(pen_x) + (quarters >= 4.0f ? 1.0f : 0.0f);
+    // target pixels a strike pixel
+    const float target_per_strike = to_target.c[0] * scale / strike;
+    kvg__glyph_key key = kvg__colr_key(font, glyph_id, KVG__CACHE_COLOR, strike, options);
+    key.joins_caps = phase;
+    kvg_cache_state * const state = kvg__glyph_cache(api, key);
+    if (state == KVG_NULL) return kvg_alloc;
+
+    struct kvg__mask_cache_entry * entry = state->kind == KVG__CACHE_COLOR ? kvg__color_cache_get(api, state->id) : KVG_NULL;
+    if (state->kind != KVG__CACHE_COLOR || (state->id != KVG__CACHE_EMPTY && entry == KVG_NULL))
+    {
+        kvg__api_cache_free(api, state);
+        hwotf_box box;
+        if (hwotf_glyph_paint_box(font->otf, font->coords, glyph_id, &box) != hwotf_ok) return kvg_error;
+        if (!(box.x1 > box.x0) || !(box.y1 > box.y0))
+        {
+            // nothing to draw, known
+            *state = (kvg_cache_state){ .kind = KVG__CACHE_COLOR, .strike = strike, .id = KVG__CACHE_EMPTY };
+            return kvg_ok;
+        }
+
+        // strike pixels, y down, the pen moved right by the phase, a pixel more
+        // each side for antialiasing
+        const float shift = 0.25f * (float)phase / target_per_strike;
+        const float px0 = floorf(box.x0 * strike + shift) - 1.0f, px1 = ceilf(box.x1 * strike + shift) + 1.0f;
+        const float py0 = floorf(-box.y1 * strike) - 1.0f, py1 = ceilf(-box.y0 * strike) + 1.0f;
+        const float w = px1 - px0, h = py1 - py0;
+        if (w > (float)api->options.atlas_dimensions.x || h > (float)api->options.atlas_dimensions.y) return kvg_alloc;
+        if (api->backend != kvg_backend_cpu) KVG_TRY(kvg__device_colors_reserve(&api->device, &api->options));
+        kvg_u32 bitmap;
+        if (kvg__atlas_allocate(&api->colors, (kvg_u32)w, (kvg_u32)h, &bitmap) != kvg_ok) return kvg_alloc;
+        const kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->colors, bitmap);
+        const float rx = (float)allocation->rect.x, ry = (float)allocation->rect.y;
+        const kvg_u64 slot = kvg__color_cache_add(api, bitmap);
+        if (slot == KVG__CACHE_EMPTY)
+        {
+            kvg__atlas_free(&api->colors, bitmap);
+            return kvg_alloc;
+        }
+
+        // the paint into its place, font units to strike pixels
+        KVG_TRY(kvg__api_push_target(api, kvg_target_image_atlas, KVG__COLOR_ATLAS_LAYER));
+        kvg_result drawn = kvg_clear_rect(rx, ry, w, h);
+        kvg__scope * const target = kvg__api_get_current_scope();
+        kvg_transform_init_translate(&target->transform, rx - px0 + shift, ry - py0);
+        kvg_transform_mul(&target->transform, &(kvg_transform){ { strike, 0.0f, 0.0f, -strike, 0.0f, 0.0f } });
+        if (drawn == kvg_ok) drawn = kvg__colr_paint(api, font, glyph_id, options);
+        const kvg_result popped = kvg__api_pop_target(api);
+        if (drawn != kvg_ok || popped != kvg_ok)
+        {
+            kvg__color_cache_free(api, slot);
+            *state = (kvg_cache_state){0};
+            return drawn != kvg_ok ? drawn : popped;
+        }
+        *state = (kvg_cache_state){ .kind = KVG__CACHE_COLOR, .strike = strike, .id = slot, .x = px0, .y = py0 };
+        entry = kvg__color_cache_get(api, slot);
+    }
+    if (state->id == KVG__CACHE_EMPTY) return kvg_ok;
+    entry->epoch = api->epoch;
+
+    // its texels (rect-relative) to text pixels
+    const kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->colors, entry->mask_id);
+    const kvg_bounds_u16 rect = {
+        { (kvg_u16)allocation->rect.x, (kvg_u16)allocation->rect.y },
+        { (kvg_u16)(allocation->rect.x + allocation->rect.width), (kvg_u16)(allocation->rect.y + allocation->rect.height) },
+    };
+    // its left on a whole target pixel: the pen's whole pixel and the bitmap's
+    // offset, back in the scope's units
+    const float k = scale / state->strike;
+    const float ox = (whole_x + state->x * target_per_strike - to_target.c[4]) / to_target.c[0];
+    const float oy = y + state->y * k;
+    const kvg_transform texels = { { k, 0.0f, 0.0f, k, ox, oy } };
+    const kvg_texture texture = {
+        .transform = &texels,
+        .texture = api->backend == kvg_backend_cpu ? KVG_NULL : api->device.colors,
+        .cpu = api->backend == kvg_backend_cpu ? &api->cpu.colors_texture : KVG_NULL,
+        .quality = kvg_quality_medium,
+        .rect = &rect,
+    };
+    KVG_TRY(kvg_push_scope());
+    kvg_result result = kvg_set_stroke(&(kvg_stroke){0});
+    if (result == kvg_ok) result = kvg_set_fill(kvg_fill_non_zero);
+    if (result == kvg_ok) result = kvg_set_fill_texture(&texture);
+    if (result == kvg_ok) result = kvg_draw_rect(ox, oy, (float)allocation->rect.width * k, (float)allocation->rect.height * k);
+    const kvg_result popped = kvg_pop_scope();
+    return result != kvg_ok ? result : popped;
+}
+
+// a scene's recording dropped (its scopes popped)
+static void kvg__api_drop_scene(kvg_api * const api)
+{
+    while (api->scopes.len > 1 && kvg__api_get_current_scope()->kind != kvg__scope_kind_scene) api->scopes.len--;
+    if (api->scopes.len > 1) api->scopes.len--;
+    api->encoder = api->scene_saved;
+}
+
+// a color glyph from its scene (recorded once, in font units), placed:
+// kvg_alloc when there's no room for it
+static kvg_result kvg__text_color_scene(
+    kvg_api * const api,
+    const kvg__text_font * const font,
+    const kvg_u32 glyph_id,
+    const kvg_transform * const place,
+    const hwotf_paint_options * const options
+)
+{
+    const kvg__glyph_key key = kvg__colr_key(font, glyph_id, KVG__CACHE_COLOR + 1u, 0.0f, options);
+    kvg__color_scene * found = kvg__color_scene_map_get(&api->color_scene_map, key);
+    if (found == KVG_NULL)
+    {
+        KVG_TRY(kvg_begin_scene());
+        const kvg_result painted = kvg__colr_paint(api, font, glyph_id, options);
+        if (painted != kvg_ok)
+        {
+            kvg__api_drop_scene(api);
+            return painted;
+        }
+        kvg_size size = 0;
+        kvg_scene * scene = KVG_NULL;
+        const kvg_size capacity = MEMS_ALIGN_FORWARD(api->options.color_scenes_capacity, 16u);
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            const kvg_size room = capacity - api->color_scenes_top;
+            if (kvg_end_scene(KVG_NULL, room, api->color_scenes + api->color_scenes_top, &size, &scene) == kvg_ok) break;
+            // full: keep what this frame drew, packed
+            if (attempt == 0) kvg__color_scenes_maintain(api, 0u);
+        }
+        if (scene == KVG_NULL)
+        {
+            kvg__api_drop_scene(api);
+            return kvg_alloc;
+        }
+        const kvg__color_scene entry = { .offset = api->color_scenes_top, .size = size, .epoch = api->epoch };
+        if (kvg__color_scene_map_put(&api->color_scene_map, key, entry, KVG_NULL) != hwds_ok)
+        {
+            kvg__color_scenes_maintain(api, 0u);
+            // (maintain packed the buffer: the new scene sits after the kept ones)
+            const kvg__color_scene moved = { .offset = api->color_scenes_top, .size = size, .epoch = api->epoch };
+            KVG_MEMMOVE(api->color_scenes + moved.offset, scene, size);
+            if (kvg__color_scene_map_put(&api->color_scene_map, key, moved, KVG_NULL) != hwds_ok) return kvg_alloc;
+        }
+        api->color_scenes_top = MEMS_ALIGN_FORWARD(api->color_scenes_top + size, 16u);
+        found = kvg__color_scene_map_get(&api->color_scene_map, key);
+        if (found == KVG_NULL) return kvg_alloc;
+    }
+    found->epoch = api->epoch;
+    KVG_TRY(kvg_push_scope());
+    kvg_result result = kvg_mul_transform(place);
+    if (result == kvg_ok) result = kvg_draw_scene((const kvg_scene *)(api->color_scenes + found->offset));
+    const kvg_result popped = kvg_pop_scope();
+    return result != kvg_ok ? result : popped;
+}
+
+// A color glyph: its scene (a bitmap when upright and the scope's features
+// ask, its scene when it can't be made); with no room for the scene, drawn
+// from its paint when the features allow (else it's the error). Where scenes
+// can't record (in a scene, a filtered layer or a target) it's drawn from its
+// paint.
+static kvg_result kvg__text_color_glyph(
+    kvg_api * const api,
+    const kvg__text_font * const font,
+    const kvg_u32 glyph_id,
+    const float scale,
+    const float x, const float y,
+    const kvg_transform * const place
+)
+{
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    const hwotf_paint_options options = kvg__colr_options(scope);
+    if (api->encoder.scene || api->filter_depth != 0u || api->target_kind != kvg_target_main)
+    {
+        return kvg__text_color_glyph_direct(api, font, glyph_id, place, &options);
+    }
+    const kvg_feature features = scope->features;
+    kvg_result drawn = kvg_error;
+    if ((features & kvg_feature_color_glyph_bitmaps) != 0u && kvg__transform_bitmap_allowed(&scope->transform))
+    {
+        drawn = kvg__text_color_bitmap(api, font, glyph_id, scale, x, y, &options);
+        if (drawn == kvg_ok || api->last_error != kvg_ok) return drawn;
+    }
+    drawn = kvg__text_color_scene(api, font, glyph_id, place, &options);
+    if (drawn == kvg_ok) return kvg_ok;
+    if ((features & kvg_feature_color_glyph_fallback_direct) == 0u || api->last_error != kvg_ok) return drawn;
+    return kvg__text_color_glyph_direct(api, font, glyph_id, place, &options);
 }
 
 // A glyph at (x, y) (its pen, text pixels), font units scaled by scale:
@@ -14783,7 +15252,7 @@ static kvg_result kvg__text_glyph(
     // a color glyph: its paint (outlines and strokes don't apply)
     if (fill && font->otf->colr.length > 0u && hwotf_glyph_has_color(font->otf, glyph_id))
     {
-        return kvg__text_color_glyph_direct(api, font, glyph_id, &place);
+        return kvg__text_color_glyph(api, font, glyph_id, scale, x, y, &place);
     }
     // a scene holds paths (it's appended at any transform)
     if (api->encoder.scene)
@@ -17211,7 +17680,9 @@ static koi_f32_4 kvg__cpu_atlas_fetch(const kvg__cpu_textures * const t, const i
 
 __host__ __device__ static float kvg__extend_pixels(const float t, const unsigned mode, const float size)
 {
-    if (mode == KVG__EXTEND_PAD) return fminf(fmaxf(t, 0.0f), size - 1.0f);
+    // within [0, size): the last texel whole (its center is size - 0.5); the
+    // texel lookups clamp their indices to the image
+    if (mode == KVG__EXTEND_PAD) return fminf(fmaxf(t, 0.0f), size - 0.0001f);
     return kvg__extend_normalized(t / size, mode) * size;
 }
 
@@ -20819,6 +21290,21 @@ static kvg_result kvg__device_atlas_reserve(kvg__device * const device, const kv
     return result == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
+static kvg_result kvg__device_colors_reserve(kvg__device * const device, const kvg_options * const options)
+{
+    if (device->colors != KVG_NULL) return kvg_ok;
+    const koi_result result = koi_texture_create(
+        koi_texture_desc(
+            .format = KOI_FORMAT_RGBA8_UNORM_SRGB,
+            .width = options->atlas_dimensions.x,
+            .height = options->atlas_dimensions.y,
+            .depth_or_layers = 1u
+        ),
+        &device->colors
+    );
+    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
 // the filter slices and the blur's scratch, the target's size
 // filter texture `texture` and the blur's scratch, the target's size
 static kvg_result kvg__device_filters_reserve(kvg__device * const device, const kvg_u32 texture)
@@ -21229,6 +21715,16 @@ static kvg_result kvg__device_pass_target(
         out->layer &= ~KVG__FILTER_TEXTURE_BIT;
         out->mode = KVG__FINE_TARGET_LAYER;
     }
+    else if (kind == kvg_target_image_atlas && (out->layer & KVG__COLOR_ATLAS_LAYER) != 0u)
+    {
+        // the color atlas: drawn like an image atlas layer, the images sampled
+        KVG_TRY(kvg__device_colors_reserve(device, options));
+        out->texture = device->colors;
+        out->width = device->atlas_width;
+        out->height = device->atlas_height;
+        out->mode = KVG__FINE_TARGET_LAYER;
+        out->layer = 0u;
+    }
     else if (kind == kvg_target_image_atlas)
     {
         KVG_TRY(kvg__device_atlas_reserve(device, options));
@@ -21628,6 +22124,8 @@ static void kvg__device_release(kvg__device * const device)
     device->masks = KVG_NULL;
     if (device->masks_empty != KVG_NULL) koi_texture_destroy(device->masks_empty);
     device->masks_empty = KVG_NULL;
+    if (device->colors != KVG_NULL) koi_texture_destroy(device->colors);
+    device->colors = KVG_NULL;
     if (device->wind_curves != KVG_NULL) koi_texture_destroy(device->wind_curves);
     device->wind_curves = KVG_NULL;
     if (device->wind_rows != KVG_NULL) koi_texture_destroy(device->wind_rows);
@@ -23966,6 +24464,10 @@ static kvg__cpu_surface kvg__cpu_surface_of(kvg__cpu * const cpu, const kvg_u32 
     if (kind == kvg_target_mask_atlas)
     {
         return (kvg__cpu_surface){ (float *)t->masks, (kvg_u32)t->mask_width, (kvg_u32)t->mask_height, (kvg_size)t->mask_width, 1u };
+    }
+    if (kind == kvg_target_image_atlas && (layer & KVG__COLOR_ATLAS_LAYER) != 0u)
+    {
+        return (kvg__cpu_surface){ cpu->colors, (kvg_u32)t->atlas_width, (kvg_u32)t->atlas_height, (kvg_size)t->atlas_width * 4u, 4u };
     }
     if (kind == kvg_target_image_atlas)
     {
