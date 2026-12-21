@@ -40,6 +40,21 @@ endif()
 
 include(KoiVG)
 
+# hw updated with koivg.h and koivg's kernels for every backend
+# (tools/export_hw.py): cmake --build <dir> --target export_hw
+if (KOIVG_KOICC AND DEFINED KOIVG_KOICC_SOURCE_DIR)
+  find_package(Python3 COMPONENTS Interpreter)
+  set(_export_hw_args --koicc "${CMAKE_C_COMPILER}")
+  if (KOIVG_WEBGPU AND NOT EMSCRIPTEN)
+    list(APPEND _export_hw_args --webgpu-include "${wgpu_native_SOURCE_DIR}/include")
+  endif()
+  add_custom_target(export_hw
+    COMMAND Python3::Interpreter tools/export_hw.py ${_export_hw_args}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    COMMENT "Updating dependencies/hw with koivg"
+    VERBATIM)
+endif()
+
 # API reference: cmake --build <dir> --target docs, into build-docs/html
 find_package(Doxygen QUIET)
 if (DOXYGEN_FOUND)
