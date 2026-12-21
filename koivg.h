@@ -10115,15 +10115,31 @@ static kvg_result kvg__fill_words_launch(koi_dptr(void) const dst, const kvg_u32
         ? kvg_ok : kvg_error;
 }
 
+// a frame's flatten scratch reset in one launch: the bump counters zeroed,
+// each coverage entry's bounds emptied, and (with paths) each path's entry
+// none (all ones)
 __compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
-void kvg__bbox_clear(int * const bboxes, const unsigned coverage_n)
+void kvg__flatten_setup(
+    unsigned * const bump,
+    int * const bboxes,
+    unsigned * const path_entries,
+    const unsigned coverage_n,
+    const unsigned entry_words_n,
+    const unsigned stride
+)
 {
-    const unsigned i = koi_global_id.x;
-    if (i >= coverage_n) return;
-    bboxes[i * 4u] = KVG__BBOX_EMPTY_MIN;
-    bboxes[i * 4u + 1u] = KVG__BBOX_EMPTY_MIN;
-    bboxes[i * 4u + 2u] = KVG__BBOX_EMPTY_MAX;
-    bboxes[i * 4u + 3u] = KVG__BBOX_EMPTY_MAX;
+    for (unsigned i = koi_global_id.x; i < kvg__bump_slot_n || i < coverage_n || i < entry_words_n; i += stride)
+    {
+        if (i < kvg__bump_slot_n) bump[i] = 0u;
+        if (i < coverage_n)
+        {
+            bboxes[i * 4u] = KVG__BBOX_EMPTY_MIN;
+            bboxes[i * 4u + 1u] = KVG__BBOX_EMPTY_MIN;
+            bboxes[i * 4u + 2u] = KVG__BBOX_EMPTY_MAX;
+            bboxes[i * 4u + 3u] = KVG__BBOX_EMPTY_MAX;
+        }
+        if (i < entry_words_n) path_entries[i] = 0xffffffffu;
+    }
 }
 
 __host__ __device__ static void kvg__flatten_euler(
@@ -11001,18 +11017,18 @@ static kvg_result kvg__flatten_launch(
     const kvg_size lines_capacity
 )
 {
-    KVG_TRY(kvg__fill_words_launch((koi_dptr(void))bump, 0u, sizeof(kvg__bump)));
-
+    // the bump counters, the coverage bounds and the path entries reset in
+    // one launch (paths without an entry: none, drawn by nothing)
     koi_result result;
-    if (coverage_tags_n > 0)
     {
-        const kvg_u32 bbox_groups_n = kvg__flatten_groups_n(coverage_tags_n);
-        if (bbox_groups_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
+        const kvg_size entry_words_n = path_tags_n > 0 && paths_n > 0 ? paths_n * (sizeof(kvg__path_entry) / sizeof(kvg_u32)) : 0u;
+        const kvg_size n = KVG_MAX(KVG_MAX((kvg_size)kvg__bump_slot_n, coverage_tags_n), entry_words_n);
+        if (n > 0xffffffffu) return kvg_error;
+        const kvg_u32 groups = (kvg_u32)KVG_MIN((n + KVG__FLATTEN_WG - 1u) / KVG__FLATTEN_WG, (kvg_size)1024u);
         result = koi_launch(
-            kvg__bbox_clear,
-            koi_dim3_make(bbox_groups_n, 1, 1),
-            (koi_dptr(void))bboxes,
-            (unsigned)coverage_tags_n
+            kvg__flatten_setup, koi_dim3_make(groups, 1, 1),
+            (koi_dptr(kvg_u32))bump, (koi_dptr(void))bboxes, (koi_dptr(kvg_u32))path_entries,
+            (unsigned)coverage_tags_n, (unsigned)entry_words_n, groups * KVG__FLATTEN_WG
         );
         if (result != KOI_SUCCESS) return kvg_error;
     }
@@ -11023,8 +11039,6 @@ static kvg_result kvg__flatten_launch(
 
     if (paths_n > 0)
     {
-        // paths without an entry: none (all ones), drawn by nothing
-        KVG_TRY(kvg__fill_words_launch((koi_dptr(void))path_entries, 0xffffffffu, paths_n * sizeof(kvg__path_entry)));
         const kvg_u32 entry_groups_n = kvg__flatten_groups_n(coverage_tags_n);
         if (entry_groups_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
         if (entry_groups_n > 0u && koi_launch(
@@ -15745,14 +15759,21 @@ __host__ __device__ static unsigned kvg__segsort_bucket(const unsigned len)
     return b;
 }
 
-__compute__ koi_workgroup_size(1, 1, 1)
+// the tile stage's dispatch and counts, from invocation 0, and each draw's
+// tile count zeroed by them all
+__compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
 void kvg__tile_setup(
     _Atomic unsigned * const bump,
     unsigned * const dispatch,
     unsigned * const segsort_counts,
-    const unsigned lines_capacity
+    unsigned * const draw_tiles,
+    const unsigned lines_capacity,
+    const unsigned draw_tiles_n,
+    const unsigned stride
 )
 {
+    for (unsigned i = koi_global_id.x; i < draw_tiles_n; i += stride) draw_tiles[i] = 0u;
+    if (koi_global_id.x != 0u) return;
     for (unsigned i = 0u; i < 2u * KVG__SEGSORT_BINS; i++) segsort_counts[i] = 0u;
     const unsigned failed = atomic_load_explicit(&bump[kvg__bump_slot_failed], memory_order_relaxed);
     const unsigned lines = atomic_load_explicit(&bump[kvg__bump_slot_lines], memory_order_relaxed);
@@ -34249,6 +34270,8 @@ void kvg__strip_setup(
     }
     sizes[kvg__strip_size_tiles] = tiles_n + 1u;
     kvg__dispatch_write(dispatch, kvg__dispatch_slot_tiles, tiles_n + 1u);
+    // and the flags' scan's, here rather than by a launch of its own
+    kvg__u32_sum_prefix_write_dispatch(tiles_n + 1u, dispatch, kvg__dispatch_slot_tiles_scan * 3u);
 }
 
 __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
@@ -34359,6 +34382,7 @@ void kvg__strip_locations(
     inputs[locations_n] = kvg__strip_monoid_identity();
     sizes[kvg__strip_size_locations] = locations_n + 1u;
     kvg__dispatch_write(dispatch, kvg__dispatch_slot_locations, locations_n);
+    kvg__strip_scan_prefix_write_dispatch(locations_n + 1u, dispatch, kvg__dispatch_slot_locations_scan * 3u);
 }
 
 __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
@@ -34444,7 +34468,8 @@ void kvg__strip_spans(
     unsigned * const sizes,
     const kvg__strip_monoid * const monoids,
     unsigned * const counts,
-    const unsigned alphas_capacity
+    const unsigned alphas_capacity,
+    const unsigned spans_capacity
 )
 {
     const unsigned locations_n = sizes[kvg__strip_size_locations] - 1u;
@@ -34462,6 +34487,7 @@ void kvg__strip_spans(
     counts[spans_n] = 0u;
     sizes[kvg__strip_size_spans] = spans_n + 1u;
     kvg__dispatch_write(dispatch, kvg__dispatch_slot_spans, spans_n);
+    kvg__u32_sum_prefix_write_dispatch(spans_n + 1u < spans_capacity ? spans_n + 1u : spans_capacity, dispatch, kvg__dispatch_slot_spans_scan * 3u);
 }
 
 __device__ static unsigned kvg__alpha_column(koi_utexture2d alphas, const unsigned column);
@@ -34702,7 +34728,7 @@ static kvg_result kvg__strip_launch(
 
     KVG__STRIP_TRY(koi_launch(kvg__strip_setup, koi_dim3_make(1, 1, 1), bump, (koi_dptr(void))b.dispatch, sizes, tiles_capacity));
     KVG__STRIP_TRY(koi_launch_indirect(kvg__strip_flag, b.dispatch + kvg__dispatch_slot_tiles, b.tiles, sizes, b.location_flags));
-    KVG__STRIP_TRY(kvg__u32_sum_prefix_sum_indirect(
+    KVG__STRIP_TRY(kvg__u32_sum_prefix_sum_indirect_dispatched(
         b.location_flags, b.location_indices_reduced, b.location_indices, tiles_capacity + 1u,
         sizes + kvg__strip_size_tiles, b.dispatch + kvg__dispatch_slot_tiles_scan
     ));
@@ -34719,7 +34745,7 @@ static kvg_result kvg__strip_launch(
         b.tiles, b.lines, b.info, b.draw_clip_indices, b.layer_clips,
         sizes, b.location_tiles, b.inputs, b.areas
     ));
-    KVG__STRIP_TRY(kvg__strip_scan_prefix_sum_indirect(
+    KVG__STRIP_TRY(kvg__strip_scan_prefix_sum_indirect_dispatched(
         b.inputs, b.reduced, b.monoids, locations_capacity + 1u,
         sizes + kvg__strip_size_locations, b.dispatch + kvg__dispatch_slot_locations_scan
     ));
@@ -34732,13 +34758,13 @@ static kvg_result kvg__strip_launch(
     ));
     KVG__STRIP_TRY(koi_launch(
         kvg__strip_spans, koi_dim3_make(1, 1, 1),
-        bump, (koi_dptr(void))b.dispatch, sizes, b.monoids, b.counts, alphas_capacity
+        bump, (koi_dptr(void))b.dispatch, sizes, b.monoids, b.counts, alphas_capacity, locations_capacity + 1u
     ));
     KVG__STRIP_TRY(koi_launch_indirect(
         kvg__strip_count, b.dispatch + kvg__dispatch_slot_spans,
         b.tiles, b.info, b.draw_clip_indices, b.layer_clips, sizes, b.location_tiles, b.monoids, b.alphas, b.spans, b.counts
     ));
-    KVG__STRIP_TRY(kvg__u32_sum_prefix_sum_indirect(
+    KVG__STRIP_TRY(kvg__u32_sum_prefix_sum_indirect_dispatched(
         b.counts, b.offsets_reduced, b.offsets, locations_capacity + 1u,
         sizes + kvg__strip_size_spans, b.dispatch + kvg__dispatch_slot_spans_scan
     ));
@@ -38524,9 +38550,10 @@ static kvg_result kvg__device_tile_with(kvg__device * const device, const kvg_si
     if (draw_groups > KOI_ALGO_MAX_GROUPS) return kvg_error;
 
     // each draw's tiles counted, scanned into its first tile, then written
-    KVG_TRY(kvg__fill_words_launch((koi_dptr(void))b->draw_tiles, 0u, n * sizeof(kvg_u32)));
+    const kvg_u32 setup_groups = KVG_MIN((n + KVG__TILE_WG - 1u) / KVG__TILE_WG, 1024u);
     if (koi_launch(
-        kvg__tile_setup, koi_dim3_make(1, 1, 1), (koi_dptr(void))b->bump, (koi_dptr(void))b->tile_dispatch, b->segsort_counts, lines_cap
+        kvg__tile_setup, koi_dim3_make(setup_groups, 1, 1), (koi_dptr(void))b->bump, (koi_dptr(void))b->tile_dispatch,
+        b->segsort_counts, (koi_dptr(void))b->draw_tiles, lines_cap, n, setup_groups * KVG__TILE_WG
     ) != KOI_SUCCESS)
     {
         return kvg_error;
