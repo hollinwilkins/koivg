@@ -2372,9 +2372,7 @@ void test_cpu_scene_relocates(void)
     memset(recorded, 0xAB, size);
     kvg_scene_deinit_alloc(recorded, &mems_system_allocator);
     recorded = moved;
-    float * const after = render_cpu(scene_appended, 1u);
-    // (frame 0 records again: draw the moved one by hand instead)
-    free(after);
+    // drawn by hand (scene_appended's frame 0 records again, freeing it)
     kvg_set_api(cpu_api.api);
     ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 1 } }));
     ok(kvg_begin_frame());

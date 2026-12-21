@@ -17,7 +17,8 @@
 //   --format rgba16f|rgba8|rgba8_srgb
 //                     the backing texture (default rgba16f; rgba8_srgb stores
 //                     sRGB-encoded bytes, rgba8 linear ones)
-//   --svg FILE        the SVG the tiger scenes draw (the Ghostscript tiger)
+//   --svg FILE        the SVG the tiger scenes draw (default
+//                     tests/assets/svg/Ghostscript_Tiger.svg)
 //   --svg-size S      draw the SVG's (0, 0) to (S, S) (an SVG without a
 //                     viewBox, like Paris 30k: 1096.25)
 //   --bench N         headless: after 30 frames to warm up, time N frames

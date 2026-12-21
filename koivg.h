@@ -8138,12 +8138,13 @@ static kvg_result kvg__gradient_cache_expand(
     kvg__gradient_ramp * const ramp
 )
 {
+    // the cache full (more gradients than it holds this frame) and a new one
+    if (cache->len >= cache->capacity && kvg__gradient_cache_map_get(&(cache->map), stops) == KVG_NULL) return kvg_alloc;
     kvg__gradient_cache_map_gop_result gop;
     if (kvg__gradient_cache_map_get_or_put(&(cache->map), stops, &gop) != hwds_ok) return kvg_error;
 
     if (!gop.found_existing)
     {
-        KVG_ASSERT(cache->len < cache->capacity);
 
         kvg_color_stop * const copy_stops = kvg__color_stops_append_many(&(cache->stops), stops.len);
         if (copy_stops == KVG_NULL)

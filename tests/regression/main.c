@@ -456,6 +456,7 @@ int main(int argc, char ** argv)
         {
             for (int s = 0; s < regression_scenes_n; s++) printf("%s\n", regression_scenes[s].name);
             for (int s = 0; s < harness_scenes_n; s++) printf("harness_%s\n", harness_scenes[s].name);
+            for (int s = 0; s < harness_tiger_scenes_n; s++) printf("harness_%s\n", harness_tiger_scenes[s].name);
             return 0;
         }
         else if (argv[i][0] == '-')
@@ -499,6 +500,14 @@ int main(int argc, char ** argv)
         snprintf(name, sizeof(name), "harness_%s", harness_scenes[s].name);
         if (!selected(name, names, names_n)) continue;
         if (!frame(NULL, harness_scenes[s].draw, (float)HARNESS_SIZE, name) || !check(&r, name, HARNESS_SIZE)) errors++;
+    }
+    // the SVG scenes: the tiger and Paris 30k (tests/assets/svg)
+    for (int s = 0; s < harness_tiger_scenes_n; s++)
+    {
+        char name[128];
+        snprintf(name, sizeof(name), "harness_%s", harness_tiger_scenes[s].name);
+        if (!selected(name, names, names_n)) continue;
+        if (!frame(NULL, harness_tiger_scenes[s].draw, (float)HARNESS_SIZE, name) || !check(&r, name, HARNESS_SIZE)) errors++;
     }
     kvg_set_api(NULL);
     kvg_api_deinit_alloc(api, &mems_system_allocator);

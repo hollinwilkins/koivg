@@ -828,6 +828,25 @@ void test_failed_tiling_strips_nothing(void)
     TEST_ASSERT_EQUAL_UINT32(0, bump.strips);
 }
 
+// more distinct gradients than the cache holds (8 here): the one past it is
+// kvg_alloc (not written past the cache's end); one it has still expands
+void test_gradients_past_capacity(void)
+{
+    kvg__gradient_cache * const cache = &kvg_get_api()->gradients;
+    kvg_color_stop stops[9][2];
+    for (int i = 0; i < 9; i++)
+    {
+        stops[i][0] = (kvg_color_stop){ 0.0f, { .c = { 1, 0, 0, 1 } } };
+        stops[i][1] = (kvg_color_stop){ 1.0f, { .c = { 0, (float)i / 10.0f, 1, 1 } } };
+        kvg__gradient_ramp ramp;
+        const kvg_result r = kvg__gradient_cache_expand(cache, (kvg_stops){ .len = 2, .stops = stops[i] }, &ramp);
+        TEST_ASSERT_EQUAL(i < 8 ? kvg_ok : kvg_alloc, r);
+    }
+    kvg__gradient_ramp ramp;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__gradient_cache_expand(cache, (kvg_stops){ .len = 2, .stops = stops[3] }, &ramp));
+    TEST_ASSERT_EQUAL_UINT32(8, (kvg_u32)cache->len);
+}
+
 /************** main ****************/
 
 static void run_all(void)
@@ -843,6 +862,7 @@ static void run_all(void)
     RUN_TEST(test_overflow);
     RUN_TEST(test_location_overflow);
     RUN_TEST(test_failed_tiling_strips_nothing);
+    RUN_TEST(test_gradients_past_capacity);
 }
 
 int main(void)
