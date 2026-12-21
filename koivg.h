@@ -1082,11 +1082,15 @@ typedef kvg_u32 kvg_target_kind;
 // - rerun: kvg_end_frame waits for the counts, grows the buffers and runs
 //   the frame again until it fits, then draws. Every frame is complete, but
 //   each one waits on the GPU once (for a screenshot, or tests).
+// - none: the counts aren't read back, and the buffers don't grow: a frame
+//   that doesn't fit draws incompletely, unnoticed. For frames known to fit,
+//   such as a benchmark's after frames drawn under next frame.
 typedef enum kvg_overflow_policy_enum
 {
     kvg_overflow_policy_default = 0,
     kvg_overflow_policy_next_frame = 1,
     kvg_overflow_policy_rerun = 2,
+    kvg_overflow_policy_none = 3,
 } kvg_overflow_policy_enum;
 typedef kvg_u32 kvg_overflow_policy;
 
@@ -3411,6 +3415,9 @@ struct kvg_api
     kvg__viewport viewport;
     kvg_memory memory;
     void * buffer;
+    // a kvg_clear during the frame, done at kvg_end_frame after the uploads
+    kvg_bool clear_pending;
+    koi_clear_value clear_value;
 
     kvg__api_state state;
     kvg_backend backend;
@@ -4870,13 +4877,17 @@ KVG_EXPORT kvg_result kvg_clear(const kvg_color color)
         return kvg_ok;
     }
     if (!api->device.active) return kvg_ok;
-    KVG_TRY_GUARD(api, kvg__device_target_reserve(&api->device, &api->options));
-    if (koi_texture_clear(api->device.target, &(koi_clear_value) {
-        .color = { color.s.r, color.s.g, color.s.b, color.s.a },
-    }) != KOI_SUCCESS)
+    const koi_clear_value value = { .color = { color.s.r, color.s.g, color.s.b, color.s.a } };
+    // during a frame, cleared at its end (its draws come after either way),
+    // so the frame's uploads go first, while the GPU has nothing of it
+    if ((kvg__api_get_state() & 3u) != kvg__api_state_init)
     {
-        KVG_SET_ERROR(api, kvg_error);
+        api->clear_pending = kvg_true;
+        api->clear_value = value;
+        return kvg_ok;
     }
+    KVG_TRY_GUARD(api, kvg__device_target_reserve(&api->device, &api->options));
+    if (koi_texture_clear(api->device.target, &value) != KOI_SUCCESS) KVG_SET_ERROR(api, kvg_error);
 
     return kvg_ok;
 }
@@ -4894,6 +4905,7 @@ KVG_EXPORT kvg_result kvg_begin_frame()
     );
     for (kvg_u32 i = 0; i < 2u + KVG__MAX_FILTER_DEPTH; i++) kvg__encoder_init(&api->target_encoders[i], &api->frame_allocator);
     api->target_kind = kvg_target_main;
+    api->clear_pending = kvg_false;
     api->filter_layers_n = 0;
     api->capture_words = 0;
     api->filter_slices[0] = api->filter_slices[1] = 0;
@@ -5001,7 +5013,7 @@ KVG_EXPORT kvg_result kvg_set_overflow_policy(const kvg_overflow_policy policy)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    KVG_ENSURE_GUARD(api, kvg_error, policy <= kvg_overflow_policy_rerun);
+    KVG_ENSURE_GUARD(api, kvg_error, policy <= kvg_overflow_policy_none);
     api->device.overflow_policy = policy == kvg_overflow_policy_default ? api->options.overflow_policy : policy;
     return kvg_ok;
 }
@@ -10077,6 +10089,26 @@ __host__ __device__ static void kvg__line_sink_merge(const kvg__line_sink * cons
     koi_atomic_fetch_max_explicit(&bbox[3], kvg__bbox_coordinate(ceilf(sink->y1)), memory_order_relaxed);
 }
 
+// n words of dst set to value. Scratch is reset by kernels rather than
+// koi_memset, so a frame's compute work stays in one pass (a fill, or a copy
+// from the host while the GPU is busy, is a blit pass of its own).
+__compute__ koi_workgroup_size(256, 1, 1)
+void kvg__fill_words(unsigned * const dst, const unsigned value, const unsigned n, const unsigned stride)
+{
+    for (unsigned i = koi_global_id.x; i < n; i += stride) dst[i] = value;
+}
+
+static kvg_result kvg__fill_words_launch(koi_dptr(void) const dst, const kvg_u32 value, const kvg_size bytes)
+{
+    KVG_ASSERT(bytes % sizeof(kvg_u32) == 0u);
+    const kvg_size n = bytes / sizeof(kvg_u32);
+    if (n == 0u) return kvg_ok;
+    if (n > 0xffffffffu) return kvg_error;
+    const kvg_u32 groups = (kvg_u32)KVG_MIN((n + 255u) / 256u, (kvg_size)1024u);
+    return koi_launch(kvg__fill_words, koi_dim3_make(groups, 1, 1), (koi_dptr(kvg_u32))dst, value, (unsigned)n, groups * 256u) == KOI_SUCCESS
+        ? kvg_ok : kvg_error;
+}
+
 __compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
 void kvg__bbox_clear(int * const bboxes, const unsigned coverage_n)
 {
@@ -10963,8 +10995,7 @@ static kvg_result kvg__flatten_launch(
     const kvg_size lines_capacity
 )
 {
-    const kvg__bump zero = { 0 };
-    if (koi_memcpy(bump, &zero, sizeof(zero)) != KOI_SUCCESS) return kvg_error;
+    KVG_TRY(kvg__fill_words_launch((koi_dptr(void))bump, 0u, sizeof(kvg__bump)));
 
     koi_result result;
     if (coverage_tags_n > 0)
@@ -10987,7 +11018,7 @@ static kvg_result kvg__flatten_launch(
     if (paths_n > 0)
     {
         // paths without an entry: none (all ones), drawn by nothing
-        if (koi_memset(path_entries, 0xff, paths_n * sizeof(kvg__path_entry)) != KOI_SUCCESS) return kvg_error;
+        KVG_TRY(kvg__fill_words_launch((koi_dptr(void))path_entries, 0xffffffffu, paths_n * sizeof(kvg__path_entry)));
         const kvg_u32 entry_groups_n = kvg__flatten_groups_n(coverage_tags_n);
         if (entry_groups_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
         if (entry_groups_n > 0u && koi_launch(
@@ -38171,8 +38202,6 @@ static kvg_result kvg__device_write_frame(
     b->pls = device->pls && encoder->scheduler.captures.len == 0;
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->captures, KVG_MAX(captures_words, 1u) * sizeof(kvg_u32), KVG_NULL));
     b->captures_words = captures_words;
-    // what fine doesn't reach stays transparent
-    if (encoder->scheduler.captures.len > 0 && koi_memset(b->captures, 0, captures_words * sizeof(kvg_u32)) != KOI_SUCCESS) return kvg_error;
     {
         kvg_u32 * const firsts = (kvg_u32 *)mems_allocator_alloc(&encoder->allocator, KVG_ALIGNOF(kvg_u32), schedules_n * 2u * sizeof(kvg_u32));
         if (firsts == KVG_NULL) return kvg_alloc;
@@ -38246,6 +38275,10 @@ static kvg_result kvg__device_write_frame(
     }
     gradients->colors_dirty_from = KVG__CLEAN;
 
+    // what fine doesn't reach stays transparent (a kernel: after the uploads,
+    // which are written in place while the GPU has nothing of the frame's)
+    if (encoder->scheduler.captures.len > 0) KVG_TRY(kvg__fill_words_launch((koi_dptr(void))b->captures, 0u, captures_words * sizeof(kvg_u32)));
+
     return kvg_ok;
 }
 
@@ -38310,7 +38343,7 @@ static kvg_result kvg__device_tile_with(kvg__device * const device, const kvg_si
     if (draw_groups > KOI_ALGO_MAX_GROUPS) return kvg_error;
 
     // each draw's tiles counted, scanned into its first tile, then written
-    if (koi_memset(b->draw_tiles, 0, n * sizeof(kvg_u32)) != KOI_SUCCESS) return kvg_error;
+    KVG_TRY(kvg__fill_words_launch((koi_dptr(void))b->draw_tiles, 0u, n * sizeof(kvg_u32)));
     if (koi_launch(
         kvg__tile_setup, koi_dim3_make(1, 1, 1), (koi_dptr(void))b->bump, (koi_dptr(void))b->tile_dispatch, b->segsort_counts, lines_cap
     ) != KOI_SUCCESS)
@@ -39043,7 +39076,7 @@ static kvg_result kvg__device_init(kvg__device * const device, const kvg_options
     device->pls = koi_context_get_limits(KVG_NULL, &limits) == KOI_SUCCESS &&
         limits.color_attachment_read != 0u && limits.pixel_local != 0u && limits.max_pixel_local_bytes >= sizeof(kvg__fine_pls_state);
     if (backend == KOI_BACKEND_GLES20) return kvg_error;
-    if (options->overflow_policy > kvg_overflow_policy_rerun) return kvg_error;
+    if (options->overflow_policy > kvg_overflow_policy_none) return kvg_error;
     if (koi_format_supported(kvg__target_koi_format(options->target_format)) != KOI_SUCCESS) return kvg_error;
     device->active = kvg_true;
     return kvg_ok;
@@ -39255,8 +39288,8 @@ static kvg_result kvg__device_coarse_prepare(kvg__device * const device)
 
     koi_dptr(void) const bump = (koi_dptr(void))b->bump;
     const koi_dim3 draw_groups = koi_dim3_make(koi_algo_groups_for(n, KVG__COARSE_WG), 1, 1);
-    KVG__COARSE_TRY(koi_memset(b->coarse_boxes, 0, boxes_bytes));
-    KVG__COARSE_TRY(koi_memset(b->coarse_bitmaps, 0, bitmaps_bytes));
+    if (kvg__fill_words_launch((koi_dptr(void))b->coarse_boxes, 0u, boxes_bytes) != kvg_ok) return kvg_error;
+    if (kvg__fill_words_launch((koi_dptr(void))b->coarse_bitmaps, 0u, bitmaps_bytes) != kvg_ok) return kvg_error;
     if (strip_groups > 0u)
     {
         KVG__COARSE_TRY(koi_launch(
@@ -42318,7 +42351,7 @@ static kvg_result kvg__device_hits(kvg_api * const api)
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_chain, KVG_MAX(e->hit_chain.len, 1u) * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_probes, probes_n * sizeof(koi_f32_4), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_out, out_bytes, KVG_NULL));
-    if (koi_memset(b->hit_out, 0, sizeof(kvg_u32) * 4u) != KOI_SUCCESS) return kvg_error;
+    KVG_TRY(kvg__fill_words_launch((koi_dptr(void))b->hit_out, 0u, sizeof(kvg_u32) * 4u));
     if (draws_n > 0u && e->draw_tags.len > 0)
     {
         KVG_TRY(kvg__gpu_buffer_write(b->hit_draws, 0, draws, draws_n * 4u * sizeof(kvg_u32)));
@@ -42337,11 +42370,20 @@ static kvg_result kvg__device_hits(kvg_api * const api)
 }
 
 // the encoder's frame written, run (rerun: until it fits) and drawn
-static kvg_result kvg__api_render_stream(kvg_api * const api, const kvg_bool rerun)
+// the main stream's pending clear, after its uploads
+static kvg_result kvg__api_clear_pending(kvg_api * const api)
+{
+    if (!api->clear_pending) return kvg_ok;
+    api->clear_pending = kvg_false;
+    return koi_texture_clear(api->device.target, &api->clear_value) == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+static kvg_result kvg__api_render_stream(kvg_api * const api, const kvg_bool rerun, const kvg_bool main)
 {
     kvg__device * const device = &api->device;
     const kvg_result written = kvg__api_write_frame(api);
     if (written != kvg_ok) return written;
+    if (main) KVG_TRY(kvg__api_clear_pending(api));
 
     kvg__bump bump = {0};
     for (;;)
@@ -42369,7 +42411,7 @@ static kvg_result kvg__api_render_targets(kvg_api * const api)
     {
         if (api->target_encoders[kind - 1u].draw_tags.len == 0) continue;
         kvg__api_swap_encoder(api, kind);
-        const kvg_result result = kvg__api_render_stream(api, kvg_true);
+        const kvg_result result = kvg__api_render_stream(api, kvg_true, kvg_false);
         kvg__api_swap_encoder(api, kind);
         if (result != kvg_ok) return result;
     }
@@ -42389,7 +42431,7 @@ static kvg_result kvg__api_render_targets(kvg_api * const api)
         if (api->target_encoders[1u + depth].draw_tags.len > 0)
         {
             kvg__api_swap_encoder_at(api, 1u + depth);
-            const kvg_result result = kvg__api_render_stream(api, kvg_true);
+            const kvg_result result = kvg__api_render_stream(api, kvg_true, kvg_false);
             kvg__api_swap_encoder_at(api, 1u + depth);
             if (result != kvg_ok) return result;
         }
@@ -42412,12 +42454,16 @@ static kvg_result kvg__api_render(kvg_api * const api)
     KVG_TRY(kvg__device_collect(device));
     const kvg_result targets = kvg__api_render_targets(api);
     if (targets != kvg_ok) return targets;
-    if (api->encoder.draw_tags.len == 0) return kvg__device_hits(api);
-    const kvg_result drawn = kvg__api_render_stream(api, rerun);
+    if (api->encoder.draw_tags.len == 0)
+    {
+        KVG_TRY(kvg__api_clear_pending(api));
+        return kvg__device_hits(api);
+    }
+    const kvg_result drawn = kvg__api_render_stream(api, rerun, kvg_true);
     if (drawn != kvg_ok) return drawn;
     KVG_TRY(kvg__device_hits(api));
 
-    if (!rerun && device->bump_event == KVG_NULL)
+    if (device->overflow_policy == kvg_overflow_policy_next_frame && device->bump_event == KVG_NULL)
     {
         if (koi_memcpy_async(&device->bump_read, b->bump, sizeof(device->bump_read), &device->bump_event) != KOI_SUCCESS)
         {
