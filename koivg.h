@@ -1220,7 +1220,13 @@ KVG_EXPORT void kvg_set_api(kvg_api * api);
 KVG_EXPORT kvg_api * kvg_get_api();
 KVG_EXPORT kvg_backend kvg_get_backend();
 
+// Clears the whole backing texture to color, between frames (before
+// kvg_begin_frame).
 KVG_EXPORT kvg_result kvg_clear(kvg_color color);
+// Clears the viewport (kvg_set_viewport) of the backing texture to color,
+// under the frame's draws; the rest of it is kept. In a frame (after
+// kvg_begin_frame); a viewport that's the whole texture costs nothing extra.
+KVG_EXPORT kvg_result kvg_clear_viewport(kvg_color color);
 KVG_EXPORT kvg_result kvg_begin_frame();
 // Draws the frame into the backing texture (see kvg_get_target).
 KVG_EXPORT kvg_result kvg_end_frame();
@@ -3102,6 +3108,14 @@ typedef struct kvg__frame_buffers
     koi_f32_4 luma;
 } kvg__frame_buffers;
 
+typedef struct kvg__viewport
+{
+    kvg_u32 x;
+    kvg_u32 y;
+    kvg_u32 width;
+    kvg_u32 height;
+} kvg__viewport;
+
 typedef struct kvg__device
 {
     koi_texture2d target;
@@ -3173,6 +3187,12 @@ typedef struct kvg__device
 
     // a GPU context with draws (not the CPU runtime): kvg_end_frame renders
     kvg_bool active;
+    // the frame's kvg_clear_viewport: its first pass's load
+    // when that's the whole target, else drawn first in it (or on its own,
+    // before the first pass that isn't one)
+    kvg_bool clear_target;
+    koi_clear_value clear_value;
+    kvg__viewport clear_rect;
     kvg_overflow_policy overflow_policy;
     kvg_frame_stats stats;
     // the next frame policy's read of a frame's counts, while in flight
@@ -3362,10 +3382,12 @@ struct kvg__cpu
     kvg_start_jobs_fn start_jobs;
     kvg_finish_jobs_fn finish_jobs;
     void * jobs_user;
-    // kvg_clear's color, written by the next frame's fine (or when the
-    // pixels are read)
+    // kvg_clear's (or kvg_clear_viewport's) color, written by the next frame's fine (or when the
+    // pixels are read); fine writes it only when its viewport (clear_rect)
+    // is the whole target
     kvg_bool clear_pending;
     kvg_color clear_color;
+    kvg__viewport clear_rect;
 
     // the CPU arena (reset each frame)
     kvg_u8 * arena;
@@ -3405,21 +3427,13 @@ typedef enum kvg__api_state_enum
 } kvg__api_state_enum;
 typedef kvg_u32 kvg__api_state;
 
-typedef struct kvg__viewport
-{
-    kvg_u32 x;
-    kvg_u32 y;
-    kvg_u32 width;
-    kvg_u32 height;
-} kvg__viewport;
-
 struct kvg_api
 {
     kvg_options options;
     kvg__viewport viewport;
     kvg_memory memory;
     void * buffer;
-    // a kvg_clear during the frame, done at kvg_end_frame after the uploads
+    // a kvg_clear_viewport, done at kvg_end_frame after the uploads
     kvg_bool clear_pending;
     koi_clear_value clear_value;
 
@@ -3774,7 +3788,7 @@ static kvg_result kvg__device_filters_reserve(kvg__device * device, kvg_u32 text
 // a blur reaches 3 stddevs, at most this many pixels
 #define KVG__BLUR_MAX_RADIUS 256
 static kvg_result kvg__api_render(kvg_api * api);
-static void kvg__cpu_clear(kvg__cpu * cpu, kvg_color color);
+static void kvg__cpu_clear(kvg__cpu * cpu, kvg_color color, kvg__viewport viewport);
 static void kvg__api_swap_encoder(kvg_api * api, kvg_target_kind kind);
 static kvg_result kvg__encoder_keep_gradient(kvg_encoder * encoder, kvg_u32 record, const kvg_stops * stops);
 static void kvg__api_swap_encoder_at(kvg_api * api, kvg_u32 index);
@@ -4874,25 +4888,36 @@ KVG_EXPORT kvg_result kvg_clear(const kvg_color color)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, (kvg__api_get_state() & 3u) == kvg__api_state_init);
 
     if (api->backend == kvg_backend_cpu)
     {
-        kvg__cpu_clear(&api->cpu, color);
+        kvg__cpu_clear(&api->cpu, color, (kvg__viewport){ 0u, 0u, 0xffffffffu, 0xffffffffu });
         return kvg_ok;
     }
     if (!api->device.active) return kvg_ok;
     const koi_clear_value value = { .color = { color.s.r, color.s.g, color.s.b, color.s.a } };
-    // during a frame, cleared at its end (its draws come after either way),
-    // so the frame's uploads go first, while the GPU has nothing of it
-    if ((kvg__api_get_state() & 3u) != kvg__api_state_init)
-    {
-        api->clear_pending = kvg_true;
-        api->clear_value = value;
-        return kvg_ok;
-    }
     KVG_TRY_GUARD(api, kvg__device_target_reserve(&api->device, &api->options));
     if (koi_texture_clear(api->device.target, &value) != KOI_SUCCESS) KVG_SET_ERROR(api, kvg_error);
+    return kvg_ok;
+}
 
+KVG_EXPORT kvg_result kvg_clear_viewport(const kvg_color color)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, (kvg__api_get_state() & 3u) != kvg__api_state_init);
+
+    if (api->backend == kvg_backend_cpu)
+    {
+        kvg__cpu_clear(&api->cpu, color, api->viewport);
+        return kvg_ok;
+    }
+    if (!api->device.active) return kvg_ok;
+    // cleared at the frame's end, under its draws: with its first pass to the
+    // target, after the frame's uploads
+    api->clear_pending = kvg_true;
+    api->clear_value = (koi_clear_value){ .color = { color.s.r, color.s.g, color.s.b, color.s.a } };
     return kvg_ok;
 }
 
@@ -37512,6 +37537,13 @@ __vertex__ kvg__encode_output kvg__encode_vs(void)
     return out;
 }
 
+// kvg_clear_viewport's color, over a viewport smaller than the target
+__fragment__ koi_f32_4 kvg__clear_fs(const kvg__encode_output in, const koi_f32_4 color)
+{
+    (void)in;
+    return color;
+}
+
 // koivg's target at the pixel (its viewport's), encoded (dithered: levels > 0)
 __fragment__ koi_f32_4 kvg__encode_fs(
     const kvg__encode_output in,
@@ -39439,6 +39471,46 @@ static kvg_result kvg__device_draw_reserve(kvg__device * const device, const kvg
     return kvg__device_atlas_empty_reserve(device, options);
 }
 
+// a viewport's rect on the target, in it
+static kvg__viewport kvg__device_clear_bounds(const kvg__device * const device, const kvg__viewport v)
+{
+    const kvg_u32 x = KVG_MIN(v.x, device->width);
+    const kvg_u32 y = KVG_MIN(v.y, device->height);
+    return (kvg__viewport){ x, y, KVG_MIN(v.width, device->width - x), KVG_MIN(v.height, device->height - y) };
+}
+
+static kvg_bool kvg__device_clear_whole(const kvg__device * const device, const kvg__viewport v)
+{
+    return v.x == 0u && v.y == 0u && v.width == device->width && v.height == device->height;
+}
+
+// the target's viewport (v) cleared: the whole target as such, else a
+// triangle over the viewport writing the color
+static kvg_result kvg__device_clear(kvg__device * const device, const kvg__viewport v, const koi_clear_value * const value)
+{
+    const kvg__viewport r = kvg__device_clear_bounds(device, v);
+    if (r.width == 0u || r.height == 0u) return kvg_ok;
+    if (kvg__device_clear_whole(device, r)) return koi_texture_clear(device->target, value) == KOI_SUCCESS ? kvg_ok : kvg_error;
+    const koi_result drawn = koi_draw(
+        kvg__encode_vs, kvg__clear_fs,
+        koi_draw_config(
+            .color = {{ device->target }},
+            .vertex_count = 3,
+            .viewport = { (float)r.x, (float)r.y, (float)r.width, (float)r.height, 0.0f, 1.0f }
+        ),
+        (),
+        (koi_f32_4_make((float)value->color[0], (float)value->color[1], (float)value->color[2], (float)value->color[3]))
+    );
+    return drawn == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+static kvg_result kvg__device_clear_target(kvg__device * const device)
+{
+    if (!device->clear_target) return kvg_ok;
+    device->clear_target = kvg_false;
+    return kvg__device_clear(device, device->clear_rect, &device->clear_value);
+}
+
 static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options * const options)
 {
     KVG_TRY(kvg__device_draw_reserve(device, options));
@@ -39452,6 +39524,7 @@ static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options
             *kvg__passes_get(b->passes, i) : (kvg__pass){ .first = 0u, .last = b->info.draws_n };
         if (segment.coarse)
         {
+            KVG_TRY(kvg__device_clear_target(device));
             KVG_TRY(kvg__device_fine(device, options, &segment));
             if (segment.backdrop != 0u)
             {
@@ -39471,11 +39544,23 @@ static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options
         kvg__pass_target t;
         KVG_TRY(kvg__device_pass_target(device, options, segment.target, &t));
         koi_texture * const texture = segment.texture != KVG_NULL ? segment.texture : t.atlas;
+        koi_color_target color = { t.texture, .layer = t.layer, .blend = &koi_blend_premultiplied };
+        if (t.texture == device->target && device->clear_target)
+        {
+            if (kvg__device_clear_whole(device, kvg__device_clear_bounds(device, device->clear_rect)))
+            {
+                device->clear_target = kvg_false;
+                color.clear = 1;
+                for (kvg_u32 c = 0; c < 4u; c++) color.clear_color[c] = device->clear_value.color[c];
+            }
+            // drawn first in the pass
+            else KVG_TRY(kvg__device_clear_target(device));
+        }
         const koi_result result = koi_draw(
             kvg__strip_vs,
             kvg__strip_fs,
             koi_draw_config(
-                .color = {{ t.texture, .layer = t.layer, .blend = &koi_blend_premultiplied }},
+                .color = { color },
                 .indirect = b->draw_args + i * 4u,
                 .primitive = KOI_PRIMITIVE_TRIANGLE_STRIP
             ),
@@ -39497,7 +39582,7 @@ static kvg_result kvg__device_draw(kvg__device * const device, const kvg_options
         );
         if (result != KOI_SUCCESS) return kvg_error;
     }
-    return kvg_ok;
+    return kvg__device_clear_target(device);
 }
 
 #define KVG__COARSE_TRY(launch) do { if ((launch) != KOI_SUCCESS) return kvg_error; } while (0)
@@ -40350,19 +40435,39 @@ static kvg_u32 kvg__cpu_alpha_column(const kvg__f4 v, const kvg_bool even_odd)
 static void kvg__cpu_batch_run(void * job, kvg_u32 index);
 
 // the color's kept until fine writes it (in parallel) or the pixels are read
-static void kvg__cpu_clear(kvg__cpu * const cpu, const kvg_color color)
+static void kvg__cpu_clear(kvg__cpu * const cpu, const kvg_color color, const kvg__viewport viewport)
 {
+    const kvg_u32 x = KVG_MIN(viewport.x, cpu->width);
+    const kvg_u32 y = KVG_MIN(viewport.y, cpu->height);
+    const kvg__viewport r = { x, y, KVG_MIN(viewport.width, cpu->width - x), KVG_MIN(viewport.height, cpu->height - y) };
+    // a clear before it, written where this one doesn't reach
+    const kvg__viewport o = cpu->clear_rect;
+    if (cpu->clear_pending && (o.x < r.x || o.y < r.y || o.x + o.width > r.x + r.width || o.y + o.height > r.y + r.height))
+    {
+        kvg__cpu_resolve_clear(cpu);
+    }
     cpu->clear_pending = kvg_true;
     cpu->clear_color = color;
+    cpu->clear_rect = r;
+}
+
+static kvg_bool kvg__cpu_clear_whole(const kvg__cpu * const cpu)
+{
+    const kvg__viewport r = cpu->clear_rect;
+    return r.x == 0u && r.y == 0u && r.width == cpu->width && r.height == cpu->height;
 }
 
 static void kvg__cpu_resolve_clear(kvg__cpu * const cpu)
 {
     if (!cpu->clear_pending) return;
-    const kvg_size n = (kvg_size)cpu->width * cpu->height;
-    for (kvg_size i = 0; i < n; i++)
+    const kvg__viewport r = cpu->clear_rect;
+    for (kvg_u32 y = r.y; y < r.y + r.height; y++)
     {
-        for (kvg_u32 c = 0; c < 4u; c++) cpu->target[i * 4u + c] = cpu->clear_color.c[c];
+        float * const row = &cpu->target[((kvg_size)y * cpu->width + r.x) * 4u];
+        for (kvg_u32 x = 0; x < r.width; x++)
+        {
+            for (kvg_u32 c = 0; c < 4u; c++) row[(kvg_size)x * 4u + c] = cpu->clear_color.c[c];
+        }
     }
     cpu->clear_pending = kvg_false;
 }
@@ -42089,6 +42194,8 @@ static kvg_result kvg__cpu_fine(kvg_api * const api, kvg__cpu_frame * const f)
     f->filter_width = cpu->width;
     f->filter_height = cpu->height;
     for (kvg_u32 i = 0; i < 2u; i++) f->filter_pixels[i] = (float *)cpu->filters[i].pixels;
+    // fine writes a clear of the whole target; a smaller one first
+    if (f->surface.data == cpu->target && !kvg__cpu_clear_whole(cpu)) kvg__cpu_resolve_clear(cpu);
     kvg__cpu_fine_job job = { .cpu = cpu, .f = f, .surface = f->surface, .limit = 0xffffffffu, .first = kvg_true };
     const kvg_u32 bands = (f->wide_rows + KVG__CPU_FINE_BAND - 1u) / KVG__CPU_FINE_BAND;
 
@@ -42652,7 +42759,7 @@ static kvg_result kvg__api_clear_pending(kvg_api * const api)
 {
     if (!api->clear_pending) return kvg_ok;
     api->clear_pending = kvg_false;
-    return koi_texture_clear(api->device.target, &api->clear_value) == KOI_SUCCESS ? kvg_ok : kvg_error;
+    return kvg__device_clear(&api->device, api->viewport, &api->clear_value);
 }
 
 static kvg_result kvg__api_render_stream(kvg_api * const api, const kvg_bool rerun, const kvg_bool main)
@@ -42660,7 +42767,14 @@ static kvg_result kvg__api_render_stream(kvg_api * const api, const kvg_bool rer
     kvg__device * const device = &api->device;
     const kvg_result written = kvg__api_write_frame(api);
     if (written != kvg_ok) return written;
-    if (main) KVG_TRY(kvg__api_clear_pending(api));
+    // the clear goes with the frame's first pass to the target
+    if (main && api->clear_pending)
+    {
+        api->clear_pending = kvg_false;
+        device->clear_target = kvg_true;
+        device->clear_value = api->clear_value;
+        device->clear_rect = api->viewport;
+    }
 
     kvg__bump bump = {0};
     for (;;)
@@ -42727,6 +42841,7 @@ static kvg_result kvg__api_render(kvg_api * const api)
     const kvg_bool rerun = device->overflow_policy == kvg_overflow_policy_rerun;
 
     device->stats.runs = 0;
+    device->clear_target = kvg_false;
     KVG_TRY(kvg__device_target_reserve(device, &api->options));
     KVG_TRY(kvg__device_collect(device));
     const kvg_result targets = kvg__api_render_targets(api);

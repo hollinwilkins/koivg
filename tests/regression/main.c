@@ -423,7 +423,7 @@ static kvg_api * start_api(const runner * const r, const kvg_u32 size)
 
 static kvg_bool frame(void (*draw)(float, float), void (*harness_draw)(float), const float size, const char * const name)
 {
-    if (kvg_begin_frame() != kvg_ok || kvg_clear((kvg_color){ .c = { 0.0f, 0.0f, 0.0f, 1.0f } }) != kvg_ok)
+    if (kvg_begin_frame() != kvg_ok || kvg_clear_viewport((kvg_color){ .c = { 0.0f, 0.0f, 0.0f, 1.0f } }) != kvg_ok)
     {
         fprintf(stderr, "%-28s starting the frame failed\n", name);
         return kvg_false;

@@ -475,7 +475,7 @@ static int profile_cpu_scene(harness * const h, const harness_scene * const scen
     double total = 0.0;
     for (long frame = 0; frame < h->profile; frame++)
     {
-        if (kvg_begin_frame() != kvg_ok || kvg_clear(background) != kvg_ok) return 0;
+        if (kvg_begin_frame() != kvg_ok || kvg_clear_viewport(background) != kvg_ok) return 0;
         scene->draw((float)(first_frame + frame) / 60.0f);
         p.last = now_ms();
         const double start = p.last;
@@ -507,7 +507,7 @@ static int profile_scene(harness * const h, const harness_scene * const scene, c
     for (long frame = 0; frame < h->profile; frame++)
     {
         koi_timestamp_mark("frame");
-        if (kvg_begin_frame() != kvg_ok || kvg_clear(background) != kvg_ok) return 0;
+        if (kvg_begin_frame() != kvg_ok || kvg_clear_viewport(background) != kvg_ok) return 0;
         scene->draw((float)(first_frame + frame) / 60.0f);
         if (kvg_end_frame() != kvg_ok) return 0;
     }
@@ -578,7 +578,7 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
             return 0;
         }
         const double t0 = now_ms();
-        if (kvg_begin_frame() != kvg_ok || kvg_clear(background) != kvg_ok) return 0;
+        if (kvg_begin_frame() != kvg_ok || kvg_clear_viewport(background) != kvg_ok) return 0;
         scene->draw((float)frame / 60.0f);
         const double t1 = now_ms();
         if (kvg_end_frame() != kvg_ok)
@@ -725,7 +725,7 @@ static int run_scene(harness * const h, const harness_scene * const scene)
             glfwPollEvents();
             if (glfwWindowShouldClose(h->window)) break;
         }
-        if (kvg_begin_frame() != kvg_ok || kvg_clear(background) != kvg_ok)
+        if (kvg_begin_frame() != kvg_ok || kvg_clear_viewport(background) != kvg_ok)
         {
             fprintf(stderr, "glfw3-harness: %s: starting frame %ld failed\n", scene->name, frame);
             return 0;

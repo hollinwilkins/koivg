@@ -515,6 +515,36 @@ void test_cpu_rect(void)
     }
 }
 
+// kvg_clear_viewport clears the viewport only, under the frame's draws
+// (after kvg_clear's whole target)
+void test_cpu_clear_viewport(void)
+{
+    kvg_set_api(cpu_api.api);
+    ok(kvg_clear((kvg_color){ .c = { 0.0f, 0.0f, 1.0f, 1.0f } }));
+    ok(kvg_set_viewport(32, 32, 64, 64));
+    ok(kvg_begin_frame());
+    ok(kvg_clear_viewport((kvg_color){ .c = { 1.0f, 0.0f, 0.0f, 1.0f } }));
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    ok(kvg_set_fill_color((kvg_color){ .c = { 0.0f, 1.0f, 0.0f, 1.0f } }));
+    ok(kvg_draw_rect(0.0f, 0.0f, 16.0f, 16.0f));
+    ok(kvg_end_frame());
+    ok(kvg_set_viewport(0, 0, 512, 512));
+    const float * const px = cpu_pixels();
+    for (kvg_u32 y = 0; y < 128u; y++)
+    {
+        for (kvg_u32 x = 0; x < 128u; x++)
+        {
+            const float * const c = &px[((kvg_size)y * 512u + x) * 4u];
+            const kvg_bool in = x >= 32u && x < 96u && y >= 32u && y < 96u;
+            const kvg_bool drawn = x >= 32u && x < 48u && y >= 32u && y < 48u;
+            TEST_ASSERT_EQUAL_FLOAT(in && !drawn ? 1.0f : 0.0f, c[0]);
+            TEST_ASSERT_EQUAL_FLOAT(drawn ? 1.0f : 0.0f, c[1]);
+            TEST_ASSERT_EQUAL_FLOAT(in ? 0.0f : 1.0f, c[2]);
+        }
+    }
+}
+
 // a dashed line on whole pixels: its color in the dashes, none in the gaps
 void test_cpu_dashed_line(void)
 {
@@ -2877,6 +2907,7 @@ int main(void)
     RUN_TEST(test_threads_match);
     RUN_TEST(test_pool_runs_each_once);
     RUN_TEST(test_cpu_rect);
+    RUN_TEST(test_cpu_clear_viewport);
     RUN_TEST(test_cpu_triangle_area);
     RUN_TEST(test_cpu_clear);
     RUN_TEST(test_cpu_dashed_line);

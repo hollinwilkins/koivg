@@ -3094,7 +3094,7 @@ static void scene_big(void)
 
 static void end_frame_cleared(void)
 {
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_clear(rgba(0, 0, 0, 0)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clear_viewport(rgba(0, 0, 0, 0)));
     TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
 }
 
@@ -3158,10 +3158,76 @@ void test_end_frame_next_frame(void)
     free(check_target(read_bump()));
 }
 
+// kvg_clear_viewport's color under a frame's draws (cleared as their pass
+// begins), and replacing the last frame's
+void test_end_frame_clear_under_draws(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clear_viewport(rgba(0.2f, 0.4f, 0.6f, 1)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_color(rgba(1, 0, 0, 1)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(10.0f, 10.0f, 40.0f, 30.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    float * pixels = read_target();
+    check_pixel(pixels, 20, 20, 1, 0, 0, 1);
+    check_pixel(pixels, 100, 100, 0.2f, 0.4f, 0.6f, 1);
+    free(pixels);
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clear_viewport(rgba(0, 1, 0, 1)));
+    fill_with(rgba(0, 0, 1, 1));
+    rect_path(90.0f, 90.0f, 120.0f, 120.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    pixels = read_target();
+    check_pixel(pixels, 20, 20, 0, 1, 0, 1);
+    check_pixel(pixels, 100, 100, 0, 0, 1, 1);
+    free(pixels);
+}
+
+// kvg_clear_viewport clears the viewport only, under the frame's draws
+// (in the viewport's coordinates); kvg_clear, between frames, all of it
+void test_end_frame_clear_viewport(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clear(rgba(0, 0, 1, 1)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_viewport(32, 32, 64, 64));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clear_viewport(rgba(1, 0, 0, 1)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_color(rgba(0, 1, 0, 1)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(0.0f, 0.0f, 16.0f, 16.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    float * pixels = read_target();
+    check_pixel(pixels, 10, 10, 0, 0, 1, 1);
+    check_pixel(pixels, 40, 40, 0, 1, 0, 1);
+    check_pixel(pixels, 80, 80, 1, 0, 0, 1);
+    check_pixel(pixels, 95, 95, 1, 0, 0, 1);
+    check_pixel(pixels, 96, 96, 0, 0, 1, 1);
+    check_pixel(pixels, 200, 100, 0, 0, 1, 1);
+    free(pixels);
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clear(rgba(1, 1, 1, 1)));
+    pixels = read_target();
+    check_pixel(pixels, 5, 5, 1, 1, 1, 1);
+    check_pixel(pixels, 40, 40, 1, 1, 1, 1);
+    check_pixel(pixels, 200, 100, 1, 1, 1, 1);
+    free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+// kvg_clear in a frame is an error, as is kvg_clear_viewport outside one
+void test_clear_in_frame(void)
+{
+    TEST_ASSERT_EQUAL(kvg_error, kvg_clear(rgba(0, 0, 1, 1)));
+}
+
+void test_clear_viewport_between_frames(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    TEST_ASSERT_EQUAL(kvg_error, kvg_clear_viewport(rgba(0, 0, 1, 1)));
+}
+
 // a frame without draws leaves the target as cleared
 void test_end_frame_empty(void)
 {
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_clear(rgba(0, 0, 0, 0)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clear_viewport(rgba(0, 0, 0, 0)));
     TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
     TEST_ASSERT_EQUAL_UINT32(0, frame_stats().runs);
     check_blank();
@@ -3261,6 +3327,10 @@ int main(void)
         RUN_TEST(test_end_frame_reruns);
         RUN_TEST(test_end_frame_next_frame);
         RUN_TEST(test_end_frame_empty);
+    RUN_TEST(test_end_frame_clear_under_draws);
+    RUN_TEST(test_end_frame_clear_viewport);
+    RUN_TEST(test_clear_in_frame);
+    RUN_TEST(test_clear_viewport_between_frames);
 
         // the same frames with coarse rendering: fine in the render pass where
         // the backend reads attachments, and again as a kernel and a copy
