@@ -424,7 +424,6 @@ KVG_INLINE kvg_size kvg__strlen(const char * const str)
     ERROR HANDLING AND UTILITY MACROS
     =================================================== */
 
-// like KVG_ASSERT, but executes even if assertions disabled
 #ifdef KVG_STACKTRACE_ENABLED
 #   define KVG_ENSURE(condition) do { \
     if (!(condition)) { \
@@ -523,8 +522,8 @@ typedef enum kvg_result_enum
 typedef kvg_u32 kvg_result;
 
 typedef struct kvg_api kvg_api;
-// a recorded encoding: draw tags, path data, transforms, styles and paints
 typedef struct kvg_encoder kvg_encoder;
+typedef struct kvg_scene kvg_scene;
 
 typedef struct kvg_point
 {
@@ -633,11 +632,6 @@ typedef struct kvg_color_stop
     kvg_color color;
 } kvg_color_stop;
 
-// How a gradient's colors run between its stops (CSS Color 4's color
-// interpolation): in the stops' linear RGB (the default), with the sRGB curve
-// on them (CSS srgb; display-p3 with P3 primaries), in Oklab, or in OkLCh
-// (along a hue direction).
-typedef kvg_u32 kvg_interpolation;
 typedef enum kvg_interpolation_enum
 {
     kvg_interpolation_linear = 0,
@@ -645,8 +639,8 @@ typedef enum kvg_interpolation_enum
     kvg_interpolation_oklab = 2,
     kvg_interpolation_oklch = 3,
 } kvg_interpolation_enum;
+typedef kvg_u32 kvg_interpolation;
 
-typedef kvg_u32 kvg_hue_direction;
 typedef enum kvg_hue_direction_enum
 {
     kvg_hue_shorter = 0,
@@ -654,25 +648,22 @@ typedef enum kvg_hue_direction_enum
     kvg_hue_increasing = 2,
     kvg_hue_decreasing = 3,
 } kvg_hue_direction_enum;
+typedef kvg_u32 kvg_hue_direction;
 
-// the primaries of colors given in linear RGB (Oklab's from them)
-typedef kvg_u32 kvg_primaries;
 typedef enum kvg_primaries_enum
 {
     kvg_primaries_srgb = 0,
     kvg_primaries_display_p3 = 1,
     kvg_primaries_rec2020 = 2,
 } kvg_primaries_enum;
+typedef kvg_u32 kvg_primaries;
 
-// A gradient's stops, and how it runs between them; zero: as linear RGB,
-// premultiplied, sRGB primaries.
 typedef struct kvg_stops
 {
     kvg_u32 len;
     kvg_color_stop * stops;
     kvg_interpolation interpolation;
     kvg_hue_direction hue;
-    // the colors run unpremultiplied (HTML canvas's), not premultiplied (CSS's)
     kvg_bool unpremultiplied;
     kvg_primaries primaries;
 } kvg_stops;
@@ -793,9 +784,6 @@ typedef enum kvg_extend_enum
     kvg_extend_reflect = 2,
 } kvg_extend_enum;
 
-// Pixels' channels: linear values (koivg's working space), or for
-// rgba8_srgb 8 bits sRGB-encoded (decoded as read; alpha is linear).
-typedef kvg_u32 kvg_pixel_format;
 typedef enum kvg_pixel_format_enum
 {
     kvg_pixel_format_rgba8 = 0,
@@ -803,6 +791,7 @@ typedef enum kvg_pixel_format_enum
     kvg_pixel_format_rgba32f = 2,
     kvg_pixel_format_rgba8_srgb = 3,
 } kvg_pixel_format_enum;
+typedef kvg_u32 kvg_pixel_format;
 
 typedef kvg_u32 kvg_quality;
 typedef enum kvg_quality_enum
@@ -1556,7 +1545,6 @@ KVG_EXPORT kvg_result kvg_release_cache(kvg_cache_state * state);
 //
 // A scene is one block (kvg_scene_size bytes, 16-byte aligned) with no
 // pointers into itself: it can be copied, moved, packed and compacted.
-typedef struct kvg_scene kvg_scene;
 KVG_EXPORT kvg_result kvg_begin_scene(void);
 // Ends the recording: a new scene in buffer, base's content (NULL: none) then
 // what was recorded. A NULL or short buffer is kvg_alloc with required_size,
