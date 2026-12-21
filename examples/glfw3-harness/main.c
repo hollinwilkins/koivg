@@ -28,6 +28,9 @@
 //                     (kvg_end_frame) times and the frame time (the N
 //                     frames' wall time / N); overflow policy next-frame
 //                     while warming up, then none (nothing read back)
+//   --capture PATH    with --bench: capture the first timed frame's GPU work
+//                     to PATH (Metal: a .gputrace for Xcode, with
+//                     MTL_CAPTURE_ENABLED=1; Vulkan: RenderDoc)
 //   --sync            with --bench: wait for each frame's GPU work before
 //                     the next, and print the median submit + GPU time
 //                     (kvg_end_frame, then koi_device_synchronize)
@@ -390,6 +393,8 @@ typedef struct harness
     long bench;
     // --sync: each benchmarked frame waited for before the next
     kvg_bool sync;
+    // --capture: the first timed frame's GPU work captured there
+    const char * capture;
     long profile;
     GLFWwindow * window;
     blitter blit;
@@ -566,6 +571,11 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
         // frames read nothing back
         if (frame == warm && kvg_set_overflow_policy(kvg_overflow_policy_none) != kvg_ok) return 0;
         if (frame == warm) timed_from = now_ms();
+        if (frame == warm && h->capture != NULL && koi_capture_begin(h->capture) != KOI_SUCCESS)
+        {
+            fprintf(stderr, "glfw3-harness: --capture: %s\n", koi_get_error_string());
+            return 0;
+        }
         const double t0 = now_ms();
         if (kvg_begin_frame() != kvg_ok || kvg_clear(background) != kvg_ok) return 0;
         scene->draw((float)frame / 60.0f);
@@ -591,6 +601,11 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
                 *slot = NULL;
             }
             if (koi_submit() != KOI_SUCCESS || koi_event_record(slot) != KOI_SUCCESS) return 0;
+        }
+        if (frame == warm && h->capture != NULL)
+        {
+            if (koi_device_synchronize() != KOI_SUCCESS || koi_capture_end() != KOI_SUCCESS) return 0;
+            printf("glfw3-harness: %s: captured a frame to %s\n", scene->name, h->capture);
         }
         const double t2 = now_ms();
         if (frame < warm) continue;
@@ -803,6 +818,10 @@ int main(int argc, char ** argv)
         else if (strcmp(argv[i], "--sync") == 0)
         {
             h.sync = kvg_true;
+        }
+        else if (strcmp(argv[i], "--capture") == 0 && i + 1 < argc)
+        {
+            h.capture = argv[++i];
         }
         else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc)
         {

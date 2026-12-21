@@ -68,6 +68,20 @@ to koivg's `kvg_end_frame`, and 0.25–0.3 ms to a synchronized frame of
 Vello's. GPU-bound frames barely change. Compare pinned numbers only with
 pinned numbers.
 
+### Captures for Xcode
+
+To see where a frame's GPU time goes kernel by kernel, or line by line in a
+shader, capture a frame and open it in Xcode's Metal debugger:
+
+```sh
+MTL_CAPTURE_ENABLED=1 KOI_DEBUG_LABELS=1 KOI_BACKEND=metal \
+  <build>/examples/glfw3-harness/glfw3-harness --bench 20 --format rgba8 \
+  --capture /tmp/tiger.gputrace tiger
+open /tmp/tiger.gputrace
+```
+
+`KOI_DEBUG_LABELS=1` names each launch and draw after its kernel or shaders.
+
 ## The benchmarks
 
 | Benchmark | Harness scene | What it draws |
