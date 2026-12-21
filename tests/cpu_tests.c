@@ -148,6 +148,8 @@ static void scene(const kvg_u32 seed, const kvg_u32 paths_n)
     kvg_u32 open_n = 0;
     for (kvg_u32 i = 0; i < paths_n; i++)
     {
+        // every other path's coverage exact where its windings meet
+        ok(kvg_set_feature(kvg_feature_exact_coverage, (i & 1u) != 0u));
         const kvg_u32 kind = (kvg_u32)rnd(0.0f, 1000.0f);
         if (scene_layers && i % 23u == 7u && open_n < 8u)
         {
@@ -2362,6 +2364,55 @@ void test_cpu_scene_matches_direct(void)
 }
 
 // a scene's block moves: copied elsewhere, it draws the same
+// a square as two triangles wound opposite ways (a nonzero path): area
+// leaves a seam on their diagonal, exact coverage doesn't
+static void seam_square(void)
+{
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    fill_color(1, 1, 1, 1);
+    ok(kvg_begin_path());
+    ok(kvg_move_to(20.3f, 20.6f));
+    ok(kvg_line_to(220.3f, 20.6f));
+    ok(kvg_line_to(220.3f, 220.6f));
+    ok(kvg_close());
+    ok(kvg_move_to(20.3f, 20.6f));
+    ok(kvg_line_to(20.3f, 220.6f));
+    ok(kvg_line_to(220.3f, 220.6f));
+    ok(kvg_close());
+    ok(kvg_end_path());
+}
+
+// the least red on the square's diagonal, the scene drawn where exact
+// coverage is on or off (it's recorded with it off: the drawing decides)
+static float seam_scene_least(kvg_scene * const recorded_square, const kvg_bool exact)
+{
+    kvg_set_api(cpu_api.api);
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 1 } }));
+    ok(kvg_begin_frame());
+    ok(kvg_set_feature(kvg_feature_exact_coverage, exact));
+    ok(kvg_draw_scene(recorded_square));
+    ok(kvg_end_frame());
+    float least = 1.0f;
+    for (kvg_u32 i = 30; i < 210; i++) least = fminf(least, pixel_at(cpu_pixels(), i, i)[0]);
+    return least;
+}
+
+void test_cpu_exact_coverage(void)
+{
+    kvg_set_api(cpu_api.api);
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 1 } }));
+    ok(kvg_begin_frame());
+    ok(kvg_begin_scene());
+    seam_square();
+    kvg_scene * square = KVG_NULL;
+    ok(kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &square));
+    ok(kvg_end_frame());
+    TEST_ASSERT_LESS_THAN_FLOAT(0.8f, seam_scene_least(square, kvg_false));
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.99f, seam_scene_least(square, kvg_true));
+    kvg_scene_deinit_alloc(square, &mems_system_allocator);
+}
+
 void test_cpu_scene_relocates(void)
 {
     float * const before = render_cpu(scene_appended, 1u);
@@ -2920,6 +2971,7 @@ int main(void)
     RUN_TEST(test_cpu_caches);
     RUN_TEST(test_cpu_scene_matches_direct);
     RUN_TEST(test_cpu_scene_relocates);
+    RUN_TEST(test_cpu_exact_coverage);
     RUN_TEST(test_cpu_scenes_nest);
     RUN_TEST(test_cpu_scene_opacity);
     RUN_TEST(test_cpu_scene_errors);

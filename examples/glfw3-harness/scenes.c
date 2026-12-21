@@ -945,10 +945,14 @@ static void scene_colr_bitmaps(const float t)
     colr_bitmaps = kvg_false;
 }
 
+// turned, their abutting contours seam unless coverage is exact there
 static void scene_colr_turned(const float t)
 {
     colr_turn = 0.2f;
+    kvg_push_scope();
+    kvg_set_feature(kvg_feature_exact_coverage, kvg_true);
     scene_colr(t);
+    kvg_pop_scope();
     colr_turn = 0.0f;
 }
 
@@ -969,7 +973,7 @@ const harness_scene harness_scenes[] = {
     { "effects", "filter effects: morphology, color matrices, convolution, lighting", scene_effects },
     { "colr", "COLRv1 test glyphs (Google color-fonts), from their scenes", scene_colr },
     { "colr-bitmaps", "COLRv1 test glyphs from color atlas bitmaps (quarter pixel phases)", scene_colr_bitmaps },
-    { "colr-turned", "COLRv1 test glyphs turned: from their scenes", scene_colr_turned },
+    { "colr-turned", "COLRv1 test glyphs turned: from their scenes, coverage exact (no seams)", scene_colr_turned },
     { "layers", "layers: every mix and compose mode, opacity, color filters, path and rect clips", scene_layers },
     { "layers-mix", "layers: the mix modes", scene_layers_mix },
     { "layers-compose", "layers: the compose modes", scene_layers_compose },

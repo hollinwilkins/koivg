@@ -110,6 +110,7 @@ typedef struct strip_frame
     kvg_size alphas_n;
     kvg__bbox * clips;     // per coverage entry
     kvg_bool * even_odd;   // per coverage entry
+    kvg_bool * exact;      // per coverage entry (kvg_feature_exact_coverage)
 } strip_frame;
 
 static int compare_u64(const void * const a, const void * const b)
@@ -141,6 +142,7 @@ static void free_frame(strip_frame * const f)
     free(f->alphas);
     free(f->clips);
     free(f->even_odd);
+    free(f->exact);
 }
 
 static void scan_flatten_and_clip(void)
@@ -251,6 +253,8 @@ static strip_frame read_frame(const kvg__bump bump)
     kvg__style * const styles = read_back(b->styles, b->info.styles_n * sizeof(kvg__style));
     f.even_odd = malloc((f.draws_n > 0 ? f.draws_n : 1) * sizeof(kvg_bool));
     for (kvg_u32 i = 0; i < f.draws_n; i++) f.even_odd[i] = kvg__strip_even_odd(words, monoids, styles, i);
+    f.exact = malloc((f.draws_n > 0 ? f.draws_n : 1) * sizeof(kvg_bool));
+    for (kvg_u32 i = 0; i < f.draws_n; i++) f.exact[i] = kvg__strip_exact_coverage(words, monoids, styles, b->info.stroke_base, i);
     free(words);
     free(monoids);
     free(styles);
@@ -342,6 +346,66 @@ static kvg_u8 * reference_mask(const strip_frame * const f, const kvg_u32 c, con
     return mask;
 }
 
+// Supersampled coverage, independent of the analytic one: SUBROWS sub-rows a
+// pixel (at their centers), each covered exactly in x from the sorted
+// crossings of the entry's lines. Pixels where the winding varies by more
+// than one take (near enough) this rather than the analytic area.
+#define SUBROWS 64
+static kvg_u8 * subrow_mask(const strip_frame * const f, const kvg_u32 c, const kvg__bbox clip)
+{
+    const int width = clip.x1 - clip.x0;
+    const int height = clip.y1 - clip.y0;
+    kvg_u8 * const mask = calloc((size_t)(width > 0 && height > 0 ? width * height : 1), 1);
+    if (width <= 0 || height <= 0) return mask;
+    double * const cover = calloc((size_t)width, sizeof(double));
+    double * const xs = malloc((f->lines_n + 1u) * sizeof(double));
+    int * const ds = malloc((f->lines_n + 1u) * sizeof(int));
+    for (int y = 0; y < height; y++)
+    {
+        for (int x = 0; x < width; x++) cover[x] = 0.0;
+        for (int k = 0; k < SUBROWS; k++)
+        {
+            const double sy = clip.y0 + y + (k + 0.5) / SUBROWS;
+            int n = 0;
+            for (kvg_u32 i = 0; i < f->lines_n; i++)
+            {
+                const kvg__line l = f->lines[i];
+                if (l.coverage_index != c || l.p0.y == l.p1.y) continue;
+                const double top = fmin(l.p0.y, l.p1.y), bottom = fmax(l.p0.y, l.p1.y);
+                if (sy < top || sy >= bottom) continue;
+                const double t = (sy - l.p0.y) / ((double)l.p1.y - l.p0.y);
+                const double x = l.p0.x + t * ((double)l.p1.x - l.p0.x);
+                int j = n++;
+                for (; j > 0 && xs[j - 1] > x; j--)
+                {
+                    xs[j] = xs[j - 1];
+                    ds[j] = ds[j - 1];
+                }
+                xs[j] = x;
+                ds[j] = l.p0.y > l.p1.y ? 1 : -1;
+            }
+            int w = 0;
+            for (int j = 0; j < n; j++)
+            {
+                w += ds[j];
+                const int filled = f->even_odd[c] ? (w & 1) : w != 0;
+                if (!filled || j + 1 == n) continue;
+                const double a = fmax(xs[j], clip.x0), b = fmin(xs[j + 1], clip.x1);
+                for (int px = (int)floor(a); px < b && px < clip.x1; px++)
+                {
+                    if (px < clip.x0) continue;
+                    cover[px - clip.x0] += fmin(b, px + 1.0) - fmax(a, px);
+                }
+            }
+        }
+        for (int x = 0; x < width; x++) mask[y * width + x] = (kvg_u8)fmin(cover[x] / SUBROWS * 255.0 + 0.5, 255.0);
+    }
+    free(cover);
+    free(xs);
+    free(ds);
+    return mask;
+}
+
 /************** checks ****************/
 
 static kvg__bbox clip_in_texture(const kvg__bbox clip)
@@ -417,6 +481,7 @@ static kvg_u32 check_coverage(const strip_frame * const f, const kvg_u32 c)
     }
 
     kvg_u8 * const expected = reference_mask(f, c, clip);
+    kvg_u8 * const sampled = subrow_mask(f, c, clip);
     kvg_u32 wrong = 0;
     for (int y = 0; y < height; y++)
     {
@@ -424,10 +489,13 @@ static kvg_u32 check_coverage(const strip_frame * const f, const kvg_u32 c)
         {
             const int got = painted[y * width + x] < 0 ? 0 : painted[y * width + x];
             const int want = expected[y * width + x];
-            if (abs(got - want) <= TOLERANCE) continue;
+            // exact coverage: the supersampled reference's (to its own
+            // sampling); else area's
+            if (f->exact[c] ? abs(got - sampled[y * width + x]) <= TOLERANCE + 3 : abs(got - want) <= TOLERANCE) continue;
             if (wrong < 8)
             {
-                printf("%s: entry %u pixel %d, %d: %d, expected %d\n", backend_name, c, clip.x0 + x, clip.y0 + y, got, want);
+                printf("%s: entry %u pixel %d, %d: %d, expected %d (sampled %d)\n",
+                    backend_name, c, clip.x0 + x, clip.y0 + y, got, want, sampled[y * width + x]);
             }
             wrong++;
         }
@@ -436,6 +504,7 @@ static kvg_u32 check_coverage(const strip_frame * const f, const kvg_u32 c)
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, wrong, message);
 
     free(expected);
+    free(sampled);
     free(painted);
     return painted_n;
 }
@@ -555,8 +624,9 @@ void test_rectangles(void)
     free_frame(&f);
 }
 
-void test_fill_rules(void)
+static void fill_rules(const kvg_bool exact)
 {
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_feature(kvg_feature_exact_coverage, exact));
     fill_only(kvg_fill_non_zero);
     star(80.0f, 80.0f, 60.0f);
     fill_only(kvg_fill_even_odd);
@@ -584,6 +654,7 @@ void test_fill_rules(void)
     strip_frame f = strip_frame_run();
     TEST_ASSERT_FALSE(f.even_odd[0]);
     TEST_ASSERT_TRUE(f.even_odd[1]);
+    for (kvg_u32 c = 0; c < 4u; c++) TEST_ASSERT_EQUAL(exact, f.exact[c]);
     check_frame(&f);
 
     TEST_ASSERT_EQUAL_INT(255, painted_at(&f, 0, 80, 80));
@@ -594,8 +665,59 @@ void test_fill_rules(void)
     free_frame(&f);
 }
 
+void test_fill_rules(void)
+{
+    fill_rules(kvg_false);
+}
+
+void test_fill_rules_exact(void)
+{
+    fill_rules(kvg_true);
+}
+
+// A square as two triangles wound opposite ways, in one nonzero path: area
+// cancels along the diagonal they share (a seam), exact coverage doesn't.
+// Returns the least alpha along it.
+static int seam_least(const kvg_bool exact)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_feature(kvg_feature_exact_coverage, exact));
+    fill_only(kvg_fill_non_zero);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(20.3f, 20.6f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(220.3f, 20.6f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(220.3f, 220.6f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(20.3f, 20.6f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(20.3f, 220.6f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(220.3f, 220.6f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+    strip_frame f = strip_frame_run();
+    TEST_ASSERT_EQUAL(exact, f.exact[0]);
+    if (exact) check_frame(&f);
+    int least = 255;
+    for (int i = 30; i < 210; i++)
+    {
+        const int a = painted_at(&f, 0, (kvg_u32)i, (kvg_u32)i);
+        if (a < least) least = a;
+    }
+    free_frame(&f);
+    return least;
+}
+
+void test_seams(void)
+{
+    // area leaves a seam; exact coverage none
+    TEST_ASSERT_LESS_THAN_INT(200, seam_least(kvg_false));
+}
+
+void test_seams_exact(void)
+{
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(253, seam_least(kvg_true));
+}
+
 // curves, strokes over fills, and enough of them for many workgroups
-void test_scene(void)
+static void scene_circles(void)
 {
     const kvg_stroke stroke = { .width = 3.0f, .join = kvg_join_round, .start_cap = kvg_cap_round, .end_cap = kvg_cap_round, .miter_limit = 4.0f };
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&stroke));
@@ -610,6 +732,18 @@ void test_scene(void)
     printf("%s: scene: %u tiles, %u locations, %u strips\n", backend_name, bump.tiles, bump.locations, bump.strips);
     check_frame(&f);
     free_frame(&f);
+}
+
+void test_scene(void)
+{
+    scene_circles();
+}
+
+// the same with exact coverage: strokes' joins and caps overlap
+void test_scene_exact(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_feature(kvg_feature_exact_coverage, kvg_true));
+    scene_circles();
 }
 
 // a shape wider than a wide tile: strips split at every wide tile, and its
@@ -854,7 +988,11 @@ static void run_all(void)
     RUN_TEST(test_empty_frame);
     RUN_TEST(test_rectangles);
     RUN_TEST(test_fill_rules);
+    RUN_TEST(test_fill_rules_exact);
+    RUN_TEST(test_seams);
+    RUN_TEST(test_seams_exact);
     RUN_TEST(test_scene);
+    RUN_TEST(test_scene_exact);
     RUN_TEST(test_wide_shapes_split_at_wide_tiles);
     RUN_TEST(test_strips_stay_in_their_clip);
     RUN_TEST(test_viewport);

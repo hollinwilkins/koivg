@@ -984,12 +984,19 @@ typedef kvg_u32 kvg_cache_kind;
 //   its scene
 // - color_glyph_fallback_direct: a color glyph drawn from its paint each time
 //   when its scene can't be kept
+// And for paths (and scenes, as they're drawn):
+// - exact_coverage: where a path's windings meet more than one apart in a
+//   pixel (abutting contours of opposite windings, overlaps), its coverage
+//   there exact rather than area (no seams where they meet). Costly where
+//   there are many such pixels (strokes' joins have them): for the paths
+//   that seam, such as a color glyph's.
 typedef enum kvg_feature_enum
 {
     kvg_feature_glyph_fallback_wind = 1u << 0,
     kvg_feature_glyph_fallback_path = 1u << 1,
     kvg_feature_color_glyph_bitmaps = 1u << 2,
     kvg_feature_color_glyph_fallback_direct = 1u << 3,
+    kvg_feature_exact_coverage = 1u << 4,
 } kvg_feature_enum;
 typedef kvg_u32 kvg_feature;
 
@@ -1945,6 +1952,8 @@ typedef struct kvg__draw_desc
 
     kvg_mix mix;
     float opacity;
+    // kvg_feature_exact_coverage
+    kvg_bool exact;
 } kvg__draw_desc;
 
 typedef struct kvg__layer_monoid
@@ -1993,6 +2002,8 @@ typedef struct kvg__bump
     kvg_u32 table;
     // coarse: the words of the blend stacks spilled past the registers
     kvg_u32 blend;
+    // the locations with pixels whose coverage is exact (strip exact's)
+    kvg_u32 exact;
 } kvg__bump;
 
 typedef enum kvg__bump_stage_enum
@@ -2015,6 +2026,7 @@ typedef enum kvg__bump_slot_enum
     kvg__bump_slot_ptcl = 5,
     kvg__bump_slot_table = 6,
     kvg__bump_slot_blend = 7,
+    kvg__bump_slot_exact = 8,
     kvg__bump_slot_n,
 } kvg__bump_slot_enum;
 
@@ -2134,6 +2146,34 @@ typedef struct kvg__strip_monoid
     kvg_u32 alphas;          // Σ locations with alpha columns (not analytic ones)
 } kvg__strip_monoid;
 
+// The winding at each of a tile's 16 sub-rows (4 a pixel row), a signed byte
+// each, for exact coverage (scanned only in frames with it): reset at a row's
+// start.
+typedef struct kvg__strip_sub_monoid
+{
+    kvg_u32 reset;
+    kvg_u32 sub0;
+    kvg_u32 sub1;
+    kvg_u32 sub2;
+    kvg_u32 sub3;
+} kvg__strip_sub_monoid;
+
+// A tile's crossings on its 16 sub-rows (sample y = row + (k + 0.5) / 4):
+// those left of it (its draw's first column only; signed bytes, a sub-row
+// each), and in each pixel a byte (sub-row * 4 + pixel): the count (bits
+// 0-1: 0, 1, 2 the other way, 3 more, alike or tied), the leftmost's direction
+// (bit 2: up) and x in the pixel (bits 3-7, 1/32s). It tells strip alphas
+// which pixels area can't be trusted in. Owned: the crossings a tile further
+// left owns (in its total, so in the carry here).
+typedef struct kvg__strip_crossings
+{
+    kvg_u32 left[4];
+    kvg_u32 codes[16];
+    // the tile's crossings in total, a sub-row each (as the monoid's)
+    kvg_u32 sub[4];
+    kvg_u32 owned[4];
+} kvg__strip_crossings;
+
 typedef struct kvg__strip_span
 {
     kvg_u32 first;           // first location (written by it)
@@ -2150,6 +2190,7 @@ typedef enum kvg__dispatch_slot_enum
     kvg__dispatch_slot_locations_scan = 4,
     kvg__dispatch_slot_spans = 5,
     kvg__dispatch_slot_spans_scan = 6,
+    kvg__dispatch_slot_exact = 7,
     kvg__dispatch_slot_n,
 } kvg__dispatch_slot_enum;
 
@@ -2182,6 +2223,9 @@ typedef enum kvg__style_fill_kind_enum
     kvg__style_fill_kind_non_zero = 0,
     kvg__style_fill_kind_even_odd = 0x40000000u,
 } kvg__style_fill_kind_enum;
+
+// a fill's or stroke's: kvg_feature_exact_coverage
+#define KVG__STYLE_EXACT 0x00010000u
 
 typedef enum kvg__style_join_enum
 {
@@ -2970,6 +3014,12 @@ typedef struct kvg__frame_info
     kvg_u32 mask_height;
     kvg_u32 atlas_width;
     kvg_u32 atlas_height;
+    // any draw's coverage exact where its windings meet (a style with
+    // KVG__STYLE_EXACT): else the strips skip what that needs
+    kvg_u32 exact;
+    kvg_u32 pad0;
+    kvg_u32 pad1;
+    kvg_u32 pad2;
 } kvg__frame_info;
 
 typedef char kvg__frame_info_size_check[sizeof(kvg__frame_info) % 16 == 0 ? 1 : -1];
@@ -3053,6 +3103,13 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg__strip_monoid) strip_inputs;
     // each location's 16 pixel areas (column-major), from kvg__strip_locate
     koi_dptr(koi_f32_4) strip_areas;
+    koi_dptr(koi_u32_4) strip_crossings;
+    // the locations strip exact redoes (with pixels whose coverage is exact)
+    koi_dptr(kvg_u32) strip_exact;
+    // the sub-rows' windings' scan (exact coverage's)
+    koi_dptr(kvg__strip_sub_monoid) strip_sub_inputs;
+    koi_dptr(kvg__strip_sub_monoid) strip_sub_monoids;
+    koi_dptr(kvg__strip_sub_monoid) strip_sub_reduced;
     koi_dptr(kvg__strip_monoid) strip_monoids;
     koi_dptr(kvg__strip_monoid) strip_reduced;
     koi_dptr(kvg__strip_span) strip_spans;
@@ -3670,12 +3727,14 @@ static kvg_result kvg__encoder_init(
 
 static kvg_result kvg__encoder_push_fill_style(
     kvg_encoder * encoder,
+    kvg_bool exact,
     kvg_fill_kind kind,
     kvg_bool * pushed
 );
 
 static kvg_result kvg__encoder_push_stroke_style(
     kvg_encoder * encoder,
+    kvg_bool exact,
     const kvg_stroke * stroke,
     kvg_bool * pushed
 );
@@ -5611,6 +5670,7 @@ static kvg_result kvg__api_end_dashed_path(
                 .fill_brush_transform = brush_transform,
                 .mix = mix,
                 .opacity = draw_opacity,
+                .exact = (scope->features & kvg_feature_exact_coverage) != 0u,
             }
         ));
         if (builder->tags != &builder->own_tags) api->encoder.paths_n++;
@@ -5633,6 +5693,7 @@ static kvg_result kvg__api_end_dashed_path(
                 .stroke_brush_transform = brush_transform,
                 .mix = mix,
                 .opacity = draw_opacity,
+                .exact = (scope->features & kvg_feature_exact_coverage) != 0u,
             }
         ));
         KVG_TRY_GUARD(api, kvg__encoder_push_path(&api->encoder, dashes->tags, dashes->points));
@@ -5695,6 +5756,7 @@ static kvg_result kvg__api_end_path(kvg_api * const api)
             .stroke_brush_transform = &brush_transform,
             .mix = scope->object_mix,
             .opacity = scope->object_opacity,
+            .exact = (scope->features & kvg_feature_exact_coverage) != 0u,
         }
     ));
 
@@ -6671,12 +6733,14 @@ static kvg_result kvg__encoder_init(
 
 static kvg_result kvg__encoder_push_fill_style(
     kvg_encoder * const encoder,
+    const kvg_bool exact,
     const kvg_fill_kind kind,
     kvg_bool * const pushed
 )
 {
     const kvg__style * const last_style = kvg__styles_get_last(&encoder->fill_styles);
-    const kvg__style style = kvg__style_from_fill(kind);
+    kvg__style style = kvg__style_from_fill(kind);
+    if (exact) style.flags |= KVG__STYLE_EXACT;
 
     if (
         last_style != KVG_NULL &&
@@ -6698,12 +6762,14 @@ static kvg_result kvg__encoder_push_fill_style(
 
 static kvg_result kvg__encoder_push_stroke_style(
     kvg_encoder * const encoder,
+    const kvg_bool exact,
     const kvg_stroke * const stroke,
     kvg_bool * const pushed
 )
 {
     const kvg__style * const last_style = kvg__styles_get_last(&encoder->stroke_styles);
-    const kvg__style style = kvg__style_from_stroke(stroke);
+    kvg__style style = kvg__style_from_stroke(stroke);
+    if (exact) style.flags |= KVG__STYLE_EXACT;
 
     if (
         last_style != KVG_NULL &&
@@ -7450,14 +7516,15 @@ static kvg_result kvg__encoder_end_layer(kvg_encoder * const encoder)
 static kvg_result kvg__encoder_begin_clip_path(
     kvg_encoder * const encoder,
     const kvg_transform * const transform,
-    const kvg_fill_kind fill
+    const kvg_fill_kind fill,
+    const kvg_bool exact
 )
 {
     KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len);
     kvg_bool pushed_transform;
     KVG_TRY(kvg__encoder_push_transform(encoder, transform, &pushed_transform));
     kvg_bool pushed_style;
-    KVG_TRY(kvg__encoder_push_fill_style(encoder, fill, &pushed_style));
+    KVG_TRY(kvg__encoder_push_fill_style(encoder, exact, fill, &pushed_style));
     kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(&encoder->coverage_tags, &encoder->allocator);
     if (coverage_tag == KVG_NULL) return kvg_alloc;
     *coverage_tag = kvg__coverage_tag_path |
@@ -7504,6 +7571,7 @@ static kvg_result kvg__encoder_draw(
         kvg_bool pushed_style;
         KVG_TRY(kvg__encoder_push_fill_style(
             encoder,
+            desc->exact,
             desc->fill,
             &pushed_style
         ));
@@ -7536,6 +7604,7 @@ static kvg_result kvg__encoder_draw(
         kvg_bool pushed_style;
         KVG_TRY(kvg__encoder_push_stroke_style(
             encoder,
+            desc->exact,
             desc->stroke,
             &pushed_style
         ));
@@ -13613,7 +13682,7 @@ static kvg_result kvg__api_end_clip_path(kvg_api * const api)
     kvg_transform transform = scope->transform;
     kvg__api_to_target(api, &transform);
     const kvg_fill_kind fill = scope->fill == kvg_fill_even_odd ? kvg_fill_even_odd : kvg_fill_non_zero;
-    KVG_TRY_GUARD(api, kvg__encoder_begin_clip_path(&api->encoder, &transform, fill));
+    KVG_TRY_GUARD(api, kvg__encoder_begin_clip_path(&api->encoder, &transform, fill, (scope->features & kvg_feature_exact_coverage) != 0u));
     KVG_TRY_GUARD(api, kvg__path_builder_finish(&api->path_builder));
     KVG_TRY_GUARD(api, kvg__encoder_push_path(&api->encoder, api->path_builder.tags, api->path_builder.points));
     kvg_bounds bounds = { { INFINITY, INFINITY }, { -INFINITY, -INFINITY } };
@@ -14134,12 +14203,15 @@ static kvg_result kvg__encoder_append_scene(
             if (c == KVG_NULL) return kvg_alloc;
             *c = coverage[i];
         }
+        // exact coverage as where it's drawn has it
+        const kvg_u32 exact = (kvg__api_get_current_scope()->features & kvg_feature_exact_coverage) != 0u ? KVG__STYLE_EXACT : 0u;
         const kvg__style * const fills = (const kvg__style *)kvg__scene_items(scene, kvg__scene_fill_styles);
         for (kvg_size i = 0; i < scene->fill_styles.len; i++)
         {
             kvg__style * const st = kvg__styles_append_alloc(&e->fill_styles, &e->allocator);
             if (st == KVG_NULL) return kvg_alloc;
             *st = fills[i];
+            st->flags = (st->flags & ~KVG__STYLE_EXACT) | exact;
         }
         const kvg__style * const strokes = (const kvg__style *)kvg__scene_items(scene, kvg__scene_stroke_styles);
         for (kvg_size i = 0; i < scene->stroke_styles.len; i++)
@@ -14147,6 +14219,7 @@ static kvg_result kvg__encoder_append_scene(
             kvg__style * const st = kvg__styles_append_alloc(&e->stroke_styles, &e->allocator);
             if (st == KVG_NULL) return kvg_alloc;
             *st = strokes[i];
+            st->flags = (st->flags & ~KVG__STYLE_EXACT) | exact;
         }
         const kvg_transform * const transforms = (const kvg_transform *)kvg__scene_items(scene, kvg__scene_transforms);
         for (kvg_size i = 0; i < scene->transforms.len; i++)
@@ -15605,6 +15678,39 @@ __host__ __device__ static void kvg__tile_emit(
     }
 }
 
+typedef struct kvg__row_span
+{
+    float left;
+    float right;
+} kvg__row_span;
+
+// a line's x extent (tile units) in tile row y, as the tile walk has it
+__host__ __device__ static kvg__row_span kvg__tile_row_span(const kvg__line line, const unsigned y)
+{
+    const float p0_x = line.p0.x / (float)KVG__TILE_WIDTH;
+    const float p0_y = line.p0.y / (float)KVG__TILE_HEIGHT;
+    const float p1_x = line.p1.x / (float)KVG__TILE_WIDTH;
+    const float p1_y = line.p1.y / (float)KVG__TILE_HEIGHT;
+    const float left_x = fminf(p0_x, p1_x);
+    const float right_x = fmaxf(p0_x, p1_x);
+    const kvg_bool p0_is_top = p0_y < p1_y;
+    const float top_y = p0_is_top ? p0_y : p1_y;
+    const float bottom_y = p0_is_top ? p1_y : p0_y;
+    kvg__row_span span;
+    span.left = left_x;
+    span.right = right_x;
+    if (left_x == right_x || p0_y == p1_y) return span;
+    const float x_slope = (p1_x - p0_x) / (p1_y - p0_y);
+    const float yf = (float)y;
+    const float row_top_y = fminf(fmaxf(top_y, yf), yf + 1.0f);
+    const float row_bottom_y = fminf(fmaxf(bottom_y, yf), yf + 1.0f);
+    const float row_top_x = p0_x + (row_top_y - p0_y) * x_slope;
+    const float row_bottom_x = p0_x + (row_bottom_y - p0_y) * x_slope;
+    span.left = fmaxf(fminf(row_top_x, row_bottom_x), left_x);
+    span.right = fminf(fmaxf(row_top_x, row_bottom_x), right_x);
+    return span;
+}
+
 __host__ __device__ static unsigned kvg__tile_walk(
     const kvg__line line,
     const unsigned line_i,
@@ -15654,24 +15760,12 @@ __host__ __device__ static unsigned kvg__tile_walk(
         return n;
     }
 
-    const kvg_bool horizontal = p0_y == p1_y;
-    const float x_slope = horizontal ? 0.0f : (p1_x - p0_x) / (p1_y - p0_y);
-
     for (unsigned y = y_top; y < y_bottom; y++)
     {
         const float yf = (float)y;
-
-        float row_left_x = left_x;
-        float row_right_x = right_x;
-        if (!horizontal)
-        {
-            const float row_top_y = fminf(fmaxf(top_y, yf), yf + 1.0f);
-            const float row_bottom_y = fminf(fmaxf(bottom_y, yf), yf + 1.0f);
-            const float row_top_x = p0_x + (row_top_y - p0_y) * x_slope;
-            const float row_bottom_x = p0_x + (row_bottom_y - p0_y) * x_slope;
-            row_left_x = fmaxf(fminf(row_top_x, row_bottom_x), left_x);
-            row_right_x = fminf(fmaxf(row_top_x, row_bottom_x), right_x);
-        }
+        const kvg__row_span span = kvg__tile_row_span(line, y);
+        const float row_left_x = span.left;
+        const float row_right_x = span.right;
 
         const unsigned x_start = (unsigned)fminf(fmaxf(x0f, row_left_x), x1f);
         const unsigned x_end = (unsigned)fmaxf(x0f, fminf(x1f, ceilf(row_right_x)));
@@ -16522,6 +16616,8 @@ void kvg__segsort_block_merge(
 /************** GPU: STRIPS ****************/
 
 #define KVG__STRIP_WG 256u
+// strip exact's: a location a workgroup, an invocation a pixel's band
+#define KVG__STRIP_EXACT_WG 64u
 #define KVG__WIDE_TILE_WIDTH 256u
 #define KVG__WIDE_TILE_TILES (KVG__WIDE_TILE_WIDTH / KVG__TILE_WIDTH)
 #define KVG__STRIP_STEEP 1e30f
@@ -16532,6 +16628,13 @@ typedef struct kvg__strip_cell
     float acc[4];
     int winding;
 } kvg__strip_cell;
+
+
+// 4 signed bytes added lane by lane (wrapping)
+__host__ __device__ static unsigned kvg__bytes_add(const unsigned a, const unsigned b)
+{
+    return ((a & 0x7f7f7f7fu) + (b & 0x7f7f7f7fu)) ^ ((a ^ b) & 0x80808080u);
+}
 
 __host__ __device__ static kvg__strip_monoid kvg__strip_monoid_identity(void)
 {
@@ -16577,6 +16680,46 @@ __host__ __device__ static kvg__strip_monoid kvg__strip_monoid_from_input(const 
 #define KOI_ALGO_FROM_INPUT kvg__strip_monoid_from_input
 #include "koi_algo.h"
 
+__host__ __device__ static kvg__strip_sub_monoid kvg__strip_sub_monoid_identity(void)
+{
+    kvg__strip_sub_monoid m;
+    m.reset = 0u;
+    m.sub0 = 0u;
+    m.sub1 = 0u;
+    m.sub2 = 0u;
+    m.sub3 = 0u;
+    return m;
+}
+
+__host__ __device__ static kvg__strip_sub_monoid kvg__strip_sub_monoid_combine(const kvg__strip_sub_monoid a, const kvg__strip_sub_monoid b)
+{
+    const kvg_bool reset = b.reset != 0u;
+    kvg__strip_sub_monoid m;
+    m.reset = a.reset | b.reset;
+    m.sub0 = reset ? b.sub0 : kvg__bytes_add(a.sub0, b.sub0);
+    m.sub1 = reset ? b.sub1 : kvg__bytes_add(a.sub1, b.sub1);
+    m.sub2 = reset ? b.sub2 : kvg__bytes_add(a.sub2, b.sub2);
+    m.sub3 = reset ? b.sub3 : kvg__bytes_add(a.sub3, b.sub3);
+    return m;
+}
+
+__host__ __device__ static kvg__strip_sub_monoid kvg__strip_sub_monoid_from_input(const kvg__strip_sub_monoid input, const unsigned index)
+{
+    (void)index;
+    return input;
+}
+
+#define KOI_ALGO_PREFIX_SUM_DECLARATION
+#define KOI_ALGO_PREFIX_SUM_IMPLEMENTATION
+#define KOI_ALGO_STATIC
+#define KOI_ALGO_NAME kvg__strip_sub_scan
+#define KOI_ALGO_INPUT kvg__strip_sub_monoid
+#define KOI_ALGO_MONOID kvg__strip_sub_monoid
+#define KOI_ALGO_IDENTITY kvg__strip_sub_monoid_identity
+#define KOI_ALGO_COMBINE kvg__strip_sub_monoid_combine
+#define KOI_ALGO_FROM_INPUT kvg__strip_sub_monoid_from_input
+#include "koi_algo.h"
+
 __host__ __device__ static kvg_bool kvg__tile_same_location(const kvg__tile a, const kvg__tile b)
 {
     return a.coverage_index == b.coverage_index && a.xy == b.xy;
@@ -16606,6 +16749,24 @@ __host__ __device__ static kvg_bool kvg__strip_even_odd(
     return (styles[cm.fill_style_index - 1u].flags & kvg__style_fill_kind_even_odd) != 0u;
 }
 
+// whether an entry's coverage is exact where its windings meet (its fill's or
+// stroke's style: kvg_feature_exact_coverage)
+__host__ __device__ static kvg_bool kvg__strip_exact_coverage(
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const kvg__style * const styles,
+    const unsigned stroke_base,
+    const unsigned coverage_i
+)
+{
+    const kvg__coverage_monoid cm = kvg__coverage_tag_prefix_tag_monoid_inclusive(coverage_tag_words, coverage_monoids, coverage_i);
+    if ((kvg__tag_byte(coverage_tag_words, coverage_i) & kvg__coverage_tag_stroke) != 0u)
+    {
+        return cm.stroke_style_index != 0u && (styles[stroke_base + cm.stroke_style_index - 1u].flags & KVG__STYLE_EXACT) != 0u;
+    }
+    return cm.fill_style_index != 0u && (styles[cm.fill_style_index - 1u].flags & KVG__STYLE_EXACT) != 0u;
+}
+
 __host__ __device__ static kvg_bool kvg__strip_fills(const int winding, const kvg_bool even_odd)
 {
     return even_odd ? (winding & 1) != 0 : winding != 0;
@@ -16616,6 +16777,438 @@ __host__ __device__ static unsigned kvg__strip_alpha(const float area, const kvg
     float coverage = fabsf(area);
     if (even_odd) coverage = fabsf(area - 2.0f * floorf(area * 0.5f + 0.5f));
     return (unsigned)fminf(coverage * 255.0f + 0.5f, 255.0f);
+}
+
+// a word's signed byte lane, and the word with delta added to it (wrapping)
+__host__ __device__ static int kvg__byte_of(const unsigned word, const unsigned lane)
+{
+    return ((int)(word << (24u - 8u * lane))) >> 24;
+}
+
+__host__ __device__ static unsigned kvg__byte_plus(const unsigned word, const unsigned lane, const int delta)
+{
+    const unsigned shift = 8u * lane;
+    const unsigned b = ((word >> shift) + (unsigned)delta) & 0xffu;
+    return (word & ~(0xffu << shift)) | (b << shift);
+}
+
+__host__ __device__ static unsigned kvg__crossing_code(const kvg__strip_crossings * const c, const unsigned i)
+{
+    return (c->codes[i >> 2u] >> (8u * (i & 3u))) & 0xffu;
+}
+
+// A line as its crossings of a tile row's sub-rows want it: from its ends as
+// they are (not tile-relative), so every tile in the row has its crossings
+// alike, and the tiles the walk gave it in the row (tile units).
+typedef struct kvg__crossing_line
+{
+    float top_x;
+    float top_y;
+    float x_per_y;
+    float first;
+    float last;
+} kvg__crossing_line;
+
+__host__ __device__ static kvg__crossing_line kvg__crossing_line_of(const kvg__line line, const unsigned tile_y)
+{
+    const kvg_bool up = line.p0.y > line.p1.y;
+    kvg__crossing_line c;
+    c.top_x = up ? line.p1.x : line.p0.x;
+    c.top_y = up ? line.p1.y : line.p0.y;
+    const float bottom_x = up ? line.p0.x : line.p1.x, bottom_y = up ? line.p0.y : line.p1.y;
+    c.x_per_y = (bottom_x - c.top_x) / (bottom_y - c.top_y);
+    const kvg__row_span span = kvg__tile_row_span(line, tile_y);
+    c.first = floorf(span.left);
+    c.last = fmaxf(ceilf(span.right) - 1.0f, c.first);
+    return c;
+}
+
+// The line's crossing of y (in the tile's row), relative to the tile's left:
+// the tile the crossing falls in owns it, held to the tiles the walk gave the
+// line so some tile with it does; below 0 if a tile left of it owns it, 4 or
+// more if one right of it.
+__host__ __device__ static float kvg__crossing_x_of(const kvg__crossing_line c, const float y, const unsigned tile_x)
+{
+    const float x = c.top_x + (y - c.top_y) * c.x_per_y;
+    const float owner = fminf(fmaxf(floorf(x * (1.0f / (float)KVG__TILE_WIDTH)), c.first), c.last);
+    const float tile = (float)tile_x;
+    if (owner < tile) return -1.0f;
+    if (owner > tile) return (float)KVG__TILE_WIDTH;
+    return fminf(fmaxf(x - tile * (float)KVG__TILE_WIDTH, 0.0f), 3.99999976f);
+}
+
+__host__ __device__ static float kvg__crossing_x(const kvg__line line, const float y, const unsigned tile_x, const unsigned tile_y)
+{
+    return kvg__crossing_x_of(kvg__crossing_line_of(line, tile_y), y, tile_x);
+}
+
+// a line's crossings of the tile's sub-rows (tile-relative, pixels): each owned
+// by the pixel it falls in, or left of the tile in the draw's first column
+__host__ __device__ static void kvg__strip_add_crossings(
+    kvg__strip_crossings * const c,
+    const kvg__line line,
+    const unsigned tile_x,
+    const unsigned tile_y,
+    const kvg_bool first_column
+)
+{
+    const float left = (float)(tile_x * KVG__TILE_WIDTH);
+    const float top = (float)(tile_y * KVG__TILE_HEIGHT);
+    const float p0_x = line.p0.x - left, p0_y = line.p0.y - top;
+    const float p1_x = line.p1.x - left, p1_y = line.p1.y - top;
+    if (p0_y == p1_y) return;
+    const kvg_bool up = p0_y > p1_y;
+    const int d = up ? 1 : -1;
+    const float top_y = up ? p1_y : p0_y, top_x = up ? p1_x : p0_x;
+    const float bottom_y = up ? p0_y : p1_y;
+    (void)top_x;
+    const kvg__crossing_line cl = kvg__crossing_line_of(line, tile_y);
+    // a tile right of this one owns them all
+    if (cl.first > (float)tile_x) return;
+    const unsigned first = top_y > 0.0f ? (unsigned)fminf(fmaxf(top_y * 4.0f - 0.5f, 0.0f), 16.0f) : 0u;
+    for (unsigned k = first; k < 16u; k++)
+    {
+        const float y = 0.25f * (float)k + 0.125f;
+        if (y >= bottom_y) break;
+        if (y < top_y) continue;
+        const float x = kvg__crossing_x_of(cl, top + y, tile_x);
+        if (x < 0.0f)
+        {
+            if (!first_column)
+            {
+                c->owned[k >> 2u] = kvg__byte_plus(c->owned[k >> 2u], k & 3u, d);
+                continue;
+            }
+            c->left[k >> 2u] = kvg__byte_plus(c->left[k >> 2u], k & 3u, d);
+            c->sub[k >> 2u] = kvg__byte_plus(c->sub[k >> 2u], k & 3u, d);
+            continue;
+        }
+        if (x >= 4.0f) continue;
+        const unsigned px = (unsigned)x;
+        const unsigned i = k * 4u + px;
+        const unsigned code = kvg__crossing_code(c, i);
+        const unsigned count = code & 3u;
+        const unsigned up_bit = up ? 4u : 0u;
+        const unsigned xq = (unsigned)fminf((x - (float)px) * 32.0f, 31.0f);
+        const unsigned old_xq = code >> 3u;
+        unsigned next;
+        if (count == 0u) next = 1u | up_bit | (xq << 3u);
+        else if (count == 1u && (code & 4u) != up_bit && xq != old_xq) next = xq < old_xq ? 2u | up_bit | (xq << 3u) : 2u | (code & 0xfcu);
+        else next = 3u;
+        c->codes[i >> 2u] = (c->codes[i >> 2u] & ~(0xffu << (8u * (i & 3u)))) | (next << (8u * (i & 3u)));
+        c->sub[k >> 2u] = kvg__byte_plus(c->sub[k >> 2u], k & 3u, d);
+    }
+}
+
+__host__ __device__ static float kvg__clamp01(const float u)
+{
+    return fminf(fmaxf(u, 0.0f), 1.0f);
+}
+
+// the antiderivative of clamp(u, 0, 1)
+__host__ __device__ static float kvg__clamp01_integral(const float u)
+{
+    return u <= 0.0f ? 0.0f : u <= 1.0f ? 0.5f * u * u : u - 0.5f;
+}
+
+// the mean of clamp(u, 0, 1) for u linear from u0 to u1
+__host__ __device__ static float kvg__clamp01_mean(const float u0, const float u1)
+{
+    const float lo = fminf(u0, u1), hi = fmaxf(u0, u1);
+    if (hi - lo < 1.0e-3f) return kvg__clamp01(0.5f * (lo + hi));
+    return (kvg__clamp01_integral(hi) - kvg__clamp01_integral(lo)) / (hi - lo);
+}
+
+// A pixel's coverage over slab [s0, s1) of a band: the lines crossing the slab,
+// in order at its center, each with its area left of it in the pixel over the
+// slab. w is the winding at the tile's left at yc (the band's center) but for
+// the tile's lines; each adds its side of the tile's left at the slab's center
+// (held to its ends), less its side at yc if it isn't there (that of the line
+// it joins, which then adds it), and horizontal ones crossing the tile's left
+// between. Decided here alone, so alike for every use.
+// Below 0 where more lines cross it than it holds.
+__host__ __device__ static float kvg__strip_exact_slab(
+    const kvg__tile * const tiles,
+    const kvg__line * const lines,
+    const unsigned i,
+    const unsigned end,
+    const unsigned tile_x,
+    const unsigned tile_y,
+    const float yc,
+    const float s0,
+    const float s1,
+    const float fx,
+    int w,
+    const kvg_bool even_odd
+)
+{
+    // (more lines than this in the pixel over the slab: its area instead)
+    float xs[8], as[8];
+    int ds[8];
+    unsigned n = 0u;
+    const float y = 0.5f * (s0 + s1);
+    const float left = (float)(tile_x * KVG__TILE_WIDTH);
+    const float top = (float)(tile_y * KVG__TILE_HEIGHT);
+    for (unsigned j = i; j < end; j++)
+    {
+        const kvg__line line = lines[kvg__tile_line_index(tiles[j].line)];
+        const float p0_x = line.p0.x - left, p0_y = line.p0.y - top;
+        const float p1_x = line.p1.x - left, p1_y = line.p1.y - top;
+        if (p0_y == p1_y)
+        {
+            // across the tile's left between yc and y: the winding there
+            // changes over it (going down it, as the edge runs right)
+            if ((p0_x < 0.0f) != (p1_x < 0.0f) && (yc >= p0_y) != (y >= p0_y)) w += (y > yc ? 1 : -1) * (p1_x > p0_x ? 1 : -1);
+            continue;
+        }
+        const kvg_bool up = p0_y > p1_y;
+        const int d = up ? 1 : -1;
+        const float top_y = up ? p1_y : p0_y, top_x = up ? p1_x : p0_x;
+        const float bottom_y = up ? p0_y : p1_y, bottom_x = up ? p0_x : p1_x;
+        const float x_per_y = (bottom_x - top_x) / (bottom_y - top_y);
+        const kvg_bool at_c = yc >= top_y && yc < bottom_y, at_y = y >= top_y && y < bottom_y;
+        const float x = at_y ? kvg__crossing_x(line, top + y, tile_x, tile_y) : (y < top_y ? top_x : bottom_x);
+        if (x < 0.0f) w += d;
+        if (!at_c && (yc < top_y ? top_x : bottom_x) < 0.0f) w -= d;
+        if (!at_y) continue;
+        const float ya = fmaxf(s0, top_y), yb = fminf(s1, bottom_y);
+        const float ua = top_x + (ya - top_y) * x_per_y - fx;
+        const float ub = top_x + (yb - top_y) * x_per_y - fx;
+        // in order by where it is (x says only whose it is when not the
+        // tile's: lines left of it would tie)
+        const float at_x = top_x + (y - top_y) * x_per_y;
+        float a;
+        if (fmaxf(ua, ub) <= 0.0f) a = 0.0f;
+        else if (fminf(ua, ub) >= 1.0f) a = 1.0f;
+        else a = kvg__clamp01_mean(ua, ub);
+        // left of the pixel over the slab: the winding it starts with (those
+        // left of the tile are in w already)
+        if (a == 0.0f && x < fx)
+        {
+            if (x >= 0.0f) w += d;
+            continue;
+        }
+        if (a == 1.0f && x >= fx + 1.0f) continue;
+        if (x < 0.0f) w -= d;
+        // more than it holds: none (alike whatever order the lines come in)
+        if (n == 8u) return -1.0f;
+        unsigned at = n++;
+        while (at > 0u && xs[at - 1u] > at_x)
+        {
+            xs[at] = xs[at - 1u];
+            as[at] = as[at - 1u];
+            ds[at] = ds[at - 1u];
+            at--;
+        }
+        xs[at] = at_x;
+        as[at] = a;
+        ds[at] = d;
+    }
+    float covered = 0.0f;
+    float from = 0.0f;
+    for (unsigned m = 0u; m < n; m++)
+    {
+        if (kvg__strip_fills(w, even_odd)) covered += as[m] - from;
+        w += ds[m];
+        from = as[m];
+    }
+    if (kvg__strip_fills(w, even_odd)) covered += 1.0f - from;
+    return kvg__clamp01(covered);
+}
+
+// A pixel's coverage on sub-row band k (a quarter pixel high), w the winding
+// at the tile's left at the band's center but for the tile's lines: split into
+// slabs where lines end in it and where those in the pixel over it cross, each
+// then exact. Below 0 where there are more of those than it holds.
+__host__ __device__ static float kvg__strip_exact_row(
+    const kvg__tile * const tiles,
+    const kvg__line * const lines,
+    const unsigned i,
+    const unsigned end,
+    const unsigned tile_x,
+    const unsigned tile_y,
+    const unsigned k,
+    const unsigned px,
+    const int w,
+    const kvg_bool even_odd
+)
+{
+    const float left = (float)(tile_x * KVG__TILE_WIDTH);
+    const float top = (float)(tile_y * KVG__TILE_HEIGHT);
+    const float b0 = 0.25f * (float)k, b1 = b0 + 0.25f;
+    const float fx = (float)px;
+    // the lines in the pixel over the band: top, bottom, x at top, x per y
+    float ty[8], by[8], tx[8], sx[8];
+    unsigned m = 0u;
+    float ys[16];
+    unsigned n = 2u;
+    ys[0] = b0;
+    ys[1] = b1;
+    for (unsigned j = i; j < end; j++)
+    {
+        const kvg__line line = lines[kvg__tile_line_index(tiles[j].line)];
+        const float p0_x = line.p0.x - left, p0_y = line.p0.y - top;
+        const float p1_x = line.p1.x - left, p1_y = line.p1.y - top;
+        if (p0_y == p1_y) continue;
+        const kvg_bool up = p0_y > p1_y;
+        const float top_y = up ? p1_y : p0_y, top_x = up ? p1_x : p0_x;
+        const float bottom_y = up ? p0_y : p1_y, bottom_x = up ? p0_x : p1_x;
+        const float ya = fmaxf(b0, top_y), yb = fminf(b1, bottom_y);
+        if (ya >= yb) continue;
+        const float x_per_y = (bottom_x - top_x) / (bottom_y - top_y);
+        const float xa = top_x + (ya - top_y) * x_per_y, xb = top_x + (yb - top_y) * x_per_y;
+        if (fmaxf(xa, xb) <= fx || fminf(xa, xb) >= fx + 1.0f) continue;
+        if (m == 8u) return -1.0f;
+        ty[m] = top_y;
+        by[m] = bottom_y;
+        tx[m] = top_x;
+        sx[m] = x_per_y;
+        m++;
+    }
+    // where lines in the tile end (in the pixel or left of it, moving the
+    // winding there)
+    for (unsigned j = i; j < end; j++)
+    {
+        const kvg__line line = lines[kvg__tile_line_index(tiles[j].line)];
+        if (fminf(line.p0.x, line.p1.x) - left >= fx + 1.0f) continue;
+        for (unsigned e = 0u; e < 2u; e++)
+        {
+            const float ey = (e == 0u ? line.p0.y : line.p1.y) - top;
+            if (ey <= b0 || ey >= b1) continue;
+            if (n == 16u) return -1.0f;
+            unsigned at = n++;
+            while (ys[at - 1u] > ey)
+            {
+                ys[at] = ys[at - 1u];
+                at--;
+            }
+            ys[at] = ey;
+        }
+    }
+    for (unsigned a = 0u; a < m; a++)
+    {
+        // where it crosses another (in the pixel or not: their order there is
+        // the one in it)
+        for (unsigned b = a + 1u; b < m; b++)
+        {
+            if (sx[a] == sx[b]) continue;
+            const float ey = (tx[b] - tx[a] + ty[a] * sx[a] - ty[b] * sx[b]) / (sx[a] - sx[b]);
+            if (!(ey > b0 && ey < b1) || ey < fmaxf(ty[a], ty[b]) || ey > fminf(by[a], by[b])) continue;
+            if (n == 16u) return -1.0f;
+            unsigned at = n++;
+            while (ys[at - 1u] > ey)
+            {
+                ys[at] = ys[at - 1u];
+                at--;
+            }
+            ys[at] = ey;
+        }
+    }
+    float covered = 0.0f;
+    for (unsigned q = 0u; q + 1u < n; q++)
+    {
+        const float s0 = ys[q], s1 = ys[q + 1u];
+        if (s1 - s0 < 1.0e-5f) continue;
+        const float c = kvg__strip_exact_slab(tiles, lines, i, end, tile_x, tile_y, b0 + 0.125f, s0, s1, fx, w, even_odd);
+        if (c < 0.0f) return -1.0f;
+        covered += (s1 - s0) * c;
+    }
+    return covered * 4.0f;
+}
+
+// A tile's 4 alpha columns (a byte a row), from area (acc + area), and the
+// pixels (bit x * 4 + row) area can't be trusted in: where the winding takes
+// values more than one apart (as its sub-rows see it: the winding at the
+// tile's left plus the crossings before it), opposite or overlapping windings
+// meeting. kvg__strip_exact_words has those.
+__host__ __device__ static unsigned kvg__strip_words(
+    unsigned * const words,
+    const float * const acc,
+    const float * const area,
+    const unsigned * const carry,
+    const unsigned * const owned,
+    const kvg__strip_crossings * const c,
+    const kvg_bool even_odd
+)
+{
+    unsigned exact = 0u;
+    for (unsigned x = 0u; x < 4u; x++) words[x] = 0u;
+    for (unsigned r = 0u; r < 4u; r++)
+    {
+        // the winding at the tile's left as these crossings have it: the
+        // carry, less what of it the tile's own lines made (as the cells had
+        // it), plus those as they are here
+        int w[4];
+        for (unsigned k = 0u; k < 4u; k++)
+        {
+            w[k] = kvg__byte_of(carry[r], k) - kvg__byte_of(owned[r], k) + kvg__byte_of(c->left[r], k) + kvg__byte_of(c->owned[r], k);
+        }
+        // w is the winding before pixel x until a pixel with more crossings
+        kvg_bool known = kvg_true;
+        for (unsigned x = 0u; x < 4u; x++)
+        {
+            int lo = w[0], hi = w[0];
+            kvg_bool complex = !known;
+            for (unsigned k = 0u; k < 4u; k++)
+            {
+                const unsigned code = kvg__crossing_code(c, (r * 4u + k) * 4u + x);
+                const int v = w[k];
+                lo = v < lo ? v : lo;
+                hi = v > hi ? v : hi;
+                if ((code & 3u) == 3u) complex = kvg_true;
+                else if ((code & 3u) != 0u)
+                {
+                    const int v2 = v + ((code & 4u) != 0u ? 1 : -1);
+                    lo = v2 < lo ? v2 : lo;
+                    hi = v2 > hi ? v2 : hi;
+                }
+            }
+            if (complex || hi - lo > 1) exact |= 1u << (x * 4u + r);
+            words[x] |= kvg__strip_alpha(acc[r] + area[x * 4u + r], even_odd) << (8u * r);
+            for (unsigned k = 0u; k < 4u; k++)
+            {
+                const unsigned code = kvg__crossing_code(c, (r * 4u + k) * 4u + x);
+                if ((code & 3u) == 1u) w[k] += (code & 4u) != 0u ? 1 : -1;
+                else if ((code & 3u) == 3u) known = kvg_false;
+            }
+        }
+    }
+    return exact;
+}
+
+// The exact pixels' coverage (as kvg__strip_words gives them) into words: the
+// mean of their sub-row bands', each exact (kvg__strip_exact_row), as Skia's
+// analytic rasterizer has it where edges cross.
+__host__ __device__ static void kvg__strip_exact_words(
+    unsigned * const words,
+    const unsigned exact,
+    const unsigned * const carry,
+    const unsigned * const owned,
+    const kvg_bool even_odd,
+    const kvg__tile * const tiles,
+    const kvg__line * const lines,
+    const unsigned i,
+    const unsigned end,
+    const unsigned tile_x,
+    const unsigned tile_y
+)
+{
+    for (unsigned p = 0u; p < 16u; p++)
+    {
+        if ((exact & (1u << p)) == 0u) continue;
+        const unsigned x = p >> 2u, r = p & 3u;
+        float covered = 0.0f;
+        for (unsigned k = 0u; k < 4u && covered >= 0.0f; k++)
+        {
+            const int base = kvg__byte_of(carry[r], k) - kvg__byte_of(owned[r], k);
+            const float c = kvg__strip_exact_row(tiles, lines, i, end, tile_x, tile_y, r * 4u + k, x, base, even_odd);
+            covered = c < 0.0f ? -1.0f : covered + c;
+        }
+        // too many lines in it: its area as it is
+        if (covered < 0.0f) continue;
+        const unsigned alpha = (unsigned)fminf(covered * 0.25f * 255.0f + 0.5f, 255.0f);
+        words[x] = (words[x] & ~(0xffu << (8u * r))) | (alpha << (8u * r));
+    }
 }
 
 __host__ __device__ static void kvg__strip_add_line(
@@ -16702,29 +17295,33 @@ __host__ __device__ static void kvg__strip_add_line(
 
 __host__ __device__ static void kvg__strip_cell_build(
     kvg__strip_cell * const cell,
+    kvg__strip_crossings * const cross,
     const kvg__tile * const tiles,
     const kvg__line * const lines,
     const unsigned i,
     const unsigned end,
-    const kvg_bool first_column
+    const kvg_bool first_column,
+    const kvg_bool exact
 )
 {
     for (unsigned k = 0u; k < 16u; k++) cell->area[k] = 0.0f;
-    for (unsigned k = 0u; k < 4u; k++) cell->acc[k] = 0.0f;
+    for (unsigned k = 0u; k < 4u; k++)
+    {
+        cell->acc[k] = 0.0f;
+        cross->sub[k] = 0u;
+        cross->left[k] = 0u;
+        cross->owned[k] = 0u;
+    }
+    for (unsigned k = 0u; k < 16u; k++) cross->codes[k] = 0u;
     cell->winding = 0;
 
     const kvg__tile first = tiles[i];
     for (unsigned j = i; j < end; j++)
     {
         const kvg__tile tile = tiles[j];
-        kvg__strip_add_line(
-            cell,
-            lines[kvg__tile_line_index(tile.line)],
-            kvg__tile_x(first.xy),
-            kvg__tile_y(first.xy),
-            first_column,
-            kvg__tile_winding(tile.line)
-        );
+        const kvg__line line = lines[kvg__tile_line_index(tile.line)];
+        kvg__strip_add_line(cell, line, kvg__tile_x(first.xy), kvg__tile_y(first.xy), first_column, kvg__tile_winding(tile.line));
+        if (exact) kvg__strip_add_crossings(cross, line, kvg__tile_x(first.xy), kvg__tile_y(first.xy), first_column);
     }
 }
 
@@ -16829,6 +17426,8 @@ void kvg__strip_setup(
     }
     sizes[kvg__strip_size_tiles] = tiles_n + 1u;
     kvg__dispatch_write(dispatch, kvg__dispatch_slot_tiles, tiles_n + 1u);
+    // strip alphas counts them afresh each run (a stage rerun too)
+    atomic_store_explicit(&bump[kvg__bump_slot_exact], 0u, memory_order_relaxed);
 }
 
 __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
@@ -16876,27 +17475,41 @@ void kvg__strip_cells(
     const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const kvg__style * const styles,
     const unsigned * const sizes,
     const unsigned * const location_tiles,
     kvg__strip_monoid * const inputs,
-    koi_f32_4 * const areas
+    koi_f32_4 * const areas,
+    koi_u32_4 * const crossings,
+    kvg__strip_sub_monoid * const sub_inputs
 )
 {
     const unsigned l = koi_global_id.x;
     if (l >= sizes[kvg__strip_size_locations] - 1u) return;
     const unsigned i = location_tiles[l];
     const kvg__tile tile = tiles[i];
+    const kvg_bool frame_exact = info[0].exact != 0u;
     if (tile.line == KVG__TILE_ANALYTIC)
     {
         kvg__strip_monoid m = kvg__strip_monoid_identity();
         m.starts = 3u;
         inputs[l] = m;
+        if (frame_exact)
+        {
+            kvg__strip_sub_monoid sm = kvg__strip_sub_monoid_identity();
+            sm.reset = 1u;
+            sub_inputs[l] = sm;
+        }
         return;
     }
 
     const kvg__bbox clip = kvg__draw_clip_bounds(info[0], draw_clip_indices, layer_clips, tile.coverage_index);
     kvg__strip_cell cell;
-    kvg__strip_cell_build(&cell, tiles, lines, i, location_tiles[l + 1u], kvg__strip_first_column(tile, clip));
+    kvg__strip_crossings cross;
+    const kvg_bool exact = frame_exact && kvg__strip_exact_coverage(coverage_tag_words, coverage_monoids, styles, info[0].stroke_base, tile.coverage_index);
+    kvg__strip_cell_build(&cell, &cross, tiles, lines, i, location_tiles[l + 1u], kvg__strip_first_column(tile, clip), exact);
 
     const kvg_bool row_start = i == 0u || !kvg__tile_same_row(tiles[i - 1u], tile);
     const kvg_bool strip_start = i == 0u || kvg__strip_starts(tiles[i - 1u], tile);
@@ -16913,6 +17526,17 @@ void kvg__strip_cells(
     {
         areas[l * 4u + c] = koi_f32_4_make(cell.area[c * 4u], cell.area[c * 4u + 1u], cell.area[c * 4u + 2u], cell.area[c * 4u + 3u]);
     }
+    if (frame_exact)
+    {
+        kvg__strip_sub_monoid sm;
+        sm.reset = row_start ? 1u : 0u;
+        sm.sub0 = cross.sub[0];
+        sm.sub1 = cross.sub[1];
+        sm.sub2 = cross.sub[2];
+        sm.sub3 = cross.sub[3];
+        sub_inputs[l] = sm;
+    }
+    if (exact) crossings[l] = koi_u32_4_make(cross.owned[0], cross.owned[1], cross.owned[2], cross.owned[3]);
 }
 
 __compute__ koi_workgroup_size(1, 1, 1)
@@ -16923,6 +17547,7 @@ void kvg__strip_locations(
     const unsigned * const location_indices,
     unsigned * const location_tiles,
     kvg__strip_monoid * const inputs,
+    kvg__strip_sub_monoid * const sub_inputs,
     const unsigned locations_capacity
 )
 {
@@ -16937,8 +17562,177 @@ void kvg__strip_locations(
     }
     location_tiles[locations_n] = tiles_n;
     inputs[locations_n] = kvg__strip_monoid_identity();
+    sub_inputs[locations_n] = kvg__strip_sub_monoid_identity();
     sizes[kvg__strip_size_locations] = locations_n + 1u;
     kvg__dispatch_write(dispatch, kvg__dispatch_slot_locations, locations_n);
+}
+
+// A location's alpha columns by area alone, from its cell and the scan.
+__device__ static void kvg__strip_area_words(
+    unsigned * const words,
+    const koi_f32_4 * const areas,
+    const kvg__strip_monoid ex,
+    const unsigned l,
+    const kvg_bool row_start,
+    const kvg_bool even_odd
+)
+{
+    float acc[4];
+    acc[0] = row_start ? 0.0f : ex.acc0;
+    acc[1] = row_start ? 0.0f : ex.acc1;
+    acc[2] = row_start ? 0.0f : ex.acc2;
+    acc[3] = row_start ? 0.0f : ex.acc3;
+    for (unsigned c = 0u; c < 4u; c++)
+    {
+        const koi_f32_4 a = areas[l * 4u + c];
+        words[c] =
+            kvg__strip_alpha(acc[0] + a.x, even_odd) |
+            (kvg__strip_alpha(acc[1] + a.y, even_odd) << 8u) |
+            (kvg__strip_alpha(acc[2] + a.z, even_odd) << 16u) |
+            (kvg__strip_alpha(acc[3] + a.w, even_odd) << 24u);
+    }
+}
+
+// A location's alpha columns by area, from its cell and the scan, and its
+// exact pixels (kvg__strip_words); carry and owned for kvg__strip_exact_words.
+__device__ static unsigned kvg__strip_location_words(
+    unsigned * const words,
+    unsigned * const carry,
+    unsigned * const owned,
+    const kvg__tile * const tiles,
+    const kvg__line * const lines,
+    const koi_f32_4 * const areas,
+    const koi_u32_4 * const crossings,
+    const kvg__strip_monoid ex,
+    const kvg__strip_sub_monoid sub_ex,
+    const unsigned l,
+    const unsigned i,
+    const unsigned end,
+    const kvg_bool row_start,
+    const kvg_bool first_column,
+    const kvg_bool even_odd
+)
+{
+    const kvg__tile tile = tiles[i];
+    const unsigned x = kvg__tile_x(tile.xy);
+    float acc[4];
+    acc[0] = row_start ? 0.0f : ex.acc0;
+    acc[1] = row_start ? 0.0f : ex.acc1;
+    acc[2] = row_start ? 0.0f : ex.acc2;
+    acc[3] = row_start ? 0.0f : ex.acc3;
+    float area[16];
+    for (unsigned c = 0u; c < 4u; c++)
+    {
+        const koi_f32_4 a = areas[l * 4u + c];
+        area[c * 4u] = a.x;
+        area[c * 4u + 1u] = a.y;
+        area[c * 4u + 2u] = a.z;
+        area[c * 4u + 3u] = a.w;
+    }
+    carry[0] = row_start ? 0u : sub_ex.sub0;
+    carry[1] = row_start ? 0u : sub_ex.sub1;
+    carry[2] = row_start ? 0u : sub_ex.sub2;
+    carry[3] = row_start ? 0u : sub_ex.sub3;
+    // the crossings again (not kept: they'd cost more than the lines)
+    kvg__strip_crossings cross;
+    for (unsigned k = 0u; k < 4u; k++)
+    {
+        cross.left[k] = 0u;
+        cross.sub[k] = 0u;
+        cross.owned[k] = 0u;
+    }
+    for (unsigned k = 0u; k < 16u; k++) cross.codes[k] = 0u;
+    for (unsigned j = i; j < end; j++)
+    {
+        kvg__strip_add_crossings(&cross, lines[kvg__tile_line_index(tiles[j].line)], x, kvg__tile_y(tile.xy), first_column);
+    }
+    const koi_u32_4 o = crossings[l];
+    owned[0] = o.x;
+    owned[1] = o.y;
+    owned[2] = o.z;
+    owned[3] = o.w;
+    return kvg__strip_words(words, acc, area, carry, owned, &cross, even_odd);
+}
+
+// The locations strip alphas found exact pixels in, again with those: their
+// alpha columns rewritten whole. A location a workgroup (as many as a
+// dispatch has, then the next ones), each invocation one of its pixels' 4
+// bands, so a location's pixels' lines are walked side by side.
+__compute__ koi_workgroup_size(KVG__STRIP_EXACT_WG, 1, 1)
+void kvg__strip_exact(
+    const kvg__tile * const tiles,
+    const kvg__frame_info * const info,
+    const unsigned * const draw_clip_indices,
+    const kvg__bbox * const layer_clips,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    const kvg__style * const styles,
+    const unsigned * const location_tiles,
+    const koi_f32_4 * const areas,
+    const koi_u32_4 * const crossings,
+    const kvg__line * const lines,
+    const kvg__strip_monoid * const monoids,
+    const kvg__strip_sub_monoid * const sub_monoids,
+    __texture_format__(rgba32uint) koi_ustorage_texture2d alphas,
+    _Atomic unsigned * const bump,
+    const unsigned * const exact_locations,
+    const unsigned locations_capacity,
+    const unsigned alphas_capacity
+)
+{
+    __workgroup__ float bands[KVG__STRIP_EXACT_WG];
+    const unsigned t = koi_local_index;
+    const unsigned found = atomic_load_explicit(&bump[kvg__bump_slot_exact], memory_order_relaxed);
+    const unsigned exact_n = found < locations_capacity ? found : locations_capacity;
+    // the pixel (bit x * 4 + row, as kvg__strip_words has them) and band
+    const unsigned p = t >> 2u, k = t & 3u;
+    const unsigned px = p >> 2u, r = p & 3u;
+    for (unsigned q = koi_workgroup_id.x; q < exact_n; q += koi_num_workgroups.x)
+    {
+        const unsigned l = exact_locations[q];
+        const unsigned i = location_tiles[l];
+        const unsigned end = location_tiles[l + 1u];
+        const kvg__tile tile = tiles[i];
+        const kvg__strip_monoid ex = monoids[l];
+        const kvg__bbox clip = kvg__draw_clip_bounds(info[0], draw_clip_indices, layer_clips, tile.coverage_index);
+        const kvg_bool row_start = i == 0u || !kvg__tile_same_row(tiles[i - 1u], tile);
+        const kvg_bool even_odd = kvg__strip_even_odd(coverage_tag_words, coverage_monoids, styles, tile.coverage_index);
+        // (each invocation alike: cheaper than sharing it)
+        unsigned words[4], carry[4], owned[4];
+        const unsigned exact = kvg__strip_location_words(
+            words, carry, owned, tiles, lines, areas, crossings, ex, sub_monoids[l], l, i, end, row_start, kvg__strip_first_column(tile, clip), even_odd
+        );
+        float band = 0.0f;
+        if ((exact & (1u << p)) != 0u)
+        {
+            const int base = kvg__byte_of(carry[r], k) - kvg__byte_of(owned[r], k);
+            band = kvg__strip_exact_row(tiles, lines, i, end, kvg__tile_x(tile.xy), kvg__tile_y(tile.xy), r * 4u + k, px, base, even_odd);
+        }
+        bands[t] = band;
+        koi_workgroup_barrier();
+        if (t == 0u)
+        {
+            for (unsigned e = 0u; e < 16u; e++)
+            {
+                if ((exact & (1u << e)) == 0u) continue;
+                const float b0 = bands[e * 4u], b1 = bands[e * 4u + 1u], b2 = bands[e * 4u + 2u], b3 = bands[e * 4u + 3u];
+                // too many lines in it: its area as it is
+                if (b0 < 0.0f || b1 < 0.0f || b2 < 0.0f || b3 < 0.0f) continue;
+                const unsigned alpha = (unsigned)fminf((b0 + b1 + b2 + b3) * 0.25f * 255.0f + 0.5f, 255.0f);
+                const unsigned ex_x = e >> 2u, ex_r = e & 3u;
+                words[ex_x] = (words[ex_x] & ~(0xffu << (8u * ex_r))) | (alpha << (8u * ex_r));
+            }
+            if (ex.alphas < alphas_capacity)
+            {
+                koi_ustorage_texture2d_store(
+                    alphas,
+                    koi_i32_2_make((int)(ex.alphas & (KVG__ALPHAS_TEXTURE_WIDTH - 1u)), (int)(ex.alphas >> KVG__ALPHAS_TEXTURE_SHIFT)),
+                    koi_u32_4_make(words[0], words[1], words[2], words[3])
+                );
+            }
+        }
+        koi_workgroup_barrier();
+    }
 }
 
 __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
@@ -16954,9 +17748,15 @@ void kvg__strip_alphas(
     const unsigned * const location_tiles,
     const kvg__strip_monoid * const inputs,
     const koi_f32_4 * const areas,
+    const koi_u32_4 * const crossings,
+    const kvg__line * const lines,
     const kvg__strip_monoid * const monoids,
+    const kvg__strip_sub_monoid * const sub_monoids,
     __texture_format__(rgba32uint) koi_ustorage_texture2d alphas,
     kvg__strip_span * const spans,
+    _Atomic unsigned * const bump,
+    unsigned * const exact_locations,
+    const unsigned locations_capacity,
     const unsigned alphas_capacity
 )
 {
@@ -16981,22 +17781,16 @@ void kvg__strip_alphas(
     const kvg_bool row_start = i == 0u || !kvg__tile_same_row(tiles[i - 1u], tile);
     const kvg_bool strip_start = i == 0u || kvg__strip_starts(tiles[i - 1u], tile);
     const int winding = row_start ? 0 : ex.winding;
-    float acc[4];
-    acc[0] = row_start ? 0.0f : ex.acc0;
-    acc[1] = row_start ? 0.0f : ex.acc1;
-    acc[2] = row_start ? 0.0f : ex.acc2;
-    acc[3] = row_start ? 0.0f : ex.acc3;
-
     const kvg_bool even_odd = kvg__strip_even_odd(coverage_tag_words, coverage_monoids, styles, tile.coverage_index);
-    unsigned words[4];
-    for (unsigned c = 0u; c < 4u; c++)
+    unsigned words[4], carry[4], owned[4];
+    unsigned exact = 0u;
+    if (info[0].exact != 0u && kvg__strip_exact_coverage(coverage_tag_words, coverage_monoids, styles, info[0].stroke_base, tile.coverage_index))
     {
-        const koi_f32_4 a = areas[l * 4u + c];
-        words[c] = kvg__strip_alpha(acc[0] + a.x, even_odd) |
-            (kvg__strip_alpha(acc[1] + a.y, even_odd) << 8u) |
-            (kvg__strip_alpha(acc[2] + a.z, even_odd) << 16u) |
-            (kvg__strip_alpha(acc[3] + a.w, even_odd) << 24u);
+        exact = kvg__strip_location_words(
+            words, carry, owned, tiles, lines, areas, crossings, ex, sub_monoids[l], l, i, end, row_start, kvg__strip_first_column(tile, clip), even_odd
+        );
     }
+    else kvg__strip_area_words(words, areas, ex, l, row_start, even_odd);
     if (ex.alphas < alphas_capacity)
     {
         koi_ustorage_texture2d_store(
@@ -17004,6 +17798,13 @@ void kvg__strip_alphas(
             koi_i32_2_make((int)(ex.alphas & (KVG__ALPHAS_TEXTURE_WIDTH - 1u)), (int)(ex.alphas >> KVG__ALPHAS_TEXTURE_SHIFT)),
             koi_u32_4_make(words[0], words[1], words[2], words[3])
         );
+    }
+    // its exact pixels after, by strip exact: kept out of here, so this stays
+    // light where there are none
+    if (exact != 0u)
+    {
+        const unsigned q = atomic_fetch_add_explicit(&bump[kvg__bump_slot_exact], 1u, memory_order_relaxed);
+        if (q < locations_capacity) exact_locations[q] = l;
     }
 
     const unsigned strip_i = (ex.starts >> 1u) + (strip_start ? 1u : 0u) - 1u;
@@ -17042,6 +17843,12 @@ void kvg__strip_spans(
     counts[spans_n] = 0u;
     sizes[kvg__strip_size_spans] = spans_n + 1u;
     kvg__dispatch_write(dispatch, kvg__dispatch_slot_spans, spans_n);
+    // a workgroup a location, as many as a dispatch has (each then takes more)
+    const unsigned exact_n = atomic_load_explicit(&bump[kvg__bump_slot_exact], memory_order_relaxed);
+    const unsigned exact_groups = exact_n < locations_n ? exact_n : locations_n;
+    dispatch[kvg__dispatch_slot_exact * 3u] = exact_groups < KOI_ALGO_MAX_GROUPS ? exact_groups : KOI_ALGO_MAX_GROUPS;
+    dispatch[kvg__dispatch_slot_exact * 3u + 1u] = 1u;
+    dispatch[kvg__dispatch_slot_exact * 3u + 2u] = 1u;
 }
 
 __device__ static unsigned kvg__alpha_column(koi_utexture2d alphas, const unsigned column);
@@ -17249,6 +18056,11 @@ typedef struct kvg__strip_buffers
     koi_dptr(kvg_u32) location_tiles;
     koi_dptr(kvg__strip_monoid) inputs;
     koi_dptr(koi_f32_4) areas;
+    koi_dptr(koi_u32_4) crossings;
+    koi_dptr(kvg_u32) exact;
+    koi_dptr(kvg__strip_sub_monoid) sub_inputs;
+    koi_dptr(kvg__strip_sub_monoid) sub_monoids;
+    koi_dptr(kvg__strip_sub_monoid) sub_reduced;
     koi_dptr(kvg__strip_monoid) monoids;
     koi_dptr(kvg__strip_monoid) reduced;
     koi_dptr(kvg__strip_span) spans;
@@ -17268,6 +18080,7 @@ typedef struct kvg__strip_buffers
 
 static kvg_result kvg__strip_launch(
     const kvg__strip_buffers b,
+    const kvg_bool exact,
     const kvg_u32 tiles_capacity,
     const kvg_u32 locations_capacity,
     const kvg_u32 alphas_capacity,
@@ -17292,27 +18105,44 @@ static kvg_result kvg__strip_launch(
     ));
     KVG__STRIP_TRY(koi_launch(
         kvg__strip_locations, koi_dim3_make(1, 1, 1),
-        bump, (koi_dptr(void))b.dispatch, sizes, b.location_indices, b.location_tiles, b.inputs, locations_capacity
+        bump, (koi_dptr(void))b.dispatch, sizes, b.location_indices, b.location_tiles, b.inputs, b.sub_inputs, locations_capacity
     ));
     KVG__STRIP_TRY(koi_launch_indirect(
         kvg__strip_cells, b.dispatch + kvg__dispatch_slot_locations,
         b.tiles, b.lines, b.info, b.draw_clip_indices, b.layer_clips,
-        sizes, b.location_tiles, b.inputs, b.areas
+        b.coverage_tags, b.coverage_monoids, b.styles,
+        sizes, b.location_tiles, b.inputs, b.areas, b.crossings, b.sub_inputs
     ));
     KVG__STRIP_TRY(kvg__strip_scan_prefix_sum_indirect(
         b.inputs, b.reduced, b.monoids, locations_capacity + 1u,
         sizes + kvg__strip_size_locations, b.dispatch + kvg__dispatch_slot_locations_scan
     ));
+    // the sub-rows' windings, where a draw's coverage may be exact
+    if (exact)
+    {
+        KVG__STRIP_TRY(kvg__strip_sub_scan_prefix_sum_indirect(
+            b.sub_inputs, b.sub_reduced, b.sub_monoids, locations_capacity + 1u,
+            sizes + kvg__strip_size_locations, b.dispatch + kvg__dispatch_slot_locations_scan
+        ));
+    }
     KVG__STRIP_TRY(koi_launch_indirect(
         kvg__strip_alphas, b.dispatch + kvg__dispatch_slot_locations,
         b.tiles, b.info, b.draw_clip_indices, b.layer_clips,
         b.coverage_tags, b.coverage_monoids, b.styles,
         sizes, b.location_tiles, (koi_dptr(const kvg__strip_monoid))b.inputs, (koi_dptr(const koi_f32_4))b.areas,
-        b.monoids, b.alphas, b.spans, alphas_capacity
+        (koi_dptr(const koi_u32_4))b.crossings, (koi_dptr(const kvg__line))b.lines,
+        b.monoids, (koi_dptr(const kvg__strip_sub_monoid))b.sub_monoids, b.alphas, b.spans, bump, b.exact, locations_capacity, alphas_capacity
     ));
     KVG__STRIP_TRY(koi_launch(
         kvg__strip_spans, koi_dim3_make(1, 1, 1),
         bump, (koi_dptr(void))b.dispatch, sizes, b.monoids, b.counts, alphas_capacity
+    ));
+    KVG__STRIP_TRY(koi_launch_indirect(
+        kvg__strip_exact, b.dispatch + kvg__dispatch_slot_exact,
+        b.tiles, b.info, b.draw_clip_indices, b.layer_clips,
+        b.coverage_tags, b.coverage_monoids, b.styles, b.location_tiles,
+        (koi_dptr(const koi_f32_4))b.areas, (koi_dptr(const koi_u32_4))b.crossings, (koi_dptr(const kvg__line))b.lines,
+        b.monoids, (koi_dptr(const kvg__strip_sub_monoid))b.sub_monoids, b.alphas, bump, (koi_dptr(const kvg_u32))b.exact, locations_capacity, alphas_capacity
     ));
     KVG__STRIP_TRY(koi_launch_indirect(
         kvg__strip_count, b.dispatch + kvg__dispatch_slot_spans,
@@ -20524,7 +21354,20 @@ static kvg__frame_info kvg__frame_info_from(
     const kvg__viewport viewport
 )
 {
+    kvg_u32 exact = 0u;
+    for (int list = 0; list < 2 && exact == 0u; list++)
+    {
+        kvg__styles_segment_iter it;
+        kvg__styles_segment_iter_init(&it, list == 0 ? &encoder->fill_styles : &encoder->stroke_styles);
+        hwds_size n;
+        kvg__style * items;
+        while (exact == 0u && kvg__styles_segment_iter_next(&it, &n, &items))
+        {
+            for (hwds_size i = 0; i < n; i++) exact |= (items[i].flags & KVG__STYLE_EXACT) != 0u ? 1u : 0u;
+        }
+    }
     return (kvg__frame_info){
+        .exact = exact,
         .path_tags_n = (kvg_u32)encoder->path_tags.len,
         .points_n = (kvg_u32)encoder->points.len,
         .paths_n = (kvg_u32)encoder->paths_n,
@@ -21211,6 +22054,11 @@ static kvg_result kvg__device_strips(kvg__device * const device)
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->location_tiles, locations_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_inputs, locations_n * sizeof(kvg__strip_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_areas, locations_n * 4u * sizeof(koi_f32_4), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_crossings, locations_n * sizeof(koi_u32_4), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_exact, locations_n * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_sub_inputs, locations_n * sizeof(kvg__strip_sub_monoid), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_sub_monoids, locations_n * sizeof(kvg__strip_sub_monoid), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_sub_reduced, kvg__strip_sub_scan_prefix_groups_n((kvg_u32)locations_n) * sizeof(kvg__strip_sub_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_monoids, locations_n * sizeof(kvg__strip_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_reduced, kvg__strip_scan_prefix_groups_n((kvg_u32)locations_n) * sizeof(kvg__strip_monoid), KVG_NULL));
     // a strip holds at least one location
@@ -21237,6 +22085,11 @@ static kvg_result kvg__device_strips(kvg__device * const device)
         .location_tiles = b->location_tiles,
         .inputs = b->strip_inputs,
         .areas = b->strip_areas,
+        .crossings = b->strip_crossings,
+        .exact = b->strip_exact,
+        .sub_inputs = b->strip_sub_inputs,
+        .sub_monoids = b->strip_sub_monoids,
+        .sub_reduced = b->strip_sub_reduced,
         .monoids = b->strip_monoids,
         .reduced = b->strip_reduced,
         .spans = b->strip_spans,
@@ -21251,7 +22104,7 @@ static kvg_result kvg__device_strips(kvg__device * const device)
         .draw_args = b->draw_args,
         .schedules_n = b->schedules_n,
     };
-    return kvg__strip_launch(sb, (kvg_u32)tiles_capacity, (kvg_u32)locations_capacity, (kvg_u32)alphas_capacity, (kvg_u32)strips_capacity);
+    return kvg__strip_launch(sb, b->info.exact != 0u, (kvg_u32)tiles_capacity, (kvg_u32)locations_capacity, (kvg_u32)alphas_capacity, (kvg_u32)strips_capacity);
 }
 
 static koi_format kvg__target_koi_format(const kvg_target_format format)
@@ -22082,6 +22935,11 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->location_tiles,
         (koi_dptr(void) *)&b->strip_inputs,
         (koi_dptr(void) *)&b->strip_areas,
+        (koi_dptr(void) *)&b->strip_crossings,
+        (koi_dptr(void) *)&b->strip_exact,
+        (koi_dptr(void) *)&b->strip_sub_inputs,
+        (koi_dptr(void) *)&b->strip_sub_monoids,
+        (koi_dptr(void) *)&b->strip_sub_reduced,
         (koi_dptr(void) *)&b->strip_monoids,
         (koi_dptr(void) *)&b->strip_reduced,
         (koi_dptr(void) *)&b->strip_spans,
@@ -22535,6 +23393,7 @@ typedef struct kvg__cpu_cell
     kvg__f4 area[4];
     kvg__f4 acc;
     kvg_i32 winding;
+    kvg__strip_crossings crossings;
 } kvg__cpu_cell;
 
 // kvg__strip_add_line with a column's 4 rows at once (each lane the same
@@ -22624,19 +23483,19 @@ static void kvg__cpu_cell_add_line(
 
 static void kvg__cpu_cell_build(
     kvg__cpu_cell * const cell, const kvg__tile * const tiles, const kvg__line * const lines,
-    const kvg_u32 i, const kvg_u32 end, const kvg_bool first_column
+    const kvg_u32 i, const kvg_u32 end, const kvg_bool first_column, const kvg_bool exact
 )
 {
     for (kvg_u32 x = 0u; x < 4u; x++) cell->area[x] = kvg__f4_splat(0.0f);
     cell->acc = kvg__f4_splat(0.0f);
     cell->winding = 0;
+    cell->crossings = (kvg__strip_crossings){0};
     const kvg__tile first = tiles[i];
     for (kvg_u32 j = i; j < end; j++)
     {
-        kvg__cpu_cell_add_line(
-            cell, lines[kvg__tile_line_index(tiles[j].line)], kvg__tile_x(first.xy), kvg__tile_y(first.xy),
-            first_column, kvg__tile_winding(tiles[j].line)
-        );
+        const kvg__line line = lines[kvg__tile_line_index(tiles[j].line)];
+        kvg__cpu_cell_add_line(cell, line, kvg__tile_x(first.xy), kvg__tile_y(first.xy), first_column, kvg__tile_winding(tiles[j].line));
+        if (exact) kvg__strip_add_crossings(&cell->crossings, line, kvg__tile_x(first.xy), kvg__tile_y(first.xy), first_column);
     }
 }
 
@@ -22965,7 +23824,7 @@ static kvg_u32 kvg__cpu_location_end(const kvg__tile * const tiles, const kvg_u3
 // or ends; then each span's records
 static void kvg__cpu_draw_strips(
     kvg__cpu_scratch * const s, const kvg__tile * const tiles, const kvg_u32 tiles_n, const kvg__line * const lines,
-    const kvg__bbox clip, const kvg_bool even_odd, const kvg_u32 draw
+    const kvg__bbox clip, const kvg_bool even_odd, const kvg_bool exact, const kvg_u32 draw
 )
 {
     kvg__cpu_span * const spans = (kvg__cpu_span *)kvg__scratch_temp(s, (kvg_size)tiles_n * sizeof(kvg__cpu_span));
@@ -22973,18 +23832,20 @@ static void kvg__cpu_draw_strips(
     kvg_u32 spans_n = 0u;
     kvg_i32 winding = 0;
     kvg__f4 acc = kvg__f4_splat(0.0f);
+    unsigned sub[4] = { 0u, 0u, 0u, 0u };
     for (kvg_u32 i = 0; i < tiles_n; )
     {
         const kvg_u32 end = kvg__cpu_location_end(tiles, tiles_n, i);
         const kvg__tile tile = tiles[i];
         kvg__cpu_cell cell;
-        kvg__cpu_cell_build(&cell, tiles, lines, i, end, kvg__strip_first_column(tile, clip));
+        kvg__cpu_cell_build(&cell, tiles, lines, i, end, kvg__strip_first_column(tile, clip), exact);
         const kvg_bool row_start = i == 0u || !kvg__tile_same_row(tiles[i - 1u], tile);
         const kvg_bool strip_start = i == 0u || kvg__strip_starts(tiles[i - 1u], tile);
         if (row_start)
         {
             winding = 0;
             acc = kvg__f4_splat(0.0f);
+            for (kvg_u32 k = 0u; k < 4u; k++) sub[k] = 0u;
         }
         if (s->alphas_n + 4u > s->alphas_cap)
         {
@@ -22992,7 +23853,20 @@ static void kvg__cpu_draw_strips(
             return;
         }
         const kvg_u32 alpha = s->alphas_n / 4u;
-        for (kvg_u32 col = 0; col < 4u; col++) s->alphas[s->alphas_n++] = kvg__cpu_alpha_column(kvg__f4_add(acc, cell.area[col]), even_odd);
+        if (!exact)
+        {
+            for (kvg_u32 col = 0; col < 4u; col++) s->alphas[s->alphas_n++] = kvg__cpu_alpha_column(kvg__f4_add(acc, cell.area[col]), even_odd);
+        }
+        else
+        {
+            float acc_rows[4], area[16];
+            KVG_MEMCPY(acc_rows, &acc, sizeof(acc_rows));
+            for (kvg_u32 col = 0; col < 4u; col++) KVG_MEMCPY(&area[col * 4u], &cell.area[col], 4u * sizeof(float));
+            unsigned words[4];
+            const kvg_u32 exact = kvg__strip_words(words, acc_rows, area, sub, cell.crossings.owned, &cell.crossings, even_odd);
+            if (exact != 0u) kvg__strip_exact_words(words, exact, sub, cell.crossings.owned, even_odd, tiles, lines, i, end, kvg__tile_x(tile.xy), kvg__tile_y(tile.xy));
+            for (kvg_u32 col = 0; col < 4u; col++) s->alphas[s->alphas_n++] = words[col];
+        }
         if (strip_start) spans[spans_n++] = (kvg__cpu_span){ .tile = i, .alpha = alpha };
         if (end == tiles_n || kvg__strip_starts(tile, tiles[end]))
         {
@@ -23005,6 +23879,7 @@ static void kvg__cpu_draw_strips(
         }
         winding += cell.winding;
         acc = kvg__f4_add(acc, cell.acc);
+        for (kvg_u32 k = 0u; k < 4u; k++) sub[k] = kvg__bytes_add(sub[k], cell.crossings.sub[k]);
         i = end;
     }
 
@@ -23107,7 +23982,8 @@ static void kvg__cpu_draw_path(
         from = end;
     }
     kvg__cpu_draw_strips(
-        s, sorted, n, lines, clip, kvg__strip_even_odd(b->coverage_words, cm, b->styles, d), b->first_draw + d
+        s, sorted, n, lines, clip, kvg__strip_even_odd(b->coverage_words, cm, b->styles, d),
+        kvg__strip_exact_coverage(b->coverage_words, cm, b->styles, b->stroke_base, d), b->first_draw + d
     );
 }
 
