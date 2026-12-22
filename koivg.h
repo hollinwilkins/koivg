@@ -7632,7 +7632,7 @@ static kvg_result kvg__encoder_draw(
 static kvg_u32 kvg__color_stops_hash(const kvg_stops stops)
 {
     const kvg_u32 options[4] = { stops.interpolation, stops.hue, stops.unpremultiplied ? 1u : 0u, stops.primaries };
-    return hwds_jenkins32(stops.stops, stops.len * sizeof(kvg_color_stop)) ^ hwds_jenkins32(options, sizeof(options));
+    return hwsimd_hash32(stops.stops, (kvg_u32)(stops.len * sizeof(kvg_color_stop)), hwsimd_hash32(options, sizeof(options), 0u));
 }
 
 static kvg_bool kvg__color_stops_equal(const kvg_stops a, const kvg_stops b)
