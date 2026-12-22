@@ -48,7 +48,17 @@ static const char sheet[] =
     ".knob:hover { background: #2861c0; }"
     ".knob:active { background: #1f4f9e; }"
     ".value { color: var(--muted); }"
+    ".details { width: grow; flex-direction: column; }"
+    // (its content kept, clipped to it as it eases open and shut)
+    ".details-wrap { width: grow; overflow: hidden; transition: layout 0.25s; }"
+    ".details-wrap.closed { height: 0px; }"
+    ".details-body { width: grow; padding-top: 12px; color: var(--muted); }"
     ".status { width: grow; color: #4d525c; }";
+
+static const char details[] =
+    "This section's height eases open and shut: transition: layout animates an element's size and place however "
+    "they changed (here, by its content coming and going), and what's around it follows. width and height "
+    "transitions are CSS's: between two lengths, or two percents.";
 
 // the slider's knob at value (0 to 1) along its track (as last laid out):
 // whether it moved
@@ -76,6 +86,8 @@ static float slide(kui * const u, const kui_el track, const kui_el knob, const f
 static kui * ui;
 static kui_el list, menu, status, track, knob, value_label;
 static float slider = 0.35f;
+static kui_el details_toggle, details_wrap;
+static kvg_bool details_open;
 static kui_el rows[200];
 static int rows_n;
 static const char * const words[] = { "inbox", "report", "draft", "meeting", "invoice", "travel", "notes", "budget", "design", "review" };
@@ -139,6 +151,15 @@ static void clicked_item(kui * const u, const kui_el el, const layz_event * cons
     say(s);
 }
 
+static void clicked_details(kui * const u, const kui_el el, const layz_event * const e, void * const userdata)
+{
+    (void)userdata;
+    if (e->kind != layz_event_click && e->kind != layz_event_tap) return;
+    details_open = !details_open;
+    kui_set_attr(u, details_wrap, "class", details_open ? "details-wrap" : "details-wrap closed");
+    kui_set_text(u, el, details_open ? "Hide details" : "Show details");
+}
+
 static void dragged_knob(kui * const u, const kui_el el, const layz_event * const e, void * const userdata)
 {
     (void)el, (void)userdata;
@@ -191,6 +212,11 @@ static kvg_bool build(void)
     kui_set_draggable(ui, knob, kvg_true);
     kui_listen(ui, knob, dragged_knob, NULL);
     value_label = add(side, "text", "value", "Value: 35%");
+    const kui_el details_box = add(side, "box", "details", NULL);
+    details_toggle = add(details_box, "button", NULL, "Show details");
+    kui_listen(ui, details_toggle, clicked_details, NULL);
+    details_wrap = add(details_box, "box", "details-wrap closed", NULL);
+    add(details_wrap, "text", "details-body", details);
 
     status = add(root, "text", "status", "Hover, click, scroll the list, Tab through the buttons and rows");
     return kvg_true;
@@ -241,6 +267,7 @@ static kui * im;
 static int im_rows_n = 24;
 static int im_selected;
 static kvg_bool im_menu_open;
+static kvg_bool im_details_open;
 static float im_slider = 0.35f;
 static kui_el im_track, im_knob;
 static char im_status[96] = "Hover, click, scroll the list, Tab through the buttons and rows";
@@ -310,6 +337,16 @@ static void im_build(void)
     char value[32];
     snprintf(value, sizeof(value), "Value: %d%%", (int)(im_slider * 100.0f + 0.5f));
     kui_text(im, "value", "value", value);
+    kui_open(im, "box", "details", "details");
+    if (kui_button(im, "toggle", NULL, im_details_open ? "Hide details" : "Show details"))
+    {
+        im_details_open = !im_details_open;
+        kui_set_text(im, kui_last(im), im_details_open ? "Hide details" : "Show details");
+    }
+    kui_open(im, "box", "wrap", im_details_open ? "details-wrap" : "details-wrap closed");
+    kui_text(im, "body", "details-body", details);
+    kui_close(im);
+    kui_close(im);
     kui_close(im);
     kui_close(im);
 

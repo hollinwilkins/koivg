@@ -88,9 +88,15 @@ STYLES
         center | right), scrollbar-color
         transition: <what> <duration> [linear], ...: what (background,
             color, border, border-color, border-width, border-radius,
-            box-shadow, opacity, all) eases (out) from what's shown to its
-            new value over the duration (0.2s, 150ms); kui_animating says
-            whether any is still going
+            box-shadow, opacity, width, height, all) eases (out) from
+            what's shown to its new value over the duration (0.2s, 150ms).
+            width and height as CSS's: between two lengths or two percents
+            (else at once). kui_animating says whether any is still going.
+            layout (kui's own; not in all): its laid-out size and place,
+            however they changed (its content, its siblings, its styles),
+            ease from where it's shown: sized mid-way (its content laid out
+            in that), moved as it's drawn (its children with it); not when
+            the area's size changes. Input finds it where it's laid out.
     Values: <n>px, <n>%, numbers, #rgb #rrggbb #rrggbbaa, rgb() rgba(),
     a few color names, keywords, strings, var(--name).
 */
@@ -355,7 +361,12 @@ enum
     kui__group_radius,
     kui__group_shadow,
     kui__group_opacity,
+    // sizes (as CSS: between fixed values, or percents)
+    kui__group_width,
+    kui__group_height,
     kui__groups,
+    // its laid-out size and place, however they changed (not in all)
+    kui__group_layout = kui__groups,
 };
 
 typedef struct kui__style
@@ -367,8 +378,12 @@ typedef struct kui__style
     float shadow[3];
     // opacity: its own (its parents' multiplied in as it's drawn)
     float border_width, opacity, font_size, font_weight;
-    // its transitions' durations (0: none), and those linear (a mask)
-    float transition[kui__groups];
+    // its width's and height's (layz_sizing's): value, min and max, and kind
+    float size[2][3];
+    kvg_u32 size_kind[2];
+    // its transitions' durations (0: none; layout's last), and those
+    // linear (a mask)
+    float transition[kui__groups + 1];
     kvg_u32 linear;
     // font-family (an atom's string, NULL: the default)
     const char * font_family;
@@ -409,6 +424,16 @@ typedef struct kui__element
     kvg_u32 animating;
     float from[kui__groups][4];
     float elapsed[kui__groups];
+    // its layout transition: its size and place in its parent (scroll
+    // aside) laid out, shown, and from where; laid out before (else shown
+    // where it's laid out)
+    kvg_bool laid;
+    kvg_bool layout_animating;
+    float layout_elapsed;
+    float layout_target[4], layout_shown[4], layout_from[4];
+    // where it's drawn (layout's place, its and its parents' layout
+    // transitions moving it), and what's seen of that (its parents' clips)
+    layz_bounds drawn, drawn_visible, drawn_clip;
     // dragged (by input), and how far in its last update
     kvg_bool draggable;
     layz_point dragged;
@@ -461,8 +486,9 @@ struct kui
     kvg_bool updating;
     kui__element * doomed;
     kvg_u32 updates;
-    // elements mid-transition (at the last update)
+    // elements mid-transition (at the last update), and the last area
     kvg_u32 animating;
+    float area[2];
     // the immediate API's: builds so far, the elements open (a stack), the
     // next key's index, and the element last made
     kvg_u32 builds;
@@ -1314,6 +1340,8 @@ static float * kui__group(kui__style * const s, const kvg_u32 g, kvg_u32 * const
         case kui__group_border_width: *n = 1u; return &s->border_width;
         case kui__group_radius: return s->radii;
         case kui__group_shadow: *n = 3u; return s->shadow;
+        case kui__group_width: *n = 3u; return s->size[0];
+        case kui__group_height: *n = 3u; return s->size[1];
         default: *n = 1u; return &s->opacity;
     }
 }
@@ -1322,7 +1350,7 @@ static float * kui__group(kui__style * const s, const kvg_u32 g, kvg_u32 * const
 // 0.15s") into the style's durations
 static void kui__parse_transition(const char * p, kui__style * const s)
 {
-    for (kvg_u32 g = 0; g < kui__groups; g++) s->transition[g] = 0.0f;
+    for (kvg_u32 g = 0; g <= kui__groups; g++) s->transition[g] = 0.0f;
     s->linear = 0u;
     if (p == NULL) return;
     const char * const end = p + KVG_STRLEN(p);
@@ -1354,10 +1382,13 @@ static void kui__parse_transition(const char * p, kui__style * const s)
             else if (kui__word_is(t, tn, "border-radius")) groups |= 1u << kui__group_radius;
             else if (kui__word_is(t, tn, "box-shadow")) groups |= 1u << kui__group_shadow | 1u << kui__group_shadow_color;
             else if (kui__word_is(t, tn, "opacity")) groups |= 1u << kui__group_opacity;
+            else if (kui__word_is(t, tn, "width")) groups |= 1u << kui__group_width;
+            else if (kui__word_is(t, tn, "height")) groups |= 1u << kui__group_height;
+            else if (kui__word_is(t, tn, "layout")) groups |= 1u << kui__group_layout;
         }
         // (a duration alone: everything)
         if (groups == 0u && duration > 0.0f) groups = (1u << kui__groups) - 1u;
-        for (kvg_u32 g = 0; g < kui__groups; g++)
+        for (kvg_u32 g = 0; g <= kui__groups; g++)
         {
             if ((groups & 1u << g) == 0u) continue;
             s->transition[g] = duration;
@@ -1379,7 +1410,12 @@ static void kui__start_transitions(kui__element * const e, kui__style * const ol
         float * const shown = kui__group(&e->shown, g, &n);
         kvg_bool changed = kvg_false;
         for (kvg_u32 i = 0; i < n; i++) changed = changed || was[i] != now[i];
-        if (!(e->style.transition[g] > 0.0f) || !e->styled)
+        // (sizes: between values of one kind, fixed or percent, as CSS)
+        const kvg_bool size = g == kui__group_width || g == kui__group_height;
+        const kvg_u32 kind = size ? e->style.size_kind[g - kui__group_width] : 0u;
+        const kvg_bool sizes_tween = !size || (old->size_kind[g - kui__group_width] == kind &&
+            (kind == layz_sizing_fixed || kind == layz_sizing_percent));
+        if (!(e->style.transition[g] > 0.0f) || !e->styled || !sizes_tween)
         {
             e->animating &= ~(1u << g);
             continue;
@@ -1420,6 +1456,9 @@ static void kui__animate(kui * const ui, const float dt)
         }
         if (e->animating != 0u) ui->animating++;
         e->alpha = e->shown.opacity * (e->parent != NULL ? e->parent->alpha : 1.0f);
+        const kui__style * const z = &e->shown;
+        e->node.width = (layz_sizing){ .kind = z->size_kind[0], .value = z->size[0][0], .min = z->size[0][1], .max = z->size[0][2] };
+        e->node.height = (layz_sizing){ .kind = z->size_kind[1], .value = z->size[1][0], .min = z->size[1][1], .max = z->size[1][2] };
         if (e->first != NULL) { e = e->first; continue; }
         while (e != NULL && e != root && e->next == NULL) e = e->parent;
         e = e != NULL && e != root ? e->next : NULL;
@@ -1459,10 +1498,24 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
         if (v[p].unit == kui_unit_var && !kui__resolve(ui, p, &v[p])) v[p].unit = kui_unit_none;
     }
 
-    // layout: into the node
+    kui__style * const s = &e->style;
+    kui__style old = *s;
+
+    // layout: into the node (its sizes as they're shown: kui__animate's)
     layz_node * const node = &e->node;
-    node->width = kui__sizing(&v[kui_prop_width], &v[kui_prop_min_width], &v[kui_prop_max_width]);
-    node->height = kui__sizing(&v[kui_prop_height], &v[kui_prop_min_height], &v[kui_prop_max_height]);
+    const layz_sizing sizes[2] = {
+        kui__sizing(&v[kui_prop_width], &v[kui_prop_min_width], &v[kui_prop_max_width]),
+        kui__sizing(&v[kui_prop_height], &v[kui_prop_min_height], &v[kui_prop_max_height]),
+    };
+    for (int a = 0; a < 2; a++)
+    {
+        s->size_kind[a] = sizes[a].kind;
+        s->size[a][0] = sizes[a].value;
+        s->size[a][1] = sizes[a].min;
+        s->size[a][2] = sizes[a].max;
+    }
+    node->width = sizes[0];
+    node->height = sizes[1];
     node->padding = (layz_padding){ kui__px(&v[kui_prop_padding_left], 0), kui__px(&v[kui_prop_padding_top], 0),
         kui__px(&v[kui_prop_padding_right], 0), kui__px(&v[kui_prop_padding_bottom], 0) };
     node->gap = kui__px(&v[kui_prop_gap], 0);
@@ -1477,6 +1530,9 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     const kvg_bool hx = sx || (v[kui_prop_overflow_x].unit == kui_unit_keyword && v[kui_prop_overflow_x].keyword == kui_keyword_hidden);
     const kvg_bool hy = sy || (v[kui_prop_overflow_y].unit == kui_unit_keyword && v[kui_prop_overflow_y].keyword == kui_keyword_hidden);
     node->clip = (hx ? layz_clip_x : 0u) | (hy ? layz_clip_y : 0u);
+    // (hidden only cuts off, its children fitting it, as CSS's; a scroller's
+    // children keep their size, to scroll)
+    node->clip_fits = !sx && !sy;
     node->aspect = v[kui_prop_aspect_ratio].unit == kui_unit_number && v[kui_prop_aspect_ratio].number > 0.0f ? v[kui_prop_aspect_ratio].number : 0.0f;
     node->order = (int)kui__px(&v[kui_prop_z_index], 0);
     node->floating = layz_floating_none;
@@ -1495,8 +1551,6 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
 
     // paint, inherited where it does
     const kui__style * const up = e->parent != NULL ? &e->parent->style : NULL;
-    kui__style * const s = &e->style;
-    kui__style old = *s;
     const kvg_color clear = { .c = { 0, 0, 0, 0 } };
     s->background = v[kui_prop_background].unit == kui_unit_color ? v[kui_prop_background].color : clear;
     s->color = v[kui_prop_color].unit == kui_unit_color ? v[kui_prop_color].color : up != NULL ? up->color : (kvg_color){ .c = { 0, 0, 0, 1 } };
@@ -2359,16 +2413,147 @@ static kui_result kui__prepare(kui * const ui)
     return kui_ok;
 }
 
+static float kui__maxf(const float a, const float b) { return a > b ? a : b; }
+static float kui__minf(const float a, const float b) { return a < b ? a : b; }
+
+// the next element after e (pre-order), its children too if descend
+static kui__element * kui__next(kui__element * const root, kui__element * e, const kvg_bool descend)
+{
+    if (descend && e->first != NULL) return e->first;
+    while (e != NULL && e != root && e->next == NULL) e = e->parent;
+    return e != NULL && e != root ? e->next : NULL;
+}
+
+// whether e is in layz's tree (not display: none, nor below one)
+static kvg_bool kui__laid_out(const kui * const ui, const kui__element * const e)
+{
+    return e == ui->root || e->node.parent != NULL;
+}
+
+// Layout transitions: each element's size and place in its parent (its
+// scroll aside) as laid out; those that changed (not with the area) ease
+// there from where they're shown. Sizes mid-way pinned (fixed): whether
+// any was, to lay out again.
+static kvg_bool kui__animate_layout(kui * const ui, const float dt, const kvg_bool resized)
+{
+    kvg_bool pinned = kvg_false;
+    for (kui__element * e = ui->root; e != NULL;)
+    {
+        if (!kui__laid_out(ui, e))
+        {
+            // (hidden: shown where it's laid out when it's back)
+            for (kui__element * c = e; c != NULL; c = kui__next(e, c, kvg_true)) c->laid = kvg_false, c->layout_animating = kvg_false;
+            e = kui__next(ui->root, e, kvg_false);
+            continue;
+        }
+        const layz_bounds b = e->node.bounds;
+        const kui__element * const p = e->parent;
+        const float target[4] = {
+            p != NULL ? b.min.x - p->node.bounds.min.x - p->node.scroll.x : b.min.x,
+            p != NULL ? b.min.y - p->node.bounds.min.y - p->node.scroll.y : b.min.y,
+            b.max.x - b.min.x, b.max.y - b.min.y,
+        };
+        const float duration = e->style.transition[kui__group_layout];
+        kvg_bool changed = kvg_false;
+        for (int i = 0; i < 4; i++) changed = changed || target[i] != e->layout_target[i];
+        if (duration > 0.0f && e->laid && !resized)
+        {
+            if (changed)
+            {
+                for (int i = 0; i < 4; i++) e->layout_from[i] = e->layout_shown[i];
+                e->layout_elapsed = 0.0f;
+                e->layout_animating = kvg_true;
+            }
+        }
+        else
+        {
+            e->layout_animating = kvg_false;
+        }
+        for (int i = 0; i < 4; i++) e->layout_target[i] = target[i];
+        e->laid = kvg_true;
+        if (e->layout_animating)
+        {
+            e->layout_elapsed += dt;
+            float t = e->layout_elapsed / duration;
+            if (t >= 1.0f) e->layout_animating = kvg_false;
+            else
+            {
+                if ((e->style.linear & 1u << kui__group_layout) == 0u) t = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+                for (int i = 0; i < 4; i++) e->layout_shown[i] = e->layout_from[i] + (target[i] - e->layout_from[i]) * t;
+            }
+        }
+        if (!e->layout_animating) for (int i = 0; i < 4; i++) e->layout_shown[i] = target[i];
+        else
+        {
+            ui->animating++;
+            if (e->layout_shown[2] != target[2] || e->layout_shown[3] != target[3])
+            {
+                e->node.width = (layz_sizing){ .kind = layz_sizing_fixed, .value = e->layout_shown[2] };
+                e->node.height = (layz_sizing){ .kind = layz_sizing_fixed, .value = e->layout_shown[3] };
+                pinned = kvg_true;
+            }
+        }
+        e = kui__next(ui->root, e, kvg_true);
+    }
+    return pinned;
+}
+
+// where each element's drawn: its parent's drawn place (scrolled) and its
+// place in it as shown, and what its parents' clips (as drawn) let be seen
+static void kui__place_drawn(kui * const ui)
+{
+    const layz_bounds all = { { -1e30f, -1e30f }, { 1e30f, 1e30f } };
+    for (kui__element * e = ui->root; e != NULL;)
+    {
+        if (!kui__laid_out(ui, e))
+        {
+            e = kui__next(ui->root, e, kvg_false);
+            continue;
+        }
+        const layz_bounds b = e->node.bounds;
+        const kui__element * const p = e->parent;
+        layz_point at = b.min;
+        layz_bounds clip = all;
+        if (p != NULL)
+        {
+            const float x = e->layout_animating ? e->layout_shown[0] : b.min.x - p->node.bounds.min.x - p->node.scroll.x;
+            const float y = e->layout_animating ? e->layout_shown[1] : b.min.y - p->node.bounds.min.y - p->node.scroll.y;
+            at = (layz_point){ p->drawn.min.x + p->node.scroll.x + x, p->drawn.min.y + p->node.scroll.y + y };
+            // (floating ones escape their parents' clips, unless kept in)
+            if (e->node.floating == layz_floating_none || e->node.floating_clipped)
+            {
+                // its parent's clip: what's seen of its parent, cut to it where it clips
+                clip = p == ui->root ? all : p->drawn_clip;
+                if ((p->node.clip & layz_clip_x) != 0u) clip.min.x = kui__maxf(clip.min.x, p->drawn.min.x), clip.max.x = kui__minf(clip.max.x, p->drawn.max.x);
+                if ((p->node.clip & layz_clip_y) != 0u) clip.min.y = kui__maxf(clip.min.y, p->drawn.min.y), clip.max.y = kui__minf(clip.max.y, p->drawn.max.y);
+            }
+        }
+        e->drawn_clip = clip;
+        e->drawn = (layz_bounds){ at, { at.x + (b.max.x - b.min.x), at.y + (b.max.y - b.min.y) } };
+        e->drawn_visible = (layz_bounds){
+            { kui__maxf(e->drawn.min.x, clip.min.x), kui__maxf(e->drawn.min.y, clip.min.y) },
+            { kui__minf(e->drawn.max.x, clip.max.x), kui__minf(e->drawn.max.y, clip.max.y) },
+        };
+        e = kui__next(ui->root, e, kvg_true);
+    }
+}
+
 KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input, const float dt, const float width, const float height)
 {
     if (ui == NULL || ui->stack_n > 0u) return kui_error;
     ui->updates++;
+    const float step = dt > 0.0f ? dt : 0.0f;
+    const kvg_bool resized = width != ui->area[0] || height != ui->area[1];
+    ui->area[0] = width;
+    ui->area[1] = height;
     {
         kui_result r = kui__prepare(ui);
         if (r != kui_ok) return r;
-        if (layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
         if (input != NULL)
         {
+            // (laid out as shown, for input; then again after it)
+            kui__animate(ui, 0.0f);
+            if (layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
             ui->updating = kvg_true;
             const layz_result lr = layz_update(ui->input, &ui->root->node, input, dt, ui);
             ui->updating = kvg_false;
@@ -2379,13 +2564,17 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
                 kui__destroy(ui, d);
             }
             if (lr != layz_ok) return kui_error;
-            // what input changed (state, scroll, the tree): styled and laid out again
+            // what input changed (state, scroll, the tree): styled again
             r = kui__prepare(ui);
             if (r != kui_ok) return r;
-            if (layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
         }
     }
-    kui__animate(ui, dt > 0.0f ? dt : 0.0f);
+    // transitions on, laid out (where layout transitions are mid-way, again,
+    // their sizes pinned), then where it's all drawn
+    kui__animate(ui, step);
+    if (layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
+    if (kui__animate_layout(ui, step, resized) && layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
+    kui__place_drawn(ui);
     return kui_ok;
 }
 
@@ -2418,7 +2607,7 @@ static void kui__fill_rounded(const layz_bounds b, const float * const r, const 
 static void kui__draw_element(const kui__element * const e)
 {
     const layz_node * const n = &e->node;
-    const layz_bounds b = n->bounds, v = n->visible;
+    const layz_bounds b = e->drawn, v = e->drawn_visible;
     const kui__style * const s = &e->shown;
     const float o = e->alpha;
     if (!(v.max.x > v.min.x) || !(v.max.y > v.min.y) || !(o > 0.0f)) return;
@@ -2465,10 +2654,12 @@ static void kui__draw_bar(const kui__element * const e)
     const layz_node * const bar = &e->bar;
     const layz_node * const n = &e->node;
     if (!(layz_scroll_min(n).y < 0.0f)) return;
+    // (moved as its scroller's drawn)
+    const float dx = e->drawn.min.x - n->bounds.min.x, dy = e->drawn.min.y - n->bounds.min.y;
     const layz_bounds thumb = layz_scrollbar_thumb(bar);
     const layz_bounds v = bar->visible;
     if (!(v.max.y > v.min.y)) return;
-    const layz_bounds inset = { { thumb.min.x + 2.0f, thumb.min.y + 2.0f }, { thumb.max.x - 2.0f, thumb.max.y - 2.0f } };
+    const layz_bounds inset = { { thumb.min.x + dx + 2.0f, thumb.min.y + dy + 2.0f }, { thumb.max.x + dx - 2.0f, thumb.max.y + dy - 2.0f } };
     const float r[4] = { 3.0f, 3.0f, 3.0f, 3.0f };
     kui__fill_rounded(inset, r, kui__faded(e->shown.scrollbar_color, e->alpha));
 }

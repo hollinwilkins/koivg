@@ -559,6 +559,120 @@ static void test_drag(void)
     TEST_ASSERT_EQUAL_FLOAT(0.0f, style_of(knob)->border_width);
 }
 
+static void step(const float dt)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, dt, 400.0f, 300.0f));
+}
+
+static float height_of(const kui_el el)
+{
+    const layz_bounds b = kui_bounds(ui, el);
+    return b.max.y - b.min.y;
+}
+
+static void test_size_transitions(void)
+{
+    kui_add_rules(ui,
+        ".w { width: 100px; height: 10px; transition: width 1s linear; }"
+        ".w.big { width: 200px; }"
+        ".w.fit { width: auto; }");
+    const kui_el el = add(kui_root(ui), "box", "w");
+    step(0.0f);
+    TEST_ASSERT_EQUAL_FLOAT(100.0f, width_of(el));
+    kui_add_class(ui, el, "big");
+    step(0.5f);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 150.0f, width_of(el));
+    step(0.5f);
+    TEST_ASSERT_EQUAL_FLOAT(200.0f, width_of(el));
+    // to auto: no tween between kinds (as CSS)
+    kui_add_class(ui, el, "fit");
+    step(0.1f);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, width_of(el));
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_animating(ui));
+}
+
+static void test_layout_transitions(void)
+{
+    kui_add_rules(ui,
+        ":root { flex-direction: column; }"
+        ".acc { width: 100px; flex-direction: column; overflow: hidden; transition: layout 1s linear; }"
+        ".body { width: 100px; height: 100px; }"
+        ".below { width: 100px; height: 20px; }");
+    const kui_el acc = add(kui_root(ui), "box", "acc");
+    const kui_el body = add(acc, "box", "body");
+    const kui_el below = add(kui_root(ui), "box", "below");
+    step(0.0f);
+    TEST_ASSERT_EQUAL_FLOAT(100.0f, height_of(acc));
+
+    // closed (auto, from its content): it eases shut, what's below following
+    kui_set_style(ui, body, "display: none");
+    step(0.5f);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 50.0f, height_of(acc));
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 50.0f, kui_bounds(ui, below).min.y);
+    TEST_ASSERT_EQUAL_UINT32(1u, kui_animating(ui));
+    step(0.5f);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, height_of(acc));
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_animating(ui));
+
+    // opened: its content clipped to it as it grows
+    kui_set_style(ui, body, NULL);
+    step(0.25f);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 25.0f, height_of(acc));
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 25.0f, kui__get(ui, body)->drawn_visible.max.y);
+
+    // the area resized: no transition
+    step(1.0f);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.1f, 300.0f, 300.0f));
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_animating(ui));
+}
+
+static void test_layout_moves(void)
+{
+    kui_add_rules(ui,
+        ":root { flex-direction: column; }"
+        ".item { width: 100px; height: 40px; transition: layout 1s linear; }"
+        ".dot { width: 4px; height: 4px; }");
+    const kui_el a = add(kui_root(ui), "box", "item"), b = add(kui_root(ui), "box", "item");
+    const kui_el dot = add(b, "box", "dot");
+    step(0.0f);
+    // b moved above a: laid out there at once, drawn sliding there
+    kui_remove(ui, b);
+    kui_insert_before(ui, a, b);
+    step(0.5f);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui_bounds(ui, b).min.y);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 20.0f, kui__get(ui, b)->drawn.min.y);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 20.0f, kui__get(ui, a)->drawn.min.y);
+    // its child with it
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 20.0f, kui__get(ui, dot)->drawn.min.y);
+    step(0.5f);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui__get(ui, b)->drawn.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(40.0f, kui__get(ui, a)->drawn.min.y);
+}
+
+static void test_layout_collapse(void)
+{
+    kui_add_rules(ui,
+        ".wrap { width: 100px; overflow: hidden; transition: layout 1s linear; }"
+        ".wrap.closed { height: 0px; }"
+        ".body { width: 100px; height: 80px; }");
+    const kui_el wrap = add(kui_root(ui), "box", "wrap");
+    const kui_el body = add(wrap, "box", "body");
+    step(0.0f);
+    TEST_ASSERT_EQUAL_FLOAT(80.0f, height_of(wrap));
+    // shut: its content stays, seen less as it eases to 0
+    kui_add_class(ui, wrap, "closed");
+    step(0.25f);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 60.0f, height_of(wrap));
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 60.0f, kui__get(ui, body)->drawn_visible.max.y);
+    step(0.75f);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, height_of(wrap));
+    TEST_ASSERT_FALSE(kui__get(ui, body)->drawn_visible.max.y > kui__get(ui, body)->drawn_visible.min.y);
+    // open again, from 0
+    kui_remove_class(ui, wrap, "closed");
+    step(0.5f);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 40.0f, height_of(wrap));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -581,5 +695,9 @@ int main(void)
     RUN_TEST(test_positions);
     RUN_TEST(test_transitions);
     RUN_TEST(test_drag);
+    RUN_TEST(test_size_transitions);
+    RUN_TEST(test_layout_transitions);
+    RUN_TEST(test_layout_moves);
+    RUN_TEST(test_layout_collapse);
     return UNITY_END();
 }
