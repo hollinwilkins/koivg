@@ -578,12 +578,12 @@ static void scene_coverage(const float t)
 
     // blurs: plain, a ring (inner rect and radius), turning
     kvg_set_fill_color(rgba(0.1f, 0.1f, 0.1f, 1.0f));
-    const kvg_blur shadow = { .rect = { { 560.0f, 50.0f }, { 760.0f, 170.0f } }, .radius = 24.0f, .stddev = 12.0f };
+    const kvg_blur shadow = { .rect = { { 560.0f, 50.0f }, { 760.0f, 170.0f } }, .radii = { 24.0f, 24.0f, 24.0f, 24.0f }, .stddev = 12.0f };
     kvg_draw_blur(&shadow);
     kvg_set_fill_color(rgba(0.2f, 0.7f, 1.0f, 1.0f));
     const kvg_blur ring_blur = {
-        .rect = { { 790.0f, 40.0f }, { 990.0f, 180.0f } }, .radius = 40.0f, .stddev = 6.0f,
-        .border = kvg_true, .inner_rect = { { 820.0f, 70.0f }, { 960.0f, 150.0f } }, .inner_radius = 20.0f,
+        .rect = { { 790.0f, 40.0f }, { 990.0f, 180.0f } }, .radii = { 40.0f, 40.0f, 40.0f, 40.0f }, .stddev = 6.0f,
+        .border = kvg_true, .inner_rect = { { 820.0f, 70.0f }, { 960.0f, 150.0f } }, .inner_radii = { 20.0f, 20.0f, 20.0f, 20.0f },
     };
     kvg_draw_blur(&ring_blur);
 
@@ -887,7 +887,7 @@ static void fast_clip(const float x, const float y, const float w, const float h
 static void fast_shadow(const float x, const float y, const float w, const float h, const float radius, const float stddev)
 {
     kvg_set_fill_color(rgba(0, 0, 0, 0.35f));
-    const kvg_blur blur = { .rect = { { x, y }, { x + w, y + h } }, .radius = radius, .stddev = stddev };
+    const kvg_blur blur = { .rect = { { x, y }, { x + w, y + h } }, .radii = { radius, radius, radius, radius }, .stddev = stddev };
     kvg_draw_blur(&blur);
 }
 

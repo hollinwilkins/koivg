@@ -1853,7 +1853,7 @@ static void mask_clips_scene(const kvg_u32 frame)
     ok(kvg_pop_clip());
     ok(kvg_pop_clip());
 
-    const kvg_blur blur = { .rect = { { 260.0f, 260.0f }, { 380.0f, 340.0f } }, .radius = 10.0f, .stddev = 6.0f };
+    const kvg_blur blur = { .rect = { { 260.0f, 260.0f }, { 380.0f, 340.0f } }, .radii = { 10.0f, 10.0f, 10.0f, 10.0f }, .stddev = 6.0f };
     ok(kvg_clip_blur(&blur));
     fill_color(0.1f, 0.8f, 0.3f, 1);
     circle(320, 300, 70);

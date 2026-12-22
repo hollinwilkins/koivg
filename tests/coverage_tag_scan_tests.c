@@ -39,7 +39,7 @@ static kvg_u32 reference_data_size(const kvg_u32 kind)
 {
     switch (kind)
     {
-        case kvg__coverage_tag_blur: return 9;
+        case kvg__coverage_tag_blur: return 11;
         case kvg__coverage_tag_mask: return 4;
         case kvg__coverage_tag_wind: return 6;
         case kvg__coverage_tag_rectangle: return 4;

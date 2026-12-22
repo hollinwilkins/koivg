@@ -401,9 +401,10 @@ static void draw(void)
         if (!(v.max.x > v.min.x) || !(v.max.y > v.min.y)) continue;
         if (w->shadow)
         {
+            kvg_set_fill_color(rgba(0, 0, 0, 0.25f));
             kvg_draw_blur(&(kvg_blur){
                 .rect = { { b.min.x, b.min.y + 6.0f }, { b.max.x, b.max.y + 6.0f } },
-                .color = rgba(0, 0, 0, 0.25f), .radius = 8.0f, .stddev = 10.0f,
+                .radii = { 8.0f, 8.0f, 8.0f, 8.0f }, .stddev = 10.0f,
             });
         }
         kvg_clip_rect(v.min.x, v.min.y, v.max.x - v.min.x, v.max.y - v.min.y);

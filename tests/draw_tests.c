@@ -1368,7 +1368,7 @@ void test_blurs(void)
     record_color(rgba(1.0f, 1.0f, 1.0f, 1.0f));
     const kvg_blur plain = {
         .rect = { { 20.0f, 20.0f }, { 100.0f, 80.0f } },
-        .radius = 10.0f,
+        .radii = { 10.0f, 10.0f, 10.0f, 10.0f },
         .stddev = 4.0f,
     };
     TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_blur(&plain));
@@ -1377,11 +1377,11 @@ void test_blurs(void)
     record_color(rgba(0.0f, 0.5f, 1.0f, 1.0f));
     const kvg_blur ring = {
         .rect = { { 130.0f, 20.0f }, { 230.0f, 100.0f } },
-        .radius = 16.0f,
+        .radii = { 16.0f, 16.0f, 16.0f, 16.0f },
         .stddev = 3.0f,
         .border = kvg_true,
         .inner_rect = { { 145.0f, 35.0f }, { 215.0f, 85.0f } },
-        .inner_radius = 8.0f,
+        .inner_radii = { 8.0f, 8.0f, 8.0f, 8.0f },
     };
     TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_blur(&ring));
 
@@ -1395,7 +1395,7 @@ void test_blurs(void)
     const kvg_blur turned = {
         .transform = &skew,
         .rect = { { -20.0f, -15.0f }, { 20.0f, 15.0f } },
-        .radius = 6.0f,
+        .radii = { 6.0f, 6.0f, 6.0f, 6.0f },
         .stddev = 5.0f,
     };
     TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_blur(&turned));
@@ -1405,7 +1405,7 @@ void test_blurs(void)
     record_color(rgba(0.0f, 0.0f, 0.0f, 0.5f));
     const kvg_blur inverted = {
         .rect = { { 40.0f, 110.0f }, { 160.0f, 190.0f } },
-        .radius = 20.0f,
+        .radii = { 20.0f, 20.0f, 20.0f, 20.0f },
         .stddev = 6.0f,
         .invert = kvg_true,
     };
@@ -1423,6 +1423,49 @@ void test_blurs(void)
     // inverted: the half-transparent shade outside, none in the middle
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.5f, pixels[((size_t)195 * target_w + 10) * 4 + 3]);
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, pixels[((size_t)150 * target_w + 100) * 4 + 3]);
+    free(pixels);
+}
+
+// A sharp blur with its own radius a corner: square at the top left and
+// bottom right, round at the others; and a ring with its own inner radii.
+void test_blur_corners(void)
+{
+    fill_with(rgba(1.0f, 1.0f, 1.0f, 1.0f));
+    record_color(rgba(1.0f, 1.0f, 1.0f, 1.0f));
+    const kvg_blur corners = {
+        .rect = { { 20.0f, 20.0f }, { 120.0f, 100.0f } },
+        .radii = { 0.0f, 30.0f, 0.0f, 30.0f },
+        .stddev = 0.5f,
+    };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_blur(&corners));
+    record_color(rgba(1.0f, 1.0f, 1.0f, 1.0f));
+    const kvg_blur ring = {
+        .rect = { { 140.0f, 20.0f }, { 240.0f, 100.0f } },
+        .radii = { 30.0f, 0.0f, 30.0f, 0.0f },
+        .stddev = 0.5f,
+        .border = kvg_true,
+        .inner_rect = { { 150.0f, 30.0f }, { 230.0f, 90.0f } },
+        .inner_radii = { 20.0f, 0.0f, 20.0f, 0.0f },
+    };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_blur(&ring));
+
+    float * const pixels = draw_and_check();
+    const float tl = pixels[((size_t)21 * target_w + 21) * 4 + 3];
+    const float tr = pixels[((size_t)21 * target_w + 118) * 4 + 3];
+    const float br = pixels[((size_t)98 * target_w + 118) * 4 + 3];
+    const float bl = pixels[((size_t)98 * target_w + 21) * 4 + 3];
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f, tl);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, tr);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f, br);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, bl);
+    // straight edges between corners of different radii: whole
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f, pixels[((size_t)21 * target_w + 70) * 4 + 3]);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f, pixels[((size_t)60 * target_w + 118) * 4 + 3]);
+    // the ring: open at its round corners, covered at its square ones, and
+    // open inside
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, pixels[((size_t)21 * target_w + 141) * 4 + 3]);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f, pixels[((size_t)21 * target_w + 238) * 4 + 3]);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, pixels[((size_t)60 * target_w + 190) * 4 + 3]);
     free(pixels);
 }
 
@@ -1807,7 +1850,7 @@ void test_analytic_takes_no_alphas(void)
     }
     fill_with(rgba(1.0f, 1.0f, 1.0f, 1.0f));
     record_color(rgba(1.0f, 1.0f, 1.0f, 1.0f));
-    const kvg_blur blur = { .rect = { { 100.0f, 50.0f }, { 200.0f, 150.0f } }, .radius = 12.0f, .stddev = 5.0f };
+    const kvg_blur blur = { .rect = { { 100.0f, 50.0f }, { 200.0f, 150.0f } }, .radii = { 12.0f, 12.0f, 12.0f, 12.0f }, .stddev = 5.0f };
     TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_blur(&blur));
 
     float * const pixels = draw_and_check();
@@ -2040,7 +2083,7 @@ void test_clips(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
     skip_draw();
 
-    const kvg_blur blur = { .rect = { { 200.0f, 20.0f }, { 280.0f, 80.0f } }, .radius = 6.0f, .stddev = 4.0f };
+    const kvg_blur blur = { .rect = { { 200.0f, 20.0f }, { 280.0f, 80.0f } }, .radii = { 6.0f, 6.0f, 6.0f, 6.0f }, .stddev = 4.0f };
     TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_blur(&blur));
     skip_draw();
     fill_with(green);
@@ -3441,6 +3484,7 @@ static void run_coarse_tests(void)
     RUN_TEST(test_rects);
     RUN_TEST(test_shape_helpers);
     RUN_TEST(test_blurs);
+    RUN_TEST(test_blur_corners);
     RUN_TEST(test_masks);
     RUN_TEST(test_mask_runs);
     RUN_TEST(test_winds);
@@ -3492,6 +3536,7 @@ int main(void)
         RUN_TEST(test_rects);
         RUN_TEST(test_shape_helpers);
         RUN_TEST(test_blurs);
+        RUN_TEST(test_blur_corners);
         RUN_TEST(test_masks);
         RUN_TEST(test_mask_runs);
         RUN_TEST(test_winds);

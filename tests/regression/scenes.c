@@ -299,9 +299,10 @@ static void blur_rectangles(const float scale, const float width, const float he
             kvg_push_scope();
             kvg_translate(cell * (float)col + cell * 0.5f, cell * (float)row + cell * 0.5f);
             kvg_set_fill_color(kvg_color_scale_rgb(kvg_color_hsla(blur_palette[row], 1.0f, 0.5f, 1.0f), scale));
+            const float r = (float)col * (cell * 0.9f * 0.5f / (float)n);
             kvg_draw_blur(&(kvg_blur){
                 .rect = { { -bw * 0.5f, -bh * 0.5f }, { bw * 0.5f, bh * 0.5f } },
-                .radius = (float)col * (cell * 0.9f * 0.5f / (float)n),
+                .radii = { r, r, r, r },
                 .stddev = 1.0f + (float)row * 4.0f,
             });
             kvg_pop_scope();
@@ -327,9 +328,10 @@ static void blur_circles(const float scale, const float width, const float heigh
             kvg_translate(cell * (float)col + cell * 0.5f, cell * (float)row + cell * 0.5f);
             kvg_scale_uniform((float)(col + 1) * (1.0f / (float)n));
             kvg_set_fill_color(kvg_color_scale_rgb(kvg_color_hsla(blur_palette[row], 1.0f, 0.5f, 1.0f), scale));
+            const float r = cell * 0.9f * 0.5f;
             kvg_draw_blur(&(kvg_blur){
                 .rect = { { -bd * 0.5f, -bd * 0.5f }, { bd * 0.5f, bd * 0.5f } },
-                .radius = cell * 0.9f * 0.5f,
+                .radii = { r, r, r, r },
                 .stddev = 1.0f + (float)row * 4.0f,
             });
             kvg_pop_scope();
@@ -545,7 +547,7 @@ static void clip_circle(const float dim)
 static void clip_blur(const float dim)
 {
     const float r = dim * 0.5f * 0.4f;
-    kvg_clip_blur(&(kvg_blur){ .rect = { { -r, -r }, { r, r } }, .radius = r, .stddev = 12.0f });
+    kvg_clip_blur(&(kvg_blur){ .rect = { { -r, -r }, { r, r } }, .radii = { r, r, r, r }, .stddev = 12.0f });
 }
 
 static void clip_heart(const float dim)
@@ -614,7 +616,7 @@ static void draw_blur(const float dim)
     const float r = dim * 0.5f * 0.4f;
     kvg_push_scope();
     kvg_set_fill_color(kvg_color_shsla(40.0f, 1.0f, 0.5f, 1.0f));
-    kvg_draw_blur(&(kvg_blur){ .rect = { { -r, -r }, { r, r } }, .radius = r, .stddev = 12.0f });
+    kvg_draw_blur(&(kvg_blur){ .rect = { { -r, -r }, { r, r } }, .radii = { r, r, r, r }, .stddev = 12.0f });
     kvg_pop_scope();
 }
 

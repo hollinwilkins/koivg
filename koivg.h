@@ -731,17 +731,21 @@ typedef enum kvg_compose_enum
 } kvg_compose_enum;
 typedef kvg_u32 kvg_compose;
 
+// A blurred rounded rect (stddev 0.5 or so: a sharp, antialiased one), in
+// the scope's fill: rect (under transform, if any), its corners' radii
+// (top left, top right, bottom right, bottom left, in rect's space; each at
+// most half its shorter side) and the gaussian's stddev. invert: what's
+// outside it. border: the ring between it and inner_rect (its own radii).
 typedef struct kvg_blur
 {
     const kvg_transform * transform;
     kvg_bounds rect;
-    kvg_color color;
-    float radius;
+    float radii[4];
     float stddev;
     kvg_bool invert;
     kvg_bool border;
     kvg_bounds inner_rect;
-    float inner_radius;
+    float inner_radii[4];
 } kvg_blur;
 
 typedef enum kvg_fill_kind_enum
@@ -9354,7 +9358,7 @@ static kvg_result kvg__path_tag_scan_launch(
 #define KVG__COVERAGE_DATA_SIZES ( \
     (0u << (4u * kvg__coverage_tag_none)) | \
     (0u << (4u * kvg__coverage_tag_path)) | \
-    (9u << (4u * kvg__coverage_tag_blur)) | \
+    (11u << (4u * kvg__coverage_tag_blur)) | \
     (4u << (4u * kvg__coverage_tag_mask)) | \
     (6u << (4u * kvg__coverage_tag_wind)) | \
     (4u << (4u * kvg__coverage_tag_rectangle)) | \
@@ -11611,24 +11615,31 @@ __host__ __device__ static float kvg__erf7(const float x)
     return z / sqrtf(1.0f + z * z);
 }
 
+// a blur shape's coverage: size (width, height), a (scale, 1 / stddev, w,
+// h) and its corners' (top left, top right, bottom right, bottom left)
+// exponents and r1s, the quadrant's corner's taken
 __host__ __device__ static float kvg__blur_coverage(
     const koi_f32_2 local,
-    const float width,
-    const float height,
+    const koi_f32_4 size,
     const koi_f32_4 a,
-    const koi_f32_4 b
+    const koi_f32_4 exponents,
+    const koi_f32_4 r1s
 )
 {
-    const float y = local.y - 0.5f * height;
-    const float y0 = b.w + fabsf(y) - 0.5f * b.z;
+    const float y = local.y - 0.5f * size.y;
+    const float x = local.x - 0.5f * size.x;
+    const kvg_bool right = x >= 0.0f;
+    const kvg_bool bottom = y >= 0.0f;
+    const float exponent = bottom ? (right ? exponents.z : exponents.w) : (right ? exponents.y : exponents.x);
+    const float r1 = bottom ? (right ? r1s.z : r1s.w) : (right ? r1s.y : r1s.x);
+    const float y0 = r1 + fabsf(y) - 0.5f * a.w;
     const float y1 = fmaxf(y0, 0.0f);
-    const float x = local.x - 0.5f * width;
-    const float x0 = b.w + fabsf(x) - 0.5f * b.y;
+    const float x0 = r1 + fabsf(x) - 0.5f * a.z;
     const float x1 = fmaxf(x0, 0.0f);
-    const float d_pos = powf(powf(x1, a.x) + powf(y1, a.x), a.y);
+    const float d_pos = powf(powf(x1, exponent) + powf(y1, exponent), 1.0f / exponent);
     const float d_neg = fminf(fmaxf(x0, y0), 0.0f);
-    const float d = d_pos + d_neg - b.w;
-    return a.z * (kvg__erf7(a.w * (b.x + d)) - kvg__erf7(a.w * d));
+    const float d = d_pos + d_neg - r1;
+    return a.x * (kvg__erf7(a.y * (fminf(size.x, size.y) + d)) - kvg__erf7(a.y * d));
 }
 
 __device__ static float kvg__mask_fetch(koi_texture2d masks, const int x, const int y)
@@ -12139,21 +12150,21 @@ __host__ __device__ static float kvg__rect_coverage(const koi_u32_4 rect, const 
     return ax * ay;
 }
 
-// a blur record's params (3 words; a border's 6: the inner one after)
+// a blur record's params (4 words: width, height and the inner shape's
+// offset; then its params, exponents and r1s; a border's 8: the inner one's after)
 __host__ __device__ static float kvg__blur_record_coverage(
     const kvg__analytic_head a,
-    const koi_u32_4 w0, const koi_u32_4 w1, const koi_u32_4 w2,
-    const koi_u32_4 w3, const koi_u32_4 w4, const koi_u32_4 w5
+    const koi_u32_4 w0, const koi_u32_4 w1, const koi_u32_4 w2, const koi_u32_4 w3,
+    const koi_u32_4 w4, const koi_u32_4 w5, const koi_u32_4 w6, const koi_u32_4 w7
 )
 {
     const koi_f32_4 size = kvg__u32_4_as_f32_4(w0);
-    float c = kvg__blur_coverage(a.local, size.x, size.y, kvg__u32_4_as_f32_4(w1), kvg__u32_4_as_f32_4(w2));
+    float c = kvg__blur_coverage(a.local, size, kvg__u32_4_as_f32_4(w1), kvg__u32_4_as_f32_4(w2), kvg__u32_4_as_f32_4(w3));
     if ((a.flags & KVG__ANALYTIC_BORDER) != 0u)
     {
-        const koi_f32_4 inner = kvg__u32_4_as_f32_4(w3);
         const float ci = kvg__blur_coverage(
-            koi_f32_2_make(a.local.x - size.z, a.local.y - size.w), inner.x, inner.y,
-            kvg__u32_4_as_f32_4(w4), kvg__u32_4_as_f32_4(w5)
+            koi_f32_2_make(a.local.x - size.z, a.local.y - size.w), kvg__u32_4_as_f32_4(w4),
+            kvg__u32_4_as_f32_4(w5), kvg__u32_4_as_f32_4(w6), kvg__u32_4_as_f32_4(w7)
         );
         c = fminf(fmaxf(c - ci, 0.0f), 1.0f);
     }
@@ -12219,10 +12230,9 @@ __device__ static float kvg__analytic_coverage(
         const koi_u32_4 zero = koi_u32_4_make(0u, 0u, 0u, 0u);
         c = kvg__blur_record_coverage(
             a,
-            kvg__coverage_word(coverage, params), kvg__coverage_word(coverage, params + 1u), kvg__coverage_word(coverage, params + 2u),
-            border ? kvg__coverage_word(coverage, params + 3u) : zero,
-            border ? kvg__coverage_word(coverage, params + 4u) : zero,
-            border ? kvg__coverage_word(coverage, params + 5u) : zero
+            kvg__coverage_word(coverage, params), kvg__coverage_word(coverage, params + 1u), kvg__coverage_word(coverage, params + 2u), kvg__coverage_word(coverage, params + 3u),
+            border ? kvg__coverage_word(coverage, params + 4u) : zero, border ? kvg__coverage_word(coverage, params + 5u) : zero,
+            border ? kvg__coverage_word(coverage, params + 6u) : zero, border ? kvg__coverage_word(coverage, params + 7u) : zero
         );
     }
     else if (a.kind == kvg__coverage_tag_mask)
@@ -12264,10 +12274,9 @@ static float kvg__cpu_analytic_coverage(const kvg__cpu_textures * const t, const
         const koi_u32_4 zero = koi_u32_4_make(0u, 0u, 0u, 0u);
         c = kvg__blur_record_coverage(
             a,
-            kvg__cpu_coverage_word(t, params), kvg__cpu_coverage_word(t, params + 1u), kvg__cpu_coverage_word(t, params + 2u),
-            border ? kvg__cpu_coverage_word(t, params + 3u) : zero,
-            border ? kvg__cpu_coverage_word(t, params + 4u) : zero,
-            border ? kvg__cpu_coverage_word(t, params + 5u) : zero
+            kvg__cpu_coverage_word(t, params), kvg__cpu_coverage_word(t, params + 1u), kvg__cpu_coverage_word(t, params + 2u), kvg__cpu_coverage_word(t, params + 3u),
+            border ? kvg__cpu_coverage_word(t, params + 4u) : zero, border ? kvg__cpu_coverage_word(t, params + 5u) : zero,
+            border ? kvg__cpu_coverage_word(t, params + 6u) : zero, border ? kvg__cpu_coverage_word(t, params + 7u) : zero
         );
     }
     else if (a.kind == kvg__coverage_tag_mask)
@@ -12520,8 +12529,9 @@ typedef struct kvg__blur_shape
 {
     kvg_point translate;   // target pixels -> the rect's space: the 2x2 of to_local, then this
     float width, height;
-    float exponent, recip_exponent, scale, stddev_inv;
-    float min_edge, w, h, r1;
+    float scale, stddev_inv, w, h;
+    // its corners' (top left, top right, bottom right, bottom left)
+    float exponent[4], r1[4];
 } kvg__blur_shape;
 
 // as scriblz (after vello_cpu's blurred rounded rectangle)
@@ -12529,19 +12539,25 @@ static void kvg__blur_shape_init(
     kvg__blur_shape * const shape,
     const kvg_transform * const to_local,
     const kvg_bounds * const rect,
-    float radius,
+    const float * const radii,
     float stddev
 )
 {
     const float width = rect->max.x - rect->min.x;
     const float height = rect->max.y - rect->min.y;
     const float min_edge = fminf(width, height);
-    radius = fminf(fmaxf(radius, 0.0f), 0.5f * min_edge);
     stddev = fmaxf(stddev, 1e-6f);
     const float rmax = 0.5f * min_edge;
-    const float r0 = fminf(sqrtf(radius * radius + 1.15f * 1.15f * stddev * stddev), rmax);
-    const float r1 = fminf(sqrtf(radius * radius + 4.0f * stddev * stddev), rmax);
-    const float exponent = 2.0f * r1 / r0;
+    float exponent[4], r1[4], radius_sum = 0.0f;
+    for (int i = 0; i < 4; i++)
+    {
+        const float radius = fminf(fmaxf(radii[i], 0.0f), rmax);
+        const float r0 = fminf(sqrtf(radius * radius + 1.15f * 1.15f * stddev * stddev), rmax);
+        r1[i] = fminf(sqrtf(radius * radius + 4.0f * stddev * stddev), rmax);
+        exponent[i] = 2.0f * r1[i] / r0;
+        radius_sum += radius;
+    }
+    const float radius = 0.25f * radius_sum;
     const float stddev_inv = 1.0f / stddev;
     const float ew = 0.5f * stddev_inv * width;
     const float eh = 0.5f * stddev_inv * height;
@@ -12553,14 +12569,12 @@ static void kvg__blur_shape_init(
         .translate = { to_local->c[4] - rect->min.x, to_local->c[5] - rect->min.y },
         .width = width,
         .height = height,
-        .exponent = exponent,
-        .recip_exponent = 1.0f / exponent,
         .scale = 0.5f * kvg__erf7(stddev_inv * 0.5f * (fmaxf(w, h) - 0.5f * radius)),
         .stddev_inv = stddev_inv,
-        .min_edge = min_edge,
         .w = w,
         .h = h,
-        .r1 = r1,
+        .exponent = { exponent[0], exponent[1], exponent[2], exponent[3] },
+        .r1 = { r1[0], r1[1], r1[2], r1[3] },
     };
 }
 
@@ -12600,8 +12614,8 @@ static kvg_result kvg__api_blur(kvg_api * const api, const kvg_blur * const blur
 
     kvg__blur_shape outer = {0};
     kvg__blur_shape inner = {0};
-    if (!empty) kvg__blur_shape_init(&outer, &to_local, &blur->rect, blur->radius, blur->stddev);
-    if (border) kvg__blur_shape_init(&inner, &to_local, &blur->inner_rect, blur->inner_radius, blur->stddev);
+    if (!empty) kvg__blur_shape_init(&outer, &to_local, &blur->rect, blur->radii, blur->stddev);
+    if (border) kvg__blur_shape_init(&inner, &to_local, &blur->inner_rect, blur->inner_radii, blur->stddev);
 
     kvg_transform record_local = to_local;
     record_local.c[4] = outer.translate.x;
@@ -12610,7 +12624,7 @@ static kvg_result kvg__api_blur(kvg_api * const api, const kvg_blur * const blur
         (blur->invert ? KVG__ANALYTIC_INVERT : 0u) |
         (border ? KVG__ANALYTIC_BORDER : 0u);
 
-    koi_u32_4 record[KVG__ANALYTIC_HEADER + 6u];
+    koi_u32_4 record[KVG__ANALYTIC_HEADER + 8u];
     kvg__analytic_header(record, &bounds, &record_local, flags);
     koi_u32_4 * const params = record + KVG__ANALYTIC_HEADER;
     params[0] = kvg__f32_4_bits(
@@ -12618,19 +12632,22 @@ static kvg_result kvg__api_blur(kvg_api * const api, const kvg_blur * const blur
         border ? outer.translate.x - inner.translate.x : 0.0f,
         border ? outer.translate.y - inner.translate.y : 0.0f
     );
-    params[1] = kvg__f32_4_bits(outer.exponent, outer.recip_exponent, outer.scale, outer.stddev_inv);
-    params[2] = kvg__f32_4_bits(outer.min_edge, outer.w, outer.h, outer.r1);
-    params[3] = kvg__f32_4_bits(inner.width, inner.height, 0.0f, 0.0f);
-    params[4] = kvg__f32_4_bits(inner.exponent, inner.recip_exponent, inner.scale, inner.stddev_inv);
-    params[5] = kvg__f32_4_bits(inner.min_edge, inner.w, inner.h, inner.r1);
+    params[1] = kvg__f32_4_bits(outer.scale, outer.stddev_inv, outer.w, outer.h);
+    params[2] = kvg__f32_4_bits(outer.exponent[0], outer.exponent[1], outer.exponent[2], outer.exponent[3]);
+    params[3] = kvg__f32_4_bits(outer.r1[0], outer.r1[1], outer.r1[2], outer.r1[3]);
+    params[4] = kvg__f32_4_bits(inner.width, inner.height, 0.0f, 0.0f);
+    params[5] = kvg__f32_4_bits(inner.scale, inner.stddev_inv, inner.w, inner.h);
+    params[6] = kvg__f32_4_bits(inner.exponent[0], inner.exponent[1], inner.exponent[2], inner.exponent[3]);
+    params[7] = kvg__f32_4_bits(inner.r1[0], inner.r1[1], inner.r1[2], inner.r1[3]);
     if (empty)
     {
         // inverted and empty: covers everything (coverage 0, inverted)
-        params[1] = kvg__f32_4_bits(1.0f, 1.0f, 0.0f, 0.0f);
+        params[1] = kvg__f32_4_bits(0.0f, 0.0f, 0.0f, 0.0f);
+        params[2] = kvg__f32_4_bits(1.0f, 1.0f, 1.0f, 1.0f);
     }
 
     KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
-        &api->encoder, kvg__coverage_tag_blur, record, KVG__ANALYTIC_HEADER + 6u,
+        &api->encoder, kvg__coverage_tag_blur, record, KVG__ANALYTIC_HEADER + 8u,
         scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity, clip
     ));
     return kvg_ok;
