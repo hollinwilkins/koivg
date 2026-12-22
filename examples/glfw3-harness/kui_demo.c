@@ -2,7 +2,7 @@
 // once with the retained API (kui-demo) and once with the immediate one
 // (kui-immediate; the same picture). A header with buttons and a menu, a
 // scroll list (rows focusable: Tab, Shift+Tab, Enter), a side panel of
-// wrapping text, and a status line.
+// wrapping text and a slider (its knob dragged), and a status line.
 
 #include "scenes.h"
 
@@ -21,13 +21,13 @@ static const char sheet[] =
     ".header { width: grow; padding: 12px 16px; gap: 12px; align-items: center; }"
     ".title { font-size: 30px; }"
     ".spacer { width: grow; }"
-    "button { color: white; font-size: 20px; padding: 10px 16px; background: #59606f; border-radius: 8px; }"
+    "button { color: white; font-size: 20px; padding: 10px 16px; background: #59606f; border-radius: 8px; transition: background 0.15s; }"
     "button:hover { background: #4b515e; }"
     "button:active { background: #3a3f49; }"
     "button.primary { background: var(--accent); }"
     "button.primary:hover { background: #2861c0; }"
     "button.primary:active { background: #1f4f9e; }"
-    ".menu { position: absolute; right: 16px; top: 64px; z-index: 1; flex-direction: column; padding: 6px; gap: 4px;"
+    ".menu { position: absolute; right: 16px; top: calc(100% + 8px); z-index: 1; flex-direction: column; padding: 6px; gap: 4px;"
     "  box-shadow: 0px 6px 20px rgba(0, 0, 0, 0.25); }"
     ".menu button { width: grow; background: #3f4552; }"
     ".menu.closed { display: none; }"
@@ -42,10 +42,40 @@ static const char sheet[] =
     ".side { width: grow; height: grow; flex-direction: column; padding: 24px; gap: 20px; }"
     ".heading { font-size: 24px; }"
     ".paragraph { width: grow; color: var(--muted); }"
+    ".track { width: grow; height: 12px; background: #dbe0ea; border-radius: 6px; }"
+    ".knob { position: absolute; top: 50%; translate: 0 -50%; width: 32px; height: 32px; border-radius: 16px;"
+    "  background: var(--accent); box-shadow: 0px 2px 6px rgba(0, 0, 0, 0.25); transition: background 0.15s; }"
+    ".knob:hover { background: #2861c0; }"
+    ".knob:active { background: #1f4f9e; }"
+    ".value { color: var(--muted); }"
     ".status { width: grow; color: #4d525c; }";
 
+// the slider's knob at value (0 to 1) along its track (as last laid out):
+// whether it moved
+static kvg_bool place_knob(kui * const u, const kui_el track, const kui_el knob, const float value)
+{
+    const layz_bounds t = kui_bounds(u, track), k = kui_bounds(u, knob);
+    const float room = (t.max.x - t.min.x) - (k.max.x - k.min.x);
+    const float left = room > 0.0f ? value * room : 0.0f;
+    char style[48];
+    snprintf(style, sizeof(style), "left: %.1fpx", left);
+    kui_set_style(u, knob, style);
+    const float d = (k.min.x - t.min.x) - left;
+    return d > 0.05f || d < -0.05f;
+}
+
+// value moved by a drag of dx along the track
+static float slide(kui * const u, const kui_el track, const kui_el knob, const float value, const float dx)
+{
+    const layz_bounds t = kui_bounds(u, track), k = kui_bounds(u, knob);
+    const float room = (t.max.x - t.min.x) - (k.max.x - k.min.x);
+    const float v = room > 0.0f ? value + dx / room : value;
+    return v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v;
+}
+
 static kui * ui;
-static kui_el list, menu, status;
+static kui_el list, menu, status, track, knob, value_label;
+static float slider = 0.35f;
 static kui_el rows[200];
 static int rows_n;
 static const char * const words[] = { "inbox", "report", "draft", "meeting", "invoice", "travel", "notes", "budget", "design", "review" };
@@ -109,6 +139,16 @@ static void clicked_item(kui * const u, const kui_el el, const layz_event * cons
     say(s);
 }
 
+static void dragged_knob(kui * const u, const kui_el el, const layz_event * const e, void * const userdata)
+{
+    (void)el, (void)userdata;
+    if (e->kind != layz_event_drag) return;
+    slider = slide(u, track, knob, slider, e->delta.x);
+    char s[32];
+    snprintf(s, sizeof(s), "Value: %d%%", (int)(slider * 100.0f + 0.5f));
+    kui_set_text(u, value_label, s);
+}
+
 static kui_el add(const kui_el parent, const char * const tag, const char * const classes, const char * const text)
 {
     const kui_el el = kui_create(ui, tag);
@@ -146,6 +186,11 @@ static kvg_bool build(void)
     const kui_el side = add(body, "box", "panel side", NULL);
     add(side, "text", "heading", "Styles, then layout");
     add(side, "text", "paragraph", paragraph);
+    track = add(side, "box", "track", NULL);
+    knob = add(track, "box", "knob", NULL);
+    kui_set_draggable(ui, knob, kvg_true);
+    kui_listen(ui, knob, dragged_knob, NULL);
+    value_label = add(side, "text", "value", "Value: 35%");
 
     status = add(root, "text", "status", "Hover, click, scroll the list, Tab through the buttons and rows");
     return kvg_true;
@@ -185,6 +230,8 @@ void scene_kui_demo(const float t)
     const layz_input in = input_of(keys);
     const float size = (float)HARNESS_SIZE;
     kui_update(ui, &in, dt > 0.0f ? dt : 0.0f, size, size);
+    // (the knob placed by its track's width: laid out again if it moved)
+    if (place_knob(ui, track, knob, slider)) kui_update(ui, NULL, 0.0f, size, size);
     kui_draw(ui);
 }
 
@@ -194,6 +241,8 @@ static kui * im;
 static int im_rows_n = 24;
 static int im_selected;
 static kvg_bool im_menu_open;
+static float im_slider = 0.35f;
+static kui_el im_track, im_knob;
 static char im_status[96] = "Hover, click, scroll the list, Tab through the buttons and rows";
 
 static void im_build(void)
@@ -247,6 +296,20 @@ static void im_build(void)
     kui_open(im, "box", "side", "panel side");
     kui_text(im, NULL, "heading", "Styles, then layout");
     kui_text(im, NULL, "paragraph", paragraph);
+    im_track = kui_open(im, "box", "track", "track");
+    im_knob = kui_leaf(im, "box", "knob", "knob");
+    kui_draggable(im, kvg_true);
+    layz_point moved;
+    if (kui_dragged(im, im_knob, &moved)) im_slider = slide(im, im_track, im_knob, im_slider, moved.x);
+    char style[48];
+    const layz_bounds t = kui_bounds(im, im_track), k = kui_bounds(im, im_knob);
+    const float room = (t.max.x - t.min.x) - (k.max.x - k.min.x);
+    snprintf(style, sizeof(style), "left: %.1fpx", room > 0.0f ? im_slider * room : 0.0f);
+    kui_style(im, style);
+    kui_close(im);
+    char value[32];
+    snprintf(value, sizeof(value), "Value: %d%%", (int)(im_slider * 100.0f + 0.5f));
+    kui_text(im, "value", "value", value);
     kui_close(im);
     kui_close(im);
 
@@ -269,5 +332,6 @@ void scene_kui_immediate(const float t)
     const layz_input in = input_of(keys);
     const float size = (float)HARNESS_SIZE;
     kui_update(im, &in, dt > 0.0f ? dt : 0.0f, size, size);
+    if (place_knob(im, im_track, im_knob, im_slider)) kui_update(im, NULL, 0.0f, size, size);
     kui_draw(im);
 }

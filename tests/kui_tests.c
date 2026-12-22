@@ -135,7 +135,9 @@ static void test_selectors_and_inheritance(void)
     TEST_ASSERT_EQUAL_FLOAT(4.0f, style_of(inner)->radii[2]);
     TEST_ASSERT_EQUAL_FLOAT(1.0f, style_of(inner)->color.c[0]);
     TEST_ASSERT_EQUAL_FLOAT(20.0f, style_of(inner)->font_size);
-    TEST_ASSERT_EQUAL_FLOAT(0.5f, style_of(inner)->opacity);
+    // its own 1, with its parents' as it's drawn
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, style_of(inner)->opacity);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, kui__get(ui, inner)->alpha);
 
     // moved out: restyled
     kui_remove(ui, inner);
@@ -143,7 +145,7 @@ static void test_selectors_and_inheritance(void)
     update(NULL);
     TEST_ASSERT_EQUAL_FLOAT(0.0f, style_of(inner)->radii[2]);
     TEST_ASSERT_EQUAL_FLOAT(16.0f, style_of(inner)->font_size);
-    TEST_ASSERT_EQUAL_FLOAT(1.0f, style_of(inner)->opacity);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, kui__get(ui, inner)->alpha);
 }
 
 static void test_vars_and_c_rules(void)
@@ -479,6 +481,84 @@ static void test_immediate_button_and_decorators(void)
     TEST_ASSERT_TRUE((kui_happened(ui, el) & (1u << layz_event_enter | 1u << layz_event_leave | 1u << layz_event_click)) == 0u);
 }
 
+static void test_positions(void)
+{
+    kui_add_rules(ui,
+        ".box { width: 100px; height: 100px; }"
+        ".below { position: absolute; top: calc(100% + 8px); right: 0; width: 30px; height: 10px; }"
+        ".middle { position: absolute; left: 50%; top: 50%; translate: -50% -50%; width: 20px; height: 20px; }"
+        ".corner { position: fixed; right: 5px; bottom: 5px; width: 10px; height: 10px; }");
+    const kui_el box = add(kui_root(ui), "box", "box");
+    kui_set_style(ui, box, "padding: 7px");
+    const kui_el below = add(box, "box", "below"), middle = add(box, "box", "middle"), corner = add(box, "box", "corner");
+    update(NULL);
+    // under the box, at its right
+    TEST_ASSERT_EQUAL_FLOAT(70.0f, kui_bounds(ui, below).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(108.0f, kui_bounds(ui, below).min.y);
+    TEST_ASSERT_EQUAL_FLOAT(40.0f, kui_bounds(ui, middle).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(40.0f, kui_bounds(ui, middle).min.y);
+    // the area's corner (400 by 300)
+    TEST_ASSERT_EQUAL_FLOAT(385.0f, kui_bounds(ui, corner).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(285.0f, kui_bounds(ui, corner).min.y);
+}
+
+static void test_transitions(void)
+{
+    kui_add_rules(ui,
+        ".t { background: #000000; opacity: 1; transition: background 1s linear, opacity 100ms; }"
+        ".t.on { background: #ffffff; opacity: 0; }");
+    const kui_el el = add(kui_root(ui), "box", "t");
+    // styled the first time: shown at once
+    update(NULL);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_animating(ui));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui__get(ui, el)->shown.background.c[0]);
+
+    kui_add_class(ui, el, "on");
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.25f, 400.0f, 300.0f));
+    TEST_ASSERT_EQUAL_UINT32(1u, kui_animating(ui));
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.25f, kui__get(ui, el)->shown.background.c[0]);
+    // opacity's done (100 ms)
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui__get(ui, el)->alpha);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.25f, 400.0f, 300.0f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.5f, kui__get(ui, el)->shown.background.c[0]);
+
+    // turned back halfway: from where it's shown
+    kui_remove_class(ui, el, "on");
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.5f, 400.0f, 300.0f));
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.25f, kui__get(ui, el)->shown.background.c[0]);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 1.0f, 400.0f, 300.0f));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui__get(ui, el)->shown.background.c[0]);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_animating(ui));
+    // a duration alone: everything, here from a var
+    kui_add_rules(ui, ":root { --speed: 2s; } .u { transition: var(--speed); }");
+    const kui_el u = add(kui_root(ui), "box", "u");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, style_of(u)->transition[kui__group_radius]);
+}
+
+static void test_drag(void)
+{
+    kui_add_rules(ui, ".knob { width: 40px; height: 40px; } .knob:active { border-width: 2px; }");
+    kui_el knob = 0;
+    layz_point moved = { 0, 0 };
+    float total = 0.0f;
+    const float xs[] = { 20, 20, 40, 70, 70, 70 };
+    const layz_button bs[] = { 0, layz_button_left, layz_button_left, layz_button_left, 0, 0 };
+    for (int frame = 0; frame < 6; frame++)
+    {
+        kui_begin(ui, 0);
+        knob = kui_leaf(ui, "box", "knob", "knob");
+        kui_draggable(ui, kvg_true);
+        if (kui_dragged(ui, knob, &moved)) total += moved.x;
+        kui_end(ui);
+        const layz_input in = { .mouse = { xs[frame], 20.0f }, .buttons = bs[frame] };
+        update(&in);
+        if (frame == 3) TEST_ASSERT_EQUAL_FLOAT(2.0f, style_of(knob)->border_width);
+    }
+    TEST_ASSERT_EQUAL_FLOAT(50.0f, total);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, style_of(knob)->border_width);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -498,5 +578,8 @@ int main(void)
     RUN_TEST(test_immediate_index_and_tags);
     RUN_TEST(test_immediate_mixes_with_retained);
     RUN_TEST(test_immediate_button_and_decorators);
+    RUN_TEST(test_positions);
+    RUN_TEST(test_transitions);
+    RUN_TEST(test_drag);
     return UNITY_END();
 }
