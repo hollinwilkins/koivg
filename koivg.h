@@ -2944,11 +2944,22 @@ static kvg_bool kvg__glyph_key_equal(const kvg__glyph_key a, const kvg__glyph_ke
     return KVG_MEMCMP(&a, &b, sizeof(a)) == 0;
 }
 
+// A glyph's cache state, and (a fill mask's) its mask resolved: its atlas
+// rect, good while generation is the api's masks_generation, and the frame
+// its mask was last kept (epoch)
+typedef struct kvg__glyph_entry
+{
+    kvg_cache_state state;
+    kvg_u32 generation;
+    kvg_u32 atlas[4];
+    kvg_size epoch;
+} kvg__glyph_entry;
+
 #define HWDS_HM_DECLARATION
 #define HWDS_HM_IMPLEMENTATION
 #define HWDS_NAME kvg__glyph_cache_map
 #define HWDS_KEY kvg__glyph_key
-#define HWDS_VALUE kvg_cache_state
+#define HWDS_VALUE kvg__glyph_entry
 #define HWDS_HASH kvg__glyph_key_hash
 #define HWDS_EQUAL kvg__glyph_key_equal
 #include "hw_ds.h"
@@ -3559,6 +3570,9 @@ struct kvg_api
     scripz_api * text_builder;
     scripz_display_iter * display_iter;
     kvg__glyph_cache_map glyphs;
+    // bumped whenever a mask atlas allocation goes: glyphs' resolved masks
+    // (kvg__glyph_entry) from before are stale
+    kvg_u32 masks_generation;
     void * glyph_outline;
     kvg_size glyph_outline_capacity;
     float cache_strike;
@@ -4196,6 +4210,7 @@ KVG_EXPORT kvg_result kvg_api_init(
     buffer_offset += memory.display_iter_bytes;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
     KVG_ENSURE(kvg__glyph_cache_map_init(&(*api)->glyphs, options2.max_glyphs * 2u, options2.max_glyphs, memory.glyphs_bytes, (void *)((mems_ptr)buffer + buffer_offset), &memory.glyphs_bytes) == hwds_ok);
+    (*api)->masks_generation = 1u;
     buffer_offset += memory.glyphs_bytes;
     buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
     (*api)->glyph_outline = (void *)((mems_ptr)buffer + buffer_offset);
@@ -8653,6 +8668,7 @@ KVG_EXPORT kvg_result kvg_delete_masks(
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() != kvg__api_state_draw);
 
+    api->masks_generation++;
     for (kvg_size i = 0; i < masks_len; i++)
     {
         KVG_TRY_GUARD(api, kvg__atlas_free(&api->masks, masks[i]));
@@ -8669,6 +8685,7 @@ KVG_EXPORT kvg_result kvg_reset_masks()
     KVG_ENSURE_GUARD(api, kvg_error, kvg__api_get_state() == kvg__api_state_init);
 
     kvg__atlas_reset(&api->masks);
+    api->masks_generation++;
 
     return kvg_ok;
 }
@@ -12339,6 +12356,25 @@ static kvg_result kvg__encoder_push_analytic(
     return kvg__encoder_push_draw(encoder, brush, brush_transform, mix, opacity < 1.0f ? opacity : 1.0f);
 }
 
+// an instance into the open mask run
+static kvg_result kvg__encoder_mask_run_append(kvg_encoder * const encoder, const kvg_bounds bounds, const koi_u32_4 atlas)
+{
+    kvg__masks_run * const run = &encoder->masks_run;
+    koi_u32_4 * const at = kvg__brush_data_append_alloc(&encoder->mask_instances, &encoder->allocator);
+    koi_u32_4 * const rect = at != KVG_NULL ? kvg__brush_data_append_alloc(&encoder->mask_instances, &encoder->allocator) : KVG_NULL;
+    if (rect == KVG_NULL) return kvg_alloc;
+    *at = kvg__f32_4_bits(bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y);
+    *rect = atlas;
+    kvg_bounds_extend_point_in_place(&run->bounds, bounds.min);
+    kvg_bounds_extend_point_in_place(&run->bounds, bounds.max);
+    *run->record = kvg__f32_4_bits(run->bounds.min.x, run->bounds.min.y, run->bounds.max.x, run->bounds.max.y);
+    run->record_count->y++;
+    encoder->analytic_n++;
+    kvg_bounds_extend_point_in_place(&encoder->bounds, bounds.min);
+    kvg_bounds_extend_point_in_place(&encoder->bounds, bounds.max);
+    return kvg_ok;
+}
+
 static kvg_bool kvg__brush_same(const kvg_brush a, const kvg_brush b)
 {
     if (a.kind != b.kind) return kvg_false;
@@ -12394,19 +12430,7 @@ static kvg_result kvg__encoder_push_mask_instance(
         run->target = encoder->target;
         run->bounds = bounds;
     }
-    koi_u32_4 * const at = kvg__brush_data_append_alloc(&encoder->mask_instances, &encoder->allocator);
-    koi_u32_4 * const rect = at != KVG_NULL ? kvg__brush_data_append_alloc(&encoder->mask_instances, &encoder->allocator) : KVG_NULL;
-    if (rect == KVG_NULL) return kvg_alloc;
-    *at = kvg__f32_4_bits(bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y);
-    *rect = atlas;
-    kvg_bounds_extend_point_in_place(&run->bounds, bounds.min);
-    kvg_bounds_extend_point_in_place(&run->bounds, bounds.max);
-    *run->record = kvg__f32_4_bits(run->bounds.min.x, run->bounds.min.y, run->bounds.max.x, run->bounds.max.y);
-    run->record_count->y++;
-    encoder->analytic_n++;
-    kvg_bounds_extend_point_in_place(&encoder->bounds, bounds.min);
-    kvg_bounds_extend_point_in_place(&encoder->bounds, bounds.max);
-    return kvg_ok;
+    return kvg__encoder_mask_run_append(encoder, bounds, atlas);
 }
 
 // the scope's transform onto the target, and its inverse for brushes
@@ -14594,6 +14618,7 @@ static void kvg__mask_cache_free(kvg_api * const api, const kvg_u64 id)
     kvg__atlas_free(&api->masks, entry->mask_id);
     entry->mask_id = KVG__MASK_CACHE_FREE;
     entry->generation++;
+    api->masks_generation++;
 }
 
 // a new entry for a mask: its cache id (KVG__CACHE_EMPTY: no room)
@@ -14620,6 +14645,7 @@ static void kvg__mask_cache_maintain(kvg_api * const api, const kvg_size keep_ep
         kvg__atlas_free(&api->masks, entry->mask_id);
         entry->mask_id = KVG__MASK_CACHE_FREE;
         entry->generation++;
+        api->masks_generation++;
     }
 }
 
@@ -14960,6 +14986,18 @@ typedef struct kvg__text_font
     float coords_storage[HWOTF_MAX_AXES];
     // the last fill and stroke keys sealed for its glyphs (glyph_id 0)
     kvg__glyph_key sealed[2];
+    // its segment's glyphs straight into mask runs (kvg__text_masks_prepare):
+    // when ok, their fill mask key (glyph_id 0), the scope's transform onto
+    // the target, the segment's scale, 1 / its strike, and the run they went
+    // in last
+    struct
+    {
+        kvg_bool ok;
+        kvg__glyph_key key;
+        kvg_transform transform;
+        float scale, inv;
+        kvg_u32 run_draw;
+    } masks;
 } kvg__text_font;
 
 // a glyph's key from its font's: key (seed and glyph_id 0) sealed, or its
@@ -15013,8 +15051,8 @@ static kvg_cache_state * kvg__glyph_cache(kvg_api * const api, const kvg__glyph_
         kvg__glyph_cache_map_reset(&api->glyphs);
         if (kvg__glyph_cache_map_get_or_put(&api->glyphs, key, &gop) != hwds_ok) return KVG_NULL;
     }
-    if (!gop.found_existing) *gop.value = (kvg_cache_state){0};
-    return gop.value;
+    if (!gop.found_existing) *gop.value = (kvg__glyph_entry){0};
+    return &gop.value->state;
 }
 
 // The scope's fill and stroke set to a text style's part (0 text, 1
@@ -15035,10 +15073,20 @@ static kvg_bool kvg__transform_bitmap_allowed(const kvg_transform * const t)
     return t->c[0] > 0.0f && t->c[3] > 0.0f && fabsf(t->c[1]) <= 1e-6f && fabsf(t->c[2]) <= 1e-6f;
 }
 
-// A cached fill mask drawn at place straight into a mask run (what
-// kvg_draw_cache and kvg_draw_mask do, without their steps): kvg_ok, or
-// kvg_error when it isn't one (it's drawn the long way)
-static kvg_result kvg__text_mask_instance(kvg_api * const api, const kvg_cache_state * const state, const kvg_transform * const place)
+// a glyph mask's pixels onto the target along an axis (the scope's t onto
+// the target then place's p, from strike pixels at offset s): target pixels
+// a mask pixel, and where its origin lands (both text paths: the same bits)
+static void kvg__text_mask_axis(const float t, const float t_at, const float p, const float p_at, const float inv, const float s, float * const scale, float * const origin)
+{
+    *scale = t * p * inv;
+    *origin = t * (p * s * inv + p_at) + t_at;
+}
+
+// A cached fill mask (a glyph entry's state) drawn at place straight into a
+// mask run (what kvg_draw_cache and kvg_draw_mask do, without their steps),
+// and resolved in its entry: kvg_ok, or kvg_error when it isn't one (it's
+// drawn the long way)
+static kvg_result kvg__text_mask_instance(kvg_api * const api, kvg_cache_state * const state, const kvg_transform * const place)
 {
     if (state->kind != kvg_cache_mask || state->is_stroke || state->id == KVG__CACHE_EMPTY) return kvg_error;
     if (api->encoder.scene || kvg__encoder_hit_scope() != KVG_NULL) return kvg_error;
@@ -15056,14 +15104,20 @@ static kvg_result kvg__text_mask_instance(kvg_api * const api, const kvg_cache_s
     if (t[1] != 0.0f || t[2] != 0.0f || p[1] != 0.0f || p[2] != 0.0f) return kvg_error;
     const float inv = 1.0f / state->strike;
     kvg_transform to_target;
-    to_target.c[0] = t[0] * p[0] * inv;
     to_target.c[1] = 0.0f;
     to_target.c[2] = 0.0f;
-    to_target.c[3] = t[3] * p[3] * inv;
-    to_target.c[4] = t[0] * (p[0] * state->x * inv + p[4]) + t[4];
-    to_target.c[5] = t[3] * (p[3] * state->y * inv + p[5]) + t[5];
+    kvg__text_mask_axis(t[0], t[4], p[0], p[4], inv, state->x, &to_target.c[0], &to_target.c[4]);
+    kvg__text_mask_axis(t[3], t[5], p[3], p[5], inv, state->y, &to_target.c[3], &to_target.c[5]);
     if (to_target.c[0] == 0.0f || to_target.c[3] == 0.0f) return kvg_error;
     entry->epoch = api->epoch;
+    // resolved: the next time it's drawn straight from its glyph entry
+    kvg__glyph_entry * const glyph = (kvg__glyph_entry *)state;
+    glyph->generation = api->masks_generation;
+    glyph->atlas[0] = allocation->rect.x;
+    glyph->atlas[1] = allocation->rect.y;
+    glyph->atlas[2] = allocation->rect.width;
+    glyph->atlas[3] = allocation->rect.height;
+    glyph->epoch = api->epoch;
     if (!(scope->object_opacity > 0.0f)) return kvg_ok;
     const float width = (float)allocation->rect.width;
     const float height = (float)allocation->rect.height;
@@ -15106,6 +15160,11 @@ static kvg_result kvg__text_glyph_cached(
     if (result == kvg_ok && (stroke || kvg__text_mask_instance(api, state, place) != kvg_ok))
     {
         result = kvg_draw_cache(&(kvg_cache){ .transform = place, .state = state });
+        // an empty fill mask (nothing to draw) resolves as it is
+        if (result == kvg_ok && !stroke && state->kind == kvg_cache_mask && state->id == KVG__CACHE_EMPTY)
+        {
+            ((kvg__glyph_entry *)state)->generation = api->masks_generation;
+        }
     }
     if (result != kvg_ok && api->scopes.len == scopes && api->cache == KVG_NULL && api->target_kind == kvg_target_main)
     {
@@ -15565,6 +15624,79 @@ static kvg_result kvg__text_color_glyph(
 // the strike), else a wind (fill) and a path (outline). A cache that can't
 // be made falls back as the scope's features allow (else it's the error):
 // a mask's fill to a wind, and either to the glyph's path.
+// a segment's glyphs (at scale) drawn straight into mask runs when its scope
+// allows: filled, not stroked, upright, on the main target, not hit tested
+static void kvg__text_masks_prepare(kvg_api * const api, kvg__text_font * const font, const float scale)
+{
+    font->masks.ok = kvg_false;
+    font->masks.run_draw = 0xffffffffu;
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    if (api->encoder.scene || api->target_kind != kvg_target_main || kvg__encoder_hit_scope() != KVG_NULL) return;
+    if (scope->fill == kvg_fill_none || kvg__scope_has_stroke(scope) || !(scope->object_opacity > 0.0f) || !(scale > 0.0f)) return;
+    const kvg_transform * const t = &scope->transform;
+    if (!(t->c[0] > 0.0f) || !(t->c[3] > 0.0f) || t->c[1] != 0.0f || t->c[2] != 0.0f) return;
+    const float strike = kvg__cache_strike(t, scale);
+    font->masks.transform = *t;
+    kvg__api_to_target(api, &font->masks.transform);
+    font->masks.scale = scale;
+    font->masks.inv = 1.0f / strike;
+    font->masks.key = kvg__glyph_key_seal((kvg__glyph_key){
+        .font_id = font->font_id, .instance = { font->instance[0], font->instance[1] }, .style = kvg_cache_mask, .strike = strike,
+    });
+    font->masks.ok = kvg_true;
+}
+
+// a resolved mask's instance into the segment's run (checked once a run)
+static kvg_result kvg__text_masks_push(kvg_api * const api, kvg__text_font * const font, const kvg_bounds bounds, const koi_u32_4 atlas)
+{
+    kvg_encoder * const encoder = &api->encoder;
+    const kvg__masks_run * const run = &encoder->masks_run;
+    if (run->open && run->draw == font->masks.run_draw && run->draw + 1u == encoder->draw_tags.len && run->record_count->y < KVG__MASKS_RUN_MAX)
+    {
+        return kvg__encoder_mask_run_append(encoder, bounds, atlas);
+    }
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    const kvg_result result = kvg__encoder_push_mask_instance(
+        encoder, bounds, atlas, (kvg_u32)kvg_quality_medium, scope->brushes[0], &font->masks.transform, scope->object_mix, scope->object_opacity
+    );
+    font->masks.run_draw = run->open ? run->draw : 0xffffffffu;
+    return result;
+}
+
+// a glyph whose fill mask is resolved (its entry current) drawn from it, at
+// pen (x, y): kvg_true and *result, else kvg_false (drawn the long way)
+static kvg_bool kvg__text_glyph_fast(kvg_api * const api, kvg__text_font * const font, const kvg_u32 glyph_id, const float x, const float y, kvg_result * const result)
+{
+    kvg__glyph_key key = font->masks.key;
+    key.glyph_id = glyph_id;
+    kvg_cache_state * const state = kvg__glyph_cache(api, key);
+    if (state == KVG_NULL) return kvg_false;
+    kvg__glyph_entry * const entry = (kvg__glyph_entry *)state;
+    if (entry->generation != api->masks_generation || state->kind != kvg_cache_mask || state->is_stroke) return kvg_false;
+    *result = kvg_ok;
+    if (state->id == KVG__CACHE_EMPTY) return kvg_true;
+    // drawing it keeps it (once a frame)
+    if (entry->epoch != api->epoch)
+    {
+        if (!kvg__mask_cache_touch(api, state->id)) return kvg_false;
+        entry->epoch = api->epoch;
+    }
+    // (place: (x, y), at scale, y flipped)
+    const kvg_transform * const t = &font->masks.transform;
+    float a0, a3, x0, y0;
+    kvg__text_mask_axis(t->c[0], t->c[4], font->masks.scale, x, font->masks.inv, state->x, &a0, &x0);
+    kvg__text_mask_axis(t->c[3], t->c[5], -font->masks.scale, y, font->masks.inv, state->y, &a3, &y0);
+    const float w = (float)entry->atlas[2];
+    const float h = (float)entry->atlas[3];
+    const float x1 = x0 + a0 * w;
+    const float y1 = y0 + a3 * h;
+    const kvg_bounds bounds = { { fminf(x0, x1), fminf(y0, y1) }, { fmaxf(x0, x1), fmaxf(y0, y1) } };
+    *result = kvg__text_masks_push(
+        api, font, bounds, kvg__f32_4_bits((float)entry->atlas[0], (float)entry->atlas[1], a0 < 0.0f ? -w : w, a3 < 0.0f ? -h : h)
+    );
+    return kvg_true;
+}
+
 static kvg_result kvg__text_glyph(
     kvg_api * const api,
     kvg__text_font * const font,
@@ -15573,6 +15705,12 @@ static kvg_result kvg__text_glyph(
     const float x, const float y
 )
 {
+    // its fill mask resolved (not a color glyph): straight from it
+    if (font->masks.ok && (font->otf->colr.length == 0u || !hwotf_glyph_has_color(font->otf, glyph_id)))
+    {
+        kvg_result result;
+        if (kvg__text_glyph_fast(api, font, glyph_id, x, y, &result)) return result;
+    }
     kvg__scope * const scope = kvg__api_get_current_scope();
     const kvg_bool fill = scope->fill != kvg_fill_none;
     const kvg_bool stroke = kvg__scope_has_stroke(scope);
@@ -15778,6 +15916,7 @@ KVG_EXPORT kvg_result kvg_draw_text(
                 KVG_TRY(kvg_push_scope());
                 scoped = kvg_true;
                 kvg__text_part_scope(kvg__api_get_current_scope(), kvg__text_style_brushes(api, segment.tag), 0u);
+                kvg__text_masks_prepare(api, &font, segment.scale);
                 break;
             case scripz_display_kind_glyph:
             {

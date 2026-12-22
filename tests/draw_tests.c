@@ -3038,6 +3038,126 @@ void test_text(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
 }
 
+// every glyph entry resolved now has its mask: live, where it says
+static void check_resolved_entries(void)
+{
+    kvg__glyph_cache_map_iter iter;
+    kvg__glyph_cache_map_entry_ptr e;
+    kvg__glyph_cache_map_iter_init(&iter, &api->glyphs);
+    kvg_u32 resolved = 0;
+    while (kvg__glyph_cache_map_iter_next(&iter, &e))
+    {
+        const kvg__glyph_entry * const g = e.value;
+        if (g->generation != api->masks_generation || g->state.kind != kvg_cache_mask || g->state.id == KVG__CACHE_EMPTY) continue;
+        const struct kvg__mask_cache_entry * const entry = kvg__mask_cache_get(api, g->state.id);
+        TEST_ASSERT_NOT_NULL_MESSAGE(entry, "a resolved glyph's mask is gone");
+        const kvg__atlas_allocation * const a = kvg__atlas_get_allocation(&api->masks, entry->mask_id);
+        TEST_ASSERT_NOT_NULL(a);
+        TEST_ASSERT_TRUE(a->rect.x == g->atlas[0] && a->rect.y == g->atlas[1] && a->rect.width == g->atlas[2] && a->rect.height == g->atlas[3]);
+        resolved++;
+    }
+    TEST_ASSERT_TRUE(resolved > 0u);
+}
+
+static scripz_text * text_of(const char * const string, const float size, void ** const buffer)
+{
+    scripz_size required = 0;
+    scripz_text * text = KVG_NULL;
+    TEST_ASSERT_EQUAL(scripz_alloc, scripz_text_init(&text, 64 * 1024, 0, KVG_NULL, &required));
+    *buffer = malloc(required);
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_init(&text, 64 * 1024, required, *buffer, &required));
+    scripz_api * const sz = kvg_get_text_builder();
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_size(sz, size));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, string));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_end(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_flow(text, 0.0f));
+    return text;
+}
+
+// the frame's pixels in rows [0, rows) (other text drawn below them first)
+static float * text_frame(const scripz_text * const text, const scripz_text * const other, const int rows)
+{
+    no_stroke();
+    fill_with(rgba(0.9f, 0.4f, 0.1f, 0.8f));
+    if (other != KVG_NULL) TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_text(other, 10.0f, (float)rows + 10.0f, kvg_anchor_top_left, scripz_align_left));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_text(text, 10.25f, 8.0f, kvg_anchor_top_left, scripz_align_left));
+    check_resolved_entries();
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    for (size_t i = (size_t)rows * target_w * 4; i < (size_t)target_w * target_h * 4; i++) pixels[i] = 0.0f;
+    return pixels;
+}
+
+// (tolerance: masks made again elsewhere in the atlas rasterize a hair
+// differently)
+static void same_pixels(const float * const a, const float * const b, const float tolerance, const char * const what)
+{
+    kvg_u32 wrong = 0;
+    for (size_t i = 0; i < (size_t)target_w * target_h * 4; i++) wrong += fabsf(a[i] - b[i]) > tolerance;
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, wrong, what);
+}
+
+// Glyphs drawn from their resolved masks (their glyph entries) look as the
+// first time, and after their masks go (evicted, their atlas space taken by
+// others') or the glyph cache starts over, they're resolved again.
+void test_text_resolved_masks(void)
+{
+    kvg_size len;
+    void * const ttf = read_asset("fonts/IBM_Plex_Mono/IBMPlexMono-Regular.ttf", &len);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_add_font(ttf, len));
+    free(ttf);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_default_font_family("IBM Plex Mono"));
+    void * buffers[2];
+    scripz_text * const text = text_of("ABBA gag ABBA", 28.0f, &buffers[0]);
+    scripz_text * const other = text_of("WXYZ qmw WXYZ", 28.0f, &buffers[1]);
+    const int rows = 60;
+
+    float * const first = text_frame(text, KVG_NULL, rows);
+    TEST_ASSERT_TRUE(count_pixels(first, 0, 0, target_w, rows, 0.9f, 0.4f, 0.1f) > 200u);
+    const kvg_u32 generation = api->masks_generation;
+    float * const again = text_frame(text, KVG_NULL, rows);
+    same_pixels(first, again, 0.0f, "drawn from resolved masks");
+    TEST_ASSERT_EQUAL_UINT32(generation, api->masks_generation);
+
+    // every mask evicted (61 frames unused), and others in their atlas space
+    api->epoch += 61u;
+    kvg__mask_cache_maintain(api, 60u);
+    TEST_ASSERT_TRUE(api->masks_generation != generation);
+    float * const evicted = text_frame(text, other, rows);
+    same_pixels(first, evicted, 1.0f / 255.0f, "after the masks were evicted");
+
+    kvg__glyph_cache_map_reset(&api->glyphs);
+    float * const reset = text_frame(text, other, rows);
+    same_pixels(first, reset, 1.0f / 255.0f, "after the glyph cache started over");
+
+    // freed in the frame that resolved them (their entries' epoch current),
+    // others in their atlas space, then drawn again
+    no_stroke();
+    fill_with(rgba(0.9f, 0.4f, 0.1f, 0.8f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_text(text, 10.25f, (float)rows + 70.0f, kvg_anchor_top_left, scripz_align_left));
+    const kvg_u32 resolved = api->masks_generation;
+    for (kvg_size slot = 0; slot < api->options.max_masks; slot++)
+    {
+        const struct kvg__mask_cache_entry * const entry = &api->mask_cache[slot];
+        if (entry->mask_id != KVG__MASK_CACHE_FREE) kvg__mask_cache_free(api, (kvg_u64)slot | (kvg_u64)entry->generation << 32u);
+    }
+    TEST_ASSERT_TRUE(api->masks_generation != resolved);
+    float * const freed = text_frame(text, other, rows);
+    same_pixels(first, freed, 1.0f / 255.0f, "after the masks were freed in the frame");
+    free(freed);
+
+    free(first);
+    free(again);
+    free(evicted);
+    free(reset);
+    free(buffers[0]);
+    free(buffers[1]);
+}
+
 // "ABCDEFGH" upright, red, outlined in green when stroked, with masks for
 // two glyphs only: what kvg_draw_text says
 static kvg_result draw_glyphs_past_masks(const kvg_feature features, const kvg_bool stroked)
@@ -3393,6 +3513,7 @@ int main(void)
         RUN_TEST(test_layer_filter_lighting);
         RUN_TEST(test_cache);
         RUN_TEST(test_text);
+        RUN_TEST(test_text_resolved_masks);
         RUN_TEST(test_text_glyph_fallbacks);
         RUN_TEST(test_coarse_textures);
         RUN_TEST(test_end_frame_coarse_reruns);
