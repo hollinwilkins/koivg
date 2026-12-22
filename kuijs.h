@@ -58,7 +58,7 @@ THE MODULE "kui"
     onFocus, onBlur. Handlers are called as the element renders, with what
     kui's last update had. A <text>, or a <button> of only text, holds its
     text; other text is a text element of its own. <input> (one line of
-    editable text): value (controlled: kept until the user edits it; their
+    editable text; <textarea> paragraphs of it, wrapped): value (controlled: kept until the user edits it; their
     edit goes to onChange, and the value next given), or defaultValue,
     placeholder, onChange ({ value }), onSubmit ({ value }: Enter).
 
@@ -997,8 +997,9 @@ static const char kuijs__runtime_js[] =
     "// inputs given their default value, and focused (autoFocus), already\n"
     "const started = new Set();\n"
     "\n"
-    "// an input's value (controlled: the app's, unless the user just edited it)\n"
-    "// and events: changed, submitted (Enter)\n"
+    "// an input's or textarea's value (controlled: the app's, unless the user\n"
+    "// just edited it) and events: changed, submitted (Enter; a textarea's with\n"
+    "// Control or Super)\n"
     "function input(el, props) {\n"
     "  const fresh = !started.has(el);\n"
     "  if (fresh) started.add(el);\n"
@@ -1029,7 +1030,7 @@ static const char kuijs__runtime_js[] =
     "  if (props.id !== undefined) N.setId(el, String(props.id));\n"
     "  if (props.disabled !== undefined) N.setDisabled(el, !!props.disabled);\n"
     "  if (props.draggable !== undefined || props.onDrag !== undefined) N.setDraggable(el, props.draggable !== undefined ? !!props.draggable : true);\n"
-    "  if (type === \"input\") input(el, props);\n"
+    "  if (type === \"input\" || type === \"textarea\") input(el, props);\n"
     "  else if (props.autoFocus && !started.has(el)) {\n"
     "    started.add(el);\n"
     "    N.focus(el);\n"

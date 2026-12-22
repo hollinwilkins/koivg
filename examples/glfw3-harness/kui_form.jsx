@@ -1,6 +1,7 @@
 // kui's text inputs, in JSX (kui-form): a small sign-up form. Controlled
-// inputs (value and onChange), a check as you type, Enter or the button to
-// add, and the list so far. Its styles are here too (addRules).
+// inputs (value and onChange), a check as you type, a textarea for a note
+// (Enter a newline there), Enter or the button to add, and the list so far.
+// Its styles are here too (addRules).
 import { useState, mount, addRules } from "kui";
 
 addRules(`
@@ -15,10 +16,11 @@ addRules(`
   .hint { color: var(--muted); }
   .field { width: grow; flex-direction: column; gap: 6px; }
   .label { font-size: 15px; color: var(--muted); }
-  input { width: grow; padding: 10px 12px; border-radius: 8px; border: 1px #c3c8d2; font-size: 18px;
+  input, textarea { width: grow; padding: 10px 12px; border-radius: 8px; border: 1px #c3c8d2; font-size: 18px;
     transition: border-color 0.15s; }
-  input:hover { border: 1px #8f97a6; }
-  input:focus { border: 2px var(--accent); }
+  textarea { height: 96px; }
+  input:hover, textarea:hover { border: 1px #8f97a6; }
+  input:focus, textarea:focus { border: 2px var(--accent); }
   input.invalid { border: 2px var(--bad); }
   .error { font-size: 15px; color: var(--bad); }
   .row { width: grow; gap: 12px; align-items: center; }
@@ -29,6 +31,7 @@ addRules(`
   .entry { width: grow; padding: 10px 14px; gap: 10px; background: #f3f5f9; border-radius: 8px; }
   .entry-name { width: 160px; }
   .entry-email { color: var(--muted); }
+  .entry-note { width: grow; font-size: 15px; color: var(--muted); }
 `);
 
 function Field({ label, value, onChange, onSubmit, placeholder, invalid, error, autoFocus }) {
@@ -45,14 +48,16 @@ function Field({ label, value, onChange, onSubmit, placeholder, invalid, error, 
 function Form() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
+  const [note, setNote] = useState("");
   const [people, setPeople] = useState([{ name: "Ada Lovelace", email: "ada@analytical.engine" }]);
   const emailBad = email.length > 0 && !/^[^@\s]+@[^@\s]+$/.test(email);
   const ready = name.trim().length > 0 && email.length > 0 && !emailBad;
   const add = () => {
     if (!ready) return;
-    setPeople([...people, { name: name.trim(), email }]);
+    setPeople([...people, { name: name.trim(), email, note: note.trim() }]);
     setName("");
     setEmail("");
+    setNote("");
   };
   return (
     <>
@@ -62,6 +67,10 @@ function Form() {
         <Field label="Name" value={name} onChange={setName} onSubmit={add} placeholder="Grace Hopper" autoFocus />
         <Field label="Email" value={email} onChange={setEmail} onSubmit={add} placeholder="grace@navy.mil"
           invalid={emailBad} error="That doesn't look like an email address" />
+        <box class="field">
+          <text class="label">A note (optional; Ctrl or Cmd + Enter adds)</text>
+          <textarea value={note} placeholder="Anything we should know?" onChange={(e) => setNote(e.value)} onSubmit={add} />
+        </box>
         <box class="row">
           <text class="hint">{ready ? `Adding ${name.trim()}` : "Fill in both"}</text>
           <box class="spacer" />
@@ -74,6 +83,7 @@ function Form() {
           <box key={p.email + i} class="entry">
             <text class="entry-name">{p.name}</text>
             <text class="entry-email">{p.email}</text>
+            {p.note && <text class="entry-note">{p.note}</text>}
           </box>
         ))}
       </box>

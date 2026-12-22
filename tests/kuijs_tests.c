@@ -269,6 +269,37 @@ static void test_input(void)
     TEST_ASSERT_EQUAL_STRING("KUIJS|KUIJS", text_of("echo"));
 }
 
+static void test_textarea(void)
+{
+    load(
+        "import { useState, mount } from 'kui';\n"
+        "function Notes() {\n"
+        "  const [text, setText] = useState('one');\n"
+        "  const [sent, setSent] = useState('');\n"
+        "  return (\n"
+        "    <box>\n"
+        "      <textarea id='notes' value={text} autoFocus onChange={(e) => setText(e.value)} onSubmit={(e) => setSent(e.value)} />\n"
+        "      <text id='echo'>{text.split('\\n').length} lines|{sent}</text>\n"
+        "    </box>\n"
+        "  );\n"
+        "}\n"
+        "mount(<Notes />);\n");
+    frame(NULL);
+    frame(NULL);
+    const kui_el el = kui_find(ui, "notes");
+    TEST_ASSERT_TRUE(kui_focused(ui, el));
+    // Enter a newline; Super+Enter submitting
+    layz_key keys[] = { { .key = KUI_KEY_END, .action = layz_key_press }, { .key = KUI_KEY_ENTER, .action = layz_key_press },
+        { .codepoint = 't', .action = layz_key_press }, { .key = KUI_KEY_ENTER, .mods = KUI_MOD_SUPER, .action = layz_key_press } };
+    const layz_input in = { .mouse = { -10.0f, -10.0f }, .keys = keys, .keys_n = 4 };
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kuijs_ok, kuijs_frame(js), kuijs_last_error(js));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in, 1.0f / 60.0f, 400.0f, 300.0f));
+    TEST_ASSERT_EQUAL_STRING("one\nt", kui_get_value(ui, el));
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("2 lines|one\nt", text_of("echo"));
+}
+
 // runaway recursion a JS error (on the web too, with its small C stack)
 static void test_stack_overflow(void)
 {
@@ -467,6 +498,7 @@ int main(void)
     RUN_TEST(test_errors);
     RUN_TEST(test_reload);
     RUN_TEST(test_input);
+    RUN_TEST(test_textarea);
     RUN_TEST(test_stack_overflow);
 #ifndef KUIJS_NO_FFI
 #   ifndef KUIJS_FFI_ADAPTERS_ONLY

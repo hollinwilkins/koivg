@@ -178,8 +178,9 @@ function events(el, props) {
 // inputs given their default value, and focused (autoFocus), already
 const started = new Set();
 
-// an input's value (controlled: the app's, unless the user just edited it)
-// and events: changed, submitted (Enter)
+// an input's or textarea's value (controlled: the app's, unless the user
+// just edited it) and events: changed, submitted (Enter; a textarea's with
+// Control or Super)
 function input(el, props) {
   const fresh = !started.has(el);
   if (fresh) started.add(el);
@@ -210,7 +211,7 @@ function element(node) {
   if (props.id !== undefined) N.setId(el, String(props.id));
   if (props.disabled !== undefined) N.setDisabled(el, !!props.disabled);
   if (props.draggable !== undefined || props.onDrag !== undefined) N.setDraggable(el, props.draggable !== undefined ? !!props.draggable : true);
-  if (type === "input") input(el, props);
+  if (type === "input" || type === "textarea") input(el, props);
   else if (props.autoFocus && !started.has(el)) {
     started.add(el);
     N.focus(el);

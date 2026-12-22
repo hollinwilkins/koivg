@@ -32,8 +32,12 @@ void setUp(void)
     TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_init(&ui, NULL));
 }
 
+static kvg_api * shaping;
+static void stop_shaping(kvg_api * api);
+
 void tearDown(void)
 {
+    if (shaping != NULL) stop_shaping(shaping);
     kui_deinit(ui);
     ui = NULL;
 }
@@ -873,9 +877,8 @@ static void test_input_typing(void)
     TEST_ASSERT_EQUAL_STRING("\xc3\xa9", kui_get_value(ui, el));
 }
 
-// shaped (a koivg api on the CPU, with a font): carets move over graphemes
-// and words as scripz breaks them
-static void test_input_graphemes_and_words(void)
+// a koivg api on the CPU with IBM Plex Mono (text shaped), and after it
+static kvg_api * start_shaping(void)
 {
     const kvg_options options = {
         .max_dimensions = { .x = 64, .y = 64 },
@@ -896,7 +899,25 @@ static void test_input_graphemes_and_words(void)
     TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_add_font(ttf, (kvg_size)len));
     free(ttf);
     kvg_set_default_font_family("IBM Plex Mono");
+    shaping = api;
+    return api;
+}
 
+// (tearDown's too, a test failed before it)
+static void stop_shaping(kvg_api * const api)
+{
+    kui_deinit(ui);
+    ui = NULL;
+    kui_init(&ui, NULL);
+    kvg_set_api(NULL);
+    kvg_api_deinit_alloc(api, &mems_system_allocator);
+    shaping = NULL;
+}
+
+// shaped: carets move over graphemes and words as scripz breaks them
+static void test_input_graphemes_and_words(void)
+{
+    kvg_api * const api = start_shaping();
     const kui_el el = make_input();
     // c a f e U+0301 _ a u - l a i t , _ d o n ' t (20 codepoints)
     const char * const text = "cafe\xcc\x81 au-lait, don't";
@@ -945,12 +966,123 @@ static void test_input_graphemes_and_words(void)
     const layz_key back[] = { key_of(KUI_KEY_BACKSPACE, 0) };
     type_keys(back, 1);
     TEST_ASSERT_EQUAL_STRING("cas au-lait, don't", kui_get_value(ui, el));
+    stop_shaping(api);
+}
 
-    kui_deinit(ui);
-    ui = NULL;
-    kui_init(&ui, NULL);
-    kvg_set_api(NULL);
-    kvg_api_deinit_alloc(api, &mems_system_allocator);
+static kui_el make_textarea(void)
+{
+    const kui_el el = add(kui_root(ui), "textarea", NULL);
+    update(NULL);
+    kui_focus(ui, el);
+    update(NULL);
+    TEST_ASSERT_TRUE(kui_focused(ui, el));
+    return el;
+}
+
+static kvg_u32 caret_of(const kui_el el)
+{
+    kvg_u32 anchor, caret;
+    kui_selection(ui, el, &anchor, &caret);
+    return caret;
+}
+
+// a textarea not shaped: lines at its newlines (8 px a codepoint)
+static void test_textarea_lines(void)
+{
+    const kui_el el = make_textarea();
+    const layz_key typed[] = { char_of('a'), char_of('b'), key_of(KUI_KEY_ENTER, 0), char_of('c'), char_of('d'), char_of('e') };
+    type_keys(typed, 6);
+    TEST_ASSERT_EQUAL_STRING("ab\ncde", kui_get_value(ui, el));
+    TEST_ASSERT_FALSE(kui_submitted(ui, el));
+    TEST_ASSERT_EQUAL_UINT32(6u, caret_of(el));
+    // up: as far along (b's end, the line's); down again: back to where it was
+    const layz_key up[] = { key_of(KUI_KEY_UP, 0) };
+    type_keys(up, 1);
+    TEST_ASSERT_EQUAL_UINT32(2u, caret_of(el));
+    const layz_key down[] = { key_of(KUI_KEY_DOWN, 0) };
+    type_keys(down, 1);
+    TEST_ASSERT_EQUAL_UINT32(6u, caret_of(el));
+    // the line's home and end; the text's with Control
+    const layz_key home[] = { key_of(KUI_KEY_HOME, 0) };
+    type_keys(home, 1);
+    TEST_ASSERT_EQUAL_UINT32(3u, caret_of(el));
+    const layz_key up_end[] = { key_of(KUI_KEY_UP, 0), key_of(KUI_KEY_END, 0) };
+    type_keys(up_end, 2);
+    TEST_ASSERT_EQUAL_UINT32(2u, caret_of(el));
+    const layz_key all_end[] = { key_of(KUI_KEY_END, KUI_MOD_CONTROL) };
+    type_keys(all_end, 1);
+    TEST_ASSERT_EQUAL_UINT32(6u, caret_of(el));
+    // up from the first line: its start
+    const layz_key ups[] = { key_of(KUI_KEY_UP, 0), key_of(KUI_KEY_UP, 0) };
+    type_keys(ups, 2);
+    TEST_ASSERT_EQUAL_UINT32(0u, caret_of(el));
+    // pasted: \r\n a newline, a tab a space
+    ui->clipboard = kui__strndup(ui, "x\r\ny\tz", 7);
+    const layz_key paste[] = { key_of(KUI_KEY_V, KUI_MOD_SUPER) };
+    type_keys(paste, 1);
+    TEST_ASSERT_EQUAL_STRING("x\ny zab\ncde", kui_get_value(ui, el));
+    // Super+Enter submits, no newline
+    const layz_key submit[] = { key_of(KUI_KEY_ENTER, KUI_MOD_SUPER) };
+    type_keys(submit, 1);
+    TEST_ASSERT_TRUE(kui_submitted(ui, el));
+    TEST_ASSERT_EQUAL_STRING("x\ny zab\ncde", kui_get_value(ui, el));
+    // three clicks: the paragraph (y zab)
+    kui_select(ui, el, 5u, 5u);
+    const kui__element * const e = kui__get(ui, el);
+    const layz_bounds b = kui_bounds(ui, el);
+    const float py = b.min.y + 6.0f + e->lines[1].top + 2.0f, px = b.min.x + 8.0f + 8.0f * 2.0f + 1.0f;
+    for (int i = 0; i < 3; i++)
+    {
+        layz_input in = { .mouse = { px, py }, .buttons = layz_button_left };
+        update(&in);
+        in.buttons = 0;
+        update(&in);
+    }
+    kvg_u32 anchor, caret;
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(2u, anchor);
+    TEST_ASSERT_EQUAL_UINT32(7u, caret);
+}
+
+// a textarea shaped: wrapped at its width, Up and Down by its lines,
+// scrolled to its caret, and by the wheel
+static void test_textarea_wrapped(void)
+{
+    kvg_api * const api = start_shaping();
+    const kui_el el = make_textarea();
+    // (100 px: 84 inside, eight of Plex Mono's 9.6 px at 16 px)
+    kui_set_style(ui, el, "width: 100px; height: 60px");
+    kui_set_value(ui, el, "aaaa bbbb cccc dddd eeee ffff");
+    update(NULL);
+    const kui__element * const e = kui__get(ui, el);
+    TEST_ASSERT_EQUAL_UINT32(6u, e->lines_n);
+    TEST_ASSERT_EQUAL_UINT32(5u, e->lines[1].first);
+    kui_select(ui, el, 2u, 2u);
+    const layz_key down[] = { key_of(KUI_KEY_DOWN, 0) };
+    type_keys(down, 1);
+    TEST_ASSERT_EQUAL_UINT32(7u, caret_of(el));
+    // the end: scrolled down to it (six lines of 20.8, 48 px shown)
+    const layz_key end[] = { key_of(KUI_KEY_END, KUI_MOD_CONTROL) };
+    type_keys(end, 1);
+    update(NULL);
+    const float most = e->lines[5].top + e->lines[5].height - 48.0f;
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, most, e->scroll_y);
+    // the wheel up: scrolled up, the caret left where it is
+    const layz_bounds b = kui_bounds(ui, el);
+    layz_input in = { .mouse = { b.min.x + 20.0f, b.min.y + 20.0f }, .wheel = { 0.0f, -30.0f } };
+    update(&in);
+    in.wheel.y = 0.0f;
+    update(&in);
+    TEST_ASSERT_TRUE(e->scroll_y < most);
+    TEST_ASSERT_EQUAL_UINT32(29u, caret_of(el));
+    // a newline at its end: the caret on a line of its own
+    const layz_key enter[] = { key_of(KUI_KEY_ENTER, 0) };
+    type_keys(enter, 1);
+    update(NULL);
+    TEST_ASSERT_EQUAL_UINT32(7u, e->lines_n);
+    TEST_ASSERT_EQUAL_UINT32(6u, e->carets[30].line);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, e->carets[30].x);
+    stop_shaping(api);
 }
 
 static void test_input_mouse_and_scroll(void)
@@ -1056,6 +1188,8 @@ int main(void)
     RUN_TEST(test_fmt_and_headless_text);
     RUN_TEST(test_input_typing);
     RUN_TEST(test_input_graphemes_and_words);
+    RUN_TEST(test_textarea_lines);
+    RUN_TEST(test_textarea_wrapped);
     RUN_TEST(test_input_mouse_and_scroll);
     RUN_TEST(test_input_value_and_immediate);
     return UNITY_END();
