@@ -19,7 +19,8 @@ WHAT DOES THIS LIBRARY DO?
     turned into JS as they're loaded (a small JSX transform of its own; also
     kuijs_jsx, and tools/jsx2js for files), so a script can be changed and
     loaded again (kuijs_reload) while the app runs. Scripts call C through
-    the ffi module (libffi: any C function by its signature).
+    the ffi module (any C function by its signature: libffi, JS on the web,
+    or typed adapters compiled in).
 
 USING IT
     // app.jsx
@@ -61,27 +62,43 @@ THE MODULE "kui"
     edit goes to onChange, and the value next given), or defaultValue,
     placeholder, onChange ({ value }), onSubmit ({ value }: Enter).
 
-THE MODULE "ffi" (after quickjs-ffi: libffi)
+THE MODULE "ffi" (after quickjs-ffi)
     new CFunction(name, nfixed, ret, ...args)     a C function: by a name
         kuijs_register gave, else the app's own symbols (dlsym); or
-        new CFunction(handle, name, ...) from dlopen. .invoke(...values)
+        new CFunction(handle, name, ...) from dlopen; or new
+        CFunction(name) for one kuijs_register_typed gave. .invoke(...values)
     new CCallback(fn, nfixed, ret, ...args)       a JS function as a C one:
         .pointer, .free()
     dlopen(path, flags), dlsym(handle, name), dlclose(handle), dlerror()
+    (not on the web)
     malloc(n), free(p), read(type, p), write(type, p, value),
     readString(p), newString(s) (malloc'd), sizeof(type)
     Types: void, bool, char, int8, uint8, int16, uint16, int32, uint32,
     int64, uint64, int, uint, long, ulong, size_t, float, double, pointer,
-    string (char *: a JS string in, copied out). nfixed: the fixed
-    arguments of a variadic function (all of them otherwise). Pointers are
-    numbers.
+    string (char *: a JS string in, copied out), or C's names ("unsigned
+    int", "const char *"). nfixed: the fixed arguments of a variadic
+    function (all of them otherwise; the rest promoted, as C's). Pointers
+    are numbers.
+
+    Calls are made by a typed adapter of their signature if there's one
+    (KUIJS_ADAPTER, KUIJS_CALLBACKS: compiled in, no libffi), else by
+    libffi natively, or on the web (Emscripten) by JS: a C function called
+    from its table, and CCallbacks added to it (link -sALLOW_TABLE_GROWTH).
+    KUIJS_FFI_ADAPTERS_ONLY: typed adapters alone (WASI, or no libffi).
+
+        KUIJS_ADAPTER(add_adapter, int, int, int);
+        KUIJS_CALLBACKS(int_callbacks, int, int);
+        kuijs_register_typed(js, "add", (void *)add, &add_adapter);
+        kuijs_register_callbacks(js, &int_callbacks);
+        // JS: new CFunction("add").invoke(1, 2); new CCallback(f, 1, "int", "int")
 
 COMPILING & LINKING
     In one C file, after kui's (KUI_IMPLEMENTATION ...):
         #define KUIJS_IMPLEMENTATION
         #include "kuijs.h"
     Link quickjs-ng (dependencies/quickjs-ng: quickjs.c, dtoa.c, libregexp.c,
-    libunicode.c) and libffi (-lffi), or define KUIJS_NO_FFI. KUIJS_JSX_ONLY:
+    libunicode.c) and libffi (-lffi; not on the web), or define
+    KUIJS_FFI_ADAPTERS_ONLY or KUIJS_NO_FFI. KUIJS_JSX_ONLY:
     only the JSX transform (no QuickJS, no kui).
 */
 
@@ -142,6 +159,141 @@ KUIJS_EXPORT kuijs_result kuijs_frame(kuijs * js);
 // a C function or value the ffi module finds by name (before the app's
 // symbols)
 KUIJS_EXPORT kuijs_result kuijs_register(kuijs * js, const char * name, void * pointer);
+
+// a signature's C call made with no libffi or JS (KUIJS_ADAPTER): fn called
+// with args (each a pointer to its value), its result into ret
+typedef struct kuijs_adapter
+{
+    // "double(int, const char *)": C's types (no typedefs) or the ffi module's
+    const char * signature;
+    void (*call)(void * fn, void * ret, void ** args);
+} kuijs_adapter;
+
+typedef void (*kuijs_fn)(void);
+
+// C functions of a signature that call JS ones, for CCallback with no
+// libffi or JS (KUIJS_CALLBACKS): n of them, each taken by one CCallback
+typedef struct kuijs_callbacks
+{
+    const char * signature;
+    int n;
+    const kuijs_fn * functions;
+    void ** slots;
+} kuijs_callbacks;
+
+// CFunctions of an adapter's signature call through it (before libffi, or
+// JS on the web); a function registered with one needs no signature in JS
+// (new CFunction(name))
+KUIJS_EXPORT kuijs_result kuijs_register_adapter(kuijs * js, const kuijs_adapter * adapter);
+KUIJS_EXPORT kuijs_result kuijs_register_typed(kuijs * js, const char * name, void * fn, const kuijs_adapter * adapter);
+// CCallbacks of their signature take these first (static: they outlive js)
+KUIJS_EXPORT kuijs_result kuijs_register_callbacks(kuijs * js, kuijs_callbacks * callbacks);
+// (KUIJS_CALLBACKS's functions: the JS function in slot's call)
+KUIJS_EXPORT void kuijs_callbacks_call(kuijs_callbacks * callbacks, int slot, void * ret, void ** args);
+
+// KUIJS_ADAPTER(name, R, A...): a static kuijs_adapter name for R(A...),
+// 1 to 8 arguments of C's types (typedef function pointers and arrays);
+// KUIJS_ADAPTER_VOID(name, A...) for void R; ...0 for no arguments
+#define KUIJS_ADAPTER(name, R, ...) \
+    static void name##_call(void * fn, void * ret, void ** a) \
+    { \
+        *(R *)ret = ((R (*)(__VA_ARGS__))fn)(KUIJS__CAT(KUIJS__GET, KUIJS__NARGS(__VA_ARGS__))(__VA_ARGS__)); \
+    } \
+    static const kuijs_adapter name = { #R "(" #__VA_ARGS__ ")", name##_call }
+#define KUIJS_ADAPTER_VOID(name, ...) \
+    static void name##_call(void * fn, void * ret, void ** a) \
+    { \
+        (void)ret; \
+        ((void (*)(__VA_ARGS__))fn)(KUIJS__CAT(KUIJS__GET, KUIJS__NARGS(__VA_ARGS__))(__VA_ARGS__)); \
+    } \
+    static const kuijs_adapter name = { "void(" #__VA_ARGS__ ")", name##_call }
+#define KUIJS_ADAPTER0(name, R) \
+    static void name##_call(void * fn, void * ret, void ** a) { (void)a; *(R *)ret = ((R (*)(void))fn)(); } \
+    static const kuijs_adapter name = { #R "()", name##_call }
+#define KUIJS_ADAPTER_VOID0(name) \
+    static void name##_call(void * fn, void * ret, void ** a) { (void)ret, (void)a; ((void (*)(void))fn)(); } \
+    static const kuijs_adapter name = { "void()", name##_call }
+
+// KUIJS_CALLBACKS(name, R, A...): a static kuijs_callbacks name, of
+// KUIJS_CALLBACKS_N functions R(A...); _VOID and 0 as KUIJS_ADAPTER's
+#define KUIJS_CALLBACKS_N 8
+#define KUIJS_CALLBACKS(name, R, ...) KUIJS__CALLBACKS(name, R, KUIJS__CB, R, __VA_ARGS__)
+#define KUIJS_CALLBACKS_VOID(name, ...) KUIJS__CALLBACKS(name, void, KUIJS__CB_VOID, __VA_ARGS__)
+#define KUIJS_CALLBACKS0(name, R) KUIJS__CALLBACKS(name, R, KUIJS__CB0, R)
+#define KUIJS_CALLBACKS_VOID0(name) KUIJS__CALLBACKS(name, void, KUIJS__CB_VOID0, ~)
+
+#define KUIJS__NARGS(...) KUIJS__NARGS_(__VA_ARGS__, 8, 7, 6, 5, 4, 3, 2, 1, 0)
+#define KUIJS__NARGS_(_1, _2, _3, _4, _5, _6, _7, _8, n, ...) n
+#define KUIJS__CAT(a, b) KUIJS__CAT_(a, b)
+#define KUIJS__CAT_(a, b) a##b
+#define KUIJS__GET1(A) *(A *)a[0]
+#define KUIJS__GET2(A, B) KUIJS__GET1(A), *(B *)a[1]
+#define KUIJS__GET3(A, B, C) KUIJS__GET2(A, B), *(C *)a[2]
+#define KUIJS__GET4(A, B, C, D) KUIJS__GET3(A, B, C), *(D *)a[3]
+#define KUIJS__GET5(A, B, C, D, E) KUIJS__GET4(A, B, C, D), *(E *)a[4]
+#define KUIJS__GET6(A, B, C, D, E, F) KUIJS__GET5(A, B, C, D, E), *(F *)a[5]
+#define KUIJS__GET7(A, B, C, D, E, F, G) KUIJS__GET6(A, B, C, D, E, F), *(G *)a[6]
+#define KUIJS__GET8(A, B, C, D, E, F, G, H) KUIJS__GET7(A, B, C, D, E, F, G), *(H *)a[7]
+#define KUIJS__PAR1(A) A a0
+#define KUIJS__PAR2(A, B) KUIJS__PAR1(A), B a1
+#define KUIJS__PAR3(A, B, C) KUIJS__PAR2(A, B), C a2
+#define KUIJS__PAR4(A, B, C, D) KUIJS__PAR3(A, B, C), D a3
+#define KUIJS__PAR5(A, B, C, D, E) KUIJS__PAR4(A, B, C, D), E a4
+#define KUIJS__PAR6(A, B, C, D, E, F) KUIJS__PAR5(A, B, C, D, E), F a5
+#define KUIJS__PAR7(A, B, C, D, E, F, G) KUIJS__PAR6(A, B, C, D, E, F), G a6
+#define KUIJS__PAR8(A, B, C, D, E, F, G, H) KUIJS__PAR7(A, B, C, D, E, F, G), H a7
+#define KUIJS__REF1(A) (void *)&a0
+#define KUIJS__REF2(A, B) KUIJS__REF1(A), (void *)&a1
+#define KUIJS__REF3(A, B, C) KUIJS__REF2(A, B), (void *)&a2
+#define KUIJS__REF4(A, B, C, D) KUIJS__REF3(A, B, C), (void *)&a3
+#define KUIJS__REF5(A, B, C, D, E) KUIJS__REF4(A, B, C, D), (void *)&a4
+#define KUIJS__REF6(A, B, C, D, E, F) KUIJS__REF5(A, B, C, D, E), (void *)&a5
+#define KUIJS__REF7(A, B, C, D, E, F, G) KUIJS__REF6(A, B, C, D, E, F), (void *)&a6
+#define KUIJS__REF8(A, B, C, D, E, F, G, H) KUIJS__REF7(A, B, C, D, E, F, G), (void *)&a7
+// a callback slot's function (returns: a word-wide buffer, read as R)
+#define KUIJS__CB(name, k, R, ...) \
+    static R name##_##k(KUIJS__CAT(KUIJS__PAR, KUIJS__NARGS(__VA_ARGS__))(__VA_ARGS__)) \
+    { \
+        void * a[] = { KUIJS__CAT(KUIJS__REF, KUIJS__NARGS(__VA_ARGS__))(__VA_ARGS__) }; \
+        union { R r; long long w[2]; } out; \
+        kuijs_callbacks_call(&name, k, &out, a); \
+        return out.r; \
+    }
+#define KUIJS__CB_VOID(name, k, ...) \
+    static void name##_##k(KUIJS__CAT(KUIJS__PAR, KUIJS__NARGS(__VA_ARGS__))(__VA_ARGS__)) \
+    { \
+        void * a[] = { KUIJS__CAT(KUIJS__REF, KUIJS__NARGS(__VA_ARGS__))(__VA_ARGS__) }; \
+        long long out[2]; \
+        kuijs_callbacks_call(&name, k, out, a); \
+    }
+#define KUIJS__CB0(name, k, R) \
+    static R name##_##k(void) \
+    { \
+        union { R r; long long w[2]; } out; \
+        kuijs_callbacks_call(&name, k, &out, NULL); \
+        return out.r; \
+    }
+#define KUIJS__CB_VOID0(name, k, unused) \
+    static void name##_##k(void) \
+    { \
+        long long out[2]; \
+        kuijs_callbacks_call(&name, k, out, NULL); \
+    }
+#define KUIJS__CALLBACKS(name, R, CB, ...) \
+    static kuijs_callbacks name; \
+    CB(name, 0, __VA_ARGS__) CB(name, 1, __VA_ARGS__) CB(name, 2, __VA_ARGS__) CB(name, 3, __VA_ARGS__) \
+    CB(name, 4, __VA_ARGS__) CB(name, 5, __VA_ARGS__) CB(name, 6, __VA_ARGS__) CB(name, 7, __VA_ARGS__) \
+    static const kuijs_fn name##_functions[KUIJS_CALLBACKS_N] = { \
+        (kuijs_fn)name##_0, (kuijs_fn)name##_1, (kuijs_fn)name##_2, (kuijs_fn)name##_3, \
+        (kuijs_fn)name##_4, (kuijs_fn)name##_5, (kuijs_fn)name##_6, (kuijs_fn)name##_7 }; \
+    static void * name##_slots[KUIJS_CALLBACKS_N]; \
+    static kuijs_callbacks name = { KUIJS__CB_SIG(CB, R, __VA_ARGS__), KUIJS_CALLBACKS_N, name##_functions, name##_slots }
+// (its signature: R's, then the arguments after it, as written)
+#define KUIJS__CB_SIG(CB, R, ...) KUIJS__CAT(KUIJS__SIG_, CB)(R, __VA_ARGS__)
+#define KUIJS__SIG_KUIJS__CB(R, R2, ...) #R "(" #__VA_ARGS__ ")"
+#define KUIJS__SIG_KUIJS__CB_VOID(R, ...) "void(" #__VA_ARGS__ ")"
+#define KUIJS__SIG_KUIJS__CB0(R, R2) #R "()"
+#define KUIJS__SIG_KUIJS__CB_VOID0(R, unused) "void()"
 
 // the last error's text (a script's exception with its stack)
 KUIJS_EXPORT const char * kuijs_last_error(const kuijs * js);
@@ -636,15 +788,30 @@ KUIJS_EXPORT char * kuijs_jsx(const char * const source, const size_t len, const
 
 #ifndef KUIJS_JSX_ONLY
 
-#if !defined(_WIN32)
+// the ffi module's calls: typed adapters, then libffi (natively) or JS (on
+// the web); KUIJS_FFI_ADAPTERS_ONLY: typed adapters alone
+#ifndef KUIJS_NO_FFI
+#   if defined(KUIJS_FFI_ADAPTERS_ONLY)
+#   elif defined(__EMSCRIPTEN__)
+#       define KUIJS__FFI_WASM 1
+#   else
+#       define KUIJS__FFI_LIBFFI 1
+#   endif
+#endif
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#   define KUIJS__DL 1
 #   include <dlfcn.h>
 #endif
-#ifndef KUIJS_NO_FFI
+#ifdef KUIJS__FFI_LIBFFI
 #   ifdef __APPLE__
 #       include <ffi/ffi.h>
 #   else
 #       include <ffi.h>
 #   endif
+#endif
+#ifdef __EMSCRIPTEN__
+#   include <emscripten.h>
+#   include <emscripten/stack.h>
 #endif
 
 // the runtime's JS: the module "kui" (tools/kuijs/runtime.js)
@@ -987,10 +1154,151 @@ static const char kuijs__runtime_js[] =
     "\n";
 // ---- end of runtime.js ----
 
+/* ---- C's types (the ffi module's, and typed adapters' signatures) ---- */
+
+typedef enum kuijs__ctype
+{
+    kuijs__c_void, kuijs__c_bool, kuijs__c_i8, kuijs__c_u8, kuijs__c_i16, kuijs__c_u16, kuijs__c_i32, kuijs__c_u32,
+    kuijs__c_i64, kuijs__c_u64, kuijs__c_long, kuijs__c_ulong, kuijs__c_size, kuijs__c_float, kuijs__c_double,
+    kuijs__c_pointer, kuijs__c_string,
+} kuijs__ctype;
+
+// the ffi module's names, then C's
+static const struct
+{
+    const char * name;
+    kuijs__ctype type;
+} kuijs__ctypes[] = {
+    { "void", kuijs__c_void }, { "bool", kuijs__c_bool }, { "char", kuijs__c_i8 }, { "int8", kuijs__c_i8 }, { "uint8", kuijs__c_u8 },
+    { "int16", kuijs__c_i16 }, { "uint16", kuijs__c_u16 }, { "int32", kuijs__c_i32 }, { "uint32", kuijs__c_u32 }, { "int", kuijs__c_i32 },
+    { "uint", kuijs__c_u32 }, { "int64", kuijs__c_i64 }, { "uint64", kuijs__c_u64 }, { "long", kuijs__c_long }, { "ulong", kuijs__c_ulong },
+    { "size_t", kuijs__c_size }, { "float", kuijs__c_float }, { "double", kuijs__c_double }, { "pointer", kuijs__c_pointer },
+    { "string", kuijs__c_string },
+    { "_Bool", kuijs__c_bool }, { "signed char", kuijs__c_i8 }, { "unsigned char", kuijs__c_u8 }, { "short", kuijs__c_i16 },
+    { "short int", kuijs__c_i16 }, { "unsigned short", kuijs__c_u16 }, { "unsigned short int", kuijs__c_u16 }, { "signed", kuijs__c_i32 },
+    { "signed int", kuijs__c_i32 }, { "unsigned", kuijs__c_u32 }, { "unsigned int", kuijs__c_u32 }, { "long int", kuijs__c_long },
+    { "unsigned long", kuijs__c_ulong }, { "unsigned long int", kuijs__c_ulong }, { "long long", kuijs__c_i64 },
+    { "long long int", kuijs__c_i64 }, { "unsigned long long", kuijs__c_u64 }, { "unsigned long long int", kuijs__c_u64 },
+    { "int8_t", kuijs__c_i8 }, { "uint8_t", kuijs__c_u8 }, { "int16_t", kuijs__c_i16 }, { "uint16_t", kuijs__c_u16 },
+    { "int32_t", kuijs__c_i32 }, { "uint32_t", kuijs__c_u32 }, { "int64_t", kuijs__c_i64 }, { "uint64_t", kuijs__c_u64 },
+    { "uintptr_t", kuijs__c_size },
+};
+
+#ifndef KUIJS_NO_FFI
+static size_t kuijs__ctype_size(const kuijs__ctype t)
+{
+    switch (t)
+    {
+        case kuijs__c_void: return 0;
+        case kuijs__c_bool: return sizeof(_Bool);
+        case kuijs__c_i8: case kuijs__c_u8: return 1;
+        case kuijs__c_i16: case kuijs__c_u16: return 2;
+        case kuijs__c_i32: case kuijs__c_u32: case kuijs__c_float: return 4;
+        case kuijs__c_i64: case kuijs__c_u64: case kuijs__c_double: return 8;
+        case kuijs__c_long: case kuijs__c_ulong: return sizeof(long);
+        case kuijs__c_size: return sizeof(size_t);
+        default: return sizeof(void *);
+    }
+}
+
+// what a type is to a call (signatures match by it): its size, and kind
+static int kuijs__ctype_class(const kuijs__ctype t)
+{
+    if (t == kuijs__c_float || t == kuijs__c_double) return -(int)kuijs__ctype_size(t);
+    if (t == kuijs__c_pointer || t == kuijs__c_string) return 1000;
+    return (int)kuijs__ctype_size(t);
+}
+#endif
+
+// a type by its name (n bytes): the ffi module's, or C's ("const char *",
+// "unsigned int"; a pointer to char a string); -1 unknown
+static int kuijs__ctype_named(const char * const s, const size_t n, kuijs__ctype * const out)
+{
+    char words[64];
+    size_t w = 0;
+    int stars = 0;
+    for (size_t i = 0; i < n;)
+    {
+        if (s[i] == '*') stars++;
+        if (s[i] == '*' || s[i] == ' ' || s[i] == '\t' || s[i] == '\n')
+        {
+            i++;
+            continue;
+        }
+        size_t j = i;
+        while (j < n && s[j] != '*' && s[j] != ' ' && s[j] != '\t' && s[j] != '\n') j++;
+        const size_t len = j - i;
+        if (!(len == 5 && memcmp(s + i, "const", 5) == 0) && !(len == 8 && memcmp(s + i, "volatile", 8) == 0))
+        {
+            if (w + len + 2 > sizeof(words)) return -1;
+            if (w > 0) words[w++] = ' ';
+            memcpy(words + w, s + i, len);
+            w += len;
+        }
+        i = j;
+    }
+    words[w] = '\0';
+    if (stars > 0)
+    {
+        *out = stars == 1 && strcmp(words, "char") == 0 ? kuijs__c_string : kuijs__c_pointer;
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof(kuijs__ctypes) / sizeof(kuijs__ctypes[0]); i++)
+    {
+        if (strcmp(words, kuijs__ctypes[i].name) != 0) continue;
+        *out = kuijs__ctypes[i].type;
+        return 0;
+    }
+    return -1;
+}
+
+#define KUIJS__MAX_TYPED 16
+
+// a C signature parsed ("R(A, B)"), and what has it (an adapter, callbacks)
+typedef struct kuijs__typed
+{
+    const void * what;
+    kuijs__ctype ret;
+    kuijs__ctype args[KUIJS__MAX_TYPED];
+    int nargs;
+} kuijs__typed;
+
+static int kuijs__parse_signature(const char * const s, kuijs__typed * const t)
+{
+    const char * const open = s != NULL ? strchr(s, '(') : NULL;
+    const char * const close = s != NULL ? strrchr(s, ')') : NULL;
+    if (open == NULL || close == NULL || close < open) return -1;
+    if (kuijs__ctype_named(s, (size_t)(open - s), &t->ret) < 0) return -1;
+    t->nargs = 0;
+    const char * a = open + 1;
+    while (a < close && (*a == ' ' || *a == '\t')) a++;
+    // "()": none
+    if (a == close) return 0;
+    for (;;)
+    {
+        const char * e = a;
+        while (e < close && *e != ',') e++;
+        kuijs__ctype c;
+        if (kuijs__ctype_named(a, (size_t)(e - a), &c) < 0) return -1;
+        if (c == kuijs__c_void)
+        {
+            // "(void)": none
+            if (t->nargs > 0 || e != close) return -1;
+            return 0;
+        }
+        if (t->nargs == KUIJS__MAX_TYPED) return -1;
+        t->args[t->nargs++] = c;
+        if (e == close) return 0;
+        a = e + 1;
+    }
+}
+
 typedef struct kuijs__symbol
 {
     char * name;
     void * pointer;
+    // its signature's adapter (kuijs_register_typed)
+    const kuijs_adapter * adapter;
 } kuijs__symbol;
 
 struct kuijs
@@ -1005,6 +1313,10 @@ struct kuijs
     char * error;
     kuijs__symbol * symbols;
     size_t symbols_n, symbols_cap;
+    // typed adapters and callbacks, by signature (kuijs_register_adapter,
+    // kuijs_register_callbacks)
+    kuijs__typed * adapters, * callbacks;
+    size_t adapters_n, adapters_cap, callbacks_n, callbacks_cap;
     // components' ids (kui keeps one in each instance's state)
     unsigned ids;
     JSClassID function_class, callback_class;
@@ -1341,25 +1653,14 @@ static int kuijs__native_init(JSContext * ctx, JSModuleDef * m)
 
 #ifndef KUIJS_NO_FFI
 
-typedef enum kuijs__ctype
-{
-    kuijs__c_void, kuijs__c_bool, kuijs__c_i8, kuijs__c_u8, kuijs__c_i16, kuijs__c_u16, kuijs__c_i32, kuijs__c_u32,
-    kuijs__c_i64, kuijs__c_u64, kuijs__c_long, kuijs__c_ulong, kuijs__c_size, kuijs__c_float, kuijs__c_double,
-    kuijs__c_pointer, kuijs__c_string,
-} kuijs__ctype;
+// a call's result: small integers widened to a word (libffi's ffi_arg)
+#ifdef KUIJS__FFI_LIBFFI
+typedef ffi_arg kuijs__retword;
+#else
+typedef uintptr_t kuijs__retword;
+#endif
 
-static const struct
-{
-    const char * name;
-    kuijs__ctype type;
-} kuijs__ctypes[] = {
-    { "void", kuijs__c_void }, { "bool", kuijs__c_bool }, { "char", kuijs__c_i8 }, { "int8", kuijs__c_i8 }, { "uint8", kuijs__c_u8 },
-    { "int16", kuijs__c_i16 }, { "uint16", kuijs__c_u16 }, { "int32", kuijs__c_i32 }, { "uint32", kuijs__c_u32 }, { "int", kuijs__c_i32 },
-    { "uint", kuijs__c_u32 }, { "int64", kuijs__c_i64 }, { "uint64", kuijs__c_u64 }, { "long", kuijs__c_long }, { "ulong", kuijs__c_ulong },
-    { "size_t", kuijs__c_size }, { "float", kuijs__c_float }, { "double", kuijs__c_double }, { "pointer", kuijs__c_pointer },
-    { "string", kuijs__c_string },
-};
-
+#ifdef KUIJS__FFI_LIBFFI
 static ffi_type * kuijs__ffi_type(const kuijs__ctype t)
 {
     switch (t)
@@ -1382,26 +1683,17 @@ static ffi_type * kuijs__ffi_type(const kuijs__ctype t)
         default: return &ffi_type_pointer;
     }
 }
-
-static size_t kuijs__ctype_size(const kuijs__ctype t)
-{
-    return t == kuijs__c_void ? 0u : kuijs__ffi_type(t)->size;
-}
+#endif
 
 static int kuijs__parse_ctype(JSContext * const ctx, JSValueConst v, kuijs__ctype * const out)
 {
-    const char * const s = JS_ToCString(ctx, v);
+    size_t n = 0;
+    const char * const s = JS_ToCStringLen(ctx, &n, v);
     if (s == NULL) return -1;
-    for (size_t i = 0; i < sizeof(kuijs__ctypes) / sizeof(kuijs__ctypes[0]); i++)
-    {
-        if (strcmp(s, kuijs__ctypes[i].name) != 0) continue;
-        *out = kuijs__ctypes[i].type;
-        JS_FreeCString(ctx, s);
-        return 0;
-    }
-    JS_ThrowTypeError(ctx, "ffi: unknown type '%s'", s);
+    const int r = kuijs__ctype_named(s, n, out);
+    if (r < 0) JS_ThrowTypeError(ctx, "ffi: unknown type '%s'", s);
     JS_FreeCString(ctx, s);
-    return -1;
+    return r;
 }
 
 static void * kuijs__ptr(JSContext * const ctx, JSValueConst v)
@@ -1460,11 +1752,10 @@ static int kuijs__to_c(JSContext * const ctx, const kuijs__ctype t, JSValueConst
     }
 }
 
-// C memory (a return: libffi's word for small integers) into a JS value
+// C memory (a return: small integers a word) into a JS value
 static JSValue kuijs__from_c(JSContext * const ctx, const kuijs__ctype t, const void * const in, const int returned)
 {
-    // (returned small integers widened to ffi_arg)
-    const ffi_arg w = returned ? *(const ffi_arg *)in : 0;
+    const kuijs__retword w = returned ? *(const kuijs__retword *)in : 0;
     switch (t)
     {
         case kuijs__c_void: return JS_UNDEFINED;
@@ -1492,29 +1783,139 @@ static JSValue kuijs__from_c(JSContext * const ctx, const kuijs__ctype t, const 
     return JS_UNDEFINED;
 }
 
-// a signature: return and argument types, prepared (nfixed: a variadic
-// function's fixed ones)
+/* ---- the web's calls: through the function table, from JS ---- */
+
+#ifdef KUIJS__FFI_WASM
+
+EM_JS_DEPS(kuijs, "$getWasmTableEntry,$addFunction,$removeFunction,$UTF8ToString");
+
+// fn called with cells' values (8 bytes each), its result into ret; sig:
+// the wasm types, the result's first (i, j, f, d; v)
+EM_JS(void, kuijs__wasm_call, (void * fn, const char * sig, void * ret, void * cells), {
+    const f = getWasmTableEntry(fn);
+    const s = UTF8ToString(sig);
+    const args = [];
+    for (let i = 1; i < s.length; i++) {
+        const p = cells + (i - 1) * 8;
+        const c = s[i];
+        args.push(c === 'j' ? HEAP64[p >> 3] : c === 'f' ? HEAPF32[p >> 2] : c === 'd' ? HEAPF64[p >> 3] : HEAP32[p >> 2]);
+    }
+    const r = f(...args);
+    const c = s[0];
+    if (c === 'i') HEAP32[ret >> 2] = r;
+    else if (c === 'j') HEAP64[ret >> 3] = r;
+    else if (c === 'f') HEAPF32[ret >> 2] = r;
+    else if (c === 'd') HEAPF64[ret >> 3] = r;
+});
+
+// a C function (its table index) of sig that calls the callback cb: its
+// arguments into cells, kuijs__wasm_callback_run, its result after them
+EM_JS(int, kuijs__wasm_callback_new, (void * cb, const char * sig, void * cells), {
+    const s = UTF8ToString(sig);
+    const n = s.length - 1;
+    const call = function () {
+        for (let i = 0; i < n; i++) {
+            const p = cells + i * 8;
+            const c = s[i + 1];
+            const v = arguments[i];
+            if (c === 'j') HEAP64[p >> 3] = v;
+            else if (c === 'f') HEAPF32[p >> 2] = v;
+            else if (c === 'd') HEAPF64[p >> 3] = v;
+            else HEAP32[p >> 2] = v;
+        }
+        _kuijs__wasm_callback_run(cb);
+        const p = cells + n * 8;
+        const c = s[0];
+        if (c === 'j') return HEAP64[p >> 3];
+        if (c === 'f') return HEAPF32[p >> 2];
+        if (c === 'd') return HEAPF64[p >> 3];
+        if (c === 'i') return HEAP32[p >> 2];
+    };
+    return addFunction(call, s);
+});
+
+EM_JS(void, kuijs__wasm_callback_free, (int fn), { removeFunction(fn); });
+
+static char kuijs__wasm_type(const kuijs__ctype t)
+{
+    switch (t)
+    {
+        case kuijs__c_void: return 'v';
+        case kuijs__c_float: return 'f';
+        case kuijs__c_double: return 'd';
+        default: return kuijs__ctype_size(t) == 8 ? 'j' : 'i';
+    }
+}
+
+// a value (of t, at v) as wasm has it, in a cell; promote: as a variadic
+// argument (a float a double)
+static void kuijs__wasm_cell(const kuijs__ctype t, const void * const v, void * const out, const int promote)
+{
+    switch (kuijs__wasm_type(t))
+    {
+        case 'f':
+            if (promote) *(double *)out = *(const float *)v;
+            else *(float *)out = *(const float *)v;
+            return;
+        case 'd': *(double *)out = *(const double *)v; return;
+        case 'j': memcpy(out, v, 8); return;
+        default:
+        {
+            int32_t i;
+            switch (t)
+            {
+                case kuijs__c_bool: i = *(const _Bool *)v; break;
+                case kuijs__c_i8: i = *(const int8_t *)v; break;
+                case kuijs__c_u8: i = *(const uint8_t *)v; break;
+                case kuijs__c_i16: i = *(const int16_t *)v; break;
+                case kuijs__c_u16: i = *(const uint16_t *)v; break;
+                case kuijs__c_pointer: case kuijs__c_string: i = (int32_t)(uintptr_t)*(void * const *)v; break;
+                default: memcpy(&i, v, 4); break;
+            }
+            *(int32_t *)out = i;
+            return;
+        }
+    }
+}
+
+#endif // KUIJS__FFI_WASM
+
+/* ---- signatures ---- */
+
+// a signature: return and argument types (nfixed: a variadic function's
+// fixed ones; nargs otherwise), and its call prepared (libffi's, or wasm's)
 typedef struct kuijs__sig
 {
-    ffi_cif cif;
     kuijs__ctype ret;
     kuijs__ctype * args;
+    int nargs, nfixed;
+#ifdef KUIJS__FFI_LIBFFI
+    ffi_cif cif;
     ffi_type ** ffi_args;
-    int nargs;
+#endif
+#ifdef KUIJS__FFI_WASM
+    // its wasm types, the result's first (a variadic one's last: an i32,
+    // its arguments' buffer)
+    char * wasm;
+#endif
 } kuijs__sig;
 
-static int kuijs__sig_init(JSContext * const ctx, kuijs__sig * const sig, const int nfixed, JSValueConst ret, const int nargs, JSValueConst * const args)
+static int kuijs__sig_alloc(JSContext * const ctx, kuijs__sig * const sig, const int nargs)
 {
     memset(sig, 0, sizeof(*sig));
-    if (kuijs__parse_ctype(ctx, ret, &sig->ret) < 0) return -1;
-    sig->nargs = nargs;
+    sig->nargs = sig->nfixed = nargs;
     sig->args = (kuijs__ctype *)calloc((size_t)nargs + 1, sizeof(kuijs__ctype));
-    sig->ffi_args = (ffi_type **)calloc((size_t)nargs + 1, sizeof(ffi_type *));
-    if (sig->args == NULL || sig->ffi_args == NULL)
-    {
-        JS_ThrowOutOfMemory(ctx);
-        return -1;
-    }
+    if (sig->args != NULL) return 0;
+    JS_ThrowOutOfMemory(ctx);
+    return -1;
+}
+
+// a signature from JS: ret and args' type names
+static int kuijs__sig_types(JSContext * const ctx, kuijs__sig * const sig, const int nfixed, JSValueConst ret, const int nargs, JSValueConst * const args)
+{
+    if (kuijs__sig_alloc(ctx, sig, nargs) < 0) return -1;
+    if (nfixed >= 0 && nfixed < nargs) sig->nfixed = nfixed;
+    if (kuijs__parse_ctype(ctx, ret, &sig->ret) < 0) return -1;
     for (int i = 0; i < nargs; i++)
     {
         if (kuijs__parse_ctype(ctx, args[i], &sig->args[i]) < 0) return -1;
@@ -1523,31 +1924,92 @@ static int kuijs__sig_init(JSContext * const ctx, kuijs__sig * const sig, const 
             JS_ThrowTypeError(ctx, "ffi: void argument");
             return -1;
         }
-        sig->ffi_args[i] = kuijs__ffi_type(sig->args[i]);
+        // (variadic arguments promoted, as C's are)
+        if (i >= sig->nfixed && sig->args[i] == kuijs__c_float) sig->args[i] = kuijs__c_double;
+        else if (i >= sig->nfixed && kuijs__ctype_size(sig->args[i]) < sizeof(int)) sig->args[i] = kuijs__c_i32;
     }
-    const ffi_status status = nfixed >= 0 && nfixed < nargs ?
-        ffi_prep_cif_var(&sig->cif, FFI_DEFAULT_ABI, (unsigned)nfixed, (unsigned)nargs, kuijs__ffi_type(sig->ret), sig->ffi_args) :
-        ffi_prep_cif(&sig->cif, FFI_DEFAULT_ABI, (unsigned)nargs, kuijs__ffi_type(sig->ret), sig->ffi_args);
+    return 0;
+}
+
+// a signature from C's (a typed adapter's)
+static int kuijs__sig_typed(JSContext * const ctx, kuijs__sig * const sig, const kuijs__typed * const t)
+{
+    if (kuijs__sig_alloc(ctx, sig, t->nargs) < 0) return -1;
+    sig->ret = t->ret;
+    memcpy(sig->args, t->args, (size_t)t->nargs * sizeof(kuijs__ctype));
+    return 0;
+}
+
+static int kuijs__sig_matches(const kuijs__sig * const sig, const kuijs__typed * const t)
+{
+    if (sig->nfixed < sig->nargs || sig->nargs != t->nargs) return 0;
+    if (kuijs__ctype_class(sig->ret) != kuijs__ctype_class(t->ret)) return 0;
+    for (int i = 0; i < t->nargs; i++) if (kuijs__ctype_class(sig->args[i]) != kuijs__ctype_class(t->args[i])) return 0;
+    return 1;
+}
+
+// its call prepared, for libffi or wasm (not needed by typed adapters)
+static int kuijs__sig_prepare(JSContext * const ctx, kuijs__sig * const sig)
+{
+#if defined(KUIJS__FFI_LIBFFI)
+    sig->ffi_args = (ffi_type **)calloc((size_t)sig->nargs + 1, sizeof(ffi_type *));
+    if (sig->ffi_args == NULL)
+    {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    for (int i = 0; i < sig->nargs; i++) sig->ffi_args[i] = kuijs__ffi_type(sig->args[i]);
+    const ffi_status status = sig->nfixed < sig->nargs ?
+        ffi_prep_cif_var(&sig->cif, FFI_DEFAULT_ABI, (unsigned)sig->nfixed, (unsigned)sig->nargs, kuijs__ffi_type(sig->ret), sig->ffi_args) :
+        ffi_prep_cif(&sig->cif, FFI_DEFAULT_ABI, (unsigned)sig->nargs, kuijs__ffi_type(sig->ret), sig->ffi_args);
     if (status != FFI_OK)
     {
         JS_ThrowTypeError(ctx, "ffi: a signature libffi can't call");
         return -1;
     }
     return 0;
+#elif defined(KUIJS__FFI_WASM)
+    sig->wasm = (char *)malloc((size_t)sig->nfixed + 3);
+    if (sig->wasm == NULL)
+    {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    int n = 0;
+    sig->wasm[n++] = kuijs__wasm_type(sig->ret);
+    for (int i = 0; i < sig->nfixed; i++) sig->wasm[n++] = kuijs__wasm_type(sig->args[i]);
+    if (sig->nfixed < sig->nargs) sig->wasm[n++] = 'i';
+    sig->wasm[n] = '\0';
+    return 0;
+#else
+    (void)sig;
+    JS_ThrowTypeError(ctx, "ffi: no typed adapter for this signature (KUIJS_ADAPTER, KUIJS_CALLBACKS)");
+    return -1;
+#endif
 }
 
 static void kuijs__sig_free(kuijs__sig * const sig)
 {
     free(sig->args);
-    free(sig->ffi_args);
     sig->args = NULL;
+#ifdef KUIJS__FFI_LIBFFI
+    free(sig->ffi_args);
     sig->ffi_args = NULL;
+#endif
+#ifdef KUIJS__FFI_WASM
+    free(sig->wasm);
+    sig->wasm = NULL;
+#endif
 }
+
+/* ---- CFunction ---- */
 
 typedef struct kuijs__function
 {
     kuijs__sig sig;
     void * fn;
+    // its typed adapter (else libffi's call, or wasm's)
+    const kuijs_adapter * adapter;
 } kuijs__function;
 
 static void kuijs__function_finalizer(JSRuntime * rt, JSValue v)
@@ -1559,21 +2021,29 @@ static void kuijs__function_finalizer(JSRuntime * rt, JSValue v)
     free(f);
 }
 
-// a symbol: registered (kuijs_register), else the app's own (or handle's)
-static void * kuijs__find(kuijs * const js, void * const handle, const char * const name)
+// a symbol: registered (kuijs_register; its adapter), else the app's own
+// (or handle's)
+static void * kuijs__find(kuijs * const js, void * const handle, const char * const name, const kuijs_adapter ** const adapter)
 {
+    *adapter = NULL;
     if (handle == NULL)
     {
-        for (size_t i = 0; i < js->symbols_n; i++) if (strcmp(js->symbols[i].name, name) == 0) return js->symbols[i].pointer;
+        for (size_t i = 0; i < js->symbols_n; i++)
+        {
+            if (strcmp(js->symbols[i].name, name) != 0) continue;
+            *adapter = js->symbols[i].adapter;
+            return js->symbols[i].pointer;
+        }
     }
-#if !defined(_WIN32)
+#ifdef KUIJS__DL
     return dlsym(handle != NULL ? handle : RTLD_DEFAULT, name);
 #else
     return NULL;
 #endif
 }
 
-// new CFunction([handle,] name, nfixed, ret, ...args)
+// new CFunction([handle,] name, nfixed, ret, ...args), or new
+// CFunction(name) for one registered with its adapter
 static JSValue kuijs__function_new(JSContext * ctx, JSValueConst target, int argc, JSValueConst * argv)
 {
     kuijs * const js = kuijs__of(ctx);
@@ -1584,27 +2054,48 @@ static JSValue kuijs__function_new(JSContext * ctx, JSValueConst target, int arg
         handle = kuijs__ptr(ctx, argv[0]);
         at = 1;
     }
-    if (argc < at + 3) return JS_ThrowTypeError(ctx, "new CFunction([handle,] name, nfixed, ret, ...args)");
+    if (argc < at + 1 || (argc < at + 3 && argc != 1)) return JS_ThrowTypeError(ctx, "new CFunction([handle,] name, nfixed, ret, ...args)");
     const char * const name = JS_ToCString(ctx, argv[at]);
     if (name == NULL) return JS_EXCEPTION;
-    void * const fn = kuijs__find(js, handle, name);
-    if (fn == NULL)
+    const kuijs_adapter * typed = NULL;
+    void * const fn = kuijs__find(js, handle, name, &typed);
+    kuijs__function * const f = fn != NULL ? (kuijs__function *)calloc(1, sizeof(kuijs__function)) : NULL;
+    JSValue r = JS_UNDEFINED;
+    kuijs__typed t;
+    if (fn == NULL) r = JS_ThrowReferenceError(ctx, "ffi: no C function '%s' (kuijs_register it, or export it from the app)", name);
+    else if (f == NULL) r = JS_ThrowOutOfMemory(ctx);
+    else if (typed != NULL && kuijs__parse_signature(typed->signature, &t) < 0) r = JS_ThrowTypeError(ctx, "ffi: '%s''s adapter has an unknown signature", name);
+    else if (argc == 1)
     {
-        JSValue e = JS_ThrowReferenceError(ctx, "ffi: no C function '%s' (kuijs_register it, or export it from the app)", name);
-        JS_FreeCString(ctx, name);
-        return e;
+        if (typed == NULL) r = JS_ThrowTypeError(ctx, "ffi: '%s' has no signature (kuijs_register_typed): new CFunction(name, nfixed, ret, ...args)", name);
+        else if (kuijs__sig_typed(ctx, &f->sig, &t) < 0) r = JS_EXCEPTION;
+    }
+    else
+    {
+        int32_t nfixed = 0;
+        if (JS_ToInt32(ctx, &nfixed, argv[at + 1]) < 0 || kuijs__sig_types(ctx, &f->sig, nfixed, argv[at + 2], argc - at - 3, argv + at + 3) < 0) r = JS_EXCEPTION;
+        else if (typed != NULL && !kuijs__sig_matches(&f->sig, &t)) r = JS_ThrowTypeError(ctx, "ffi: '%s' is %s", name, typed->signature);
     }
     JS_FreeCString(ctx, name);
-    int32_t nfixed = 0;
-    if (JS_ToInt32(ctx, &nfixed, argv[at + 1]) < 0) return JS_EXCEPTION;
-    kuijs__function * const f = (kuijs__function *)calloc(1, sizeof(kuijs__function));
-    if (f == NULL) return JS_ThrowOutOfMemory(ctx);
-    f->fn = fn;
-    if (kuijs__sig_init(ctx, &f->sig, nfixed, argv[at + 2], argc - at - 3, argv + at + 3) < 0)
+    if (f != NULL && JS_IsUndefined(r))
     {
-        kuijs__sig_free(&f->sig);
-        free(f);
-        return JS_EXCEPTION;
+        f->fn = fn;
+        // its call: an adapter of its signature, else libffi's or wasm's
+        f->adapter = typed;
+        for (size_t i = 0; f->adapter == NULL && i < js->adapters_n; i++)
+        {
+            if (kuijs__sig_matches(&f->sig, &js->adapters[i])) f->adapter = (const kuijs_adapter *)js->adapters[i].what;
+        }
+        if (f->adapter == NULL && kuijs__sig_prepare(ctx, &f->sig) < 0) r = JS_EXCEPTION;
+    }
+    if (!JS_IsUndefined(r))
+    {
+        if (f != NULL)
+        {
+            kuijs__sig_free(&f->sig);
+            free(f);
+        }
+        return r;
     }
     JSValue proto = JS_GetPropertyStr(ctx, target, "prototype");
     JSValue obj = JS_NewObjectProtoClass(ctx, proto, js->function_class);
@@ -1612,6 +2103,40 @@ static JSValue kuijs__function_new(JSContext * ctx, JSValueConst target, int arg
     JS_SetOpaque(obj, f);
     return obj;
 }
+
+#ifdef KUIJS__FFI_WASM
+// fixed arguments a cell each; variadic ones in a buffer (promoted, each at
+// its alignment), its pointer the last argument
+static int kuijs__wasm_invoke(const kuijs__sig * const sig, void * const fn, void ** const values, void * const ret)
+{
+    uint64_t * const cells = (uint64_t *)calloc((size_t)sig->nfixed + 1, 8);
+    unsigned char * const va = sig->nfixed < sig->nargs ? (unsigned char *)calloc((size_t)(sig->nargs - sig->nfixed) + 1, 8) : NULL;
+    if (cells == NULL || (sig->nfixed < sig->nargs && va == NULL))
+    {
+        free(cells);
+        free(va);
+        return -1;
+    }
+    for (int i = 0; i < sig->nfixed; i++) kuijs__wasm_cell(sig->args[i], values[i], &cells[i], 0);
+    if (va != NULL)
+    {
+        size_t at = 0;
+        for (int i = sig->nfixed; i < sig->nargs; i++)
+        {
+            const char c = sig->args[i] == kuijs__c_float ? 'd' : kuijs__wasm_type(sig->args[i]);
+            const size_t size = c == 'j' || c == 'd' ? 8u : 4u;
+            at = (at + size - 1) & ~(size - 1);
+            kuijs__wasm_cell(sig->args[i], values[i], va + at, 1);
+            at += size;
+        }
+        *(int32_t *)&cells[sig->nfixed] = (int32_t)(uintptr_t)va;
+    }
+    kuijs__wasm_call(fn, sig->wasm, ret, cells);
+    free(cells);
+    free(va);
+    return 0;
+}
+#endif
 
 // .invoke(...values)
 static JSValue kuijs__function_invoke(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
@@ -1637,10 +2162,15 @@ static JSValue kuijs__function_invoke(JSContext * ctx, JSValueConst self, int ar
         if (!ok) result = JS_EXCEPTION;
         else
         {
-            union { ffi_arg w; int64_t i; double d; void * p; char bytes[16]; } ret;
+            union { kuijs__retword w; int64_t i; double d; void * p; char bytes[16]; } ret;
             memset(&ret, 0, sizeof(ret));
-            ffi_call(&f->sig.cif, FFI_FN(f->fn), &ret, values);
-            result = kuijs__from_c(ctx, f->sig.ret, &ret, 1);
+            if (f->adapter != NULL) f->adapter->call(f->fn, &ret, values);
+#if defined(KUIJS__FFI_LIBFFI)
+            else ffi_call(&f->sig.cif, FFI_FN(f->fn), &ret, values);
+#elif defined(KUIJS__FFI_WASM)
+            else if (kuijs__wasm_invoke(&f->sig, f->fn, values, &ret) < 0) ok = 0;
+#endif
+            result = ok ? kuijs__from_c(ctx, f->sig.ret, &ret, 1) : JS_ThrowOutOfMemory(ctx);
         }
     }
     for (int i = 0; temps != NULL && i < argc; i++) if (temps[i] != NULL) JS_FreeCString(ctx, temps[i]);
@@ -1650,22 +2180,41 @@ static JSValue kuijs__function_invoke(JSContext * ctx, JSValueConst self, int ar
     return result;
 }
 
+/* ---- CCallback ---- */
+
 typedef struct kuijs__callback
 {
     kuijs__sig sig;
-    ffi_closure * closure;
+    // its C function: a registered callbacks' slot, or made for it
     void * code;
+    kuijs_callbacks * table;
+    int slot;
+#ifdef KUIJS__FFI_LIBFFI
+    ffi_closure * closure;
+#endif
+#ifdef KUIJS__FFI_WASM
+    // its arguments' cells, its result's after them; its table index
+    uint64_t * cells;
+    void ** cell_args;
+    int wasm_fn;
+#endif
     JSContext * ctx;
     JSValue fn;
 } kuijs__callback;
 
-// a C call of a callback: its arguments to JS, the function's result back
-static void kuijs__callback_call(ffi_cif * cif, void * ret, void ** args, void * data)
+// a C call of a callback (args: pointers to its arguments): the JS
+// function's result into ret (small integers a word)
+static void kuijs__callback_run(kuijs__callback * const cb, void * const ret, void ** const args)
 {
-    (void)cif;
-    kuijs__callback * const cb = (kuijs__callback *)data;
     JSContext * const ctx = cb->ctx;
+    const size_t ret_size = kuijs__ctype_size(cb->sig.ret) > sizeof(kuijs__retword) ? kuijs__ctype_size(cb->sig.ret) : sizeof(kuijs__retword);
     JSValue * const values = (JSValue *)calloc((size_t)cb->sig.nargs + 1, sizeof(JSValue));
+    if (values == NULL || JS_IsUndefined(cb->fn))
+    {
+        free(values);
+        memset(ret, 0, ret_size);
+        return;
+    }
     for (int i = 0; i < cb->sig.nargs; i++) values[i] = kuijs__from_c(ctx, cb->sig.args[i], args[i], 0);
     JSValue r = JS_Call(ctx, cb->fn, JS_UNDEFINED, cb->sig.nargs, values);
     for (int i = 0; i < cb->sig.nargs; i++) JS_FreeValue(ctx, values[i]);
@@ -1673,26 +2222,25 @@ static void kuijs__callback_call(ffi_cif * cif, void * ret, void ** args, void *
     if (JS_IsException(r))
     {
         kuijs__exception(kuijs__of(ctx));
-        memset(ret, 0, cb->sig.cif.rtype->size > sizeof(ffi_arg) ? cb->sig.cif.rtype->size : sizeof(ffi_arg));
+        memset(ret, 0, ret_size);
         return;
     }
-    if (cb->sig.ret != kuijs__c_void)
+    const kuijs__ctype t = cb->sig.ret;
+    if (t != kuijs__c_void)
     {
-        // (small integers returned as a whole ffi_arg)
         union { int64_t i; double d; float f; void * p; char bytes[16]; } v;
         memset(&v, 0, sizeof(v));
         const char * temp = NULL;
-        kuijs__to_c(ctx, cb->sig.ret, r, &v, &temp);
-        const kuijs__ctype t = cb->sig.ret;
-        if (t == kuijs__c_float) *(float *)ret = v.f;
-        else if (t == kuijs__c_double) *(double *)ret = v.d;
-        else if (t == kuijs__c_pointer || t == kuijs__c_string) *(void **)ret = v.p;
-        else if (t == kuijs__c_i64 || t == kuijs__c_u64 || t == kuijs__c_long || t == kuijs__c_ulong || t == kuijs__c_size) *(int64_t *)ret = v.i;
+        kuijs__to_c(ctx, t, r, &v, &temp);
+        if (t == kuijs__c_float || t == kuijs__c_double || t == kuijs__c_pointer || t == kuijs__c_string || kuijs__ctype_size(t) == 8)
+        {
+            memcpy(ret, &v, kuijs__ctype_size(t));
+        }
         else
         {
             int64_t i = 0;
             JS_ToInt64Ext(ctx, &i, r);
-            *(ffi_arg *)ret = (ffi_arg)i;
+            *(kuijs__retword *)ret = (kuijs__retword)i;
         }
         // (a string's C copy can't outlive this: returned strings are the app's)
         if (temp != NULL) JS_FreeCString(ctx, temp);
@@ -1700,10 +2248,47 @@ static void kuijs__callback_call(ffi_cif * cif, void * ret, void ** args, void *
     JS_FreeValue(ctx, r);
 }
 
+#ifdef KUIJS__FFI_LIBFFI
+static void kuijs__callback_ffi(ffi_cif * cif, void * ret, void ** args, void * data)
+{
+    (void)cif;
+    kuijs__callback_run((kuijs__callback *)data, ret, args);
+}
+#endif
+
+#ifdef KUIJS__FFI_WASM
+EMSCRIPTEN_KEEPALIVE void kuijs__wasm_callback_run(void * data);
+EMSCRIPTEN_KEEPALIVE void kuijs__wasm_callback_run(void * const data)
+{
+    kuijs__callback * const cb = (kuijs__callback *)data;
+    kuijs__callback_run(cb, &cb->cells[cb->sig.nargs], cb->cell_args);
+}
+#endif
+
+KUIJS_EXPORT void kuijs_callbacks_call(kuijs_callbacks * const callbacks, const int slot, void * const ret, void ** const args)
+{
+    kuijs__callback * const cb = callbacks != NULL && slot >= 0 && slot < callbacks->n ? (kuijs__callback *)callbacks->slots[slot] : NULL;
+    if (cb != NULL) kuijs__callback_run(cb, ret, args);
+    else memset(ret, 0, 2 * sizeof(long long));
+}
+
 static void kuijs__callback_free(JSRuntime * const rt, kuijs__callback * const cb)
 {
+    if (cb->table != NULL) cb->table->slots[cb->slot] = NULL;
+    cb->table = NULL;
+#ifdef KUIJS__FFI_LIBFFI
     if (cb->closure != NULL) ffi_closure_free(cb->closure);
     cb->closure = NULL;
+#endif
+#ifdef KUIJS__FFI_WASM
+    if (cb->wasm_fn != 0) kuijs__wasm_callback_free(cb->wasm_fn);
+    cb->wasm_fn = 0;
+    free(cb->cells);
+    free(cb->cell_args);
+    cb->cells = NULL;
+    cb->cell_args = NULL;
+#endif
+    cb->code = NULL;
     JS_FreeValueRT(rt, cb->fn);
     cb->fn = JS_UNDEFINED;
     kuijs__sig_free(&cb->sig);
@@ -1718,6 +2303,57 @@ static void kuijs__callback_finalizer(JSRuntime * rt, JSValue v)
     free(cb);
 }
 
+// its C function: a free slot of registered callbacks of its signature,
+// else a closure (libffi), or a function added to the table (wasm)
+static int kuijs__callback_code(JSContext * const ctx, kuijs * const js, kuijs__callback * const cb)
+{
+    for (size_t i = 0; i < js->callbacks_n; i++)
+    {
+        if (!kuijs__sig_matches(&cb->sig, &js->callbacks[i])) continue;
+        kuijs_callbacks * const table = (kuijs_callbacks *)js->callbacks[i].what;
+        for (int k = 0; k < table->n; k++)
+        {
+            if (table->slots[k] != NULL) continue;
+            table->slots[k] = cb;
+            cb->table = table;
+            cb->slot = k;
+            cb->code = (void *)table->functions[k];
+            return 0;
+        }
+    }
+#if defined(KUIJS__FFI_LIBFFI)
+    if (kuijs__sig_prepare(ctx, &cb->sig) < 0) return -1;
+    cb->closure = (ffi_closure *)ffi_closure_alloc(sizeof(ffi_closure), &cb->code);
+    if (cb->closure == NULL || ffi_prep_closure_loc(cb->closure, &cb->sig.cif, kuijs__callback_ffi, cb, cb->code) != FFI_OK)
+    {
+        JS_ThrowInternalError(ctx, "ffi: no closure");
+        return -1;
+    }
+    return 0;
+#elif defined(KUIJS__FFI_WASM)
+    if (cb->sig.nfixed < cb->sig.nargs)
+    {
+        JS_ThrowTypeError(ctx, "ffi: no variadic callbacks on the web");
+        return -1;
+    }
+    if (kuijs__sig_prepare(ctx, &cb->sig) < 0) return -1;
+    cb->cells = (uint64_t *)calloc((size_t)cb->sig.nargs + 1, 8);
+    cb->cell_args = (void **)calloc((size_t)cb->sig.nargs + 1, sizeof(void *));
+    if (cb->cells == NULL || cb->cell_args == NULL)
+    {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    for (int i = 0; i < cb->sig.nargs; i++) cb->cell_args[i] = &cb->cells[i];
+    cb->wasm_fn = kuijs__wasm_callback_new(cb, cb->sig.wasm, cb->cells);
+    cb->code = (void *)(uintptr_t)cb->wasm_fn;
+    return 0;
+#else
+    JS_ThrowTypeError(ctx, "ffi: no callbacks of this signature left (KUIJS_CALLBACKS, kuijs_register_callbacks)");
+    return -1;
+#endif
+}
+
 // new CCallback(fn, nfixed, ret, ...args): .pointer, .free()
 static JSValue kuijs__callback_new(JSContext * ctx, JSValueConst target, int argc, JSValueConst * argv)
 {
@@ -1729,18 +2365,11 @@ static JSValue kuijs__callback_new(JSContext * ctx, JSValueConst target, int arg
     if (cb == NULL) return JS_ThrowOutOfMemory(ctx);
     cb->ctx = ctx;
     cb->fn = JS_DupValue(ctx, argv[0]);
-    if (kuijs__sig_init(ctx, &cb->sig, nfixed, argv[2], argc - 3, argv + 3) < 0)
+    if (kuijs__sig_types(ctx, &cb->sig, nfixed, argv[2], argc - 3, argv + 3) < 0 || kuijs__callback_code(ctx, js, cb) < 0)
     {
         kuijs__callback_free(JS_GetRuntime(ctx), cb);
         free(cb);
         return JS_EXCEPTION;
-    }
-    cb->closure = (ffi_closure *)ffi_closure_alloc(sizeof(ffi_closure), &cb->code);
-    if (cb->closure == NULL || ffi_prep_closure_loc(cb->closure, &cb->sig.cif, kuijs__callback_call, cb, cb->code) != FFI_OK)
-    {
-        kuijs__callback_free(JS_GetRuntime(ctx), cb);
-        free(cb);
-        return JS_ThrowInternalError(ctx, "ffi: no closure");
     }
     JSValue proto = JS_GetPropertyStr(ctx, target, "prototype");
     JSValue obj = JS_NewObjectProtoClass(ctx, proto, js->callback_class);
@@ -1764,6 +2393,8 @@ static JSValue kuijs__callback_free_js(JSContext * ctx, JSValueConst self, int a
     kuijs__callback_free(JS_GetRuntime(ctx), cb);
     return JS_UNDEFINED;
 }
+
+/* ---- memory ---- */
 
 static JSValue kuijs__ffi_malloc(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
@@ -1833,7 +2464,7 @@ static JSValue kuijs__ffi_new_string(JSContext * ctx, JSValueConst self, int arg
     return kuijs__new_ptr(ctx, d);
 }
 
-#if !defined(_WIN32)
+#ifdef KUIJS__DL
 static JSValue kuijs__ffi_dlopen(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
     (void)self;
@@ -1850,7 +2481,8 @@ static JSValue kuijs__ffi_dlsym(JSContext * ctx, JSValueConst self, int argc, JS
     (void)self;
     const char * const name = kuijs__str(ctx, KUIJS__ARG(1));
     if (name == NULL) return JS_ThrowTypeError(ctx, "dlsym(handle, name)");
-    void * const p = kuijs__find(kuijs__of(ctx), kuijs__ptr(ctx, KUIJS__ARG(0)), name);
+    const kuijs_adapter * adapter;
+    void * const p = kuijs__find(kuijs__of(ctx), kuijs__ptr(ctx, KUIJS__ARG(0)), name, &adapter);
     kuijs__unstr(ctx, name);
     return kuijs__new_ptr(ctx, p);
 }
@@ -1887,7 +2519,7 @@ static const JSCFunctionListEntry kuijs__ffi_funcs[] = {
     JS_CFUNC_DEF("write", 3, kuijs__ffi_write),
     JS_CFUNC_DEF("readString", 1, kuijs__ffi_read_string),
     JS_CFUNC_DEF("newString", 1, kuijs__ffi_new_string),
-#if !defined(_WIN32)
+#ifdef KUIJS__DL
     JS_CFUNC_DEF("dlopen", 2, kuijs__ffi_dlopen),
     JS_CFUNC_DEF("dlsym", 2, kuijs__ffi_dlsym),
     JS_CFUNC_DEF("dlclose", 1, kuijs__ffi_dlclose),
@@ -1915,6 +2547,14 @@ static int kuijs__ffi_init(JSContext * ctx, JSModuleDef * m)
     JS_SetModuleExport(ctx, m, "CFunction", fctor);
     JS_SetModuleExport(ctx, m, "CCallback", cctor);
     return JS_SetModuleExportList(ctx, m, kuijs__ffi_funcs, (int)(sizeof(kuijs__ffi_funcs) / sizeof(kuijs__ffi_funcs[0])));
+}
+
+#else
+
+KUIJS_EXPORT void kuijs_callbacks_call(kuijs_callbacks * const callbacks, const int slot, void * const ret, void ** const args)
+{
+    (void)callbacks, (void)slot, (void)args;
+    memset(ret, 0, 2 * sizeof(long long));
 }
 
 #endif // KUIJS_NO_FFI
@@ -2044,6 +2684,10 @@ static kuijs_result kuijs__start(kuijs * const js)
     if (js->rt == NULL) return kuijs_alloc;
     JS_SetRuntimeOpaque(js->rt, js);
     if (js->options.memory_limit > 0) JS_SetMemoryLimit(js->rt, js->options.memory_limit);
+#ifdef __EMSCRIPTEN__
+    // (JS's stack within C's, which is small on the web: -sSTACK_SIZE)
+    JS_SetMaxStackSize(js->rt, (emscripten_stack_get_current() - emscripten_stack_get_end()) * 3 / 4);
+#endif
     JS_SetModuleLoaderFunc(js->rt, NULL, kuijs__load_module, js);
     js->ctx = JS_NewContext(js->rt);
     if (js->ctx == NULL) return kuijs_alloc;
@@ -2107,6 +2751,8 @@ KUIJS_EXPORT void kuijs_deinit(kuijs * const js)
     kuijs__stop(js);
     for (size_t i = 0; i < js->symbols_n; i++) free(js->symbols[i].name);
     free(js->symbols);
+    free(js->adapters);
+    free(js->callbacks);
     free(js->entry);
     free(js->entry_source);
     free(js->error);
@@ -2219,13 +2865,14 @@ KUIJS_EXPORT kuijs_result kuijs_frame(kuijs * const js)
     return r;
 }
 
-KUIJS_EXPORT kuijs_result kuijs_register(kuijs * const js, const char * const name, void * const pointer)
+static kuijs_result kuijs__register(kuijs * const js, const char * const name, void * const pointer, const kuijs_adapter * const adapter)
 {
     if (js == NULL || name == NULL) return kuijs_error;
     for (size_t i = 0; i < js->symbols_n; i++)
     {
         if (strcmp(js->symbols[i].name, name) != 0) continue;
         js->symbols[i].pointer = pointer;
+        js->symbols[i].adapter = adapter;
         return kuijs_ok;
     }
     if (js->symbols_n == js->symbols_cap)
@@ -2238,8 +2885,61 @@ KUIJS_EXPORT kuijs_result kuijs_register(kuijs * const js, const char * const na
     }
     char * const copy = kuijs__strdup(name);
     if (copy == NULL) return kuijs_alloc;
-    js->symbols[js->symbols_n++] = (kuijs__symbol){ copy, pointer };
+    js->symbols[js->symbols_n++] = (kuijs__symbol){ copy, pointer, adapter };
     return kuijs_ok;
+}
+
+KUIJS_EXPORT kuijs_result kuijs_register(kuijs * const js, const char * const name, void * const pointer)
+{
+    return kuijs__register(js, name, pointer, NULL);
+}
+
+// what has a signature (an adapter, callbacks) added to items, its signature
+// parsed (an error kept if it can't be)
+static kuijs_result kuijs__add_typed(kuijs * const js, kuijs__typed ** const items, size_t * const n, size_t * const cap,
+    const void * const what, const char * const signature)
+{
+    kuijs__typed t;
+    memset(&t, 0, sizeof(t));
+    if (kuijs__parse_signature(signature, &t) < 0)
+    {
+        const char * const s = signature != NULL ? signature : "(null)";
+        const size_t len = strlen(s) + 64;
+        free(js->error);
+        js->error = (char *)malloc(len);
+        if (js->error != NULL) snprintf(js->error, len, "kuijs: a signature of unknown types: '%s'", s);
+        return kuijs_error;
+    }
+    t.what = what;
+    for (size_t i = 0; i < *n; i++) if ((*items)[i].what == what) return kuijs_ok;
+    if (*n == *cap)
+    {
+        const size_t grown_cap = *cap > 0 ? *cap * 2 : 8;
+        kuijs__typed * const grown = (kuijs__typed *)realloc(*items, grown_cap * sizeof(kuijs__typed));
+        if (grown == NULL) return kuijs_alloc;
+        *items = grown;
+        *cap = grown_cap;
+    }
+    (*items)[(*n)++] = t;
+    return kuijs_ok;
+}
+
+KUIJS_EXPORT kuijs_result kuijs_register_adapter(kuijs * const js, const kuijs_adapter * const adapter)
+{
+    if (js == NULL || adapter == NULL || adapter->call == NULL) return kuijs_error;
+    return kuijs__add_typed(js, &js->adapters, &js->adapters_n, &js->adapters_cap, adapter, adapter->signature);
+}
+
+KUIJS_EXPORT kuijs_result kuijs_register_typed(kuijs * const js, const char * const name, void * const fn, const kuijs_adapter * const adapter)
+{
+    const kuijs_result r = kuijs_register_adapter(js, adapter);
+    return r != kuijs_ok ? r : kuijs__register(js, name, fn, adapter);
+}
+
+KUIJS_EXPORT kuijs_result kuijs_register_callbacks(kuijs * const js, kuijs_callbacks * const callbacks)
+{
+    if (js == NULL || callbacks == NULL || callbacks->functions == NULL || callbacks->slots == NULL) return kuijs_error;
+    return kuijs__add_typed(js, &js->callbacks, &js->callbacks_n, &js->callbacks_cap, callbacks, callbacks->signature);
 }
 
 KUIJS_EXPORT const char * kuijs_last_error(const kuijs * const js)

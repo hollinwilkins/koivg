@@ -269,8 +269,17 @@ static void test_input(void)
     TEST_ASSERT_EQUAL_STRING("KUIJS|KUIJS", text_of("echo"));
 }
 
+// runaway recursion a JS error (on the web too, with its small C stack)
+static void test_stack_overflow(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kuijs_error, kuijs_load_source(js, "deep.js", "function f(n) { return f(n + 1) + 1; } f(0);\n"));
+    TEST_ASSERT_NOT_NULL(strstr(kuijs_last_error(js), "stack"));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_load_source(js, "after.js", "console.log('still here');\n"));
+}
+
 /* ---- ffi ---- */
 
+#ifndef KUIJS_NO_FFI
 static int add(const int a, const int b) { return a + b; }
 static double scale(const double v, const float k) { return v * (double)k; }
 static const char * greet(const char * const name)
@@ -280,6 +289,11 @@ static const char * greet(const char * const name)
     return out;
 }
 static int apply(int (*f)(int), const int v) { return f(v) + 1; }
+static int64_t wide(const int64_t a, const float f, const unsigned char b, const _Bool c)
+{
+    return a * 2 + (int64_t)f + b + (c ? 1000 : 0);
+}
+#   ifndef KUIJS_FFI_ADAPTERS_ONLY
 static int sum(const int n, ...)
 {
     va_list a;
@@ -289,11 +303,31 @@ static int sum(const int n, ...)
     va_end(a);
     return s;
 }
+static double dsum(const int n, ...)
+{
+    va_list a;
+    va_start(a, n);
+    double s = 0;
+    for (int i = 0; i < n; i++) s += va_arg(a, double);
+    va_end(a);
+    return s;
+}
+static double apply_wide(double (*f)(double, int64_t), const double v) { return f(v, (int64_t)1 << 40); }
+#   endif
+static int counter;
+static void bump(void) { counter++; }
+static int count(void) { return counter; }
+static void each(void (*f)(int), const int n)
+{
+    for (int i = 0; i < n; i++) f(i);
+}
 
 // (found by name: exported from the test program)
 int kuijs_test_triple(int v);
 int kuijs_test_triple(int v) { return v * 3; }
 
+#   ifndef KUIJS_FFI_ADAPTERS_ONLY
+// libffi's calls (natively), or JS's (on the web)
 static void test_ffi(void)
 {
     kuijs_register(js, "add", (void *)add);
@@ -301,17 +335,33 @@ static void test_ffi(void)
     kuijs_register(js, "greet", (void *)greet);
     kuijs_register(js, "apply", (void *)apply);
     kuijs_register(js, "sum", (void *)sum);
+    kuijs_register(js, "dsum", (void *)dsum);
+    kuijs_register(js, "wide", (void *)wide);
+    kuijs_register(js, "apply_wide", (void *)apply_wide);
+    kuijs_register(js, "snprintf", (void *)snprintf);
     TEST_ASSERT_EQUAL_UINT32_MESSAGE(kuijs_ok, kuijs_load_source(js, "ffi.js",
         "import { CFunction, CCallback, malloc, free, read, write, readString, newString, sizeof } from 'ffi';\n"
         "const check = (a, b) => { if (a !== b) throw new Error(a + ' !== ' + b); };\n"
         "check(new CFunction('add', 2, 'int', 'int', 'int').invoke(2, 40), 42);\n"
         "check(new CFunction('scale', 2, 'double', 'double', 'float').invoke(1.5, 2), 3);\n"
         "check(new CFunction('greet', 1, 'string', 'string').invoke('kui'), 'hi kui');\n"
+#ifndef __EMSCRIPTEN__
         "check(new CFunction('kuijs_test_triple', 1, 'int', 'int').invoke(5), 15);\n"
+#endif
         "check(new CFunction('sum', 1, 'int', 'int', 'int', 'int', 'int').invoke(3, 1, 2, 3), 6);\n"
+        "check(new CFunction('dsum', 1, 'double', 'int', 'double', 'double').invoke(2, 0.25, 0.5), 0.75);\n"
+        "check(new CFunction('wide', 4, 'int64', 'int64', 'float', 'uint8', 'bool').invoke(2 ** 40, 2.5, 255, true), 2 ** 41 + 2 + 255 + 1000);\n"
         "const cb = new CCallback((v) => v * 10, 1, 'int', 'int');\n"
         "check(new CFunction('apply', 2, 'int', 'pointer', 'int').invoke(cb.pointer, 4), 41);\n"
         "cb.free();\n"
+        "const wcb = new CCallback((d, i) => d + i, 2, 'double', 'double', 'int64');\n"
+        "check(new CFunction('apply_wide', 2, 'double', 'pointer', 'double').invoke(wcb.pointer, 0.5), 2 ** 40 + 0.5);\n"
+        "wcb.free();\n"
+        "const buf = malloc(64);\n"
+        "const printf = new CFunction('snprintf', 3, 'int', 'pointer', 'size_t', 'string', 'int', 'double', 'string', 'int64', 'float');\n"
+        "printf.invoke(buf, 64, '%d %.2f %s %lld %.1f', -7, 1.5, 'x', 2 ** 40, 0.5);\n"
+        "check(readString(buf), '-7 1.50 x 1099511627776 0.5');\n"
+        "free(buf);\n"
         "const p = malloc(sizeof('double') * 2);\n"
         "write('double', p, 1.25); write('int32', p + 8, -7);\n"
         "check(read('double', p), 1.25); check(read('int32', p + 8), -7);\n"
@@ -320,6 +370,93 @@ static void test_ffi(void)
         "let threw = false; try { new CFunction('nope', 0, 'void'); } catch (e) { threw = true; } check(threw, true);\n"),
         kuijs_last_error(js));
 }
+#   endif
+
+typedef int (*int_fn)(int);
+typedef void (*void_fn)(int);
+KUIJS_ADAPTER(add_adapter, int, int, int);
+KUIJS_ADAPTER(scale_adapter, double, double, float);
+KUIJS_ADAPTER(greet_adapter, const char *, const char *);
+KUIJS_ADAPTER(wide_adapter, int64_t, int64_t, float, unsigned char, _Bool);
+KUIJS_ADAPTER(apply_adapter, int, int_fn, int);
+KUIJS_ADAPTER_VOID(each_adapter, void_fn, int);
+KUIJS_ADAPTER_VOID0(bump_adapter);
+KUIJS_ADAPTER0(count_adapter, int);
+// (typedefs aren't known by name: these given the ffi module's)
+static const kuijs_adapter apply_typed = { "int(pointer, int)", apply_adapter_call };
+static const kuijs_adapter each_typed = { "void(pointer, int)", each_adapter_call };
+KUIJS_CALLBACKS(int_callbacks, int, int);
+KUIJS_CALLBACKS_VOID(void_callbacks, int);
+
+static int taken(void)
+{
+    int n = 0;
+    for (int i = 0; i < KUIJS_CALLBACKS_N; i++) n += int_callbacks.slots[i] != NULL;
+    return n;
+}
+KUIJS_ADAPTER0(taken_adapter, int);
+
+// typed adapters and callbacks: no libffi, no JS
+static void test_ffi_typed(void)
+{
+    counter = 0;
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_register_typed(js, "add", (void *)add, &add_adapter));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_register_typed(js, "greet", (void *)greet, &greet_adapter));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_register_typed(js, "wide", (void *)wide, &wide_adapter));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_register_typed(js, "apply", (void *)apply, &apply_typed));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_register_typed(js, "each", (void *)each, &each_typed));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_register_typed(js, "bump", (void *)bump, &bump_adapter));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_register_typed(js, "count", (void *)count, &count_adapter));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_register_typed(js, "taken", (void *)taken, &taken_adapter));
+    // (by signature: any function of it)
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_register_adapter(js, &scale_adapter));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_register(js, "scale", (void *)scale));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_register_callbacks(js, &int_callbacks));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_register_callbacks(js, &void_callbacks));
+    // (apply_adapter's own: int_fn isn't a type kuijs knows)
+    TEST_ASSERT_EQUAL_UINT32(kuijs_error, kuijs_register_adapter(js, &apply_adapter));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_error, kuijs_register_adapter(js, &each_adapter));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kuijs_ok, kuijs_load_source(js, "typed.js",
+        "import { CFunction, CCallback } from 'ffi';\n"
+        "const check = (a, b) => { if (a !== b) throw new Error(a + ' !== ' + b); };\n"
+        "check(new CFunction('add').invoke(2, 40), 42);\n"
+        "check(new CFunction('add', 2, 'int32', 'int', 'int32').invoke(1, 2), 3);\n"
+        "check(new CFunction('greet').invoke('kui'), 'hi kui');\n"
+        "check(new CFunction('scale', 2, 'double', 'double', 'float').invoke(1.5, 2), 3);\n"
+        "check(new CFunction('wide').invoke(2 ** 40, 2.5, 255, true), 2 ** 41 + 2 + 255 + 1000);\n"
+        "new CFunction('bump').invoke(); new CFunction('bump').invoke();\n"
+        "check(new CFunction('count').invoke(), 2);\n"
+        "let threw = false; try { new CFunction('add', 2, 'double', 'int', 'int'); } catch (e) { threw = true; } check(threw, true);\n"
+        "const taken = new CFunction('taken');\n"
+        "const cb = new CCallback((v) => v * 10, 1, 'int', 'int');\n"
+        "check(taken.invoke(), 1);\n"
+        "check(new CFunction('apply').invoke(cb.pointer, 4), 41);\n"
+        "cb.free();\n"
+        "check(taken.invoke(), 0);\n"
+        "let seen = [];\n"
+        "const vcb = new CCallback((i) => { seen.push(i); }, 1, 'void', 'int');\n"
+        "new CFunction('each').invoke(vcb.pointer, 3);\n"
+        "check(seen.join(), '0,1,2');\n"
+        "vcb.free();\n"
+        "const all = [];\n"
+        "for (let i = 0; i < 8; i++) all.push(new CCallback((v) => v + i, 1, 'int', 'int'));\n"
+        "check(taken.invoke(), 8);\n"
+        "check(new CFunction('apply').invoke(all[7].pointer, 1), 9);\n"
+        // (the ninth: libffi's or the web's, else none)
+        "let ninth = null; try { ninth = new CCallback((v) => v, 1, 'int', 'int'); } catch (e) {}\n"
+#ifdef KUIJS_FFI_ADAPTERS_ONLY
+        "check(ninth, null);\n"
+        "threw = false; try { new CFunction('add', 2, 'int', 'int', 'int', 'int'); } catch (e) { threw = true; } check(threw, true);\n"
+#else
+        "check(new CFunction('apply').invoke(ninth.pointer, 1), 2);\n"
+        "ninth.free();\n"
+#endif
+        "for (const c of all) c.free();\n"
+        "check(taken.invoke(), 0);\n"),
+        kuijs_last_error(js));
+    TEST_ASSERT_EQUAL_INT(2, counter);
+}
+#endif
 
 int main(void)
 {
@@ -330,8 +467,12 @@ int main(void)
     RUN_TEST(test_errors);
     RUN_TEST(test_reload);
     RUN_TEST(test_input);
+    RUN_TEST(test_stack_overflow);
 #ifndef KUIJS_NO_FFI
+#   ifndef KUIJS_FFI_ADAPTERS_ONLY
     RUN_TEST(test_ffi);
+#   endif
+    RUN_TEST(test_ffi_typed);
 #endif
     return UNITY_END();
 }
