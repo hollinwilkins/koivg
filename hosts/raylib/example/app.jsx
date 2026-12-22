@@ -26,7 +26,7 @@ addRules(`
   select:hover { background: #4b5570; }
   select:focus { border: 2px #8fb4ff; }
   picker { padding: 4px; border-radius: 8px; background: #262b38; border: 1px #3a4256;
-    box-shadow: 0px 6px 18px rgba(0, 0, 0, 0.5); }
+    box-shadow: 0px 6px 18px rgba(0, 0, 0, 0.5); scrollbar-color: rgba(255, 255, 255, 0.3); }
   option { padding: 6px 8px; border-radius: 5px; transition: background 0.1s; }
   option:checked { background: rgba(143, 180, 255, 0.12); color: #8fb4ff; }
   option:hover { background: #3a4256; }

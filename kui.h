@@ -298,8 +298,10 @@ KUI_EXPORT void kui_deinit(kui * ui);
 // own, styled as picker: select:open > picker shows it), under it (at
 // least as wide), its option :checked. A click on one chooses it; Up and
 // Down choose the one before or after; Escape, a press outside it, or the
-// focus leaving close it. It's as wide as its widest option, its arrow
-// drawn in its right padding.
+// focus leaving close it. Its picker scrolls (max-height and overflow-y:
+// scroll, as kui's default sheet's), to its option as it opens and as
+// keys choose. It's as wide as its widest option, its arrow drawn in its
+// right padding.
 KUI_EXPORT kui_el kui_root(const kui * ui);
 KUI_EXPORT kui_el kui_create(kui * ui, const char * tag);
 // el and its children destroyed (out of the tree first)
@@ -1943,7 +1945,7 @@ static const char kui__default_sheet[] =
     "select:disabled { opacity: 0.5; }"
     "picker { display: none; position: absolute; top: calc(100% + 4px); left: 0; z-index: 1000;"
     " flex-direction: column; padding: 4px; background: #ffffff; border: 1px #9ca3af; border-radius: 6px;"
-    " box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.2); }"
+    " box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.2); max-height: 300px; overflow-y: scroll; }"
     "select:open > picker { display: flex; }"
     "option { width: grow; padding: 4px 8px; border-radius: 4px; }"
     "option:hover { background: #e5e7eb; }"
@@ -3778,6 +3780,7 @@ static void kui__open_select(kui * const ui, kui__element * const e, const kvg_b
         kui__element * const other = kui__get(ui, ui->open_select);
         if (other != NULL && other != e) kui__set_state(other, KUI__OPEN, kvg_false);
         ui->open_select = h;
+        e->reveal = kvg_true;
     }
     else if (ui->open_select == h) ui->open_select = 0u;
     kui__set_state(e, KUI__OPEN, open);
@@ -3793,6 +3796,7 @@ static void kui__choose_option(kui * const ui, kui__element * const e, const kui
     kui__free(ui, e->value);
     e->value = copy;
     e->changed_update = ui->updates;
+    e->reveal = kvg_true;
     kui__dirty(e);
 }
 
@@ -3934,6 +3938,29 @@ static kui_result kui__prepare_spans(kui * const ui, kui__element * const parent
 
 // layz's tree made again from kui's (hidden elements left out; scrollers
 // their bars); styles worked out where they changed
+static void kui__attach_bar(kui__element * const e)
+{
+    // a scroller's scrollbar: floating at its right, its last child
+    layz_node * const node = &e->node;
+    layz_node * const bar = &e->bar;
+    bar->width = (layz_sizing){ .kind = layz_sizing_fixed, .value = 8.0f };
+    bar->height = (layz_sizing){ .kind = layz_sizing_percent, .value = 1.0f };
+    bar->floating = layz_floating_parent;
+    // (painted with its scroller's layer: floating ones are painted by order)
+    bar->order = node->order;
+    bar->anchor = bar->target_anchor = layz_anchor_top_right;
+    bar->scrollbar_of = node;
+    bar->scrollbar_axis = layz_direction_column;
+    bar->thumb_min = 24.0f;
+    bar->first_child = bar->last_child = NULL;
+    bar->parent = node;
+    bar->next = NULL;
+    bar->prev = node->last_child;
+    if (node->last_child != NULL) node->last_child->next = bar;
+    else node->first_child = bar;
+    node->last_child = bar;
+}
+
 static kui_result kui__prepare(kui * const ui)
 {
     kui__element * const root = ui->root;
@@ -4025,24 +4052,12 @@ static kui_result kui__prepare(kui * const ui)
             node->first_child = node->last_child = &picker->node;
         }
         else if (select) picker->node.parent = picker->node.next = picker->node.prev = NULL;
-        if (e->style.scrolls)
+        if (select && !picker->style.hidden && picker->style.scrolls)
         {
-            layz_node * const bar = &e->bar;
-            bar->width = (layz_sizing){ .kind = layz_sizing_fixed, .value = 8.0f };
-            bar->height = (layz_sizing){ .kind = layz_sizing_percent, .value = 1.0f };
-            bar->floating = layz_floating_parent;
-            bar->anchor = bar->target_anchor = layz_anchor_top_right;
-            bar->scrollbar_of = node;
-            bar->scrollbar_axis = layz_direction_column;
-            bar->thumb_min = 24.0f;
-            bar->first_child = bar->last_child = NULL;
-            bar->parent = node;
-            bar->next = NULL;
-            bar->prev = node->last_child;
-            if (node->last_child != NULL) node->last_child->next = bar;
-            else node->first_child = bar;
-            node->last_child = bar;
+            picker->node.events |= layz_events_scroll;
+            kui__attach_bar(picker);
         }
+        if (e->style.scrolls) kui__attach_bar(e);
         e->dirty = kvg_false;
         (void)restyle;
         // next: the first child, else a next sibling up the tree
@@ -4176,6 +4191,30 @@ static kvg_bool kui__animate_layout(kui * const ui, const animz_u64 dt, const kv
     return pinned;
 }
 
+// open selects' menus scrolled to show their options (as they opened, or
+// were chosen by keys); whether any scrolled
+static kvg_bool kui__reveal_options(kui * const ui)
+{
+    kvg_bool scrolled = kvg_false;
+    for (kui__element * e = ui->root; e != NULL; e = kui__next(ui->root, e, kvg_true))
+    {
+        if (e->picker == NULL || !e->reveal) continue;
+        kui__element * const picker = e->picker;
+        const kui__element * const c = kui__chosen(ui, e);
+        if (!kui__laid_out(ui, picker) || c == NULL || !kui__laid_out(ui, c)) continue;
+        e->reveal = kvg_false;
+        layz_node * const n = &picker->node;
+        const float above = c->node.bounds.min.y - (n->bounds.min.y + n->padding.top);
+        const float below = c->node.bounds.max.y - (n->bounds.max.y - n->padding.bottom);
+        const float was = n->scroll.y;
+        if (above < 0.0f) n->scroll.y -= above;
+        else if (below > 0.0f) n->scroll.y -= below;
+        layz_clamp_scroll(n);
+        scrolled = scrolled || n->scroll.y != was;
+    }
+    return scrolled;
+}
+
 // where each element's drawn: its parent's drawn place (scrolled) and its
 // place in it as shown, and what its parents' clips (as drawn) let be seen
 static void kui__place_drawn(kui * const ui)
@@ -4278,6 +4317,7 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
     }
     if (layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
     if (kui__animate_layout(ui, tick, resized) && layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
+    if (kui__reveal_options(ui) && layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
     kui__place_drawn(ui);
     // (inputs' text scrolled to their carets)
     for (kui__element * e = ui->root; e != NULL; e = kui__next(ui->root, e, kvg_true))

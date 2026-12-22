@@ -1,4 +1,5 @@
 #include <stdlib.h>
+#include <stdio.h>
 
 #include "unity.h"
 #include "unity_internals.h"
@@ -1318,6 +1319,47 @@ static void test_select(void)
     update(NULL);
 }
 
+static void test_select_scrolls(void)
+{
+    // a menu taller than its max-height scrolls: to its option as it opens
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui, "select { width: 100px; height: 20px; } option { height: 20px; } picker { max-height: 100px; padding: 0; }"));
+    const kui_el select = add(kui_root(ui), "select", NULL);
+    kui_el options[20];
+    for (int i = 0; i < 20; i++)
+    {
+        char v[8];
+        snprintf(v, sizeof(v), "%d", i);
+        options[i] = option_of(select, v, NULL);
+    }
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_value(ui, select, "15"));
+    update(NULL);
+    click_at(50.0f, 10.0f);
+    const kui__element * const picker = kui__get(ui, select)->picker;
+    TEST_ASSERT_TRUE((kui__get(ui, select)->state & KUI__OPEN) != 0u);
+    const layz_bounds pb = kui_bounds(ui, kui__handle(ui, picker));
+    TEST_ASSERT_EQUAL_FLOAT(100.0f, pb.max.y - pb.min.y);
+    TEST_ASSERT_TRUE(picker->node.scroll.y < 0.0f);
+    // its scrollbar
+    TEST_ASSERT_TRUE(picker->bar.parent == &picker->node);
+    TEST_ASSERT_TRUE(layz_scroll_min(&picker->node).y < 0.0f);
+    TEST_ASSERT_TRUE(picker->bar.visible.max.y > picker->bar.visible.min.y);
+    const layz_bounds ob = kui_bounds(ui, options[15]);
+    TEST_ASSERT_TRUE(ob.min.y >= pb.min.y && ob.max.y <= pb.max.y);
+    // Down past the bottom: scrolled along
+    const layz_key down = key_of(KUI_KEY_DOWN, 0);
+    for (int i = 0; i < 4; i++) type_keys(&down, 1);
+    TEST_ASSERT_EQUAL_STRING("19", kui_get_value(ui, select));
+    const layz_bounds last = kui_bounds(ui, options[19]);
+    TEST_ASSERT_TRUE(last.max.y <= pb.max.y + 0.5f);
+    // the wheel scrolls it (inside the menu)
+    const float was = picker->node.scroll.y;
+    layz_input in = { .mouse = { 50.0f, 0.5f * (pb.min.y + pb.max.y) }, .wheel = { 0.0f, 60.0f } };
+    update(&in);
+    update(&in);
+    TEST_ASSERT_TRUE(picker->node.scroll.y > was);
+    TEST_ASSERT_TRUE((kui__get(ui, select)->state & KUI__OPEN) != 0u);
+}
+
 static void test_select_immediate(void)
 {
     static const char * const labels[] = { "One", "Two", "Three" };
@@ -1447,5 +1489,6 @@ int main(void)
     RUN_TEST(test_backdrop_filter);
     RUN_TEST(test_select);
     RUN_TEST(test_select_immediate);
+    RUN_TEST(test_select_scrolls);
     return UNITY_END();
 }

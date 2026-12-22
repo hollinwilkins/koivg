@@ -105,9 +105,7 @@ int main(int argc, char ** argv)
     SetTargetFPS(60);
 
     kuiray * kr = NULL;
-    // (KUI_RAYLIB_CPU: koivg on the CPU, even with the GPU)
-    const kuiray_options ko = { .cpu = getenv("KUI_RAYLIB_CPU") != NULL };
-    if (kuiray_init(&host, &ko) == kvg_ok) kr = host;
+    if (kuiray_init(&host, NULL) == kvg_ok) kr = host;
     if (kr == NULL || kuiray_add_font_file(kr, KUI_RAYLIB_FONT) != kvg_ok)
     {
         fprintf(stderr, "kui-raylib: koivg's start, or its font (%s), failed\n", KUI_RAYLIB_FONT);
