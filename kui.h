@@ -563,6 +563,8 @@ struct kui
     kvg_u32 * instance_table;
     kvg_u32 instance_table_cap;
     kvg_u64 salt;
+    // the unkeyed elements made so far in the component instance
+    kvg_u64 salt_auto;
     kvg_u64 * salts;
     kvg_u32 salts_n, salts_cap;
     // kui_fmt's memory: chunks, reset each build
@@ -2236,15 +2238,19 @@ KUI_EXPORT void * kui_component_begin(kui * const ui, const char * const name, c
         if (fresh != NULL) *fresh = kvg_true;
     }
     c->seen = ui->builds;
-    if (!kui__grow(ui, (void **)&ui->salts, &ui->salts_cap, ui->salts_n + 1u, sizeof(kvg_u64))) return NULL;
+    if (!kui__grow(ui, (void **)&ui->salts, &ui->salts_cap, ui->salts_n + 2u, sizeof(kvg_u64))) return NULL;
     ui->salts[ui->salts_n++] = ui->salt;
+    ui->salts[ui->salts_n++] = ui->salt_auto;
     ui->salt = id;
+    ui->salt_auto = 0u;
     return c->state;
 }
 
 KUI_EXPORT void kui_component_end(kui * const ui)
 {
-    if (ui != NULL && ui->salts_n > 0u) ui->salt = ui->salts[--ui->salts_n];
+    if (ui == NULL || ui->salts_n < 2u) return;
+    ui->salt_auto = ui->salts[--ui->salts_n];
+    ui->salt = ui->salts[--ui->salts_n];
 }
 
 #ifndef KVG_NO_CRT
@@ -2332,6 +2338,8 @@ static kui__element * kui__place(kui * const ui, const char * const tag, const c
     const kvg_u64 salt = ui->salt * 0xd6e8feb86659fd93ull;
     if (key != NULL) k = (kui__key_hash(key) ^ (ui->has_index ? (kvg_u64)ui->next_index * 0x9e3779b97f4a7c15ull : 0u) ^ salt) | (1ull << 63);
     else if (ui->has_index) k = ((((kvg_u64)ui->next_index << 1) ^ salt) & ~(3ull << 62)) | (1ull << 62);
+    // (unkeyed in a component: by their place in it, its own)
+    else if (ui->salt != 0u) k = (((ui->salt_auto++ * 0x9e3779b97f4a7c15ull) ^ salt) | 1u) & ~(3ull << 62);
     else k = (kvg_u64)b->auto_n++ << 1;
     ui->has_index = kvg_false;
 
@@ -2377,6 +2385,7 @@ KUI_EXPORT kui_result kui_begin(kui * const ui, const kui_el parent)
     ui->last = NULL;
     ui->build_root = p;
     ui->salt = 0u;
+    ui->salt_auto = 0u;
     ui->salts_n = 0u;
     for (struct kui__chunk * c = ui->chunks; c != NULL; c = c->next) c->used = 0u;
     return kui__push(ui, p);

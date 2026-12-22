@@ -25,6 +25,8 @@ add_executable(
   tiger.c
   layz_demo.c
   kui_demo.c
+  kui_js_demo.c
 )
 include(LibPNG)
-target_link_libraries(glfw3-harness PRIVATE koivg_headers glfw libpng)
+target_link_libraries(glfw3-harness PRIVATE koivg_headers glfw libpng kuijs_deps)
+target_compile_definitions(glfw3-harness PRIVATE KUI_JS_DEMO="${CMAKE_CURRENT_SOURCE_DIR}/kui_demo.jsx")

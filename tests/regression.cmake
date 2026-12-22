@@ -8,6 +8,7 @@ add_executable(
   ${CMAKE_SOURCE_DIR}/examples/glfw3-harness/tiger.c
   ${CMAKE_SOURCE_DIR}/examples/glfw3-harness/layz_demo.c
   ${CMAKE_SOURCE_DIR}/examples/glfw3-harness/kui_demo.c
+  ${CMAKE_SOURCE_DIR}/examples/glfw3-harness/kui_js_demo.c
 )
 
 if (NOT TARGET libpng)
@@ -15,7 +16,8 @@ if (NOT TARGET libpng)
 endif()
 
 target_include_directories(regression PRIVATE regression ${CMAKE_SOURCE_DIR}/examples/glfw3-harness)
-target_link_libraries(regression PRIVATE koivg_headers libpng)
+target_link_libraries(regression PRIVATE koivg_headers libpng kuijs_deps)
+target_compile_definitions(regression PRIVATE KUI_JS_DEMO="${CMAKE_SOURCE_DIR}/examples/glfw3-harness/kui_demo.jsx")
 
 add_test(
   NAME regression

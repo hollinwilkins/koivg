@@ -40,6 +40,11 @@ endif()
 
 include(KoiVG)
 
+# kuijs.h's: quickjs-ng and libffi (not under Emscripten)
+if (NOT EMSCRIPTEN)
+  include(QuickJS)
+endif()
+
 # hw updated with koivg.h and koivg's kernels for every backend
 # (tools/export_hw.py): cmake --build <dir> --target export_hw
 if (KOIVG_KOICC AND DEFINED KOIVG_KOICC_SOURCE_DIR)

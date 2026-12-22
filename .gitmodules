@@ -7,3 +7,6 @@
 [submodule "dependencies/koicc"]
 	path = dependencies/koicc
 	url = https://github.com/hollinwilkins/koicc.git
+[submodule "dependencies/quickjs-ng"]
+	path = dependencies/quickjs-ng
+	url = https://github.com/quickjs-ng/quickjs.git

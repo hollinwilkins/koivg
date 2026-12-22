@@ -12,7 +12,7 @@
 
 #include <stdio.h>
 
-static const char sheet[] =
+const char kui_demo_sheet[] =
     ":root {"
     "  --accent: #2f6fd9; --ink: #1a1f29; --muted: #4a5160; --panel: #ffffff;"
     "  background: #ebedf2; color: var(--ink); font-family: 'Open Sans'; font-size: 18px;"
@@ -188,7 +188,7 @@ static const char paragraph[] =
 static kvg_bool build(void)
 {
     if (!harness_open_sans() || kui_init(&ui, NULL) != kui_ok) return kvg_false;
-    if (kui_add_rules(ui, sheet) != kui_ok) return kvg_false;
+    if (kui_add_rules(ui, kui_demo_sheet) != kui_ok) return kvg_false;
     const kui_el root = kui_root(ui);
 
     const kui_el header = add(root, "box", "panel header", NULL);
@@ -360,7 +360,7 @@ void scene_kui_immediate(const float t)
     static float last;
     if (im == NULL)
     {
-        if (!harness_open_sans() || kui_init(&im, NULL) != kui_ok || kui_add_rules(im, sheet) != kui_ok) return;
+        if (!harness_open_sans() || kui_init(&im, NULL) != kui_ok || kui_add_rules(im, kui_demo_sheet) != kui_ok) return;
         last = t;
     }
     const float dt = t - last;

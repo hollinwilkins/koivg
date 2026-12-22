@@ -51,6 +51,10 @@ void scene_layz_demo(float t);
 void scene_kui_demo(float t);
 // the same, made each frame with kui's immediate API
 void scene_kui_immediate(float t);
+// the kui demo's style sheet (kui_demo.c)
+extern const char kui_demo_sheet[];
+// the same UI as JSX (kui_demo.jsx), run by kuijs.h (kui_js_demo.c)
+void scene_kui_js(float t);
 
 const harness_scene * harness_find_scene(const char * name);
 

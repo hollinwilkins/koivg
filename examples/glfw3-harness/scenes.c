@@ -1271,6 +1271,7 @@ const harness_scene harness_scenes[] = {
     { "layz-demo", "a UI laid out by layz.h: buttons, a menu, a scroll list with a scrollbar, wrapping text, a slider (interactive in a window)", scene_layz_demo },
     { "kui-demo", "the layz demo's UI built with kui.h: elements styled by a CSS-like sheet (interactive in a window)", scene_kui_demo },
     { "kui-immediate", "the kui demo made each frame with kui's immediate API (the same picture; interactive in a window)", scene_kui_immediate },
+    { "kui-js", "the kui demo as JSX components run by kuijs.h (QuickJS); in a window, kui_demo.jsx reloads when saved", scene_kui_js },
 };
 
 const int harness_scenes_n = (int)(sizeof(harness_scenes) / sizeof(harness_scenes[0]));
