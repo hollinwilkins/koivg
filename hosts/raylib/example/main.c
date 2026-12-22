@@ -1,5 +1,7 @@
 // kui-raylib: a raylib scene (a spinning cube) with a kui panel over it,
-// written in JSX (app.jsx, loaded again when it's saved). The JSX calls C:
+// written in JSX (app.jsx, loaded again when it's saved). The scene is drawn
+// into a render texture and kui over it (kuiray_render_over), so the
+// panel's backdrop-filter blurs it. The JSX calls C:
 // the scene's functions (typed adapters: no libffi needed) and raylib's own
 // (GetFPS, SetWindowTitle: the ffi module, by their signatures).
 //     kui-raylib [app.jsx] [--shot file.png]   (--shot: 90 frames, then a
@@ -28,6 +30,7 @@
 #include "rlgl.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -102,7 +105,9 @@ int main(int argc, char ** argv)
     SetTargetFPS(60);
 
     kuiray * kr = NULL;
-    if (kuiray_init(&host, NULL) == kvg_ok) kr = host;
+    // (KUI_RAYLIB_CPU: koivg on the CPU, even with the GPU)
+    const kuiray_options ko = { .cpu = getenv("KUI_RAYLIB_CPU") != NULL };
+    if (kuiray_init(&host, &ko) == kvg_ok) kr = host;
     if (kr == NULL || kuiray_add_font_file(kr, KUI_RAYLIB_FONT) != kvg_ok)
     {
         fprintf(stderr, "kui-raylib: koivg's start, or its font (%s), failed\n", KUI_RAYLIB_FONT);
@@ -119,6 +124,8 @@ int main(int argc, char ** argv)
     if (kuijs_load(js, app) != kuijs_ok) fprintf(stderr, "kui-raylib: %s\n", kuijs_last_error(js));
 
     Camera3D camera = { .position = { 6.0f, 4.0f, 6.0f }, .target = { 0.0f, 0.5f, 0.0f }, .up = { 0.0f, 1.0f, 0.0f }, .fovy = 45.0f };
+    // the scene's texture (kui's backdrop), at the window's render size
+    RenderTexture2D backdrop = { 0 };
     for (int frame = 0; !WindowShouldClose(); frame++)
     {
         if (shot != NULL && frame == 90)
@@ -140,13 +147,12 @@ int main(int argc, char ** argv)
         if (!kuiray_wants_mouse(kr, ui)) UpdateCamera(&camera, CAMERA_ORBITAL);
         scene.angle += scene.spin * GetFrameTime();
 
-        // (the time of kui's last drawing: frames it skips aren't)
-        const unsigned long before = kuiray_renders(kr);
-        const double t0 = GetTime();
-        kuiray_render(kr, ui);
-        if (kuiray_renders(kr) != before) scene.render_ms = (float)((GetTime() - t0) * 1000.0);
-
-        BeginDrawing();
+        if (backdrop.texture.width != GetRenderWidth() || backdrop.texture.height != GetRenderHeight())
+        {
+            if (backdrop.id != 0) UnloadRenderTexture(backdrop);
+            backdrop = LoadRenderTexture(GetRenderWidth(), GetRenderHeight());
+        }
+        BeginTextureMode(backdrop);
         ClearBackground((Color){ 24, 26, 33, 255 });
         BeginMode3D(camera);
         DrawGrid(12, 1.0f);
@@ -159,11 +165,25 @@ int main(int argc, char ** argv)
         rlPopMatrix();
         EndMode3D();
         const Vector2 p = GetWorldToScreen((Vector3){ 0.0f, 2.6f, 0.0f }, camera);
+        // (2D in points: the texture's at the window's pixel scale)
+        rlPushMatrix();
+        rlScalef((float)GetRenderWidth() / (float)GetScreenWidth(), (float)GetRenderHeight() / (float)GetScreenHeight(), 1.0f);
         DrawText(scene.label, (int)p.x - MeasureText(scene.label, 22) / 2, (int)p.y, 22, RAYWHITE);
+        rlPopMatrix();
+        EndTextureMode();
+
+        // kui over it (the time of its drawing)
+        const double t0 = GetTime();
+        static int render_errors = 0;
+        if (kuiray_render_over(kr, ui, backdrop.texture) != kvg_ok && render_errors++ < 3) fprintf(stderr, "kui-raylib: drawing kui failed (%s)\n", koi_get_error_string());
+        scene.render_ms = (float)((GetTime() - t0) * 1000.0);
+
+        BeginDrawing();
         kuiray_draw(kr);
         EndDrawing();
     }
 
+    if (backdrop.id != 0) UnloadRenderTexture(backdrop);
     kuijs_deinit(js);
     kui_deinit(ui);
     kuiray_deinit(kr);

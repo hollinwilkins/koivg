@@ -84,7 +84,10 @@ STYLES
         border-color, border-radius (1-4: top left, top right, bottom
         right, bottom left, as padding's), border-top-left-radius (and the
         other corners'), box-shadow (<x> <y> <blur> <color> |
-        none), opacity (multiplied into an element's and its children's
+        none), backdrop-filter (blur(<px>) saturate(<n>) brightness(<n>),
+        any of them, or none: what's drawn behind the element, filtered in
+        its rounded box, under its background; a frame has koivg's
+        max_filter_layers of them), opacity (multiplied into an element's and its children's
         colors), font-size, font-family, font-weight, font-style (normal |
         italic), text-decoration (none | underline | line-through),
         text-align (left | center | right), scrollbar-color, caret-color, selection-color,
@@ -200,6 +203,7 @@ typedef enum kui_prop_enum
     kui_prop_translate_x, kui_prop_translate_y, kui_prop_transition,
     kui_prop_caret_color, kui_prop_selection_color, kui_prop_placeholder_color,
     kui_prop_font_style, kui_prop_text_decoration,
+    kui_prop_backdrop_blur, kui_prop_backdrop_saturate, kui_prop_backdrop_brightness,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -482,6 +486,8 @@ typedef struct kui__style
     float radii[4];
     // its shadow's x, y and blur
     float shadow[3];
+    // its backdrop filter's blur (px), saturation and brightness
+    float backdrop[3];
     // opacity: its own (its parents' multiplied in as it's drawn)
     float border_width, opacity, font_size, font_weight;
     // its width's and height's (layz_sizing's): value, min and max, and kind
@@ -1185,6 +1191,32 @@ static kvg_bool kui__parse_decl(kui * const ui, const char * name, kvg_size name
             else if (v.unit == kui_unit_color || v.unit == kui_unit_var) add[add_n++] = (kui_decl){ kui_prop_border_color, v };
         }
     }
+    else if (kui__word_is(name, name_n, "backdrop-filter"))
+    {
+        // (none, or functions: what's left out is as none)
+        add[0] = (kui_decl){ kui_prop_backdrop_blur, (kui_value){ .unit = kui_unit_px, .number = 0.0f } };
+        add[1] = (kui_decl){ kui_prop_backdrop_saturate, KUI_NUMBER(1) };
+        add[2] = (kui_decl){ kui_prop_backdrop_brightness, KUI_NUMBER(1) };
+        add_n = 3;
+        static const char * const fns[3] = { "blur(", "saturate(", "brightness(" };
+        static const kvg_size fns_n[3] = { 5u, 9u, 11u };
+        for (const char * q = value; q < end; q++)
+        {
+            for (int f = 0; f < 3; f++)
+            {
+                const kvg_size fn = fns_n[f];
+                if ((kvg_size)(end - q) <= fn || KVG_MEMCMP(q, fns[f], fn) != 0) continue;
+                const char * a = q + fn;
+                const char * b = a;
+                while (b < end && *b != ')') b++;
+                while (a < b && *a == ' ') a++;
+                kui_value v;
+                if (kui__value(ui, a, (kvg_size)(b - a), &v) && (v.unit == kui_unit_px || v.unit == kui_unit_number)) add[f].value = v;
+                q = b;
+                break;
+            }
+        }
+    }
     else if (kui__word_is(name, name_n, "box-shadow"))
     {
         kui_value v[4];
@@ -1821,6 +1853,9 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     s->shadow[1] = kui__px(&v[kui_prop_shadow_y], 0);
     s->shadow[2] = kui__px(&v[kui_prop_shadow_blur], 0);
     s->shadow_color = v[kui_prop_shadow_color].unit == kui_unit_color ? v[kui_prop_shadow_color].color : clear;
+    s->backdrop[0] = kui__px(&v[kui_prop_backdrop_blur], 0);
+    s->backdrop[1] = kui__px(&v[kui_prop_backdrop_saturate], 1);
+    s->backdrop[2] = kui__px(&v[kui_prop_backdrop_brightness], 1);
     s->opacity = v[kui_prop_opacity].unit == kui_unit_number ? v[kui_prop_opacity].number : 1.0f;
     kui__parse_transition(v[kui_prop_transition].unit == kui_unit_string ? v[kui_prop_transition].string : NULL, s);
     s->font_size = v[kui_prop_font_size].unit != kui_unit_none ? kui__px(&v[kui_prop_font_size], 16) : up != NULL ? up->font_size : 16.0f;
@@ -4099,6 +4134,19 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
     }
     const kvg_bool clipped = v.min.x > b.min.x || v.min.y > b.min.y || v.max.x < b.max.x || v.max.y < b.max.y;
     if (clipped) kvg_clip_rect(v.min.x, v.min.y, v.max.x - v.min.x, v.max.y - v.min.y);
+    // its backdrop filtered, in its rounded box (faded with it)
+    kvg_filter filters[3];
+    kvg_size filters_n = 0;
+    if (s->backdrop[0] > 0.0f) filters[filters_n++] = (kvg_filter){ .kind = kvg_filter_blur, .amount = s->backdrop[0] };
+    if (s->backdrop[1] != 1.0f) filters[filters_n++] = (kvg_filter){ .kind = kvg_filter_saturate, .amount = s->backdrop[1] };
+    if (s->backdrop[2] != 1.0f) filters[filters_n++] = (kvg_filter){ .kind = kvg_filter_brightness, .amount = s->backdrop[2] };
+    if (filters_n > 0u)
+    {
+        kvg_clip_blur(&(kvg_blur){ .rect = kui__kvg_bounds(b, 0.0f), .radii = { s->radii[0], s->radii[1], s->radii[2], s->radii[3] }, .stddev = KUI__EDGE });
+        kvg_set_layer_backdrop_filters(filters, filters_n);
+        if (o < 1.0f) kvg_set_layer_opacity(o);
+        kvg_pop_clip();
+    }
     kui__fill_rounded(b, s->radii, kui__faded(s->background, o));
     if (s->border_width > 0.0f && s->border_color.c[3] > 0.0f)
     {

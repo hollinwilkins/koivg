@@ -1,4 +1,5 @@
-// kui-raylib's panel: JSX over a raylib scene. Save this file while it runs:
+// kui-raylib's panel: JSX over a raylib scene, and a pane of glass over the
+// cube (backdrop-filter, togglable from the panel). Save this file while it runs:
 // it's loaded again. The scene's functions are C's (main.c registers them,
 // with typed adapters); GetFPS and SetWindowTitle are raylib's own, called
 // by their signatures.
@@ -18,6 +19,11 @@ addRules(`
   :root { font-family: 'Open Sans'; font-size: 15px; color: #e8ebf2; padding: 16px; }
   .panel { width: 280px; flex-direction: column; gap: 12px; padding: 16px; border-radius: 12px;
     background: rgba(18, 20, 28, 0.82); box-shadow: 0px 4px 16px rgba(0, 0, 0, 0.4); }
+  .glass { position: fixed; left: 50%; top: 50%; translate: 0 -50%; width: 420px; flex-direction: column; gap: 8px;
+    padding: 20px; border-radius: 16px; background: rgba(18, 20, 28, 0.2); border: 1px rgba(255, 255, 255, 0.2); }
+  /* (frosted: what's behind blurred and saturated, the fill lighter) */
+  .frost { backdrop-filter: blur(14px) saturate(1.5); }
+  .panel.frost { background: rgba(18, 20, 28, 0.45); }
   .title { font-size: 20px; }
   .muted { color: #9aa3b5; font-size: 13px; }
   .row { width: grow; gap: 8px; align-items: center; }
@@ -62,7 +68,7 @@ function statsText() {
   return stats.text;
 }
 
-function Panel() {
+function Panel({ frost, toggleFrost }) {
   const [chosen, setChosen] = useState("orange");
   const [label, setLabelText] = useState("kui + raylib");
   const spin = getSpin.invoke();
@@ -71,7 +77,7 @@ function Panel() {
     setColor.invoke(c.rgb[0], c.rgb[1], c.rgb[2]);
   };
   return (
-    <box class="panel">
+    <box class={{ panel: true, frost }}>
       <text class="title">Cube</text>
       <text class="muted">Drawn by <b>raylib</b>; this panel by <span class="key">kui</span>, in JSX.</text>
       <Swatches chosen={chosen} choose={choose} />
@@ -84,9 +90,23 @@ function Panel() {
         onChange={(e) => { setLabelText(e.value); setLabel.invoke(e.value); }}
         onSubmit={(e) => setTitle.invoke(`kui-raylib: ${e.value}`)} />
       <text class="muted">Enter sets the window's title.</text>
+      <button onClick={toggleFrost}>{frost ? "Frosted glass: on" : "Frosted glass: off"}</button>
       <text class="muted">{statsText()}</text>
     </box>
   );
 }
 
-mount(<Panel />);
+function App() {
+  const [frost, setFrost] = useState(true);
+  return (
+    <box>
+      <Panel frost={frost} toggleFrost={() => setFrost(!frost)} />
+      <box class={{ glass: true, frost }}>
+        <text class="title">Behind the glass</text>
+        <text class="muted">raylib's scene shows through, blurred by kui's backdrop-filter. Toggle it from the panel.</text>
+      </box>
+    </box>
+  );
+}
+
+mount(<App />);

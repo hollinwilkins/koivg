@@ -10,6 +10,8 @@
 //   --update        write the goldens (new and changed) instead of comparing
 //   --list          the scenes
 //   --cpu           render on the CPU (kvg_backend_cpu)
+//   --hybrid        render on the CPU's front end and the device's draws
+//                   (kvg_backend_hybrid; KOI_BACKEND=gles30 for OpenGL ES)
 //   --out DIR       where a failed scene's image and difference go
 //                   (default tests/regression/failures)
 //   --tolerance N   a channel differs past N 8-bit steps (default 2)
@@ -68,6 +70,7 @@ typedef struct runner
 {
     kvg_bool update;
     kvg_bool cpu;
+    kvg_bool hybrid;
     const char * out;
     float tolerance;
     double max_differing;
@@ -172,6 +175,7 @@ static kvg_bool read_samples(const kvg_bool cpu, const kvg_u32 size, uint16_t * 
         const kvg_u32 tw = koi_texture_get_desc(target).width;
         uint16_t * const halves = malloc((kvg_size)tw * koi_texture_get_desc(target).height * 8u);
         ok = halves != NULL && koi_texture_read(target, 0, 0, halves, 0) == KOI_SUCCESS;
+        if (!ok) fprintf(stderr, "regression: koi_texture_read: %s\n", koi_get_error_string());
         for (kvg_u32 y = 0; ok && y < size; y++)
         {
             for (kvg_u32 x = 0; x < size * 4u; x++) linear[(kvg_size)y * size * 4u + x] = half_to_float(halves[(kvg_size)y * tw * 4u + x]);
@@ -384,8 +388,8 @@ static kvg_api * start_api(const runner * const r, const kvg_u32 size)
         .target_format = kvg_target_format_rgba16f,
         .overflow_policy = kvg_overflow_policy_rerun,
         .max_filter_layers = 16,
-        .backend = r->cpu ? kvg_backend_cpu : kvg_backend_koi,
-        .cpu_frame_capacity = r->cpu ? (kvg_size)512 * 1024 * 1024 : 0,
+        .backend = r->cpu ? kvg_backend_cpu : r->hybrid ? kvg_backend_hybrid : kvg_backend_koi,
+        .cpu_frame_capacity = r->cpu || r->hybrid ? (kvg_size)512 * 1024 * 1024 : 0,
         // the text scenes' fonts, and Noto Color Emoji (24 MB): its glyphs'
         // scenes and their gradients
         .fonts_options = { .capacity = (kvg_size)128 * 1024 * 1024 },
@@ -457,6 +461,7 @@ int main(int argc, char ** argv)
     {
         if (strcmp(argv[i], "--update") == 0) r.update = kvg_true;
         else if (strcmp(argv[i], "--cpu") == 0) r.cpu = kvg_true;
+        else if (strcmp(argv[i], "--hybrid") == 0) r.hybrid = kvg_true;
         else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) r.out = argv[++i];
         else if (strcmp(argv[i], "--tolerance") == 0 && i + 1 < argc) r.tolerance = strtof(argv[++i], NULL);
         else if (strcmp(argv[i], "--max-differing") == 0 && i + 1 < argc) r.max_differing = strtod(argv[++i], NULL);
@@ -469,13 +474,13 @@ int main(int argc, char ** argv)
         }
         else if (argv[i][0] == '-')
         {
-            fprintf(stderr, "usage: regression [--update] [--cpu] [--out DIR] [--tolerance N] [--max-differing F] [--list] [scene...]\n");
+            fprintf(stderr, "usage: regression [--update] [--cpu] [--hybrid] [--out DIR] [--tolerance N] [--max-differing F] [--list] [scene...]\n");
             return 2;
         }
         else if (names_n < 256) names[names_n++] = argv[i];
     }
 
-    if (r.max_differing < 0.0) r.max_differing = r.cpu ? 0.01 : 0.001;
+    if (r.max_differing < 0.0) r.max_differing = r.cpu || r.hybrid ? 0.01 : 0.001;
 
     const koi_backend order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
     koi_context * context = NULL;
@@ -485,7 +490,7 @@ int main(int argc, char ** argv)
         return 1;
     }
     koi_set_context(context);
-    printf("regression: %s%s\n", koi_backend_name(koi_context_get_backend(context)), r.cpu ? ", rendered on the CPU" : "");
+    printf("regression: %s%s\n", koi_backend_name(koi_context_get_backend(context)), r.cpu ? ", rendered on the CPU" : r.hybrid ? ", hybrid" : "");
 
     int errors = 0;
     kvg_api * api = start_api(&r, REGRESSION_SIZE);
