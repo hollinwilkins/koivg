@@ -1,6 +1,8 @@
-// kui.h's demo: layz_demo's UI built with kui's elements and a style sheet.
-// A header with buttons and a menu, a scroll list (rows focusable: Tab,
-// Shift+Tab, Enter), a side panel of wrapping text, and a status line.
+// kui.h's demos: layz_demo's UI built with kui's elements and a style sheet,
+// once with the retained API (kui-demo) and once with the immediate one
+// (kui-immediate; the same picture). A header with buttons and a menu, a
+// scroll list (rows focusable: Tab, Shift+Tab, Enter), a side panel of
+// wrapping text, and a status line.
 
 #include "scenes.h"
 
@@ -46,6 +48,7 @@ static kui * ui;
 static kui_el list, menu, status;
 static kui_el rows[200];
 static int rows_n;
+static const char * const words[] = { "inbox", "report", "draft", "meeting", "invoice", "travel", "notes", "budget", "design", "review" };
 
 static void say(const char * const s)
 {
@@ -66,7 +69,6 @@ static void clicked_row(kui * const u, const kui_el el, const layz_event * const
 static void add_row(void)
 {
     if (rows_n >= (int)(sizeof(rows) / sizeof(rows[0]))) return;
-    static const char * const words[] = { "inbox", "report", "draft", "meeting", "invoice", "travel", "notes", "budget", "design", "review" };
     char s[96];
     snprintf(s, sizeof(s), "Row %d: %s and %s", rows_n + 1, words[rows_n % 10], words[(rows_n * 7 + 3) % 10]);
     const kui_el r = kui_create(ui, "button");
@@ -116,6 +118,11 @@ static kui_el add(const kui_el parent, const char * const tag, const char * cons
     return el;
 }
 
+static const char paragraph[] =
+    "kui keeps a tree of elements, like a small DOM: tags, ids, classes and state (hover, active, focus, disabled), "
+    "styled by a CSS-like sheet with specificity, inheritance and variables. layz lays it out (this paragraph wraps "
+    "at its width) and takes the input; koivg draws it, the rounded corners, borders and shadows as blurs.";
+
 static kvg_bool build(void)
 {
     if (!harness_open_sans() || kui_init(&ui, NULL) != kui_ok) return kvg_false;
@@ -138,13 +145,28 @@ static kvg_bool build(void)
 
     const kui_el side = add(body, "box", "panel side", NULL);
     add(side, "text", "heading", "Styles, then layout");
-    add(side, "text", "paragraph",
-        "kui keeps a tree of elements, like a small DOM: tags, ids, classes and state (hover, active, focus, disabled), "
-        "styled by a CSS-like sheet with specificity, inheritance and variables. layz lays it out (this paragraph wraps "
-        "at its width) and takes the input; koivg draws it, the rounded corners, borders and shadows as blurs.");
+    add(side, "text", "paragraph", paragraph);
 
     status = add(root, "text", "status", "Hover, click, scroll the list, Tab through the buttons and rows");
     return kvg_true;
+}
+
+// the harness's input as layz's (its keys into keys)
+static layz_input input_of(layz_key * const keys)
+{
+    const int keys_n = harness_now.keys_n < 32 ? harness_now.keys_n : 32;
+    for (int i = 0; i < keys_n; i++)
+    {
+        const harness_key * const k = &harness_now.keys[i];
+        keys[i] = (layz_key){ k->key, (k->mods & 1u) != 0u ? LAYZ_MOD_SHIFT : 0u, k->action, k->codepoint };
+    }
+    return (layz_input){
+        .mouse = { harness_now.mouse_x, harness_now.mouse_y },
+        .buttons = harness_now.buttons,
+        .wheel = { harness_now.wheel_x, harness_now.wheel_y },
+        .keys = keys,
+        .keys_n = (layz_u32)keys_n,
+    };
 }
 
 void scene_kui_demo(const float t)
@@ -160,20 +182,92 @@ void scene_kui_demo(const float t)
     const float dt = t - last;
     last = t;
     layz_key keys[32];
-    const int keys_n = harness_now.keys_n < 32 ? harness_now.keys_n : 32;
-    for (int i = 0; i < keys_n; i++)
-    {
-        const harness_key * const k = &harness_now.keys[i];
-        keys[i] = (layz_key){ k->key, (k->mods & 1u) != 0u ? LAYZ_MOD_SHIFT : 0u, k->action, k->codepoint };
-    }
-    const layz_input in = {
-        .mouse = { harness_now.mouse_x, harness_now.mouse_y },
-        .buttons = harness_now.buttons,
-        .wheel = { harness_now.wheel_x, harness_now.wheel_y },
-        .keys = keys,
-        .keys_n = (layz_u32)keys_n,
-    };
+    const layz_input in = input_of(keys);
     const float size = (float)HARNESS_SIZE;
     kui_update(ui, &in, dt > 0.0f ? dt : 0.0f, size, size);
     kui_draw(ui);
+}
+
+/* ---- the immediate demo: the app's state, and the UI made from it each frame ---- */
+
+static kui * im;
+static int im_rows_n = 24;
+static int im_selected;
+static kvg_bool im_menu_open;
+static char im_status[96] = "Hover, click, scroll the list, Tab through the buttons and rows";
+
+static void im_build(void)
+{
+    kui_begin(im, 0);
+
+    kui_open(im, "box", "header", "panel header");
+    kui_text(im, NULL, "title", "kui demo");
+    kui_leaf(im, "box", NULL, "spacer");
+    if (kui_button(im, "add", "primary", "Add row") && im_rows_n < 200)
+    {
+        im_rows_n++;
+        snprintf(im_status, sizeof(im_status), "Added row %d", im_rows_n);
+    }
+    if (kui_button(im, "menu", NULL, "Menu"))
+    {
+        im_menu_open = !im_menu_open;
+        snprintf(im_status, sizeof(im_status), "%s the menu", im_menu_open ? "Opened" : "Closed");
+    }
+    if (im_menu_open)
+    {
+        kui_open(im, "box", "menu-panel", "panel menu");
+        static const char * const items[] = { "Open", "Duplicate", "Delete" };
+        for (int i = 0; i < 3; i++)
+        {
+            if (!kui_button(im, items[i], NULL, items[i])) continue;
+            im_menu_open = kvg_false;
+            snprintf(im_status, sizeof(im_status), "Chose %s", items[i]);
+        }
+        kui_close(im);
+    }
+    kui_close(im);
+
+    kui_open(im, "box", "body", "body");
+    kui_open(im, "box", "list-panel", "panel list-panel");
+    kui_open(im, "scroll", "list", NULL);
+    for (int i = 0; i < im_rows_n; i++)
+    {
+        char label[96];
+        snprintf(label, sizeof(label), "Row %d: %s and %s", i + 1, words[i % 10], words[(i * 7 + 3) % 10]);
+        const kvg_bool selected = i + 1 == im_selected;
+        const char * const classes = (i & 1) ? (selected ? "row odd selected" : "row odd") : (selected ? "row selected" : "row");
+        kui_index(im, (kvg_u32)i);
+        const int clicks = kui_button(im, "row", classes, label);
+        if (clicks == 0) continue;
+        im_selected = i + 1;
+        snprintf(im_status, sizeof(im_status), "Selected row %d%s", im_selected, clicks > 1 ? " (a double click)" : "");
+    }
+    kui_close(im);
+    kui_close(im);
+    kui_open(im, "box", "side", "panel side");
+    kui_text(im, NULL, "heading", "Styles, then layout");
+    kui_text(im, NULL, "paragraph", paragraph);
+    kui_close(im);
+    kui_close(im);
+
+    kui_text(im, "status", "status", im_status);
+    kui_end(im);
+}
+
+void scene_kui_immediate(const float t)
+{
+    static float last;
+    if (im == NULL)
+    {
+        if (!harness_open_sans() || kui_init(&im, NULL) != kui_ok || kui_add_rules(im, sheet) != kui_ok) return;
+        last = t;
+    }
+    const float dt = t - last;
+    last = t;
+    im_build();
+    layz_key keys[32];
+    const layz_input in = input_of(keys);
+    const float size = (float)HARNESS_SIZE;
+    kui_update(im, &in, dt > 0.0f ? dt : 0.0f, size, size);
+    kui_draw(im);
 }

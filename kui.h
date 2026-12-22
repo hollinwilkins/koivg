@@ -47,6 +47,15 @@ USING IT
         kui_update(ui, &input, dt, width, height);   // styles, layout, input
         kui_draw(ui);
 
+    or immediately, the same tree made each frame (kept, matched by key):
+        kui_begin(ui, 0);
+        kui_open(ui, "box", "bar", "toolbar");
+        if (kui_button(ui, "save", "primary", "Save")) save(app);
+        kui_close(ui);
+        kui_end(ui);
+        kui_update(ui, &input, dt, width, height);
+        kui_draw(ui);
+
 STYLES
     Rules: selectors (a tag, .class, #id, :hover :active :focus :disabled
     :root, joined by a space (descendant) or > (child), and lists with ,)
@@ -229,6 +238,48 @@ KUI_EXPORT kui_result kui_draw(kui * ui);
 // its input's (layz_api: focus, options)
 KUI_EXPORT layz_api * kui_input(kui * ui);
 
+// The immediate API: a tree built again each frame, before kui_update,
+// between kui_begin and kui_end, kept as the retained one. Each element
+// made is last frame's under the same parent with the same key and tag
+// (moved into place), or a new one; at its parent's close, the immediate
+// children not made again are destroyed (retained ones are left).
+// Keys: a string (unique among its siblings), with kui_index's number if
+// one was given, or NULL: by its place among its unkeyed siblings.
+// classes: all its classes (space separated; NULL none). Setting what's
+// unchanged changes nothing: an unchanged frame restyles nothing.
+
+// a build into parent's children (0: the root's)
+KUI_EXPORT kui_result kui_begin(kui * ui, kui_el parent);
+// every element closed (kui_error if some were left open)
+KUI_EXPORT kui_result kui_end(kui * ui);
+// an element with children (made between this and its kui_close)
+KUI_EXPORT kui_el kui_open(kui * ui, const char * tag, const char * key, const char * classes);
+KUI_EXPORT void kui_close(kui * ui);
+// an element without
+KUI_EXPORT kui_el kui_leaf(kui * ui, const char * tag, const char * key, const char * classes);
+KUI_EXPORT kui_el kui_text(kui * ui, const char * key, const char * classes, const char * text);
+// a button: its clicks in the last update (0: none; 2: a double click, 3
+// a triple; Enter or Space 1)
+KUI_EXPORT int kui_button(kui * ui, const char * key, const char * classes, const char * label);
+// the next element's key's number (a loop's index, a record's id)
+KUI_EXPORT void kui_index(kui * ui, kvg_u32 index);
+// on the element last made (or closed): its handle, inline style, id,
+// whether it's disabled
+KUI_EXPORT kui_el kui_last(const kui * ui);
+KUI_EXPORT void kui_style(kui * ui, const char * declarations);
+KUI_EXPORT void kui_id(kui * ui, const char * id);
+KUI_EXPORT void kui_disabled(kui * ui, kvg_bool disabled);
+
+// What happened to an element in the last update (any API's): its events
+// (a mask of 1 << layz_event_kind; a button's Enter or Space a click),
+// its clicks (or taps: 0 none, 2 a double click, 3 a triple), and its
+// state now.
+KUI_EXPORT kvg_u32 kui_happened(const kui * ui, kui_el el);
+KUI_EXPORT int kui_clicked(const kui * ui, kui_el el);
+KUI_EXPORT kvg_bool kui_hovered(const kui * ui, kui_el el);
+KUI_EXPORT kvg_bool kui_active(const kui * ui, kui_el el);
+KUI_EXPORT kvg_bool kui_focused(const kui * ui, kui_el el);
+
 #endif // KUI_H
 
 #ifdef KUI_IMPLEMENTATION
@@ -313,6 +364,18 @@ typedef struct kui__element
     void * userdata;
     // scripz's buffer for its text
     scripz_size text_capacity;
+    // its inline style's text (unchanged: not parsed again)
+    char * style_text;
+    // made by the immediate API: its key among its siblings, and the build
+    // it was last opened in
+    kvg_bool immediate;
+    kvg_u64 key;
+    kvg_u32 seen;
+    // the events (1 << layz_event_kind) of the last update it had any in
+    kvg_u32 happened;
+    kvg_u32 happened_update;
+    // and its most clicks (or taps) at once in it
+    kvg_u32 clicks;
     // destroyed in an update (input's handlers): freed after it
     kvg_bool doomed;
     struct kui__element * doomed_next;
@@ -344,6 +407,15 @@ struct kui
     layz_api * input;
     kvg_bool updating;
     kui__element * doomed;
+    kvg_u32 updates;
+    // the immediate API's: builds so far, the elements open (a stack), the
+    // next key's index, and the element last made
+    kvg_u32 builds;
+    struct kui__build * stack;
+    kvg_u32 stack_n, stack_cap;
+    kvg_u32 next_index;
+    kvg_bool has_index;
+    kui__element * last;
     // scratch: matched rules
     kvg_u32 * matched;
     kvg_u32 matched_cap;
@@ -482,6 +554,14 @@ static kui_el kui__handle(const kui * const ui, const kui__element * const e)
 static void kui__dirty(kui__element * const e)
 {
     e->dirty = kvg_true;
+}
+
+static void kui__set_state(kui__element * const e, const kvg_u32 bit, const kvg_bool on)
+{
+    const kvg_u32 state = on ? e->state | bit : e->state & ~bit;
+    if (state == e->state) return;
+    e->state = state;
+    kui__dirty(e);
 }
 
 /* ---- values ---- */
@@ -1250,6 +1330,7 @@ static void kui__release(kui * const ui, kui__element * const e)
     kui__free(ui, e->classes);
     kui__free(ui, e->text);
     kui__free(ui, e->inline_decls);
+    kui__free(ui, e->style_text);
     if (e->shaped != NULL) scripz_text_deinit_alloc(e->shaped, &ui->allocator);
 }
 
@@ -1270,6 +1351,7 @@ KUI_EXPORT void kui_deinit(kui * const ui)
     kui__free(ui, ui->var_names);
     kui__free(ui, ui->var_values);
     kui__free(ui, ui->matched);
+    kui__free(ui, ui->stack);
     kui__free(ui, ui->input);
     mems_allocator allocator = ui->allocator;
     mems_allocator_free(&allocator, ui);
@@ -1421,7 +1503,9 @@ KUI_EXPORT kui_result kui_set_id(kui * const ui, const kui_el el, const char * c
 {
     kui__element * const e = kui__get(ui, el);
     if (e == NULL) return kui_error;
-    e->id = id != NULL ? kui__atom(ui, id) : 0u;
+    const kvg_u32 a = id != NULL ? kui__atom(ui, id) : 0u;
+    if (a == e->id) return kui_ok;
+    e->id = a;
     kui__dirty(e);
     return kui_ok;
 }
@@ -1489,8 +1573,7 @@ KUI_EXPORT kui_result kui_set_disabled(kui * const ui, const kui_el el, const kv
 {
     kui__element * const e = kui__get(ui, el);
     if (e == NULL) return kui_error;
-    e->state = disabled ? e->state | KUI__DISABLED : e->state & ~KUI__DISABLED;
-    kui__dirty(e);
+    kui__set_state(e, KUI__DISABLED, disabled);
     return kui_ok;
 }
 
@@ -1498,12 +1581,18 @@ KUI_EXPORT kui_result kui_set_style(kui * const ui, const kui_el el, const char 
 {
     kui__element * const e = kui__get(ui, el);
     if (e == NULL) return kui_error;
+    if (declarations != NULL && *declarations == '\0') return kui_set_style(ui, el, NULL);
+    if (declarations == NULL ? e->style_text == NULL : e->style_text != NULL && kui__strcmp(declarations, e->style_text) == 0) return kui_ok;
     e->inline_n = 0;
     kvg_u32 cap = 0;
     kui__free(ui, e->inline_decls);
+    kui__free(ui, e->style_text);
     e->inline_decls = NULL;
+    e->style_text = NULL;
     kui__dirty(e);
     if (declarations == NULL) return kui_ok;
+    e->style_text = kui__strndup(ui, declarations, KVG_STRLEN(declarations));
+    if (e->style_text == NULL) return kui_alloc;
     return kui__parse_decls(ui, declarations, declarations + KVG_STRLEN(declarations), &e->inline_decls, &e->inline_n, &cap, kvg_false) ? kui_ok : kui_alloc;
 }
 
@@ -1517,6 +1606,20 @@ KUI_EXPORT kui_result kui_set_attr(kui * const ui, const kui_el el, const char *
     if (kui__strcmp(name, "disabled") == 0) return kui_set_disabled(ui, el, value != NULL && kui__strcmp(value, "false") != 0);
     if (kui__strcmp(name, "class") == 0)
     {
+        // the same classes (in any order): nothing to do
+        kvg_u32 same = 0;
+        kvg_bool unchanged = kvg_true;
+        for (const char * s = value; unchanged && s != NULL && *s != '\0';)
+        {
+            while (*s != '\0' && kui__space(*s)) s++;
+            const char * const w = s;
+            while (*s != '\0' && !kui__space(*s)) s++;
+            if (s == w) break;
+            const kvg_u32 a = kui__atom_n(ui, w, (kvg_size)(s - w), kvg_false);
+            unchanged = a != 0u && kui__has_class_atom(e, a);
+            same++;
+        }
+        if (unchanged && same == e->classes_n) return kui_ok;
         e->classes_n = 0;
         kui__dirty(e);
         for (const char * s = value; s != NULL && *s != '\0';)
@@ -1555,6 +1658,212 @@ KUI_EXPORT layz_api * kui_input(kui * const ui)
 {
     return ui != NULL ? ui->input : NULL;
 }
+
+/* ---- immediate ---- */
+
+typedef struct kui__build
+{
+    kui__element * parent;
+    // the child made last (the next goes after it), and how many unkeyed
+    kui__element * last;
+    kvg_u32 auto_n;
+} kui__build;
+
+static kvg_u64 kui__key_hash(const char * s)
+{
+    kvg_u64 h = 14695981039346656037ull;
+    for (; *s != '\0'; s++) h = (h ^ (kvg_u8)*s) * 1099511628211ull;
+    return h;
+}
+
+static void kui__insert_after(kui__element * const parent, kui__element * const prev, kui__element * const child)
+{
+    kui__element * const next = prev != NULL ? prev->next : parent->first;
+    child->parent = parent;
+    child->prev = prev;
+    child->next = next;
+    if (prev != NULL) prev->next = child;
+    else parent->first = child;
+    if (next != NULL) next->prev = child;
+    else parent->last = child;
+    kui__dirty(child);
+}
+
+static kui_result kui__push(kui * const ui, kui__element * const parent)
+{
+    if (!kui__grow(ui, (void **)&ui->stack, &ui->stack_cap, ui->stack_n + 1u, sizeof(kui__build))) return kui_alloc;
+    ui->stack[ui->stack_n++] = (kui__build){ parent, NULL, 0u };
+    return kui_ok;
+}
+
+// the destroyed: its parent's immediate children not made in this build
+static void kui__pop(kui * const ui)
+{
+    const kui__build b = ui->stack[--ui->stack_n];
+    for (kui__element * c = b.parent->first; c != NULL;)
+    {
+        kui__element * const next = c->next;
+        if (c->immediate && c->seen != ui->builds) kui__destroy(ui, c);
+        c = next;
+    }
+    ui->last = b.parent;
+}
+
+// the element of tag and key in its place: last build's, or new
+static kui__element * kui__place(kui * const ui, const char * const tag, const char * const key, const char * const classes)
+{
+    if (ui == NULL || ui->stack_n == 0u) return NULL;
+    kui__build * const b = &ui->stack[ui->stack_n - 1u];
+    const kvg_u32 tag_atom = kui__atom(ui, tag != NULL ? tag : "box");
+    // (keyed, indexed and unkeyed keys apart by their top bits)
+    kvg_u64 k;
+    if (key != NULL) k = (kui__key_hash(key) ^ (ui->has_index ? (kvg_u64)ui->next_index * 0x9e3779b97f4a7c15ull : 0u)) | (1ull << 63);
+    else if (ui->has_index) k = ((kvg_u64)ui->next_index << 1) | (1ull << 62);
+    else k = (kvg_u64)b->auto_n++ << 1;
+    ui->has_index = kvg_false;
+
+    kui__element * const at = b->last != NULL ? b->last->next : b->parent->first;
+    kui__element * found = NULL;
+    if (at != NULL && at->immediate && at->key == k && at->seen != ui->builds) found = at;
+    for (kui__element * c = b->parent->first; found == NULL && c != NULL; c = c->next)
+    {
+        if (c->immediate && c->key == k && c->seen != ui->builds) found = c;
+    }
+    if (found != NULL && found->tag != tag_atom)
+    {
+        kui__destroy(ui, found);
+        found = NULL;
+    }
+    if (found == NULL)
+    {
+        found = kui__new(ui, tag_atom);
+        if (found == NULL) return NULL;
+        found->immediate = kvg_true;
+        found->key = k;
+    }
+    else if (found != at)
+    {
+        kui__unlink(found);
+    }
+    if (found->parent == NULL) kui__insert_after(b->parent, b->last, found);
+    found->seen = ui->builds;
+    b->last = found;
+    ui->last = found;
+    const kui_el el = kui__handle(ui, found);
+    if (kui_set_attr(ui, el, "class", classes) != kui_ok) return NULL;
+    return found;
+}
+
+KUI_EXPORT kui_result kui_begin(kui * const ui, const kui_el parent)
+{
+    if (ui == NULL || ui->updating || ui->stack_n > 0u) return kui_error;
+    kui__element * const p = parent != 0u ? kui__get(ui, parent) : ui->root;
+    if (p == NULL) return kui_error;
+    ui->builds++;
+    ui->has_index = kvg_false;
+    ui->last = NULL;
+    return kui__push(ui, p);
+}
+
+KUI_EXPORT kui_result kui_end(kui * const ui)
+{
+    if (ui == NULL || ui->stack_n == 0u) return kui_error;
+    const kui_result r = ui->stack_n == 1u ? kui_ok : kui_error;
+    while (ui->stack_n > 0u) kui__pop(ui);
+    ui->last = NULL;
+    return r;
+}
+
+KUI_EXPORT kui_el kui_open(kui * const ui, const char * const tag, const char * const key, const char * const classes)
+{
+    kui__element * const e = kui__place(ui, tag, key, classes);
+    if (e == NULL || kui__push(ui, e) != kui_ok) return 0u;
+    return kui__handle(ui, e);
+}
+
+KUI_EXPORT void kui_close(kui * const ui)
+{
+    // (the build's own parent closes at kui_end)
+    if (ui != NULL && ui->stack_n > 1u) kui__pop(ui);
+}
+
+KUI_EXPORT kui_el kui_leaf(kui * const ui, const char * const tag, const char * const key, const char * const classes)
+{
+    kui__element * const e = kui__place(ui, tag, key, classes);
+    if (e == NULL) return 0u;
+    // (anything it had from a build as a parent goes)
+    for (kui__element * c = e->first; c != NULL;)
+    {
+        kui__element * const next = c->next;
+        if (c->immediate) kui__destroy(ui, c);
+        c = next;
+    }
+    return kui__handle(ui, e);
+}
+
+KUI_EXPORT kui_el kui_text(kui * const ui, const char * const key, const char * const classes, const char * const text)
+{
+    const kui_el el = kui_leaf(ui, "text", key, classes);
+    if (el != 0u) kui_set_text(ui, el, text);
+    return el;
+}
+
+KUI_EXPORT int kui_button(kui * const ui, const char * const key, const char * const classes, const char * const label)
+{
+    const kui_el el = kui_leaf(ui, "button", key, classes);
+    if (el == 0u) return 0;
+    kui_set_text(ui, el, label);
+    return kui_clicked(ui, el);
+}
+
+KUI_EXPORT void kui_index(kui * const ui, const kvg_u32 index)
+{
+    if (ui == NULL) return;
+    ui->next_index = index;
+    ui->has_index = kvg_true;
+}
+
+KUI_EXPORT kui_el kui_last(const kui * const ui)
+{
+    return ui != NULL ? kui__handle(ui, ui->last) : 0u;
+}
+
+KUI_EXPORT void kui_style(kui * const ui, const char * const declarations)
+{
+    if (ui != NULL && ui->last != NULL) kui_set_style(ui, kui__handle(ui, ui->last), declarations);
+}
+
+KUI_EXPORT void kui_id(kui * const ui, const char * const id)
+{
+    if (ui != NULL && ui->last != NULL) kui_set_id(ui, kui__handle(ui, ui->last), id);
+}
+
+KUI_EXPORT void kui_disabled(kui * const ui, const kvg_bool disabled)
+{
+    if (ui != NULL && ui->last != NULL) kui_set_disabled(ui, kui__handle(ui, ui->last), disabled);
+}
+
+KUI_EXPORT kvg_u32 kui_happened(const kui * const ui, const kui_el el)
+{
+    const kui__element * const e = kui__get(ui, el);
+    return e != NULL && e->happened_update == ui->updates ? e->happened : 0u;
+}
+
+KUI_EXPORT int kui_clicked(const kui * const ui, const kui_el el)
+{
+    const kui__element * const e = kui__get(ui, el);
+    return e != NULL && e->happened_update == ui->updates ? (int)e->clicks : 0;
+}
+
+static kvg_bool kui__state_is(const kui * const ui, const kui_el el, const kvg_u32 bit)
+{
+    const kui__element * const e = kui__get(ui, el);
+    return e != NULL && (e->state & bit) != 0u;
+}
+
+KUI_EXPORT kvg_bool kui_hovered(const kui * const ui, const kui_el el) { return kui__state_is(ui, el, KUI__HOVER); }
+KUI_EXPORT kvg_bool kui_active(const kui * const ui, const kui_el el) { return kui__state_is(ui, el, KUI__ACTIVE); }
+KUI_EXPORT kvg_bool kui_focused(const kui * const ui, const kui_el el) { return kui__state_is(ui, el, KUI__FOCUS); }
 
 /* ---- text ---- */
 
@@ -1622,14 +1931,6 @@ static kui__element * kui__element_of(layz_node * const node)
     return (kui__element *)node;
 }
 
-static void kui__set_state(kui__element * const e, const kvg_u32 bit, const kvg_bool on)
-{
-    const kvg_u32 state = on ? e->state | bit : e->state & ~bit;
-    if (state == e->state) return;
-    e->state = state;
-    kui__dirty(e);
-}
-
 static void kui__handle_event(layz_node * const node, void * const userdata, const layz_event * const event)
 {
     kui * const ui = (kui *)userdata;
@@ -1655,9 +1956,21 @@ static void kui__handle_event(layz_node * const node, void * const userdata, con
             break;
         default: break;
     }
-    if (e->listener == NULL || ((e->state & KUI__DISABLED) != 0u && event->kind != layz_event_enter && event->kind != layz_event_leave)) return;
+    if ((e->state & KUI__DISABLED) != 0u && event->kind != layz_event_enter && event->kind != layz_event_leave) return;
     // a button: Enter or Space a click
-    if (event->kind == layz_event_key && e->tag == ui->tag_button && event->action == layz_key_press && (event->key == 257u || event->key == 32u || event->key == 13u))
+    const kvg_bool key_click = event->kind == layz_event_key && e->tag == ui->tag_button && event->action == layz_key_press &&
+        (event->key == 257u || event->key == 32u || event->key == 13u);
+    if (e->happened_update != ui->updates)
+    {
+        e->happened = 0;
+        e->clicks = 0;
+        e->happened_update = ui->updates;
+    }
+    e->happened |= 1u << (key_click ? (kvg_u32)layz_event_click : event->kind);
+    if (key_click) e->clicks = e->clicks > 1u ? e->clicks : 1u;
+    else if (event->kind == layz_event_click || event->kind == layz_event_tap) e->clicks = event->clicks > e->clicks ? event->clicks : e->clicks;
+    if (e->listener == NULL) return;
+    if (key_click)
     {
         layz_event click = *event;
         click.kind = layz_event_click;
@@ -1751,7 +2064,8 @@ static kui_result kui__prepare(kui * const ui)
 
 KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input, const float dt, const float width, const float height)
 {
-    if (ui == NULL) return kui_error;
+    if (ui == NULL || ui->stack_n > 0u) return kui_error;
+    ui->updates++;
     {
         kui_result r = kui__prepare(ui);
         if (r != kui_ok) return r;

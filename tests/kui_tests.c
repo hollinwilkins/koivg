@@ -304,6 +304,181 @@ static void test_parse_errors(void)
     TEST_ASSERT_EQUAL_FLOAT(0.0f, width_of(el));
 }
 
+/* ---- immediate ---- */
+
+static const char * const fruit[] = { "apple", "banana", "cherry", "date" };
+
+// a list of the fruit in order (keyed by name, or unkeyed)
+static void build_list(const int * const order, const int n, const kvg_bool keyed, kui_el * const out)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_begin(ui, 0));
+    kui_open(ui, "box", "list", "list");
+    // (ids, not text: these tests have no koivg api to shape it)
+    for (int i = 0; i < n; i++)
+    {
+        out[i] = kui_leaf(ui, "box", keyed ? fruit[order[i]] : NULL, "item");
+        kui_id(ui, fruit[order[i]]);
+    }
+    kui_close(ui);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_end(ui));
+}
+
+static kui_el child_at(const kui_el parent, int i)
+{
+    kui_el c = kui_first_child(ui, parent);
+    while (i-- > 0 && c != 0u) c = kui_next_sibling(ui, c);
+    return c;
+}
+
+static void test_immediate_keeps_elements(void)
+{
+    const int order[] = { 0, 1, 2, 3 };
+    kui_el first[4], again[4];
+    build_list(order, 4, kvg_true, first);
+    const kui_el list = kui_parent(ui, first[0]);
+    update(NULL);
+    build_list(order, 4, kvg_true, again);
+    TEST_ASSERT_EQUAL_UINT32_ARRAY(first, again, 4);
+    TEST_ASSERT_EQUAL_UINT32(list, kui_parent(ui, again[0]));
+    // unchanged: nothing to restyle
+    for (int i = 0; i < 4; i++) TEST_ASSERT_FALSE(kui__get(ui, again[i])->dirty);
+    TEST_ASSERT_FALSE(kui__get(ui, list)->dirty);
+}
+
+static void test_immediate_reorders_and_removes(void)
+{
+    const int order[] = { 0, 1, 2, 3 };
+    const int shuffled[] = { 3, 1, 0 };
+    kui_el first[4], again[3];
+    build_list(order, 4, kvg_true, first);
+    build_list(shuffled, 3, kvg_true, again);
+    TEST_ASSERT_EQUAL_UINT32(first[3], again[0]);
+    TEST_ASSERT_EQUAL_UINT32(first[1], again[1]);
+    TEST_ASSERT_EQUAL_UINT32(first[0], again[2]);
+    const kui_el list = kui_parent(ui, again[0]);
+    for (int i = 0; i < 3; i++) TEST_ASSERT_EQUAL_UINT32(again[i], child_at(list, i));
+    TEST_ASSERT_EQUAL_UINT32(0u, child_at(list, 3));
+    // cherry's gone
+    TEST_ASSERT_NULL(kui__get(ui, first[2]));
+}
+
+static void test_immediate_unkeyed_by_place(void)
+{
+    const int order[] = { 0, 1, 2 };
+    const int fewer[] = { 2, 0 };
+    kui_el first[3], again[2];
+    build_list(order, 3, kvg_false, first);
+    build_list(fewer, 2, kvg_false, again);
+    // by place: the first two kept (their text changed), the last gone
+    TEST_ASSERT_EQUAL_UINT32(first[0], again[0]);
+    TEST_ASSERT_EQUAL_UINT32(first[1], again[1]);
+    TEST_ASSERT_EQUAL_UINT32(again[0], kui_find(ui, "cherry"));
+    TEST_ASSERT_NULL(kui__get(ui, first[2]));
+}
+
+static void test_immediate_index_and_tags(void)
+{
+    kui_el a[3], b[3];
+    for (int frame = 0; frame < 2; frame++)
+    {
+        kui_begin(ui, 0);
+        for (int i = 0; i < 3; i++)
+        {
+            // indices from the end the second time: the same elements, reversed
+            const int id = frame == 0 ? i : 2 - i;
+            kui_index(ui, (kvg_u32)id);
+            (frame == 0 ? a : b)[i] = kui_leaf(ui, "box", "row", NULL);
+        }
+        kui_end(ui);
+    }
+    TEST_ASSERT_EQUAL_UINT32(a[2], b[0]);
+    TEST_ASSERT_EQUAL_UINT32(a[0], b[2]);
+
+    // a key's tag changed: a new element
+    kui_begin(ui, 0);
+    const kui_el box = kui_leaf(ui, "box", "x", NULL);
+    kui_end(ui);
+    kui_begin(ui, 0);
+    const kui_el text = kui_leaf(ui, "text", "x", NULL);
+    kui_end(ui);
+    TEST_ASSERT_NOT_EQUAL_UINT32(box, text);
+    TEST_ASSERT_NULL(kui__get(ui, box));
+}
+
+static void test_immediate_mixes_with_retained(void)
+{
+    const kui_el kept = add(kui_root(ui), "box", "retained");
+    kui_begin(ui, 0);
+    const kui_el made = kui_leaf(ui, "box", "made", NULL);
+    kui_end(ui);
+    kui_begin(ui, 0);
+    kui_end(ui);
+    TEST_ASSERT_NULL(kui__get(ui, made));
+    TEST_ASSERT_NOT_NULL(kui__get(ui, kept));
+    // and into a retained element
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_begin(ui, kept));
+    const kui_el inside = kui_leaf(ui, "box", NULL, NULL);
+    kui_end(ui);
+    TEST_ASSERT_EQUAL_UINT32(kept, kui_parent(ui, inside));
+    // unbalanced: an error, all closed
+    kui_begin(ui, 0);
+    kui_open(ui, "box", NULL, NULL);
+    TEST_ASSERT_EQUAL_UINT32(kui_error, kui_end(ui));
+    update(NULL);
+}
+
+static void test_immediate_button_and_decorators(void)
+{
+    kui_add_rules(ui, "button { width: 100px; height: 40px; } .big { height: 60px; }");
+    layz_input in = { .mouse = { 50.0f, 20.0f } };
+    int clicks = 0;
+    kui_el el = 0;
+    for (int frame = 0; frame < 4; frame++)
+    {
+        kui_begin(ui, 0);
+        if (kui_button(ui, "ok", NULL, NULL)) clicks++;
+        el = kui_last(ui);
+        kui_style(ui, "width: 120px");
+        kui_end(ui);
+        in.buttons = frame == 1 ? layz_button_left : 0u;
+        update(&in);
+        if (frame == 0) TEST_ASSERT_TRUE(kui_hovered(ui, el));
+        if (frame == 1) TEST_ASSERT_TRUE(kui_active(ui, el));
+    }
+    // pressed in frame 1's update, released in frame 2's: read in frame 3's build
+    TEST_ASSERT_EQUAL_INT(1, clicks);
+    TEST_ASSERT_EQUAL_FLOAT(120.0f, width_of(el));
+    TEST_ASSERT_FALSE(kui_clicked(ui, el));
+
+    // a double click: a click, then one of 2 (a second on from the last)
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in, 1.0f, 400.0f, 300.0f));
+    int last = 0;
+    for (int frame = 0; frame < 6; frame++)
+    {
+        kui_begin(ui, 0);
+        const int c = kui_button(ui, "ok", NULL, NULL);
+        if (c > 0) last = c;
+        kui_end(ui);
+        in.buttons = frame == 0 || frame == 2 ? layz_button_left : 0u;
+        update(&in);
+    }
+    TEST_ASSERT_EQUAL_INT(2, last);
+
+    // disabled: no clicks
+    for (int frame = 0; frame < 3; frame++)
+    {
+        kui_begin(ui, 0);
+        if (kui_button(ui, "ok", "big", NULL)) clicks++;
+        kui_disabled(ui, kvg_true);
+        kui_end(ui);
+        in.buttons = frame == 1 ? layz_button_left : 0u;
+        update(&in);
+    }
+    TEST_ASSERT_EQUAL_INT(1, clicks);
+    TEST_ASSERT_EQUAL_FLOAT(60.0f, kui_bounds(ui, el).max.y - kui_bounds(ui, el).min.y);
+    TEST_ASSERT_TRUE((kui_happened(ui, el) & (1u << layz_event_enter | 1u << layz_event_leave | 1u << layz_event_click)) == 0u);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -317,5 +492,11 @@ int main(void)
     RUN_TEST(test_handles);
     RUN_TEST(test_radii);
     RUN_TEST(test_parse_errors);
+    RUN_TEST(test_immediate_keeps_elements);
+    RUN_TEST(test_immediate_reorders_and_removes);
+    RUN_TEST(test_immediate_unkeyed_by_place);
+    RUN_TEST(test_immediate_index_and_tags);
+    RUN_TEST(test_immediate_mixes_with_retained);
+    RUN_TEST(test_immediate_button_and_decorators);
     return UNITY_END();
 }
