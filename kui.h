@@ -2834,6 +2834,8 @@ static float kui__input_height(const layz_node * const n, void * const userdata,
 // over it), else (not shaped) half its font size each
 static const float * kui__caret_xs(kui * const ui, kui__element * const e)
 {
+    // (changed in this update: shaped again, so its glyphs are its text's)
+    if (e->text_dirty && e->text != NULL && kui__shape(ui, e) != kui_ok) return NULL;
     const kvg_u32 n = kui__utf8_count(e->text);
     if (!e->caret_xs_dirty && e->caret_xs != NULL && e->caret_xs_n == n + 1u) return e->caret_xs;
     if (!kui__grow(ui, (void **)&e->caret_xs, &e->caret_xs_cap, n + 1u, sizeof(float))) return NULL;
@@ -2884,16 +2886,66 @@ static void kui__input_box(const kui__element * const e, float * const x, float 
     *h = n->bounds.max.y - n->bounds.min.y - n->padding.top - n->padding.bottom;
 }
 
-// the caret place nearest x (laid out)
+// an input's text's codepoints and their break flags (scripz's: where
+// graphemes and words start), shaped again if it changed in this update;
+// no flags when it isn't shaped (no koivg api): codepoints are graphemes
+typedef struct kui__breaks
+{
+    const scripz_break_flag * flags;
+    const scripz_i32 * codepoints;
+    kvg_u32 n;
+} kui__breaks;
+
+static kui__breaks kui__input_breaks(kui * const ui, kui__element * const e)
+{
+    kui__breaks b = { KVG_NULL, KVG_NULL, kui__utf8_count(e->text) };
+    if (b.n == 0u) return b;
+    if (e->text_dirty && kui__shape(ui, e) != kui_ok) return b;
+    if (e->shaped == KVG_NULL || e->text_dirty) return b;
+    // (one paragraph: an input's newlines are spaces)
+    const scripz_paragraph * const p = scripz_text_get_paragraph(e->shaped, 0);
+    if (p == KVG_NULL || scripz_paragraph_get_codepoints_len(p) != b.n) return b;
+    b.flags = scripz_paragraph_get_breaks(p);
+    b.codepoints = scripz_paragraph_get_codepoints(p);
+    return b;
+}
+
+static kvg_bool kui__grapheme_edge(const kui__breaks * const b, const kvg_u32 i)
+{
+    return i == 0u || i >= b->n || b->flags == KVG_NULL || (b->flags[i] & scripz_break_flag_grapheme_break) != 0u;
+}
+
+// the next grapheme edge from at, backwards (dir < 0) or forwards
+static kvg_u32 kui__grapheme_step(const kui__breaks * const b, const kvg_u32 at, const int dir)
+{
+    kvg_u32 i = at;
+    if (dir < 0)
+    {
+        if (i == 0u) return 0u;
+        for (i--; !kui__grapheme_edge(b, i); i--) {}
+        return i;
+    }
+    if (i >= b->n) return b->n;
+    for (i++; !kui__grapheme_edge(b, i); i++) {}
+    return i;
+}
+
+// the caret place nearest x (laid out), at a grapheme's edge
 static kvg_u32 kui__input_hit(kui * const ui, kui__element * const e, const float x)
 {
+    const kui__breaks b = kui__input_breaks(ui, e);
     const float * const xs = kui__caret_xs(ui, e);
     if (xs == NULL) return 0u;
     float bx, by, bw, bh;
     kui__input_box(e, &bx, &by, &bw, &bh);
     const float local = x - bx + e->scroll_x;
-    kvg_u32 best = 0;
-    for (kvg_u32 i = 1; i < e->caret_xs_n; i++) if (local >= 0.5f * (xs[i - 1] + xs[i])) best = i;
+    kvg_u32 best = 0, last = 0;
+    for (kvg_u32 i = 1; i < e->caret_xs_n; i++)
+    {
+        if (!kui__grapheme_edge(&b, i)) continue;
+        if (local >= 0.5f * (xs[last] + xs[i])) best = i;
+        last = i;
+    }
     return best;
 }
 
@@ -2902,11 +2954,39 @@ static kvg_bool kui__word_char(const char c)
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || (kvg_u8)c >= 0x80u;
 }
 
-// the word boundary from at, backwards (dir < 0) or forwards
-static kvg_u32 kui__word_edge(const char * const s, const kvg_u32 at, const int dir)
+static kvg_bool kui__word_start(const kui__breaks * const b, const kvg_u32 i)
 {
-    const kvg_u32 n = kui__utf8_count(s);
+    return i == 0u || i >= b->n || (b->flags[i] & scripz_break_flag_word_break) != 0u;
+}
+
+// a word segment (from its start, or inside it) that's a word: not spaces
+// nor punctuation
+static kvg_bool kui__word_segment(const kui__breaks * const b, const kvg_u32 i)
+{
+    if ((b->flags[i] & scripz_break_flag_is_whitespace) != 0u) return kvg_false;
+    const scripz_i32 c = b->codepoints[i];
+    return c >= 0x80 || kui__word_char((char)c);
+}
+
+// the word boundary from at, backwards (dir < 0) or forwards: past spaces
+// and punctuation, then a word (scripz's word segments; else letters,
+// digits and _)
+static kvg_u32 kui__word_edge(const char * const s, const kui__breaks * const b, const kvg_u32 at, const int dir)
+{
+    const kvg_u32 n = b->n;
     kvg_u32 i = at;
+    if (b->flags != KVG_NULL)
+    {
+        for (;;)
+        {
+            if (dir < 0 ? i == 0u : i >= n) return i;
+            kvg_u32 j = dir < 0 ? i - 1u : i + 1u;
+            if (dir < 0) while (!kui__word_start(b, j)) j--;
+            else while (!kui__word_start(b, j)) j++;
+            if (kui__word_segment(b, dir < 0 ? j : i)) return j;
+            i = j;
+        }
+    }
     // (spaces first, then the word)
     if (dir < 0)
     {
@@ -2998,8 +3078,21 @@ static void kui__input_event(kui * const ui, kui__element * const e, const layz_
             }
             else if (event->clicks == 2u && e->text != NULL)
             {
-                e->anchor = kui__word_edge(e->text, e->caret < n ? e->caret + 1u : n, -1);
-                e->caret = kui__word_edge(e->text, e->anchor, 1);
+                const kui__breaks b = kui__input_breaks(ui, e);
+                if (b.flags != KVG_NULL && n > 0u)
+                {
+                    // (the word segment under it: a word, its spaces or punctuation)
+                    kvg_u32 a = e->caret < n ? e->caret : n - 1u, c = a + 1u;
+                    while (!kui__word_start(&b, a)) a--;
+                    while (!kui__word_start(&b, c)) c++;
+                    e->anchor = a;
+                    e->caret = c;
+                }
+                else
+                {
+                    e->anchor = kui__word_edge(e->text, &b, e->caret < n ? e->caret + 1u : n, -1);
+                    e->caret = kui__word_edge(e->text, &b, e->anchor, 1);
+                }
             }
             return;
         case layz_event_key: break;
@@ -3022,21 +3115,23 @@ static void kui__input_event(kui * const ui, kui__element * const e, const layz_
         return;
     }
     kvg_u32 to = e->caret;
+    const kvg_bool moves = event->key == KUI_KEY_BACKSPACE || event->key == KUI_KEY_DELETE || event->key == KUI_KEY_LEFT || event->key == KUI_KEY_RIGHT;
+    const kui__breaks b = moves ? kui__input_breaks(ui, e) : (kui__breaks){ KVG_NULL, KVG_NULL, n };
     switch (event->key)
     {
         case KUI_KEY_BACKSPACE:
             if (selected) kui__input_replace(ui, e, lo, hi, NULL);
-            else if (e->caret > 0u) kui__input_replace(ui, e, word ? kui__word_edge(text, e->caret, -1) : e->caret - 1u, e->caret, NULL);
+            else if (e->caret > 0u) kui__input_replace(ui, e, word ? kui__word_edge(text, &b, e->caret, -1) : kui__grapheme_step(&b, e->caret, -1), e->caret, NULL);
             return;
         case KUI_KEY_DELETE:
             if (selected) kui__input_replace(ui, e, lo, hi, NULL);
-            else if (e->caret < n) kui__input_replace(ui, e, e->caret, word ? kui__word_edge(text, e->caret, 1) : e->caret + 1u, NULL);
+            else if (e->caret < n) kui__input_replace(ui, e, e->caret, word ? kui__word_edge(text, &b, e->caret, 1) : kui__grapheme_step(&b, e->caret, 1), NULL);
             return;
         case KUI_KEY_LEFT:
-            to = selected && !shift ? lo : word ? kui__word_edge(text, e->caret, -1) : e->caret > 0u ? e->caret - 1u : 0u;
+            to = selected && !shift ? lo : word ? kui__word_edge(text, &b, e->caret, -1) : kui__grapheme_step(&b, e->caret, -1);
             break;
         case KUI_KEY_RIGHT:
-            to = selected && !shift ? hi : word ? kui__word_edge(text, e->caret, 1) : e->caret < n ? e->caret + 1u : n;
+            to = selected && !shift ? hi : word ? kui__word_edge(text, &b, e->caret, 1) : kui__grapheme_step(&b, e->caret, 1);
             break;
         case KUI_KEY_HOME: to = 0u; break;
         case KUI_KEY_END: to = n; break;

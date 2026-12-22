@@ -873,6 +873,86 @@ static void test_input_typing(void)
     TEST_ASSERT_EQUAL_STRING("\xc3\xa9", kui_get_value(ui, el));
 }
 
+// shaped (a koivg api on the CPU, with a font): carets move over graphemes
+// and words as scripz breaks them
+static void test_input_graphemes_and_words(void)
+{
+    const kvg_options options = {
+        .max_dimensions = { .x = 64, .y = 64 },
+        .backend = kvg_backend_cpu,
+        .fonts_options = { .capacity = (kvg_size)4 * 1024 * 1024 },
+    };
+    kvg_api * api = NULL;
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_api_init_alloc(&api, &options, &mems_system_allocator));
+    kvg_set_api(api);
+    FILE * const f = fopen("tests/assets/fonts/IBM_Plex_Mono/IBMPlexMono-Regular.ttf", "rb");
+    TEST_ASSERT_NOT_NULL(f);
+    fseek(f, 0, SEEK_END);
+    const long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    void * const ttf = malloc((size_t)len);
+    TEST_ASSERT_EQUAL_size_t((size_t)len, fread(ttf, 1, (size_t)len, f));
+    fclose(f);
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_add_font(ttf, (kvg_size)len));
+    free(ttf);
+    kvg_set_default_font_family("IBM Plex Mono");
+
+    const kui_el el = make_input();
+    // c a f e U+0301 _ a u - l a i t , _ d o n ' t (20 codepoints)
+    const char * const text = "cafe\xcc\x81 au-lait, don't";
+    kui_set_value(ui, el, text);
+    update(NULL);
+    TEST_ASSERT_NOT_NULL(kui__get(ui, el)->shaped);
+    kvg_u32 anchor, caret;
+    // over e and its accent together
+    kui_select(ui, el, 5u, 5u);
+    const layz_key left[] = { key_of(KUI_KEY_LEFT, 0) };
+    type_keys(left, 1);
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(3u, caret);
+    const layz_key right[] = { key_of(KUI_KEY_RIGHT, 0) };
+    type_keys(right, 1);
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(5u, caret);
+    // words: don't is one; - and , are passed over
+    const layz_key end[] = { key_of(KUI_KEY_END, 0), key_of(KUI_KEY_LEFT, KUI_MOD_ALT) };
+    type_keys(end, 2);
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(15u, caret);
+    const kvg_u32 lefts[] = { 9u, 6u, 0u };
+    for (int i = 0; i < 3; i++)
+    {
+        const layz_key word_left[] = { key_of(KUI_KEY_LEFT, KUI_MOD_ALT) };
+        type_keys(word_left, 1);
+        kui_selection(ui, el, &anchor, &caret);
+        TEST_ASSERT_EQUAL_UINT32(lefts[i], caret);
+    }
+    const kvg_u32 rights[] = { 5u, 8u, 13u, 20u };
+    for (int i = 0; i < 4; i++)
+    {
+        const layz_key word_right[] = { key_of(KUI_KEY_RIGHT, KUI_MOD_ALT) };
+        type_keys(word_right, 1);
+        kui_selection(ui, el, &anchor, &caret);
+        TEST_ASSERT_EQUAL_UINT32(rights[i], caret);
+    }
+    // typed, then moved, in one update: shaped again for the move
+    kui_select(ui, el, 5u, 5u);
+    const layz_key typed[] = { char_of('s'), key_of(KUI_KEY_LEFT, 0), key_of(KUI_KEY_LEFT, 0), key_of(KUI_KEY_BACKSPACE, 0) };
+    type_keys(typed, 4);
+    TEST_ASSERT_EQUAL_STRING("cae\xcc\x81s au-lait, don't", kui_get_value(ui, el));
+    // a backspace takes the whole grapheme
+    kui_select(ui, el, 4u, 4u);
+    const layz_key back[] = { key_of(KUI_KEY_BACKSPACE, 0) };
+    type_keys(back, 1);
+    TEST_ASSERT_EQUAL_STRING("cas au-lait, don't", kui_get_value(ui, el));
+
+    kui_deinit(ui);
+    ui = NULL;
+    kui_init(&ui, NULL);
+    kvg_set_api(NULL);
+    kvg_api_deinit_alloc(api, &mems_system_allocator);
+}
+
 static void test_input_mouse_and_scroll(void)
 {
     const kui_el el = make_input();
@@ -975,6 +1055,7 @@ int main(void)
     RUN_TEST(test_components);
     RUN_TEST(test_fmt_and_headless_text);
     RUN_TEST(test_input_typing);
+    RUN_TEST(test_input_graphemes_and_words);
     RUN_TEST(test_input_mouse_and_scroll);
     RUN_TEST(test_input_value_and_immediate);
     return UNITY_END();
