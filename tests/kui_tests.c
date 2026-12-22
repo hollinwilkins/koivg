@@ -796,6 +796,154 @@ static void test_fmt_and_headless_text(void)
     TEST_ASSERT_NULL(kui__get(ui, t)->shaped);
 }
 
+/* ---- inputs ---- */
+
+static layz_key key_of(const kvg_u32 key, const kvg_u32 mods) { return (layz_key){ .key = key, .mods = mods, .action = layz_key_press }; }
+static layz_key char_of(const kvg_u32 c) { return (layz_key){ .codepoint = c, .action = layz_key_press }; }
+
+static void type_keys(const layz_key * const keys, const kvg_u32 n)
+{
+    const layz_input in = { .mouse = { -10.0f, -10.0f }, .keys = keys, .keys_n = n };
+    update(&in);
+}
+
+static void type_text(const char * const text)
+{
+    layz_key keys[64];
+    kvg_u32 n = 0;
+    for (const char * c = text; *c != '\0'; c++) keys[n++] = char_of((kvg_u8)*c);
+    type_keys(keys, n);
+}
+
+static kui_el make_input(void)
+{
+    const kui_el el = add(kui_root(ui), "input", NULL);
+    update(NULL);
+    kui_focus(ui, el);
+    update(NULL);
+    TEST_ASSERT_TRUE(kui_focused(ui, el));
+    return el;
+}
+
+static void test_input_typing(void)
+{
+    const kui_el el = make_input();
+    type_text("hello");
+    TEST_ASSERT_EQUAL_STRING("hello", kui_get_value(ui, el));
+    TEST_ASSERT_TRUE(kui_changed(ui, el));
+    kvg_u32 anchor, caret;
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(5u, caret);
+    update(NULL);
+    TEST_ASSERT_FALSE(kui_changed(ui, el));
+
+    // two lefts, a backspace: hel|lo, he|lo
+    const layz_key moves[] = { key_of(KUI_KEY_LEFT, 0), key_of(KUI_KEY_LEFT, 0), key_of(KUI_KEY_BACKSPACE, 0) };
+    type_keys(moves, 3);
+    TEST_ASSERT_EQUAL_STRING("helo", kui_get_value(ui, el));
+    // shift+home selects to the start; typing replaces it
+    const layz_key select[] = { key_of(KUI_KEY_HOME, KUI_MOD_SHIFT), char_of('X') };
+    type_keys(select, 2);
+    TEST_ASSERT_EQUAL_STRING("Xlo", kui_get_value(ui, el));
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(1u, caret);
+    TEST_ASSERT_EQUAL_UINT32(1u, anchor);
+    // select all, copy, to the end, paste (super: command on a Mac)
+    const layz_key clip[] = { key_of(KUI_KEY_A, KUI_MOD_SUPER), key_of(KUI_KEY_C, KUI_MOD_SUPER), key_of(KUI_KEY_END, 0),
+        key_of(KUI_KEY_V, KUI_MOD_CONTROL) };
+    type_keys(clip, 4);
+    TEST_ASSERT_EQUAL_STRING("XloXlo", kui_get_value(ui, el));
+    // a word back (alt+left), a word deleted forward (alt+delete)
+    type_text(" two words");
+    const layz_key words[] = { key_of(KUI_KEY_LEFT, KUI_MOD_ALT), key_of(KUI_KEY_DELETE, KUI_MOD_ALT) };
+    type_keys(words, 2);
+    TEST_ASSERT_EQUAL_STRING("XloXlo two ", kui_get_value(ui, el));
+    const layz_key back[] = { key_of(KUI_KEY_BACKSPACE, KUI_MOD_CONTROL) };
+    type_keys(back, 1);
+    TEST_ASSERT_EQUAL_STRING("XloXlo ", kui_get_value(ui, el));
+    // cut, and Enter
+    const layz_key cut[] = { key_of(KUI_KEY_HOME, KUI_MOD_SHIFT), key_of(KUI_KEY_X, KUI_MOD_SUPER), key_of(KUI_KEY_ENTER, 0) };
+    type_keys(cut, 3);
+    TEST_ASSERT_EQUAL_STRING("", kui_get_value(ui, el));
+    TEST_ASSERT_TRUE(kui_submitted(ui, el));
+    TEST_ASSERT_EQUAL_STRING("XloXlo ", ui->clipboard);
+    // utf-8: codepoints, not bytes
+    const layz_key accents[] = { char_of(0xe9), char_of(0x4e2d), key_of(KUI_KEY_BACKSPACE, 0) };
+    type_keys(accents, 3);
+    TEST_ASSERT_EQUAL_STRING("\xc3\xa9", kui_get_value(ui, el));
+}
+
+static void test_input_mouse_and_scroll(void)
+{
+    const kui_el el = make_input();
+    type_text("abcdefgh");
+    // (not shaped: 8 px a codepoint; its content from 8, 6)
+    const layz_bounds b = kui_bounds(ui, el);
+    layz_input in = { .mouse = { b.min.x + 8.0f + 8.0f * 3.0f + 1.0f, b.min.y + 10.0f } };
+    update(&in);
+    in.buttons = layz_button_left;
+    update(&in);
+    kvg_u32 anchor, caret;
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(3u, caret);
+    // dragged to 6: selected from 3
+    in.mouse.x += 8.0f * 3.0f + 10.0f;
+    update(&in);
+    in.mouse.x -= 10.0f;
+    update(&in);
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(3u, anchor);
+    TEST_ASSERT_EQUAL_UINT32(6u, caret);
+    in.buttons = 0;
+    update(&in);
+
+    // long (over the selection): scrolled to the caret (184 of content)
+    type_text("0123456789012345678901234567890123456789");
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(43u, caret);
+    TEST_ASSERT_FLOAT_WITHIN(1.0f, 8.0f * 43.0f - (184.0f - 2.0f), kui__get(ui, el)->scroll_x);
+    const layz_key home[] = { key_of(KUI_KEY_HOME, 0) };
+    type_keys(home, 1);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui__get(ui, el)->scroll_x);
+}
+
+static void test_input_value_and_immediate(void)
+{
+    // the app's value: kept until the user edits it, then theirs
+    char name[8] = "abc";
+    kui_el el = 0;
+    for (int frame = 0; frame < 3; frame++)
+    {
+        kui_begin(ui, 0);
+        TEST_ASSERT_FALSE(kui_text_input(ui, "name", NULL, name, sizeof(name)));
+        el = kui_last(ui);
+        kui_end(ui);
+        if (frame == 0) kui_focus(ui, el);
+        update(NULL);
+    }
+    TEST_ASSERT_EQUAL_STRING("abc", kui_get_value(ui, el));
+    const layz_key end[] = { key_of(KUI_KEY_END, 0) };
+    type_keys(end, 1);
+    type_text("defgh");
+    kui_begin(ui, 0);
+    TEST_ASSERT_TRUE(kui_text_input(ui, "name", NULL, name, sizeof(name)));
+    kui_end(ui);
+    // (cut to its buffer)
+    TEST_ASSERT_EQUAL_STRING("abcdefg", name);
+    // the app's change: its caret kept where it can be
+    kui_select(ui, el, 2, 7);
+    kui_set_value(ui, el, "xy");
+    kvg_u32 anchor, caret;
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(2u, anchor);
+    TEST_ASSERT_EQUAL_UINT32(2u, caret);
+    // disabled: no typing
+    kui_set_disabled(ui, el, kvg_true);
+    update(NULL);
+    type_text("zz");
+    TEST_ASSERT_EQUAL_STRING("xy", kui_get_value(ui, el));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -826,5 +974,8 @@ int main(void)
     RUN_TEST(test_destroyed_mid_transition);
     RUN_TEST(test_components);
     RUN_TEST(test_fmt_and_headless_text);
+    RUN_TEST(test_input_typing);
+    RUN_TEST(test_input_mouse_and_scroll);
+    RUN_TEST(test_input_value_and_immediate);
     return UNITY_END();
 }

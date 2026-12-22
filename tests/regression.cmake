@@ -17,7 +17,8 @@ endif()
 
 target_include_directories(regression PRIVATE regression ${CMAKE_SOURCE_DIR}/examples/glfw3-harness)
 target_link_libraries(regression PRIVATE koivg_headers libpng kuijs_deps)
-target_compile_definitions(regression PRIVATE KUI_JS_DEMO="${CMAKE_SOURCE_DIR}/examples/glfw3-harness/kui_demo.jsx")
+target_compile_definitions(regression PRIVATE KUI_JS_DEMO="${CMAKE_SOURCE_DIR}/examples/glfw3-harness/kui_demo.jsx"
+  KUI_JS_FORM="${CMAKE_SOURCE_DIR}/examples/glfw3-harness/kui_form.jsx")
 
 add_test(
   NAME regression

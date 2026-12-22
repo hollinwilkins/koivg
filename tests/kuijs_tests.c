@@ -228,6 +228,47 @@ static void test_reload(void)
     TEST_ASSERT_EQUAL_STRING("loaded\nloaded\n", printed);
 }
 
+static void test_input(void)
+{
+    load(
+        "import { useState, mount } from 'kui';\n"
+        "function Form() {\n"
+        "  const [name, setName] = useState('kui');\n"
+        "  const [sent, setSent] = useState('');\n"
+        "  return (\n"
+        "    <box>\n"
+        "      <input id='name' value={name} placeholder='Name' autoFocus\n"
+        "        onChange={(e) => setName(e.value.toUpperCase())} onSubmit={(e) => setSent(e.value)} />\n"
+        "      <text id='echo'>{name}|{sent}</text>\n"
+        "    </box>\n"
+        "  );\n"
+        "}\n"
+        "mount(<Form />);\n");
+    frame(NULL);
+    frame(NULL);
+    const kui_el el = kui_find(ui, "name");
+    TEST_ASSERT_TRUE(kui_focused(ui, el));
+    TEST_ASSERT_EQUAL_STRING("kui", kui_get_value(ui, el));
+    // typed at the end: onChange's state the value from then on
+    layz_key keys[] = { { .key = KUI_KEY_END, .action = layz_key_press }, { .codepoint = 'j', .action = layz_key_press },
+        { .codepoint = 's', .action = layz_key_press } };
+    const layz_input in = { .mouse = { -10.0f, -10.0f }, .keys = keys, .keys_n = 3 };
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kuijs_ok, kuijs_frame(js), kuijs_last_error(js));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in, 1.0f / 60.0f, 400.0f, 300.0f));
+    TEST_ASSERT_EQUAL_STRING("kuijs", kui_get_value(ui, el));
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("KUIJS", kui_get_value(ui, el));
+    TEST_ASSERT_EQUAL_STRING("KUIJS|", text_of("echo"));
+    layz_key enter[] = { { .key = KUI_KEY_ENTER, .action = layz_key_press } };
+    const layz_input in2 = { .mouse = { -10.0f, -10.0f }, .keys = enter, .keys_n = 1 };
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_frame(js));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in2, 1.0f / 60.0f, 400.0f, 300.0f));
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("KUIJS|KUIJS", text_of("echo"));
+}
+
 /* ---- ffi ---- */
 
 static int add(const int a, const int b) { return a + b; }
@@ -288,6 +329,7 @@ int main(void)
     RUN_TEST(test_hooks_and_lists);
     RUN_TEST(test_errors);
     RUN_TEST(test_reload);
+    RUN_TEST(test_input);
 #ifndef KUIJS_NO_FFI
     RUN_TEST(test_ffi);
 #endif

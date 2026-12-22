@@ -396,9 +396,29 @@ static void glfw_key(GLFWwindow * const window, const int key, const int scancod
     if (harness_now.keys_n >= (int)(sizeof(harness_now.keys) / sizeof(harness_now.keys[0]))) return;
     harness_now.keys[harness_now.keys_n++] = (harness_key){
         .key = key == GLFW_KEY_TAB ? 9u : (unsigned)key,
-        .mods = (mods & GLFW_MOD_SHIFT) != 0 ? 1u : 0u,
+        .mods = (unsigned)mods & 15u,
         .action = action == GLFW_PRESS ? 0u : action == GLFW_REPEAT ? 1u : 2u,
     };
+}
+
+// text typed: a key of its codepoint
+static void glfw_char(GLFWwindow * const window, const unsigned codepoint)
+{
+    (void)window;
+    if (harness_now.keys_n >= (int)(sizeof(harness_now.keys) / sizeof(harness_now.keys[0]))) return;
+    harness_now.keys[harness_now.keys_n++] = (harness_key){ .codepoint = codepoint };
+}
+
+static GLFWwindow * clipboard_window;
+
+static const char * glfw_get_clipboard(void)
+{
+    return clipboard_window != NULL ? glfwGetClipboardString(clipboard_window) : NULL;
+}
+
+static void glfw_set_clipboard(const char * const text)
+{
+    if (clipboard_window != NULL) glfwSetClipboardString(clipboard_window, text);
 }
 
 static void read_input(GLFWwindow * const window)
@@ -964,6 +984,10 @@ int main(int argc, char ** argv)
         glfwSwapInterval(1);
         glfwSetScrollCallback(h.window, glfw_scroll);
         glfwSetKeyCallback(h.window, glfw_key);
+        glfwSetCharCallback(h.window, glfw_char);
+        clipboard_window = h.window;
+        harness_get_clipboard = glfw_get_clipboard;
+        harness_set_clipboard = glfw_set_clipboard;
     }
 
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };

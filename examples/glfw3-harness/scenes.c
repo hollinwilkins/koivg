@@ -917,6 +917,8 @@ static kvg_bool fast_text(scripz_text ** const text, const float size, const cha
 }
 
 harness_input harness_now;
+const char * (*harness_get_clipboard)(void);
+void (*harness_set_clipboard)(const char * text);
 
 kvg_bool harness_open_sans(void)
 {
@@ -1272,6 +1274,7 @@ const harness_scene harness_scenes[] = {
     { "kui-demo", "the layz demo's UI built with kui.h: elements styled by a CSS-like sheet (interactive in a window)", scene_kui_demo },
     { "kui-immediate", "the kui demo made each frame with kui's immediate API (the same picture; interactive in a window)", scene_kui_immediate },
     { "kui-js", "the kui demo as JSX components run by kuijs.h (QuickJS); in a window, kui_demo.jsx reloads when saved", scene_kui_js },
+    { "kui-form", "kui's text inputs in a JSX form (kui_form.jsx): typing, selection, the clipboard, Enter; reloads when saved", scene_kui_form },
 };
 
 const int harness_scenes_n = (int)(sizeof(harness_scenes) / sizeof(harness_scenes[0]));

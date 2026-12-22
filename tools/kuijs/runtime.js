@@ -151,7 +151,7 @@ function flatten(children, out) {
 }
 
 // events kui's last update had: kui's (layz's) event kinds' bits
-const PRESS = 1 << 0, RELEASE = 1 << 1, ENTER = 1 << 4, LEAVE = 1 << 5, FOCUS = 1 << 11, BLUR = 1 << 12, KEY = 1 << 13;
+const PRESS = 1 << 0, RELEASE = 1 << 1, ENTER = 1 << 4, LEAVE = 1 << 5, FOCUS = 1 << 11, BLUR = 1 << 12;
 
 function events(el, props) {
   if (props.onClick !== undefined) {
@@ -161,9 +161,6 @@ function events(el, props) {
   if (props.onDrag !== undefined) {
     const d = N.dragged(el);
     if (d !== null) props.onDrag({ type: "drag", target: el, dx: d[0], dy: d[1] });
-  }
-  if (props.onKeyDown !== undefined && (N.happened(el) & KEY) !== 0) {
-    for (const k of N.keys(el)) props.onKeyDown({ type: "keydown", target: el, ...k });
   }
   const happened = N.happened(el);
   if (happened === 0) return;
@@ -178,7 +175,23 @@ function events(el, props) {
   fire(BLUR, "onBlur", "blur");
 }
 
-const OWN = new Set(["key", "class", "className", "style", "id", "disabled", "draggable", "ref", "children"]);
+// inputs given their default value, and focused (autoFocus), already
+const started = new Set();
+
+// an input's value (controlled: the app's, unless the user just edited it)
+// and events: changed, submitted (Enter)
+function input(el, props) {
+  const fresh = !started.has(el);
+  if (fresh) started.add(el);
+  const changed = N.changed(el);
+  if (props.value !== undefined && props.value !== null) {
+    if (!changed) N.setValue(el, String(props.value));
+  } else if (fresh && props.defaultValue !== undefined) N.setValue(el, String(props.defaultValue));
+  if (props.placeholder !== undefined) N.setPlaceholder(el, String(props.placeholder));
+  if (fresh && props.autoFocus) N.focus(el);
+  if (changed && props.onChange !== undefined) props.onChange({ type: "change", target: el, value: N.getValue(el) });
+  if (N.submitted(el) && props.onSubmit !== undefined) props.onSubmit({ type: "submit", target: el, value: N.getValue(el) });
+}
 
 function element(node) {
   const { type, props } = node;
@@ -197,6 +210,11 @@ function element(node) {
   if (props.id !== undefined) N.setId(el, String(props.id));
   if (props.disabled !== undefined) N.setDisabled(el, !!props.disabled);
   if (props.draggable !== undefined || props.onDrag !== undefined) N.setDraggable(el, props.draggable !== undefined ? !!props.draggable : true);
+  if (type === "input") input(el, props);
+  else if (props.autoFocus && !started.has(el)) {
+    started.add(el);
+    N.focus(el);
+  }
   if (props.ref !== undefined && props.ref !== null) {
     if (typeof props.ref === "function") props.ref(el);
     else props.ref.current = el;

@@ -230,7 +230,7 @@ static layz_input input_of(layz_key * const keys)
     for (int i = 0; i < keys_n; i++)
     {
         const harness_key * const k = &harness_now.keys[i];
-        keys[i] = (layz_key){ k->key, (k->mods & 1u) != 0u ? LAYZ_MOD_SHIFT : 0u, k->action, k->codepoint };
+        keys[i] = (layz_key){ k->key, k->mods, k->action, k->codepoint };
     }
     return (layz_input){
         .mouse = { harness_now.mouse_x, harness_now.mouse_y },

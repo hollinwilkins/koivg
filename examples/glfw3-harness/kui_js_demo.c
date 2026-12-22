@@ -1,6 +1,7 @@
-// kui's demo as JSX (kui_demo.jsx) run by kuijs.h: QuickJS, with the JSX
-// turned to JS as it loads. In a window the file is watched: saved, it's
-// loaded again (its state starts again; kui's elements are kept).
+// kui's JSX scenes, run by kuijs.h: QuickJS, with the JSX turned to JS as
+// it loads. kui-js: kui's demo (kui_demo.jsx); kui-form: text inputs
+// (kui_form.jsx). In a window their files are watched: saved, they're
+// loaded again (their state starts again; kui's elements are kept).
 
 #include "scenes.h"
 
@@ -13,10 +14,24 @@
 #ifndef KUI_JS_DEMO
 #   define KUI_JS_DEMO "examples/glfw3-harness/kui_demo.jsx"
 #endif
+#ifndef KUI_JS_FORM
+#   define KUI_JS_FORM "examples/glfw3-harness/kui_form.jsx"
+#endif
 
-static kui * ui;
-static kuijs * js;
-static long long loaded_at;
+typedef struct js_scene
+{
+    const char * path;
+    // the scene's style sheet (NULL: its script's own)
+    const char * sheet;
+    kui * ui;
+    kuijs * js;
+    long long loaded_at;
+    kvg_bool started;
+    float last;
+} js_scene;
+
+static js_scene demo = { KUI_JS_DEMO, kui_demo_sheet };
+static js_scene form = { KUI_JS_FORM, NULL };
 
 static long long modified(const char * const path)
 {
@@ -24,40 +39,59 @@ static long long modified(const char * const path)
     return stat(path, &st) == 0 ? (long long)st.st_mtime : 0;
 }
 
-static kvg_bool start(void)
+static const char * get_clipboard(void * const userdata)
 {
-    if (!harness_open_sans() || kui_init(&ui, NULL) != kui_ok || kui_add_rules(ui, kui_demo_sheet) != kui_ok) return kvg_false;
-    if (kuijs_init(&js, ui, NULL) != kuijs_ok) return kvg_false;
-    loaded_at = modified(KUI_JS_DEMO);
-    return kuijs_load(js, KUI_JS_DEMO) == kuijs_ok;
+    (void)userdata;
+    return harness_get_clipboard != NULL ? harness_get_clipboard() : NULL;
 }
 
-void scene_kui_js(const float t)
+static void set_clipboard(void * const userdata, const char * const text)
 {
-    static kvg_bool started;
-    static float last;
-    if (!started)
+    (void)userdata;
+    if (harness_set_clipboard != NULL) harness_set_clipboard(text);
+}
+
+static kvg_bool start(js_scene * const sc)
+{
+    // (the system's clipboard in a window; kui's own headless)
+    kui_options options = { 0 };
+    if (harness_get_clipboard != NULL)
     {
-        if (!start()) return;
-        started = kvg_true;
-        last = t;
-        // (a first frame laid out, for what's placed by others' bounds: the knob)
-        kuijs_frame(js);
-        kui_update(ui, NULL, 0.0f, (float)HARNESS_SIZE, (float)HARNESS_SIZE);
+        options.get_clipboard = get_clipboard;
+        options.set_clipboard = set_clipboard;
     }
-    if (modified(KUI_JS_DEMO) != loaded_at)
+    if (!harness_open_sans() || kui_init(&sc->ui, &options) != kui_ok) return kvg_false;
+    if (sc->sheet != NULL && kui_add_rules(sc->ui, sc->sheet) != kui_ok) return kvg_false;
+    if (kuijs_init(&sc->js, sc->ui, NULL) != kuijs_ok) return kvg_false;
+    sc->loaded_at = modified(sc->path);
+    return kuijs_load(sc->js, sc->path) == kuijs_ok;
+}
+
+static void run(js_scene * const sc, const float t)
+{
+    if (!sc->started)
     {
-        loaded_at = modified(KUI_JS_DEMO);
-        kuijs_reload(js);
+        if (!start(sc)) return;
+        sc->started = kvg_true;
+        sc->last = t;
+        // (a first frame laid out, for what's placed by others' bounds, and
+        // focus asked for)
+        kuijs_frame(sc->js);
+        kui_update(sc->ui, NULL, 0.0f, (float)HARNESS_SIZE, (float)HARNESS_SIZE);
     }
-    const float dt = t - last;
-    last = t;
+    if (modified(sc->path) != sc->loaded_at)
+    {
+        sc->loaded_at = modified(sc->path);
+        kuijs_reload(sc->js);
+    }
+    const float dt = t - sc->last;
+    sc->last = t;
     layz_key keys[32];
     const int keys_n = harness_now.keys_n < 32 ? harness_now.keys_n : 32;
     for (int i = 0; i < keys_n; i++)
     {
         const harness_key * const k = &harness_now.keys[i];
-        keys[i] = (layz_key){ k->key, (k->mods & 1u) != 0u ? LAYZ_MOD_SHIFT : 0u, k->action, k->codepoint };
+        keys[i] = (layz_key){ k->key, k->mods, k->action, k->codepoint };
     }
     const layz_input in = {
         .mouse = { harness_now.mouse_x, harness_now.mouse_y },
@@ -66,8 +100,18 @@ void scene_kui_js(const float t)
         .keys = keys,
         .keys_n = (layz_u32)keys_n,
     };
-    kuijs_frame(js);
+    kuijs_frame(sc->js);
     const float size = (float)HARNESS_SIZE;
-    kui_update(ui, &in, dt > 0.0f ? dt : 0.0f, size, size);
-    kui_draw(ui);
+    kui_update(sc->ui, &in, dt > 0.0f ? dt : 0.0f, size, size);
+    kui_draw(sc->ui);
+}
+
+void scene_kui_js(const float t)
+{
+    run(&demo, t);
+}
+
+void scene_kui_form(const float t)
+{
+    run(&form, t);
 }

@@ -52,11 +52,14 @@ THE MODULE "kui"
     Elements are kui's tags (box, text, button, scroll; any other a box) with
     key, class (or className: a string, an array, or { name: on }), style (a
     string, or an object: { marginTop: 4 } is "margin-top: 4px"), id,
-    disabled, draggable, ref, and handlers: onClick ({ clicks }), onDrag
-    ({ dx, dy }), onMouseDown, onMouseUp, onMouseEnter, onMouseLeave, onFocus,
-    onBlur. Handlers are called as the element renders, with what kui's last
-    update had. A <text>, or a <button> of only text, holds its text; other
-    text is a text element of its own.
+    disabled, draggable, ref, autoFocus, and handlers: onClick ({ clicks }),
+    onDrag ({ dx, dy }), onMouseDown, onMouseUp, onMouseEnter, onMouseLeave,
+    onFocus, onBlur. Handlers are called as the element renders, with what
+    kui's last update had. A <text>, or a <button> of only text, holds its
+    text; other text is a text element of its own. <input> (one line of
+    editable text): value (controlled: kept until the user edits it; their
+    edit goes to onChange, and the value next given), or defaultValue,
+    placeholder, onChange ({ value }), onSubmit ({ value }: Enter).
 
 THE MODULE "ffi" (after quickjs-ffi: libffi)
     new CFunction(name, nfixed, ret, ...args)     a C function: by a name
@@ -800,7 +803,7 @@ static const char kuijs__runtime_js[] =
     "}\n"
     "\n"
     "// events kui's last update had: kui's (layz's) event kinds' bits\n"
-    "const PRESS = 1 << 0, RELEASE = 1 << 1, ENTER = 1 << 4, LEAVE = 1 << 5, FOCUS = 1 << 11, BLUR = 1 << 12, KEY = 1 << 13;\n"
+    "const PRESS = 1 << 0, RELEASE = 1 << 1, ENTER = 1 << 4, LEAVE = 1 << 5, FOCUS = 1 << 11, BLUR = 1 << 12;\n"
     "\n"
     "function events(el, props) {\n"
     "  if (props.onClick !== undefined) {\n"
@@ -810,9 +813,6 @@ static const char kuijs__runtime_js[] =
     "  if (props.onDrag !== undefined) {\n"
     "    const d = N.dragged(el);\n"
     "    if (d !== null) props.onDrag({ type: \"drag\", target: el, dx: d[0], dy: d[1] });\n"
-    "  }\n"
-    "  if (props.onKeyDown !== undefined && (N.happened(el) & KEY) !== 0) {\n"
-    "    for (const k of N.keys(el)) props.onKeyDown({ type: \"keydown\", target: el, ...k });\n"
     "  }\n"
     "  const happened = N.happened(el);\n"
     "  if (happened === 0) return;\n"
@@ -827,7 +827,23 @@ static const char kuijs__runtime_js[] =
     "  fire(BLUR, \"onBlur\", \"blur\");\n"
     "}\n"
     "\n"
-    "const OWN = new Set([\"key\", \"class\", \"className\", \"style\", \"id\", \"disabled\", \"draggable\", \"ref\", \"children\"]);\n"
+    "// inputs given their default value, and focused (autoFocus), already\n"
+    "const started = new Set();\n"
+    "\n"
+    "// an input's value (controlled: the app's, unless the user just edited it)\n"
+    "// and events: changed, submitted (Enter)\n"
+    "function input(el, props) {\n"
+    "  const fresh = !started.has(el);\n"
+    "  if (fresh) started.add(el);\n"
+    "  const changed = N.changed(el);\n"
+    "  if (props.value !== undefined && props.value !== null) {\n"
+    "    if (!changed) N.setValue(el, String(props.value));\n"
+    "  } else if (fresh && props.defaultValue !== undefined) N.setValue(el, String(props.defaultValue));\n"
+    "  if (props.placeholder !== undefined) N.setPlaceholder(el, String(props.placeholder));\n"
+    "  if (fresh && props.autoFocus) N.focus(el);\n"
+    "  if (changed && props.onChange !== undefined) props.onChange({ type: \"change\", target: el, value: N.getValue(el) });\n"
+    "  if (N.submitted(el) && props.onSubmit !== undefined) props.onSubmit({ type: \"submit\", target: el, value: N.getValue(el) });\n"
+    "}\n"
     "\n"
     "function element(node) {\n"
     "  const { type, props } = node;\n"
@@ -846,6 +862,11 @@ static const char kuijs__runtime_js[] =
     "  if (props.id !== undefined) N.setId(el, String(props.id));\n"
     "  if (props.disabled !== undefined) N.setDisabled(el, !!props.disabled);\n"
     "  if (props.draggable !== undefined || props.onDrag !== undefined) N.setDraggable(el, props.draggable !== undefined ? !!props.draggable : true);\n"
+    "  if (type === \"input\") input(el, props);\n"
+    "  else if (props.autoFocus && !started.has(el)) {\n"
+    "    started.add(el);\n"
+    "    N.focus(el);\n"
+    "  }\n"
     "  if (props.ref !== undefined && props.ref !== null) {\n"
     "    if (typeof props.ref === \"function\") props.ref(el);\n"
     "    else props.ref.current = el;\n"
@@ -1155,6 +1176,33 @@ static JSValue kuijs__n_set_string(JSContext * ctx, int argc, JSValueConst * arg
 static JSValue kuijs__n_set_text(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv) { (void)self; return kuijs__n_set_string(ctx, argc, argv, kui_set_text); }
 static JSValue kuijs__n_set_style(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv) { (void)self; return kuijs__n_set_string(ctx, argc, argv, kui_set_style); }
 static JSValue kuijs__n_set_id(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv) { (void)self; return kuijs__n_set_string(ctx, argc, argv, kui_set_id); }
+static JSValue kuijs__n_set_value(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv) { (void)self; return kuijs__n_set_string(ctx, argc, argv, kui_set_value); }
+static JSValue kuijs__n_set_placeholder(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv) { (void)self; return kuijs__n_set_string(ctx, argc, argv, kui_set_placeholder); }
+
+static JSValue kuijs__n_get_value(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    return JS_NewString(ctx, kui_get_value(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0))));
+}
+
+static JSValue kuijs__n_changed(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    return JS_NewBool(ctx, kui_changed(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0))));
+}
+
+static JSValue kuijs__n_submitted(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    return JS_NewBool(ctx, kui_submitted(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0))));
+}
+
+static JSValue kuijs__n_focus(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kui_focus(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0)));
+    return JS_UNDEFINED;
+}
 
 static JSValue kuijs__n_set_disabled(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
@@ -1191,12 +1239,6 @@ static JSValue kuijs__n_dragged(JSContext * ctx, JSValueConst self, int argc, JS
     JS_SetPropertyUint32(ctx, a, 0, JS_NewFloat64(ctx, d.x));
     JS_SetPropertyUint32(ctx, a, 1, JS_NewFloat64(ctx, d.y));
     return a;
-}
-
-static JSValue kuijs__n_keys(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
-{
-    (void)self, (void)argc, (void)argv;
-    return JS_NewArray(ctx);
 }
 
 static JSValue kuijs__n_bounds(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
@@ -1272,12 +1314,17 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("setText", 2, kuijs__n_set_text),
     JS_CFUNC_DEF("setStyle", 2, kuijs__n_set_style),
     JS_CFUNC_DEF("setId", 2, kuijs__n_set_id),
+    JS_CFUNC_DEF("setValue", 2, kuijs__n_set_value),
+    JS_CFUNC_DEF("getValue", 1, kuijs__n_get_value),
+    JS_CFUNC_DEF("setPlaceholder", 2, kuijs__n_set_placeholder),
+    JS_CFUNC_DEF("changed", 1, kuijs__n_changed),
+    JS_CFUNC_DEF("submitted", 1, kuijs__n_submitted),
+    JS_CFUNC_DEF("focus", 1, kuijs__n_focus),
     JS_CFUNC_DEF("setDisabled", 2, kuijs__n_set_disabled),
     JS_CFUNC_DEF("setDraggable", 2, kuijs__n_set_draggable),
     JS_CFUNC_DEF("clicked", 1, kuijs__n_clicked),
     JS_CFUNC_DEF("happened", 1, kuijs__n_happened),
     JS_CFUNC_DEF("dragged", 1, kuijs__n_dragged),
-    JS_CFUNC_DEF("keys", 1, kuijs__n_keys),
     JS_CFUNC_DEF("bounds", 1, kuijs__n_bounds),
     JS_CFUNC_DEF("componentBegin", 2, kuijs__n_component_begin),
     JS_CFUNC_DEF("componentEnd", 0, kuijs__n_component_end),

@@ -26,6 +26,7 @@ extern const int harness_scenes_n;
 // right, 2 middle), the wheel since the last frame (pixels, positive up or
 // left) and the keys (GLFW's codes; Tab as 9; mods' bit 0 Shift; action 0
 // press, 1 repeat, 2 release).
+// (mods: GLFW's bits; a key 0 with a codepoint: text typed)
 typedef struct harness_key
 {
     unsigned key, mods, action, codepoint;
@@ -42,6 +43,10 @@ typedef struct harness_input
 
 extern harness_input harness_now;
 
+// the system clipboard, in a window (NULL headless: kui keeps its own)
+extern const char * (*harness_get_clipboard)(void);
+extern void (*harness_set_clipboard)(const char * text);
+
 // Open Sans added to the api (once): kvg_false if it couldn't be
 kvg_bool harness_open_sans(void);
 
@@ -55,6 +60,8 @@ void scene_kui_immediate(float t);
 extern const char kui_demo_sheet[];
 // the same UI as JSX (kui_demo.jsx), run by kuijs.h (kui_js_demo.c)
 void scene_kui_js(float t);
+// text inputs in a JSX form (kui_form.jsx)
+void scene_kui_form(float t);
 
 const harness_scene * harness_find_scene(const char * name);
 

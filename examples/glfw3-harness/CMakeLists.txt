@@ -29,4 +29,5 @@ add_executable(
 )
 include(LibPNG)
 target_link_libraries(glfw3-harness PRIVATE koivg_headers glfw libpng kuijs_deps)
-target_compile_definitions(glfw3-harness PRIVATE KUI_JS_DEMO="${CMAKE_CURRENT_SOURCE_DIR}/kui_demo.jsx")
+target_compile_definitions(glfw3-harness PRIVATE KUI_JS_DEMO="${CMAKE_CURRENT_SOURCE_DIR}/kui_demo.jsx"
+  KUI_JS_FORM="${CMAKE_CURRENT_SOURCE_DIR}/kui_form.jsx")

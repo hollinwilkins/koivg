@@ -14,11 +14,11 @@ SECURITY
 
 WHAT DOES THIS LIBRARY DO?
     A retained tree of UI elements, like a small DOM: tags with behaviours
-    (box, text, button, scroll), ids, classes and state, styled by rules in a
-    small CSS-like language (parsed, or built in C), laid out by layz.h,
-    drawn with koivg, text by scripz. Input (layz_input) goes to the elements
-    under it and their listeners. An immediate-mode API and a React-like
-    layer are to sit on it.
+    (box, text, button, scroll, input), ids, classes and state, styled by
+    rules in a small CSS-like language (parsed, or built in C), laid out by
+    layz.h, drawn with koivg, text by scripz. Input (layz_input) goes to the
+    elements under it and their listeners. An immediate-mode API sits on it
+    (here), and JSX components (kuijs.h).
 
 COMPILING & LINKING
     In one C file, before including this file (with koivg's and hw's
@@ -86,7 +86,8 @@ STYLES
         other corners'), box-shadow (<x> <y> <blur> <color> |
         none), opacity (multiplied into an element's and its children's
         colors), font-size, font-family, font-weight, text-align (left |
-        center | right), scrollbar-color
+        center | right), scrollbar-color, caret-color, selection-color,
+        placeholder-color (an input's)
         transition: <what> <duration> [<ease>], ...: what (background,
             color, border, border-color, border-width, border-radius,
             box-shadow, opacity, width, height, all) eases from what's
@@ -152,8 +153,34 @@ typedef struct kui_options
     // animations' (animz_options: 0 fields their defaults; kui's animz_api,
     // kui_animz, made with them)
     animz_options animz;
+    // the clipboard, for inputs' copy, cut and paste (NULL: kui's own, in
+    // the app only): its text (NULL: empty), and set
+    const char * (*get_clipboard)(void * userdata);
+    void (*set_clipboard)(void * userdata, const char * text);
+    void * clipboard_userdata;
     kvg_bool is_initialized;
 } kui_options;
+
+// keys (layz_key.key, as GLFW's) and modifiers (layz_key.mods, as GLFW's)
+// inputs and buttons know; text typed comes as a key with a codepoint
+#define KUI_KEY_SPACE 32u
+#define KUI_KEY_ESCAPE 256u
+#define KUI_KEY_ENTER 257u
+#define KUI_KEY_TAB 258u
+#define KUI_KEY_BACKSPACE 259u
+#define KUI_KEY_DELETE 261u
+#define KUI_KEY_RIGHT 262u
+#define KUI_KEY_LEFT 263u
+#define KUI_KEY_HOME 268u
+#define KUI_KEY_END 269u
+#define KUI_KEY_A 65u
+#define KUI_KEY_C 67u
+#define KUI_KEY_V 86u
+#define KUI_KEY_X 88u
+#define KUI_MOD_SHIFT 1u
+#define KUI_MOD_CONTROL 2u
+#define KUI_MOD_ALT 4u
+#define KUI_MOD_SUPER 8u
 
 // style properties (longhands; shorthands parse into them)
 typedef enum kui_prop_enum
@@ -168,6 +195,7 @@ typedef enum kui_prop_enum
     kui_prop_shadow_x, kui_prop_shadow_y, kui_prop_shadow_blur, kui_prop_shadow_color, kui_prop_opacity,
     kui_prop_font_size, kui_prop_font_family, kui_prop_font_weight, kui_prop_text_align, kui_prop_scrollbar_color,
     kui_prop_translate_x, kui_prop_translate_y, kui_prop_transition,
+    kui_prop_caret_color, kui_prop_selection_color, kui_prop_placeholder_color,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -228,7 +256,12 @@ KUI_EXPORT kui_result kui_init(kui ** ui, const kui_options * options);
 KUI_EXPORT void kui_deinit(kui * ui);
 
 // the tree: its root (a box filling the area), elements made by tag (box,
-// text, button, scroll; any other name a box), put in, moved and taken out
+// text, button, scroll, input; any other name a box), put in, moved and
+// taken out. An input is a line of text the user edits: focused (a press,
+// Tab, kui_focus), typed into (keys with codepoints), its caret moved
+// (arrows, by words with Alt or Control, Home, End), selected (Shift, the
+// mouse, two and three clicks), copied, cut and pasted (Control or Super
+// with C, X, V; the clipboard kui_options gives), Enter submitting it.
 KUI_EXPORT kui_el kui_root(const kui * ui);
 KUI_EXPORT kui_el kui_create(kui * ui, const char * tag);
 // el and its children destroyed (out of the tree first)
@@ -246,6 +279,20 @@ KUI_EXPORT kui_result kui_add_class(kui * ui, kui_el el, const char * name);
 KUI_EXPORT kui_result kui_remove_class(kui * ui, kui_el el, const char * name);
 KUI_EXPORT kvg_bool kui_has_class(const kui * ui, kui_el el, const char * name);
 KUI_EXPORT kui_result kui_set_text(kui * ui, kui_el el, const char * text);
+// an input's (the input tag's): its value (its text: kui_set_text sets it
+// too), as the app sets it (its selection kept where it can be) and as it is
+// now; its placeholder; its selection (codepoints, from anchor to caret)
+KUI_EXPORT kui_result kui_set_value(kui * ui, kui_el el, const char * value);
+KUI_EXPORT const char * kui_get_value(const kui * ui, kui_el el);
+KUI_EXPORT kui_result kui_set_placeholder(kui * ui, kui_el el, const char * text);
+KUI_EXPORT kui_result kui_select(kui * ui, kui_el el, kvg_u32 anchor, kvg_u32 caret);
+KUI_EXPORT void kui_selection(const kui * ui, kui_el el, kvg_u32 * anchor, kvg_u32 * caret);
+// whether the user changed an input's value, or pressed Enter in it, in
+// the last update
+KUI_EXPORT kvg_bool kui_changed(const kui * ui, kui_el el);
+KUI_EXPORT kvg_bool kui_submitted(const kui * ui, kui_el el);
+// the focus moved to el (0: none), at the next update
+KUI_EXPORT void kui_focus(kui * ui, kui_el el);
 KUI_EXPORT kui_result kui_set_disabled(kui * ui, kui_el el, kvg_bool disabled);
 // dragged by the pointer (kui_dragged; :active while it is)
 KUI_EXPORT kui_result kui_set_draggable(kui * ui, kui_el el, kvg_bool draggable);
@@ -300,6 +347,9 @@ KUI_EXPORT kui_el kui_text(kui * ui, const char * key, const char * classes, con
 // a button: its clicks in the last update (0: none; 2: a double click, 3
 // a triple; Enter or Space 1)
 KUI_EXPORT int kui_button(kui * ui, const char * key, const char * classes, const char * label);
+// an input of buffer's text (cap bytes): the user's edits in the last update
+// copied into it (true), else it set from it
+KUI_EXPORT kvg_bool kui_text_input(kui * ui, const char * key, const char * classes, char * buffer, kvg_size cap);
 // the next element's key's number (a loop's index, a record's id)
 KUI_EXPORT void kui_index(kui * ui, kvg_u32 index);
 // on the element last made (or closed): its handle, inline style, id,
@@ -401,6 +451,8 @@ enum
 typedef struct kui__style
 {
     kvg_color background, color, border_color, shadow_color, scrollbar_color;
+    // an input's
+    kvg_color caret_color, selection_color, placeholder_color;
     // its corners': top left, top right, bottom right, bottom left
     float radii[4];
     // its shadow's x, y and blur
@@ -463,6 +515,21 @@ typedef struct kui__element
     // where it's drawn (layout's place, its and its parents' layout
     // transitions moving it), and what's seen of that (its parents' clips)
     layz_bounds drawn, drawn_visible, drawn_clip;
+    // an input's: its selection (codepoints: anchor to caret), its text
+    // scrolled, its placeholder (shaped, or " ": its line's height), its
+    // caret's places (each codepoint's left, then the end), the caret's
+    // blink, and the updates it was changed and submitted in
+    kvg_u32 caret, anchor;
+    float scroll_x;
+    char * placeholder;
+    scripz_text * placeholder_shaped;
+    scripz_size placeholder_capacity;
+    kvg_bool placeholder_dirty;
+    float * caret_xs;
+    kvg_u32 caret_xs_n, caret_xs_cap;
+    kvg_bool caret_xs_dirty;
+    float blink;
+    kvg_u32 changed_update, submitted_update;
     // dragged (by input), and how far in its last update
     kvg_bool draggable;
     layz_point dragged;
@@ -573,7 +640,13 @@ struct kui
     kvg_u32 * matched;
     kvg_u32 matched_cap;
     // tags and keywords' atoms
-    kvg_u32 tag_box, tag_text, tag_button, tag_scroll;
+    kvg_u32 tag_box, tag_text, tag_button, tag_scroll, tag_input;
+    // inputs': scripz's display iterator (caret places), kui's clipboard
+    // (no app's), and a focus asked for (at the next update)
+    scripz_display_iter * display_iter;
+    char * clipboard;
+    kui_el focus_request;
+    kvg_bool focus_requested;
 };
 
 static int kui__strncmp(const char * a, const char * b, kvg_size n)
@@ -964,7 +1037,8 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
     { "border-top-left-radius", kui_prop_radius_top_left }, { "border-top-right-radius", kui_prop_radius_top_right },
     { "border-bottom-right-radius", kui_prop_radius_bottom_right }, { "border-bottom-left-radius", kui_prop_radius_bottom_left }, { "opacity", kui_prop_opacity }, { "font-size", kui_prop_font_size },
     { "font-family", kui_prop_font_family }, { "font-weight", kui_prop_font_weight }, { "text-align", kui_prop_text_align },
-    { "scrollbar-color", kui_prop_scrollbar_color },
+    { "scrollbar-color", kui_prop_scrollbar_color }, { "caret-color", kui_prop_caret_color },
+    { "selection-color", kui_prop_selection_color }, { "placeholder-color", kui_prop_placeholder_color },
     // (parsed as a shorthand's are; here for var())
     { "transition", kui_prop_transition },
 };
@@ -1692,6 +1766,10 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
         (v[kui_prop_text_align].keyword == kui_keyword_center ? 1u : v[kui_prop_text_align].keyword == kui_keyword_right ? 2u : 0u) :
         up != NULL ? up->text_align : 0u;
     s->scrollbar_color = v[kui_prop_scrollbar_color].unit == kui_unit_color ? v[kui_prop_scrollbar_color].color : (kvg_color){ .c = { 0, 0, 0, 0.35f } };
+    s->caret_color = v[kui_prop_caret_color].unit == kui_unit_color ? v[kui_prop_caret_color].color : s->color;
+    s->selection_color = v[kui_prop_selection_color].unit == kui_unit_color ? v[kui_prop_selection_color].color : (kvg_color){ .c = { 0.23f, 0.51f, 0.96f, 0.3f } };
+    s->placeholder_color = v[kui_prop_placeholder_color].unit == kui_unit_color ? v[kui_prop_placeholder_color].color :
+        (kvg_color){ .c = { s->color.c[0], s->color.c[1], s->color.c[2], s->color.c[3] * 0.45f } };
     s->hidden = v[kui_prop_display].unit == kui_unit_keyword && v[kui_prop_display].keyword == kui_keyword_none;
     s->scrolls = sx || sy;
     if (e->text != NULL && (e->shaped == NULL || e->shaped_family != s->font_family || e->shaped_size != s->font_size || e->shaped_weight != s->font_weight)) e->text_dirty = kvg_true;
@@ -1719,10 +1797,14 @@ static const char kui__default_sheet[] =
     "button:active { background: #9ca3af; }"
     "button:focus { border: 2px #3b82f6; }"
     "button:disabled { opacity: 0.5; }"
-    "scroll { overflow: scroll; }";
+    "scroll { overflow: scroll; }"
+    "input { width: 200px; padding: 6px 8px; background: #ffffff; border: 1px #9ca3af; border-radius: 4px; }"
+    "input:focus { border: 2px #3b82f6; }"
+    "input:disabled { opacity: 0.5; }";
 
 static kui__element * kui__new(kui * const ui, const kvg_u32 tag);
 static void kui__free_instances(kui * ui, kvg_bool all);
+static kvg_u32 kui__utf8_count(const char * s);
 
 // 4 floats from (state's first 4) to (its last 4), at each t
 static void kui__lerp4(const animz_size len, const float * const t, const void * const state, void * const output)
@@ -1782,6 +1864,7 @@ KUI_EXPORT kui_result kui_init(kui ** const out, const kui_options * const optio
     ui->tag_text = kui__atom(ui, "text");
     ui->tag_button = kui__atom(ui, "button");
     ui->tag_scroll = kui__atom(ui, "scroll");
+    ui->tag_input = kui__atom(ui, "input");
     ui->root = kui__new(ui, ui->tag_box);
     if (ui->root == NULL || kui_add_rules(ui, kui__default_sheet) != kui_ok)
     {
@@ -1800,6 +1883,9 @@ static void kui__release(kui * const ui, kui__element * const e)
     kui__free(ui, e->text);
     kui__free(ui, e->inline_decls);
     kui__free(ui, e->style_text);
+    kui__free(ui, e->placeholder);
+    kui__free(ui, e->caret_xs);
+    if (e->placeholder_shaped != NULL) scripz_text_deinit_alloc(e->placeholder_shaped, &ui->allocator);
     if (e->shaped != NULL) scripz_text_deinit_alloc(e->shaped, &ui->allocator);
 }
 
@@ -1832,6 +1918,8 @@ KUI_EXPORT void kui_deinit(kui * const ui)
         c = next;
     }
     if (ui->animz != NULL) animz_api_deinit_alloc(ui->animz, &ui->allocator);
+    if (ui->display_iter != NULL) scripz_display_iter_deinit_alloc(ui->display_iter, &ui->allocator);
+    kui__free(ui, ui->clipboard);
     mems_allocator allocator = ui->allocator;
     mems_allocator_free(&allocator, ui);
 }
@@ -1841,6 +1929,9 @@ static void kui__text_width(const layz_node * node, void * userdata, float * min
 static float kui__text_height(const layz_node * node, void * userdata, float width);
 static const layz_node_vtable kui__box_kind = { .kind = 1, .handle_event = kui__handle_event };
 static const layz_node_vtable kui__text_kind = { .kind = 2, .measure_width = kui__text_width, .measure_height = kui__text_height, .handle_event = kui__handle_event };
+static void kui__input_width(const layz_node * node, void * userdata, float * min, float * width);
+static float kui__input_height(const layz_node * node, void * userdata, float width);
+static const layz_node_vtable kui__input_kind = { .kind = 4, .measure_width = kui__input_width, .measure_height = kui__input_height, .handle_event = kui__handle_event };
 static const layz_node_vtable kui__bar_kind = { .kind = 3, .handle_event = kui__handle_event };
 
 static kui__element * kui__new(kui * const ui, const kvg_u32 tag)
@@ -2044,8 +2135,73 @@ KUI_EXPORT kui_result kui_set_text(kui * const ui, const kui_el el, const char *
     e->text = text != NULL ? kui__strndup(ui, text, KVG_STRLEN(text)) : NULL;
     if (text != NULL && e->text == NULL) return kui_alloc;
     e->text_dirty = kvg_true;
+    e->caret_xs_dirty = kvg_true;
+    // (an input's selection kept, where it can be)
+    const kvg_u32 n = kui__utf8_count(e->text);
+    if (e->caret > n) e->caret = n;
+    if (e->anchor > n) e->anchor = n;
     kui__dirty(e);
     return kui_ok;
+}
+
+KUI_EXPORT kui_result kui_set_value(kui * const ui, const kui_el el, const char * const value)
+{
+    return kui_set_text(ui, el, value != NULL ? value : "");
+}
+
+KUI_EXPORT const char * kui_get_value(const kui * const ui, const kui_el el)
+{
+    const kui__element * const e = kui__get(ui, el);
+    return e != NULL && e->text != NULL ? e->text : "";
+}
+
+KUI_EXPORT kui_result kui_set_placeholder(kui * const ui, const kui_el el, const char * const text)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL) return kui_error;
+    if (text == NULL ? e->placeholder == NULL : e->placeholder != NULL && kui__strcmp(text, e->placeholder) == 0) return kui_ok;
+    kui__free(ui, e->placeholder);
+    e->placeholder = text != NULL ? kui__strndup(ui, text, KVG_STRLEN(text)) : NULL;
+    e->placeholder_dirty = kvg_true;
+    kui__dirty(e);
+    return text != NULL && e->placeholder == NULL ? kui_alloc : kui_ok;
+}
+
+KUI_EXPORT kui_result kui_select(kui * const ui, const kui_el el, const kvg_u32 anchor, const kvg_u32 caret)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL) return kui_error;
+    const kvg_u32 n = kui__utf8_count(e->text);
+    e->anchor = anchor < n ? anchor : n;
+    e->caret = caret < n ? caret : n;
+    e->blink = 0.0f;
+    return kui_ok;
+}
+
+KUI_EXPORT void kui_selection(const kui * const ui, const kui_el el, kvg_u32 * const anchor, kvg_u32 * const caret)
+{
+    const kui__element * const e = kui__get(ui, el);
+    if (anchor != NULL) *anchor = e != NULL ? e->anchor : 0u;
+    if (caret != NULL) *caret = e != NULL ? e->caret : 0u;
+}
+
+KUI_EXPORT kvg_bool kui_changed(const kui * const ui, const kui_el el)
+{
+    const kui__element * const e = kui__get(ui, el);
+    return e != NULL && e->changed_update == ui->updates && ui->updates != 0u;
+}
+
+KUI_EXPORT kvg_bool kui_submitted(const kui * const ui, const kui_el el)
+{
+    const kui__element * const e = kui__get(ui, el);
+    return e != NULL && e->submitted_update == ui->updates && ui->updates != 0u;
+}
+
+KUI_EXPORT void kui_focus(kui * const ui, const kui_el el)
+{
+    if (ui == NULL) return;
+    ui->focus_request = el;
+    ui->focus_requested = kvg_true;
 }
 
 KUI_EXPORT kui_result kui_set_disabled(kui * const ui, const kui_el el, const kvg_bool disabled)
@@ -2090,6 +2246,8 @@ KUI_EXPORT kui_result kui_set_attr(kui * const ui, const kui_el el, const char *
     if (kui__strcmp(name, "id") == 0) return kui_set_id(ui, el, value);
     if (kui__strcmp(name, "style") == 0) return kui_set_style(ui, el, value);
     if (kui__strcmp(name, "text") == 0) return kui_set_text(ui, el, value);
+    if (kui__strcmp(name, "value") == 0) return kui_set_value(ui, el, value);
+    if (kui__strcmp(name, "placeholder") == 0) return kui_set_placeholder(ui, el, value);
     if (kui__strcmp(name, "disabled") == 0) return kui_set_disabled(ui, el, value != NULL && kui__strcmp(value, "false") != 0);
     if (kui__strcmp(name, "draggable") == 0) return kui_set_draggable(ui, el, value != NULL && kui__strcmp(value, "false") != 0);
     if (kui__strcmp(name, "class") == 0)
@@ -2446,6 +2604,28 @@ KUI_EXPORT int kui_button(kui * const ui, const char * const key, const char * c
     return kui_clicked(ui, el);
 }
 
+KUI_EXPORT kvg_bool kui_text_input(kui * const ui, const char * const key, const char * const classes, char * const buffer, const kvg_size cap)
+{
+    const kui_el el = kui_leaf(ui, "input", key, classes);
+    if (el == 0u || buffer == NULL || cap == 0u) return kvg_false;
+    if (kui_changed(ui, el))
+    {
+        // (the user's edit into buffer, cut off at a codepoint)
+        const char * const v = kui_get_value(ui, el);
+        kvg_size n = KVG_STRLEN(v);
+        if (n > cap - 1u)
+        {
+            n = cap - 1u;
+            while (n > 0u && ((kvg_u8)v[n] & 0xc0u) == 0x80u) n--;
+        }
+        KVG_MEMCPY(buffer, v, n);
+        buffer[n] = '\0';
+        return kvg_true;
+    }
+    kui_set_value(ui, el, buffer);
+    return kvg_false;
+}
+
 KUI_EXPORT void kui_index(kui * const ui, const kvg_u32 index)
 {
     if (ui == NULL) return;
@@ -2510,36 +2690,62 @@ KUI_EXPORT kvg_bool kui_dragged(const kui * const ui, const kui_el el, layz_poin
 /* ---- text ---- */
 
 // an element's text shaped at its style's font (scripz, through koivg's)
-static kui_result kui__shape(kui * const ui, kui__element * const e)
+// a string shaped at e's font into *shaped (its capacity grown as needed)
+static kui_result kui__shape_text(kui * const ui, const kui__element * const e, const char * const text, scripz_text ** const shaped,
+    scripz_size * const capacity)
 {
-    if (!e->text_dirty || e->text == NULL) return kui_ok;
-    // (no koivg api: not shaped, nor measured; kui's logic without drawing)
     scripz_api * const sz = kvg_get_text_builder();
     if (sz == NULL) return kui_ok;
     for (;;)
     {
-        if (e->shaped == NULL)
+        if (*shaped == NULL)
         {
-            if (e->text_capacity == 0u) e->text_capacity = 4096u + 64u * (scripz_size)KVG_STRLEN(e->text);
-            if (scripz_text_init_alloc(&e->shaped, e->text_capacity, &ui->allocator) != scripz_ok) return kui_alloc;
+            if (*capacity == 0u) *capacity = 4096u + 64u * (scripz_size)KVG_STRLEN(text);
+            if (scripz_text_init_alloc(shaped, *capacity, &ui->allocator) != scripz_ok) return kui_alloc;
         }
-        scripz_text_reset(e->shaped);
-        scripz_begin(sz, e->shaped);
+        scripz_text_reset(*shaped);
+        scripz_begin(sz, *shaped);
         if (e->style.font_family != NULL) scripz_set_family(sz, e->style.font_family);
         scripz_set_size(sz, e->style.font_size);
         scripz_set_weight(sz, (scripz_u32)e->style.font_weight);
-        scripz_write(sz, e->text);
-        if (scripz_end(sz) == scripz_ok) break;
+        scripz_write(sz, text);
+        if (scripz_end(sz) == scripz_ok) return kui_ok;
         // (too long for its buffer: a bigger one)
-        scripz_text_deinit_alloc(e->shaped, &ui->allocator);
-        e->shaped = NULL;
-        if (e->text_capacity >= (1u << 26)) return kui_alloc;
-        e->text_capacity *= 2u;
+        scripz_text_deinit_alloc(*shaped, &ui->allocator);
+        *shaped = NULL;
+        if (*capacity >= (1u << 26)) return kui_alloc;
+        *capacity *= 2u;
     }
+}
+
+// an element's text shaped at its style's font (scripz, through koivg's);
+// an input's on one line, and its placeholder (or " ", for its height)
+static kui_result kui__shape(kui * const ui, kui__element * const e)
+{
+    const kvg_bool input = e->tag == ui->tag_input;
+    if (input && (e->placeholder_dirty || e->placeholder_shaped == NULL) && kvg_get_text_builder() != NULL)
+    {
+        const kui_result r = kui__shape_text(ui, e, e->placeholder != NULL && e->placeholder[0] != '\0' ? e->placeholder : " ",
+            &e->placeholder_shaped, &e->placeholder_capacity);
+        if (r != kui_ok) return r;
+        if (e->placeholder_shaped != NULL) scripz_text_flow(e->placeholder_shaped, 1.0e6f);
+        e->placeholder_dirty = kvg_false;
+    }
+    if (!e->text_dirty || e->text == NULL) return kui_ok;
+    // (no koivg api: not shaped, nor measured; kui's logic without drawing)
+    if (kvg_get_text_builder() == NULL)
+    {
+        e->caret_xs_dirty = kvg_true;
+        return kui_ok;
+    }
+    const kui_result r = kui__shape_text(ui, e, e->text, &e->shaped, &e->text_capacity);
+    if (r != kui_ok) return r;
+    if (input && e->shaped != NULL) scripz_text_flow(e->shaped, 1.0e6f);
     e->shaped_family = e->style.font_family;
     e->shaped_size = e->style.font_size;
     e->shaped_weight = e->style.font_weight;
     e->text_dirty = kvg_false;
+    e->caret_xs_dirty = kvg_true;
     return kui_ok;
 }
 
@@ -2564,6 +2770,316 @@ static float kui__text_height(const layz_node * const n, void * const userdata, 
     scripz_text_flow(e->shaped, width >= e->natural ? 1.0e6f : width);
     scripz_text_measure(e->shaped, &w, &h);
     return h;
+}
+
+/* ---- inputs ---- */
+
+static kvg_u32 kui__utf8_count(const char * s)
+{
+    kvg_u32 n = 0;
+    for (; s != NULL && *s != '\0'; s++) if (((kvg_u8)*s & 0xc0u) != 0x80u) n++;
+    return n;
+}
+
+// the byte a codepoint (index) starts at
+static kvg_size kui__utf8_offset(const char * const s, const kvg_u32 index)
+{
+    kvg_size b = 0;
+    kvg_u32 n = 0;
+    if (s == NULL) return 0;
+    for (; s[b] != '\0'; b++)
+    {
+        if (((kvg_u8)s[b] & 0xc0u) == 0x80u) continue;
+        if (n++ == index) return b;
+    }
+    return b;
+}
+
+static kvg_size kui__utf8_encode(const kvg_u32 c, char * const out)
+{
+    if (c < 0x80u) return out[0] = (char)c, 1u;
+    if (c < 0x800u) return out[0] = (char)(0xc0u | c >> 6), out[1] = (char)(0x80u | (c & 0x3fu)), 2u;
+    if (c < 0x10000u) return out[0] = (char)(0xe0u | c >> 12), out[1] = (char)(0x80u | (c >> 6 & 0x3fu)), out[2] = (char)(0x80u | (c & 0x3fu)), 3u;
+    out[0] = (char)(0xf0u | c >> 18);
+    out[1] = (char)(0x80u | (c >> 12 & 0x3fu));
+    out[2] = (char)(0x80u | (c >> 6 & 0x3fu));
+    out[3] = (char)(0x80u | (c & 0x3fu));
+    return 4u;
+}
+
+// an input's line's height: its placeholder's (or " "'s), else its font's
+static float kui__input_line(const kui__element * const e)
+{
+    float w = 0.0f, h = 0.0f;
+    if (e->placeholder_shaped != NULL) scripz_text_measure(e->placeholder_shaped, &w, &h);
+    return h > 0.0f ? h : e->style.font_size * 1.25f;
+}
+
+// (its width the style's: its content doesn't widen it)
+static void kui__input_width(const layz_node * const n, void * const userdata, float * const min, float * const width)
+{
+    (void)n, (void)userdata;
+    *min = 0.0f;
+    *width = 0.0f;
+}
+
+static float kui__input_height(const layz_node * const n, void * const userdata, const float width)
+{
+    (void)userdata, (void)width;
+    return kui__input_line((const kui__element *)n);
+}
+
+// an input's caret places: each codepoint's left (in its text's space),
+// then its end; from its shaped glyphs (a ligature's codepoints shared out
+// over it), else (not shaped) half its font size each
+static const float * kui__caret_xs(kui * const ui, kui__element * const e)
+{
+    const kvg_u32 n = kui__utf8_count(e->text);
+    if (!e->caret_xs_dirty && e->caret_xs != NULL && e->caret_xs_n == n + 1u) return e->caret_xs;
+    if (!kui__grow(ui, (void **)&e->caret_xs, &e->caret_xs_cap, n + 1u, sizeof(float))) return NULL;
+    e->caret_xs_n = n + 1u;
+    e->caret_xs_dirty = kvg_false;
+    float * const xs = e->caret_xs;
+    if (e->shaped == NULL || n == 0u)
+    {
+        for (kvg_u32 i = 0; i <= n; i++) xs[i] = (float)i * e->style.font_size * 0.5f;
+        return xs;
+    }
+    if (ui->display_iter == NULL && scripz_display_iter_init_alloc(&ui->display_iter, &ui->allocator) != scripz_ok) return NULL;
+    for (kvg_u32 i = 0; i <= n; i++) xs[i] = -1.0f;
+    float end = 0.0f;
+    if (scripz_display_iter_begin(ui->display_iter, e->shaped, scripz_align_left) == scripz_ok)
+    {
+        scripz_display d;
+        while (scripz_display_iter_next(ui->display_iter, &d))
+        {
+            if (d.kind != scripz_display_kind_glyph) continue;
+            const scripz_display_glyph g = d.data.glyph;
+            if (g.cluster < n && (xs[g.cluster] < 0.0f || g.x < xs[g.cluster])) xs[g.cluster] = g.x;
+            end = end > g.x + g.advance_x ? end : g.x + g.advance_x;
+        }
+    }
+    xs[0] = xs[0] < 0.0f ? 0.0f : xs[0];
+    xs[n] = end;
+    // (codepoints without a glyph of their own: between their neighbours)
+    for (kvg_u32 i = 1; i < n; i++)
+    {
+        if (xs[i] >= 0.0f) continue;
+        kvg_u32 j = i;
+        while (j < n && xs[j] < 0.0f) j++;
+        const float a = xs[i - 1], b = xs[j];
+        for (kvg_u32 k = i; k < j; k++) xs[k] = a + (b - a) * (float)(k - i + 1) / (float)(j - i + 1);
+        i = j;
+    }
+    return xs;
+}
+
+// an input's content box (laid out): its left, top, width and height
+static void kui__input_box(const kui__element * const e, float * const x, float * const y, float * const w, float * const h)
+{
+    const layz_node * const n = &e->node;
+    *x = n->bounds.min.x + n->padding.left;
+    *y = n->bounds.min.y + n->padding.top;
+    *w = n->bounds.max.x - n->bounds.min.x - n->padding.left - n->padding.right;
+    *h = n->bounds.max.y - n->bounds.min.y - n->padding.top - n->padding.bottom;
+}
+
+// the caret place nearest x (laid out)
+static kvg_u32 kui__input_hit(kui * const ui, kui__element * const e, const float x)
+{
+    const float * const xs = kui__caret_xs(ui, e);
+    if (xs == NULL) return 0u;
+    float bx, by, bw, bh;
+    kui__input_box(e, &bx, &by, &bw, &bh);
+    const float local = x - bx + e->scroll_x;
+    kvg_u32 best = 0;
+    for (kvg_u32 i = 1; i < e->caret_xs_n; i++) if (local >= 0.5f * (xs[i - 1] + xs[i])) best = i;
+    return best;
+}
+
+static kvg_bool kui__word_char(const char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || (kvg_u8)c >= 0x80u;
+}
+
+// the word boundary from at, backwards (dir < 0) or forwards
+static kvg_u32 kui__word_edge(const char * const s, const kvg_u32 at, const int dir)
+{
+    const kvg_u32 n = kui__utf8_count(s);
+    kvg_u32 i = at;
+    // (spaces first, then the word)
+    if (dir < 0)
+    {
+        while (i > 0u && !kui__word_char(s[kui__utf8_offset(s, i - 1u)])) i--;
+        while (i > 0u && kui__word_char(s[kui__utf8_offset(s, i - 1u)])) i--;
+    }
+    else
+    {
+        while (i < n && !kui__word_char(s[kui__utf8_offset(s, i)])) i++;
+        while (i < n && kui__word_char(s[kui__utf8_offset(s, i)])) i++;
+    }
+    return i;
+}
+
+// codepoints [from, to) of an input's value replaced by text (its newlines
+// spaces); the caret after it, changed in this update
+static void kui__input_replace(kui * const ui, kui__element * const e, kvg_u32 from, kvg_u32 to, const char * const text)
+{
+    const char * const old = e->text != NULL ? e->text : "";
+    if (from > to)
+    {
+        const kvg_u32 t = from;
+        from = to;
+        to = t;
+    }
+    const kvg_size a = kui__utf8_offset(old, from), b = kui__utf8_offset(old, to);
+    const kvg_size old_n = KVG_STRLEN(old), add = text != NULL ? KVG_STRLEN(text) : 0u;
+    if (a == b && add == 0u) return;
+    char * const s = (char *)kui__alloc(ui, old_n - (b - a) + add + 1u);
+    if (s == NULL) return;
+    KVG_MEMCPY(s, old, a);
+    for (kvg_size i = 0; i < add; i++) s[a + i] = text[i] == '\n' || text[i] == '\r' || text[i] == '\t' ? ' ' : text[i];
+    KVG_MEMCPY(s + a + add, old + b, old_n - b);
+    s[old_n - (b - a) + add] = '\0';
+    kui__free(ui, e->text);
+    e->text = s;
+    e->text_dirty = kvg_true;
+    e->caret_xs_dirty = kvg_true;
+    e->caret = e->anchor = from + kui__utf8_count(text);
+    e->changed_update = ui->updates;
+    e->blink = 0.0f;
+    kui__dirty(e);
+}
+
+static const char * kui__clipboard(kui * const ui)
+{
+    if (ui->options.get_clipboard != NULL) return ui->options.get_clipboard(ui->options.clipboard_userdata);
+    return ui->clipboard;
+}
+
+static void kui__set_clipboard(kui * const ui, const char * const text, const kvg_size n)
+{
+    char * const copy = kui__strndup(ui, text, n);
+    if (copy == NULL) return;
+    if (ui->options.set_clipboard != NULL)
+    {
+        ui->options.set_clipboard(ui->options.clipboard_userdata, copy);
+        kui__free(ui, copy);
+        return;
+    }
+    kui__free(ui, ui->clipboard);
+    ui->clipboard = copy;
+}
+
+// an input's event: the caret placed (press, drag), words and all selected
+// (two clicks, three), and keys: text typed, deleted, moved over, copied,
+// cut and pasted, and Enter
+static void kui__input_event(kui * const ui, kui__element * const e, const layz_event * const event)
+{
+    const kvg_u32 n = kui__utf8_count(e->text);
+    if (e->caret > n) e->caret = n;
+    if (e->anchor > n) e->anchor = n;
+    switch (event->kind)
+    {
+        case layz_event_press:
+            e->caret = e->anchor = kui__input_hit(ui, e, event->position.x);
+            e->blink = 0.0f;
+            return;
+        case layz_event_drag:
+            e->caret = kui__input_hit(ui, e, event->position.x);
+            e->blink = 0.0f;
+            return;
+        case layz_event_click:
+        case layz_event_tap:
+            if (event->clicks >= 3u)
+            {
+                e->anchor = 0u;
+                e->caret = n;
+            }
+            else if (event->clicks == 2u && e->text != NULL)
+            {
+                e->anchor = kui__word_edge(e->text, e->caret < n ? e->caret + 1u : n, -1);
+                e->caret = kui__word_edge(e->text, e->anchor, 1);
+            }
+            return;
+        case layz_event_key: break;
+        default: return;
+    }
+    if (event->action == layz_key_release) return;
+    const kvg_u32 mods = event->mods;
+    const kvg_bool shift = (mods & KUI_MOD_SHIFT) != 0u;
+    const kvg_bool word = (mods & (KUI_MOD_ALT | KUI_MOD_CONTROL)) != 0u;
+    const kvg_bool command = (mods & (KUI_MOD_CONTROL | KUI_MOD_SUPER)) != 0u;
+    const kvg_bool selected = e->caret != e->anchor;
+    const kvg_u32 lo = e->caret < e->anchor ? e->caret : e->anchor, hi = e->caret < e->anchor ? e->anchor : e->caret;
+    const char * const text = e->text != NULL ? e->text : "";
+    e->blink = 0.0f;
+    if (event->codepoint >= 32u && event->codepoint != 127u && !command)
+    {
+        char utf8[5] = { 0 };
+        utf8[kui__utf8_encode(event->codepoint, utf8)] = '\0';
+        kui__input_replace(ui, e, lo, hi, utf8);
+        return;
+    }
+    kvg_u32 to = e->caret;
+    switch (event->key)
+    {
+        case KUI_KEY_BACKSPACE:
+            if (selected) kui__input_replace(ui, e, lo, hi, NULL);
+            else if (e->caret > 0u) kui__input_replace(ui, e, word ? kui__word_edge(text, e->caret, -1) : e->caret - 1u, e->caret, NULL);
+            return;
+        case KUI_KEY_DELETE:
+            if (selected) kui__input_replace(ui, e, lo, hi, NULL);
+            else if (e->caret < n) kui__input_replace(ui, e, e->caret, word ? kui__word_edge(text, e->caret, 1) : e->caret + 1u, NULL);
+            return;
+        case KUI_KEY_LEFT:
+            to = selected && !shift ? lo : word ? kui__word_edge(text, e->caret, -1) : e->caret > 0u ? e->caret - 1u : 0u;
+            break;
+        case KUI_KEY_RIGHT:
+            to = selected && !shift ? hi : word ? kui__word_edge(text, e->caret, 1) : e->caret < n ? e->caret + 1u : n;
+            break;
+        case KUI_KEY_HOME: to = 0u; break;
+        case KUI_KEY_END: to = n; break;
+        case KUI_KEY_ENTER:
+            e->submitted_update = ui->updates;
+            return;
+        case KUI_KEY_A:
+            if (!command) return;
+            e->anchor = 0u;
+            e->caret = n;
+            return;
+        case KUI_KEY_C:
+        case KUI_KEY_X:
+            if (!command || !selected) return;
+            kui__set_clipboard(ui, text + kui__utf8_offset(text, lo), kui__utf8_offset(text, hi) - kui__utf8_offset(text, lo));
+            if (event->key == KUI_KEY_X) kui__input_replace(ui, e, lo, hi, NULL);
+            return;
+        case KUI_KEY_V:
+        {
+            if (!command) return;
+            const char * const paste = kui__clipboard(ui);
+            if (paste != NULL && paste[0] != '\0') kui__input_replace(ui, e, lo, hi, paste);
+            return;
+        }
+        default: return;
+    }
+    e->caret = to;
+    if (!shift) e->anchor = to;
+}
+
+// an input's text scrolled to keep its caret in view
+static void kui__input_scroll(kui * const ui, kui__element * const e)
+{
+    const float * const xs = kui__caret_xs(ui, e);
+    if (xs == NULL) return;
+    float bx, by, bw, bh;
+    kui__input_box(e, &bx, &by, &bw, &bh);
+    const kvg_u32 caret = e->caret < e->caret_xs_n ? e->caret : e->caret_xs_n - 1u;
+    const float c = xs[caret], end = xs[e->caret_xs_n - 1u], room = bw - 2.0f;
+    if (c - e->scroll_x < 0.0f) e->scroll_x = c;
+    if (c - e->scroll_x > room) e->scroll_x = c - room;
+    const float most = end - room > 0.0f ? end - room : 0.0f;
+    e->scroll_x = e->scroll_x < 0.0f ? 0.0f : e->scroll_x > most ? most : e->scroll_x;
 }
 
 /* ---- a frame ---- */
@@ -2601,6 +3117,7 @@ static void kui__handle_event(layz_node * const node, void * const userdata, con
         default: break;
     }
     if ((e->state & KUI__DISABLED) != 0u && event->kind != layz_event_enter && event->kind != layz_event_leave) return;
+    if (e->tag == ui->tag_input && node->vtable == &kui__input_kind) kui__input_event(ui, e, event);
     // a button: Enter or Space a click
     const kvg_bool key_click = event->kind == layz_event_key && e->tag == ui->tag_button && event->action == layz_key_press &&
         (event->key == 257u || event->key == 32u || event->key == 13u);
@@ -2655,9 +3172,16 @@ static kui_result kui__prepare(kui * const ui)
             if (r != kui_ok) return r;
         }
         layz_node * const node = &e->node;
-        node->vtable = e->text != NULL && e->shaped != NULL ? &kui__text_kind : &kui__box_kind;
+        const kvg_bool input = e->tag == ui->tag_input;
+        if (input && e->text == NULL)
+        {
+            const kui_result r = kui__shape(ui, e);
+            if (r != kui_ok) return r;
+        }
+        node->vtable = input ? &kui__input_kind : e->text != NULL && e->shaped != NULL ? &kui__text_kind : &kui__box_kind;
         node->events = layz_events_hover | layz_events_click | layz_events_tap;
         if (e->tag == ui->tag_button) node->events |= layz_events_focus | layz_events_key;
+        if (input) node->events |= layz_events_focus | layz_events_key | layz_events_drag;
         if (e->style.scrolls) node->events |= layz_events_scroll;
         if (e->draggable) node->events |= layz_events_drag;
         node->first_child = node->last_child = NULL;
@@ -2865,6 +3389,18 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
     {
         kui_result r = kui__prepare(ui);
         if (r != kui_ok) return r;
+        if (ui->focus_requested)
+        {
+            // (kui_focus's: the tree laid out first, to find it in)
+            kui__animate(ui);
+            if (layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
+            ui->updating = kvg_true;
+            layz_focus(ui->input, &ui->root->node, ui->focus_request, ui);
+            ui->updating = kvg_false;
+            ui->focus_requested = kvg_false;
+            r = kui__prepare(ui);
+            if (r != kui_ok) return r;
+        }
         if (input != NULL)
         {
             // (laid out as shown, for input; then again after it)
@@ -2894,9 +3430,21 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
     ui->clock_ms = now;
     animz_tick(ui->animz, tick);
     kui__animate(ui);
+    // (inputs: the focused one's caret blinking)
+    for (kui__element * e = ui->root; e != NULL; e = kui__next(ui->root, e, kvg_true))
+    {
+        if (e->tag != ui->tag_input || (e->state & KUI__FOCUS) == 0u) continue;
+        e->blink += step;
+        ui->animating++;
+    }
     if (layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
     if (kui__animate_layout(ui, tick, resized) && layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
     kui__place_drawn(ui);
+    // (inputs' text scrolled to their carets)
+    for (kui__element * e = ui->root; e != NULL; e = kui__next(ui->root, e, kvg_true))
+    {
+        if (e->tag == ui->tag_input && kui__laid_out(ui, e)) kui__input_scroll(ui, e);
+    }
     return kui_ok;
 }
 
@@ -2931,7 +3479,49 @@ static void kui__fill_rounded(const layz_bounds b, const float * const r, const 
     kvg_draw_blur(&(kvg_blur){ .rect = kui__kvg_bounds(b, 0.0f), .radii = { r[0], r[1], r[2], r[3] }, .stddev = KUI__EDGE });
 }
 
-static void kui__draw_element(const kui__element * const e)
+// an input's: its selection, its text (or placeholder) scrolled, its caret
+static void kui__draw_input(kui * const ui, kui__element * const e, const layz_bounds b, const float o)
+{
+    const layz_node * const n = &e->node;
+    const kui__style * const s = &e->shown;
+    const float x = b.min.x + n->padding.left, y = b.min.y + n->padding.top;
+    const float w = b.max.x - b.min.x - n->padding.left - n->padding.right, h = b.max.y - b.min.y - n->padding.top - n->padding.bottom;
+    if (!(w > 0.0f) || !(h > 0.0f)) return;
+    const float line = kui__input_line(e);
+    const float ty = y + 0.5f * (h - line);
+    const float tx = x - e->scroll_x;
+    const kvg_bool focused = (e->state & KUI__FOCUS) != 0u;
+    kvg_clip_rect(x, y, w, h);
+    const float * const xs = kui__caret_xs(ui, e);
+    if (xs != NULL && focused && e->caret != e->anchor)
+    {
+        const kvg_u32 lo = e->caret < e->anchor ? e->caret : e->anchor, hi = e->caret < e->anchor ? e->anchor : e->caret;
+        if (hi < e->caret_xs_n)
+        {
+            kvg_set_fill_color(kui__faded(s->selection_color, o));
+            kvg_draw_rect(tx + xs[lo], ty, xs[hi] - xs[lo], line);
+        }
+    }
+    if (e->text != NULL && e->text[0] != '\0' && e->shaped != NULL)
+    {
+        kvg_set_fill_color(kui__faded(s->color, o));
+        kvg_draw_text(e->shaped, tx, ty, kvg_anchor_top_left, scripz_align_left);
+    }
+    else if (e->placeholder != NULL && e->placeholder_shaped != NULL)
+    {
+        kvg_set_fill_color(kui__faded(s->placeholder_color, o));
+        kvg_draw_text(e->placeholder_shaped, x, ty, kvg_anchor_top_left, scripz_align_left);
+    }
+    // (the caret: on for half of each second, from the last edit or move)
+    if (xs != NULL && focused && e->caret < e->caret_xs_n && e->blink - (float)(int)e->blink < 0.5f)
+    {
+        kvg_set_fill_color(kui__faded(s->caret_color, o));
+        kvg_draw_rect(tx + xs[e->caret] - 0.75f, ty, 1.5f, line);
+    }
+    kvg_pop_clip();
+}
+
+static void kui__draw_element(kui * const ui, const kui__element * const e)
 {
     const layz_node * const n = &e->node;
     const layz_bounds b = e->drawn, v = e->drawn_visible;
@@ -2964,6 +3554,7 @@ static void kui__draw_element(const kui__element * const e)
         kvg_set_fill_color(kui__faded(s->border_color, o));
         kvg_draw_blur(&ring);
     }
+    if (n->vtable == &kui__input_kind) kui__draw_input(ui, (kui__element *)e, b, o);
     if (e->shaped != NULL && n->vtable == &kui__text_kind)
     {
         const float x0 = b.min.x + n->padding.left, x1 = b.max.x - n->padding.right;
@@ -3001,7 +3592,7 @@ KUI_EXPORT kui_result kui_draw(kui * const ui)
     {
         const kui__element * const e = kui__element_of(n);
         if (n->vtable == &kui__bar_kind) kui__draw_bar(e);
-        else kui__draw_element(e);
+        else kui__draw_element(ui, e);
     }
     kvg_pop_scope();
     return kui_ok;
