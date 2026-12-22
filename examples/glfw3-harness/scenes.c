@@ -1269,6 +1269,7 @@ const harness_scene harness_scenes[] = {
     { "fast-path-paths", "fast-path's rects and clips as paths", scene_fast_path_paths },
     { "fast-path-large", "fast-path's UI filling the target (120 panels at 2048), with text: about 7,000 text runs", scene_fast_path_large },
     { "layz-demo", "a UI laid out by layz.h: buttons, a menu, a scroll list with a scrollbar, wrapping text, a slider (interactive in a window)", scene_layz_demo },
+    { "kui-demo", "the layz demo's UI built with kui.h: elements styled by a CSS-like sheet (interactive in a window)", scene_kui_demo },
 };
 
 const int harness_scenes_n = (int)(sizeof(harness_scenes) / sizeof(harness_scenes[0]));

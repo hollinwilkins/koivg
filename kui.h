@@ -1,0 +1,1903 @@
+// Copyright (C) 2026 Hollin Wilkins
+// SPDX-License-Identifier: Zlib
+
+#ifndef KUI_H
+#define KUI_H
+
+/*
+
+kui.h v0.1.0 - a UI library on koivg, layz.h and scripz
+by Hollin Wilkins
+
+SECURITY
+    This library provides NO SECURITY GUARANTEES whatsoever.
+
+WHAT DOES THIS LIBRARY DO?
+    A retained tree of UI elements, like a small DOM: tags with behaviours
+    (box, text, button, scroll), ids, classes and state, styled by rules in a
+    small CSS-like language (parsed, or built in C), laid out by layz.h,
+    drawn with koivg, text by scripz. Input (layz_input) goes to the elements
+    under it and their listeners. An immediate-mode API and a React-like
+    layer are to sit on it.
+
+COMPILING & LINKING
+    In one C file, before including this file (with koivg's and hw's
+    implementations, as koivg.h says):
+        #define KUI_IMPLEMENTATION
+        #define LAYZ_IMPLEMENTATION
+    kui uses an api of koivg's (kvg_get_api) for text and drawing.
+
+USING IT
+    kui * ui;
+    kui_init(&ui, NULL);
+    kui_add_rules(ui,
+        ":root { --accent: #3b82f6; }"
+        "button.primary { background: var(--accent); color: white; }"
+        ".toolbar { gap: 8px; padding: 8px; }");
+    kui_el bar = kui_create(ui, "box");
+    kui_add_class(ui, bar, "toolbar");
+    kui_append(ui, kui_root(ui), bar);
+    kui_el save = kui_create(ui, "button");
+    kui_set_text(ui, save, "Save");
+    kui_add_class(ui, save, "primary");
+    kui_listen(ui, save, on_save, app);
+    kui_append(ui, bar, save);
+
+    each frame, in a koivg frame:
+        kui_update(ui, &input, dt, width, height);   // styles, layout, input
+        kui_draw(ui);
+
+STYLES
+    Rules: selectors (a tag, .class, #id, :hover :active :focus :disabled
+    :root, joined by a space (descendant) or > (child), and lists with ,)
+    and declarations. The cascade: specificity, then order (the default
+    sheet first), then an element's inline style (kui_set_style).
+    color, font-* and text-align inherit. var(--name) reads a variable of
+    :root's (variables are global for now).
+
+    Layout (layz.h's, flexbox-like):
+        width, height, min-width, max-width, min-height, max-height:
+            auto (fit) | grow | <px> | <percent>
+        padding (1-4 values), padding-top/right/bottom/left, gap
+        flex-direction: row | column
+        justify-content, align-items: flex-start | center | flex-end
+        overflow, overflow-x, overflow-y: visible | hidden | scroll
+        display: flex | none
+        position: static | absolute (top/left/right/bottom from its
+            parent's edges), z-index, aspect-ratio: <number>
+    Paint:
+        background, color, border (<px> <color>), border-width,
+        border-color, border-radius (1-4: top left, top right, bottom
+        right, bottom left, as padding's), border-top-left-radius (and the
+        other corners'), box-shadow (<x> <y> <blur> <color> |
+        none), opacity (multiplied into an element's and its children's
+        colors), font-size, font-family, font-weight, text-align (left |
+        center | right), scrollbar-color
+    Values: <n>px, <n>%, numbers, #rgb #rrggbb #rrggbbaa, rgb() rgba(),
+    a few color names, keywords, strings, var(--name).
+*/
+
+#include "koivg.h"
+#include "layz.h"
+
+#ifndef KUI_EXPORT
+#   ifdef KUI_STATIC
+#       define KUI_EXPORT static
+#   else
+#       ifdef __cplusplus
+#           define KUI_EXPORT extern "C"
+#       else
+#           define KUI_EXPORT extern
+#       endif
+#   endif
+#endif
+
+typedef kvg_u32 kui_result;
+#define kui_ok 0u
+#define kui_error 1u
+#define kui_alloc 2u
+
+typedef struct kui kui;
+
+// An element: its slot + 1 | its generation << 20 (0: none). A stale
+// handle (its element destroyed) is refused.
+typedef kvg_u32 kui_el;
+
+// a listener: every input event on el (and those bubbling up from its
+// children), as layz_event has them
+typedef void kui_listener(kui * ui, kui_el el, const layz_event * event, void * userdata);
+
+typedef struct kui_options
+{
+    // memory (NULL: the system's)
+    const mems_allocator * allocator;
+    // the most elements at once (4096)
+    kvg_u32 max_elements;
+    // input's (layz_options: LAYZ_NULL fields their defaults)
+    layz_options input;
+    kvg_bool is_initialized;
+} kui_options;
+
+// style properties (longhands; shorthands parse into them)
+typedef enum kui_prop_enum
+{
+    kui_prop_width = 0, kui_prop_height, kui_prop_min_width, kui_prop_max_width, kui_prop_min_height, kui_prop_max_height,
+    kui_prop_padding_top, kui_prop_padding_right, kui_prop_padding_bottom, kui_prop_padding_left, kui_prop_gap,
+    kui_prop_flex_direction, kui_prop_justify_content, kui_prop_align_items, kui_prop_overflow_x, kui_prop_overflow_y,
+    kui_prop_display, kui_prop_position, kui_prop_top, kui_prop_right, kui_prop_bottom, kui_prop_left, kui_prop_z_index,
+    kui_prop_aspect_ratio,
+    kui_prop_background, kui_prop_color, kui_prop_border_width, kui_prop_border_color,
+    kui_prop_radius_top_left, kui_prop_radius_top_right, kui_prop_radius_bottom_right, kui_prop_radius_bottom_left,
+    kui_prop_shadow_x, kui_prop_shadow_y, kui_prop_shadow_blur, kui_prop_shadow_color, kui_prop_opacity,
+    kui_prop_font_size, kui_prop_font_family, kui_prop_font_weight, kui_prop_text_align, kui_prop_scrollbar_color,
+    kui_prop_count,
+} kui_prop_enum;
+typedef kvg_u32 kui_prop;
+
+typedef enum kui_unit_enum
+{
+    // not set (the property's initial value, or its parent's if it inherits)
+    kui_unit_none = 0,
+    kui_unit_px,
+    kui_unit_percent,
+    kui_unit_number,
+    kui_unit_color,
+    kui_unit_keyword,
+    kui_unit_string,
+    // var(--string)
+    kui_unit_var,
+} kui_unit_enum;
+typedef kvg_u32 kui_unit;
+
+typedef enum kui_keyword_enum
+{
+    kui_keyword_auto = 0, kui_keyword_grow, kui_keyword_row, kui_keyword_column,
+    kui_keyword_start, kui_keyword_center, kui_keyword_end,
+    kui_keyword_visible, kui_keyword_hidden, kui_keyword_scroll,
+    kui_keyword_flex, kui_keyword_none, kui_keyword_static, kui_keyword_absolute,
+    kui_keyword_left, kui_keyword_right,
+} kui_keyword_enum;
+typedef kvg_u32 kui_keyword;
+
+typedef struct kui_value
+{
+    kui_unit unit;
+    float number;
+    kvg_color color;
+    kui_keyword keyword;
+    // a string's (font-family) or var's name (without --)
+    const char * string;
+} kui_value;
+
+typedef struct kui_decl
+{
+    kui_prop prop;
+    kui_value value;
+} kui_decl;
+
+#define KUI_PX(n) ((kui_value){ .unit = kui_unit_px, .number = (float)(n) })
+#define KUI_PERCENT(n) ((kui_value){ .unit = kui_unit_percent, .number = (float)(n) })
+#define KUI_NUMBER(n) ((kui_value){ .unit = kui_unit_number, .number = (float)(n) })
+#define KUI_RGBA(r, g, b, a) ((kui_value){ .unit = kui_unit_color, .color = { .c = { (r), (g), (b), (a) } } })
+#define KUI_KEYWORD(k) ((kui_value){ .unit = kui_unit_keyword, .keyword = (k) })
+#define KUI_STRING(s) ((kui_value){ .unit = kui_unit_string, .string = (s) })
+#define KUI_VAR(name) ((kui_value){ .unit = kui_unit_var, .string = (name) })
+
+KUI_EXPORT void kui_options_init(kui_options * options);
+KUI_EXPORT kui_result kui_init(kui ** ui, const kui_options * options);
+KUI_EXPORT void kui_deinit(kui * ui);
+
+// the tree: its root (a box filling the area), elements made by tag (box,
+// text, button, scroll; any other name a box), put in, moved and taken out
+KUI_EXPORT kui_el kui_root(const kui * ui);
+KUI_EXPORT kui_el kui_create(kui * ui, const char * tag);
+// el and its children destroyed (out of the tree first)
+KUI_EXPORT void kui_destroy(kui * ui, kui_el el);
+KUI_EXPORT kui_result kui_append(kui * ui, kui_el parent, kui_el child);
+KUI_EXPORT kui_result kui_insert_before(kui * ui, kui_el sibling, kui_el child);
+KUI_EXPORT void kui_remove(kui * ui, kui_el el);
+KUI_EXPORT kui_el kui_parent(const kui * ui, kui_el el);
+KUI_EXPORT kui_el kui_first_child(const kui * ui, kui_el el);
+KUI_EXPORT kui_el kui_next_sibling(const kui * ui, kui_el el);
+
+// what an element is and has
+KUI_EXPORT kui_result kui_set_id(kui * ui, kui_el el, const char * id);
+KUI_EXPORT kui_result kui_add_class(kui * ui, kui_el el, const char * name);
+KUI_EXPORT kui_result kui_remove_class(kui * ui, kui_el el, const char * name);
+KUI_EXPORT kvg_bool kui_has_class(const kui * ui, kui_el el, const char * name);
+KUI_EXPORT kui_result kui_set_text(kui * ui, kui_el el, const char * text);
+KUI_EXPORT kui_result kui_set_disabled(kui * ui, kui_el el, kvg_bool disabled);
+// its inline style ("width: 10px; color: red"), after its rules'
+KUI_EXPORT kui_result kui_set_style(kui * ui, kui_el el, const char * declarations);
+// by name: id, class (space separated, all of them), style, text, disabled
+KUI_EXPORT kui_result kui_set_attr(kui * ui, kui_el el, const char * name, const char * value);
+KUI_EXPORT kui_result kui_listen(kui * ui, kui_el el, kui_listener * listener, void * userdata);
+// its layout (after kui_update): its box and what of it is visible
+KUI_EXPORT layz_bounds kui_bounds(const kui * ui, kui_el el);
+KUI_EXPORT kui_el kui_find(const kui * ui, const char * id);
+
+// rules: parsed ("selector, selector { prop: value; ... } ..."), or one
+// selector's declarations from C
+KUI_EXPORT kui_result kui_add_rules(kui * ui, const char * css);
+KUI_EXPORT kui_result kui_add_rule(kui * ui, const char * selector, const kui_decl * decls, kvg_u32 decls_n);
+
+// A frame: styles, layout in width by height, input (listeners called),
+// then (in a koivg frame) drawn. Changes to the tree and styles show at the
+// next update (an element destroyed or removed is gone at once).
+KUI_EXPORT kui_result kui_update(kui * ui, const layz_input * input, float dt, float width, float height);
+KUI_EXPORT kui_result kui_draw(kui * ui);
+// its input's (layz_api: focus, options)
+KUI_EXPORT layz_api * kui_input(kui * ui);
+
+#endif // KUI_H
+
+#ifdef KUI_IMPLEMENTATION
+#ifndef KUI_IMPLEMENTED
+#define KUI_IMPLEMENTED
+
+#define KUI__SLOT_BITS 20u
+#define KUI__SLOT_MASK ((1u << KUI__SLOT_BITS) - 1u)
+#define KUI__BAR_ID 0x80000000u
+#define KUI__MAX_COMPOUNDS 8
+#define KUI__MAX_SELECTOR_CLASSES 4
+
+// element state (the pseudo-classes)
+#define KUI__HOVER (1u << 0)
+#define KUI__ACTIVE (1u << 1)
+#define KUI__FOCUS (1u << 2)
+#define KUI__DISABLED (1u << 3)
+#define KUI__ROOT (1u << 4)
+
+// a compound selector (tag, #id, .classes, :states), and how it's joined
+// to the next one left (descendant or child)
+typedef struct kui__compound
+{
+    kvg_u32 tag;
+    kvg_u32 id;
+    kvg_u32 classes[KUI__MAX_SELECTOR_CLASSES];
+    kvg_u32 classes_n;
+    kvg_u32 states;
+    kvg_bool child;
+} kui__compound;
+
+typedef struct kui__rule
+{
+    // compounds right to left
+    kui__compound compounds[KUI__MAX_COMPOUNDS];
+    kvg_u32 compounds_n;
+    kvg_u32 specificity;
+    kvg_u32 order;
+    kvg_u32 decls_at;
+    kvg_u32 decls_n;
+} kui__rule;
+
+// a style worked out: what layz doesn't keep
+typedef struct kui__style
+{
+    kvg_color background, color, border_color, shadow_color, scrollbar_color;
+    // its corners': top left, top right, bottom right, bottom left
+    float radii[4];
+    float border_width, shadow_x, shadow_y, shadow_blur, opacity, font_size, font_weight;
+    // font-family (an atom's string, NULL: the default)
+    const char * font_family;
+    kvg_u32 text_align;
+    kvg_bool hidden;
+    kvg_bool scrolls;
+} kui__style;
+
+typedef struct kui__element
+{
+    layz_node node;
+    // a scroller's scrollbar (floating at its right)
+    layz_node bar;
+    kvg_u32 generation;
+    kvg_bool alive;
+    kvg_u32 tag;
+    kvg_u32 id;
+    kvg_u32 * classes;
+    kvg_u32 classes_n, classes_cap;
+    kvg_u32 state;
+    struct kui__element * parent, * first, * last, * next, * prev;
+    // its text, and scripz's of it (made again when it or its font changes)
+    char * text;
+    scripz_text * shaped;
+    kvg_bool text_dirty;
+    float natural;
+    const char * shaped_family;
+    float shaped_size, shaped_weight;
+    kui_decl * inline_decls;
+    kvg_u32 inline_n;
+    kui__style style;
+    kvg_bool dirty;
+    kui_listener * listener;
+    void * userdata;
+    // scripz's buffer for its text
+    scripz_size text_capacity;
+    // destroyed in an update (input's handlers): freed after it
+    kvg_bool doomed;
+    struct kui__element * doomed_next;
+    // free list
+    kvg_u32 next_free;
+} kui__element;
+
+struct kui
+{
+    mems_allocator allocator;
+    kui_options options;
+    kui__element * elements;
+    kvg_u32 free_first;
+    kui__element * root;
+    // atoms: interned strings (index + 1), and their hash table
+    char ** atoms;
+    kvg_u32 atoms_n, atoms_cap;
+    kvg_u32 * atom_table;
+    kvg_u32 atom_table_cap;
+    kui__rule * rules;
+    kvg_u32 rules_n, rules_cap;
+    kui_decl * decls;
+    kvg_u32 decls_n, decls_cap;
+    // :root's variables: name atom, value text
+    kvg_u32 * var_names;
+    char ** var_values;
+    kvg_u32 vars_n, vars_cap;
+    kvg_bool restyle_all;
+    layz_api * input;
+    kvg_bool updating;
+    kui__element * doomed;
+    // scratch: matched rules
+    kvg_u32 * matched;
+    kvg_u32 matched_cap;
+    // tags and keywords' atoms
+    kvg_u32 tag_box, tag_text, tag_button, tag_scroll;
+};
+
+static int kui__strncmp(const char * a, const char * b, kvg_size n)
+{
+    for (; n > 0u; n--, a++, b++)
+    {
+        if (*a != *b) return (int)(kvg_u8)*a - (int)(kvg_u8)*b;
+        if (*a == '\0') return 0;
+    }
+    return 0;
+}
+
+static int kui__strcmp(const char * a, const char * b)
+{
+    while (*a != '\0' && *a == *b) a++, b++;
+    return (int)(kvg_u8)*a - (int)(kvg_u8)*b;
+}
+
+static void * kui__alloc(kui * const ui, const kvg_size bytes)
+{
+    return mems_allocator_alloc(&ui->allocator, 16u, bytes);
+}
+
+static void kui__free(kui * const ui, void * const p)
+{
+    if (p != NULL) mems_allocator_free(&ui->allocator, p);
+}
+
+// a grown array (items of size, *cap at least n)
+static kvg_bool kui__grow(kui * const ui, void ** const items, kvg_u32 * const cap, const kvg_u32 n, const kvg_size size)
+{
+    if (n <= *cap) return kvg_true;
+    kvg_u32 next = *cap > 0u ? *cap : 8u;
+    while (next < n) next *= 2u;
+    void * const grown = kui__alloc(ui, (kvg_size)next * size);
+    if (grown == NULL) return kvg_false;
+    if (*items != NULL)
+    {
+        KVG_MEMCPY(grown, *items, (kvg_size)*cap * size);
+        kui__free(ui, *items);
+    }
+    *items = grown;
+    *cap = next;
+    return kvg_true;
+}
+
+static char * kui__strndup(kui * const ui, const char * const s, const kvg_size n)
+{
+    char * const d = (char *)kui__alloc(ui, n + 1u);
+    if (d == NULL) return NULL;
+    KVG_MEMCPY(d, s, n);
+    d[n] = '\0';
+    return d;
+}
+
+static kvg_u32 kui__hash(const char * const s, const kvg_size n)
+{
+    kvg_u32 h = 2166136261u;
+    for (kvg_size i = 0; i < n; i++) h = (h ^ (kvg_u8)s[i]) * 16777619u;
+    return h;
+}
+
+// a string's atom (0: none, for an empty one; make: interned if new, else 0)
+static kvg_u32 kui__atom_n(kui * const ui, const char * const s, const kvg_size n, const kvg_bool make)
+{
+    if (n == 0u) return 0u;
+    const kvg_u32 h = kui__hash(s, n);
+    if (ui->atom_table_cap > 0u)
+    {
+        for (kvg_u32 i = h & (ui->atom_table_cap - 1u);; i = (i + 1u) & (ui->atom_table_cap - 1u))
+        {
+            const kvg_u32 a = ui->atom_table[i];
+            if (a == 0u) break;
+            const char * const t = ui->atoms[a - 1u];
+            if (kui__strncmp(t, s, n) == 0 && t[n] == '\0') return a;
+        }
+    }
+    if (!make) return 0u;
+    // room: the table at most half full
+    if ((ui->atoms_n + 1u) * 2u > ui->atom_table_cap)
+    {
+        const kvg_u32 cap = ui->atom_table_cap > 0u ? ui->atom_table_cap * 2u : 64u;
+        kvg_u32 * const table = (kvg_u32 *)kui__alloc(ui, cap * sizeof(kvg_u32));
+        if (table == NULL) return 0u;
+        KVG_MEMSET(table, 0, cap * sizeof(kvg_u32));
+        for (kvg_u32 a = 1u; a <= ui->atoms_n; a++)
+        {
+            const char * const t = ui->atoms[a - 1u];
+            kvg_u32 i = kui__hash(t, KVG_STRLEN(t)) & (cap - 1u);
+            while (table[i] != 0u) i = (i + 1u) & (cap - 1u);
+            table[i] = a;
+        }
+        kui__free(ui, ui->atom_table);
+        ui->atom_table = table;
+        ui->atom_table_cap = cap;
+    }
+    if (!kui__grow(ui, (void **)&ui->atoms, &ui->atoms_cap, ui->atoms_n + 1u, sizeof(char *))) return 0u;
+    char * const copy = kui__strndup(ui, s, n);
+    if (copy == NULL) return 0u;
+    ui->atoms[ui->atoms_n++] = copy;
+    kvg_u32 i = h & (ui->atom_table_cap - 1u);
+    while (ui->atom_table[i] != 0u) i = (i + 1u) & (ui->atom_table_cap - 1u);
+    ui->atom_table[i] = ui->atoms_n;
+    return ui->atoms_n;
+}
+
+static kvg_u32 kui__atom(kui * const ui, const char * const s)
+{
+    return s != NULL ? kui__atom_n(ui, s, KVG_STRLEN(s), kvg_true) : 0u;
+}
+
+static const char * kui__atom_string(const kui * const ui, const kvg_u32 a)
+{
+    return a > 0u && a <= ui->atoms_n ? ui->atoms[a - 1u] : NULL;
+}
+
+static kui__element * kui__get(const kui * const ui, const kui_el el)
+{
+    const kvg_u32 slot = el & KUI__SLOT_MASK;
+    if (el == 0u || slot > ui->options.max_elements) return NULL;
+    kui__element * const e = &ui->elements[slot - 1u];
+    return e->alive && !e->doomed && e->generation == (el >> KUI__SLOT_BITS) ? e : NULL;
+}
+
+static kui_el kui__handle(const kui * const ui, const kui__element * const e)
+{
+    return e != NULL ? ((kvg_u32)(e - ui->elements) + 1u) | e->generation << KUI__SLOT_BITS : 0u;
+}
+
+// an element and those below it restyled at the next update
+static void kui__dirty(kui__element * const e)
+{
+    e->dirty = kvg_true;
+}
+
+/* ---- values ---- */
+
+static kvg_bool kui__space(const char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+static const char * kui__skip(const char * s, const char * const end)
+{
+    for (;;)
+    {
+        while (s < end && kui__space(*s)) s++;
+        if (s + 1 < end && s[0] == '/' && s[1] == '*')
+        {
+            s += 2;
+            while (s + 1 < end && !(s[0] == '*' && s[1] == '/')) s++;
+            s = s + 1 < end ? s + 2 : end;
+            continue;
+        }
+        return s;
+    }
+}
+
+static kvg_bool kui__word_is(const char * const s, const kvg_size n, const char * const word)
+{
+    return KVG_STRLEN(word) == n && kui__strncmp(s, word, n) == 0;
+}
+
+static int kui__hex(const char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static float kui__number(const char * s, const char * const end, const char ** const after)
+{
+    float sign = 1.0f, v = 0.0f, scale = 0.0f;
+    if (s < end && (*s == '-' || *s == '+')) sign = *s++ == '-' ? -1.0f : 1.0f;
+    const char * const start = s;
+    for (; s < end && ((*s >= '0' && *s <= '9') || *s == '.'); s++)
+    {
+        if (*s == '.')
+        {
+            if (scale > 0.0f) break;
+            scale = 1.0f;
+            continue;
+        }
+        v = v * 10.0f + (float)(*s - '0');
+        if (scale > 0.0f) scale *= 10.0f;
+    }
+    *after = s == start ? NULL : s;
+    return sign * (scale > 0.0f ? v / scale : v);
+}
+
+static kvg_color kui__srgb(const float r, const float g, const float b, const float a)
+{
+    // (colors are written sRGB, as in CSS; koivg's are as the app manages them)
+    return (kvg_color){ .c = { r, g, b, a } };
+}
+
+// a color: #rgb, #rrggbb, #rrggbbaa, rgb(), rgba(), or a name
+static kvg_bool kui__color(const char * s, const kvg_size n, kvg_color * const out)
+{
+    if (n > 1u && s[0] == '#')
+    {
+        int d[8];
+        for (kvg_size i = 1; i < n; i++)
+        {
+            d[i - 1] = kui__hex(s[i]);
+            if (d[i - 1] < 0 || i > 8) return kvg_false;
+        }
+        if (n == 4u || n == 5u)
+        {
+            *out = kui__srgb((float)d[0] / 15.0f, (float)d[1] / 15.0f, (float)d[2] / 15.0f, n == 5u ? (float)d[3] / 15.0f : 1.0f);
+            return kvg_true;
+        }
+        if (n == 7u || n == 9u)
+        {
+            *out = kui__srgb((float)(d[0] * 16 + d[1]) / 255.0f, (float)(d[2] * 16 + d[3]) / 255.0f, (float)(d[4] * 16 + d[5]) / 255.0f,
+                n == 9u ? (float)(d[6] * 16 + d[7]) / 255.0f : 1.0f);
+            return kvg_true;
+        }
+        return kvg_false;
+    }
+    if (n > 5u && (kui__strncmp(s, "rgb(", 4) == 0 || kui__strncmp(s, "rgba(", 5) == 0))
+    {
+        const char * p = s + (s[3] == 'a' ? 5 : 4);
+        const char * const end = s + n;
+        float c[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+        for (int i = 0; i < 4; i++)
+        {
+            while (p < end && (kui__space(*p) || *p == ',')) p++;
+            if (p >= end || *p == ')') break;
+            const char * after;
+            c[i] = kui__number(p, end, &after);
+            if (after == NULL) return kvg_false;
+            p = after;
+        }
+        *out = kui__srgb(c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f, c[3]);
+        return kvg_true;
+    }
+    static const struct { const char * name; float r, g, b, a; } names[] = {
+        { "transparent", 0, 0, 0, 0 }, { "black", 0, 0, 0, 1 }, { "white", 1, 1, 1, 1 }, { "red", 1, 0, 0, 1 },
+        { "green", 0, 0.5f, 0, 1 }, { "blue", 0, 0, 1, 1 }, { "gray", 0.5f, 0.5f, 0.5f, 1 }, { "grey", 0.5f, 0.5f, 0.5f, 1 },
+    };
+    for (kvg_size i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    {
+        if (kui__word_is(s, n, names[i].name))
+        {
+            *out = kui__srgb(names[i].r, names[i].g, names[i].b, names[i].a);
+            return kvg_true;
+        }
+    }
+    return kvg_false;
+}
+
+static kvg_bool kui__keyword(const char * const s, const kvg_size n, kui_keyword * const out)
+{
+    static const char * const words[] = {
+        "auto", "grow", "row", "column", "flex-start", "center", "flex-end", "visible", "hidden", "scroll",
+        "flex", "none", "static", "absolute", "left", "right",
+    };
+    for (kui_keyword k = 0; k < sizeof(words) / sizeof(words[0]); k++)
+    {
+        if (kui__word_is(s, n, words[k]))
+        {
+            *out = k;
+            return kvg_true;
+        }
+    }
+    if (kui__word_is(s, n, "start")) { *out = kui_keyword_start; return kvg_true; }
+    if (kui__word_is(s, n, "end")) { *out = kui_keyword_end; return kvg_true; }
+    return kvg_false;
+}
+
+// one value (a token of s): a var, length, number, color, keyword or string
+static kvg_bool kui__value(kui * const ui, const char * s, kvg_size n, kui_value * const out)
+{
+    while (n > 0u && kui__space(*s)) s++, n--;
+    while (n > 0u && kui__space(s[n - 1u])) n--;
+    *out = (kui_value){0};
+    if (n == 0u) return kvg_false;
+    if (n > 6u && kui__strncmp(s, "var(--", 6) == 0 && s[n - 1u] == ')')
+    {
+        out->unit = kui_unit_var;
+        out->string = kui__atom_string(ui, kui__atom_n(ui, s + 6, n - 7u, kvg_true));
+        return out->string != NULL;
+    }
+    if (kui__color(s, n, &out->color))
+    {
+        out->unit = kui_unit_color;
+        return kvg_true;
+    }
+    if ((s[0] >= '0' && s[0] <= '9') || s[0] == '-' || s[0] == '.' || s[0] == '+')
+    {
+        const char * after;
+        out->number = kui__number(s, s + n, &after);
+        if (after == NULL) return kvg_false;
+        const kvg_size rest = (kvg_size)(s + n - after);
+        if (rest == 0u) out->unit = kui_unit_number;
+        else if (kui__word_is(after, rest, "px")) out->unit = kui_unit_px;
+        else if (kui__word_is(after, rest, "%")) out->unit = kui_unit_percent, out->number /= 100.0f;
+        else return kvg_false;
+        return kvg_true;
+    }
+    if (kui__keyword(s, n, &out->keyword))
+    {
+        out->unit = kui_unit_keyword;
+        return kvg_true;
+    }
+    if (s[0] == '"' || s[0] == '\'')
+    {
+        if (n < 2u || s[n - 1u] != s[0]) return kvg_false;
+        s++, n -= 2u;
+    }
+    out->unit = kui_unit_string;
+    out->string = kui__atom_string(ui, kui__atom_n(ui, s, n, kvg_true));
+    return out->string != NULL;
+}
+
+// the next space-separated token of [s, end) (a function's parentheses kept)
+static kvg_bool kui__token(const char ** const s, const char * const end, const char ** const start, kvg_size * const n)
+{
+    const char * p = *s;
+    while (p < end && kui__space(*p)) p++;
+    if (p >= end) return kvg_false;
+    *start = p;
+    int depth = 0;
+    for (; p < end && (depth > 0 || !kui__space(*p)); p++)
+    {
+        if (*p == '(') depth++;
+        if (*p == ')') depth--;
+    }
+    *n = (kvg_size)(p - *start);
+    *s = p;
+    return kvg_true;
+}
+
+static const struct { const char * name; kui_prop prop; } kui__props[] = {
+    { "width", kui_prop_width }, { "height", kui_prop_height }, { "min-width", kui_prop_min_width },
+    { "max-width", kui_prop_max_width }, { "min-height", kui_prop_min_height }, { "max-height", kui_prop_max_height },
+    { "padding-top", kui_prop_padding_top }, { "padding-right", kui_prop_padding_right },
+    { "padding-bottom", kui_prop_padding_bottom }, { "padding-left", kui_prop_padding_left }, { "gap", kui_prop_gap },
+    { "flex-direction", kui_prop_flex_direction }, { "justify-content", kui_prop_justify_content },
+    { "align-items", kui_prop_align_items }, { "overflow-x", kui_prop_overflow_x }, { "overflow-y", kui_prop_overflow_y },
+    { "display", kui_prop_display }, { "position", kui_prop_position }, { "top", kui_prop_top }, { "right", kui_prop_right },
+    { "bottom", kui_prop_bottom }, { "left", kui_prop_left }, { "z-index", kui_prop_z_index },
+    { "aspect-ratio", kui_prop_aspect_ratio }, { "background", kui_prop_background }, { "background-color", kui_prop_background },
+    { "color", kui_prop_color }, { "border-width", kui_prop_border_width }, { "border-color", kui_prop_border_color },
+    { "border-top-left-radius", kui_prop_radius_top_left }, { "border-top-right-radius", kui_prop_radius_top_right },
+    { "border-bottom-right-radius", kui_prop_radius_bottom_right }, { "border-bottom-left-radius", kui_prop_radius_bottom_left }, { "opacity", kui_prop_opacity }, { "font-size", kui_prop_font_size },
+    { "font-family", kui_prop_font_family }, { "font-weight", kui_prop_font_weight }, { "text-align", kui_prop_text_align },
+    { "scrollbar-color", kui_prop_scrollbar_color },
+};
+
+// a declaration's (name: value) longhands appended (shorthands expanded);
+// unknown names and bad values skipped
+static kvg_bool kui__parse_decl(kui * const ui, const char * name, kvg_size name_n, const char * value, const kvg_size value_n,
+    kui_decl ** const decls, kvg_u32 * const n, kvg_u32 * const cap)
+{
+    while (name_n > 0u && kui__space(name[name_n - 1u])) name_n--;
+    kui_decl add[4];
+    kvg_u32 add_n = 0;
+    const char * const end = value + value_n;
+    if (name_n > 2u && name[0] == '-' && name[1] == '-')
+    {
+        // a variable (on :root): kept by its caller
+        return kvg_true;
+    }
+    const kvg_bool radius = kui__word_is(name, name_n, "border-radius");
+    if (radius || kui__word_is(name, name_n, "padding"))
+    {
+        kui_value v[4];
+        kvg_u32 vn = 0;
+        const char * p = value, * t;
+        kvg_size tn;
+        while (vn < 4u && kui__token(&p, end, &t, &tn)) if (kui__value(ui, t, tn, &v[vn])) vn++;
+        if (vn == 0u) return kvg_true;
+        const kui_value top = v[0], right = vn > 1u ? v[1] : v[0], bottom = vn > 2u ? v[2] : v[0], left = vn > 3u ? v[3] : right;
+        // (corners as sides: top left, top right, bottom right, bottom left)
+        add[0] = (kui_decl){ radius ? kui_prop_radius_top_left : kui_prop_padding_top, top };
+        add[1] = (kui_decl){ radius ? kui_prop_radius_top_right : kui_prop_padding_right, right };
+        add[2] = (kui_decl){ radius ? kui_prop_radius_bottom_right : kui_prop_padding_bottom, bottom };
+        add[3] = (kui_decl){ radius ? kui_prop_radius_bottom_left : kui_prop_padding_left, left };
+        add_n = 4;
+    }
+    else if (kui__word_is(name, name_n, "overflow"))
+    {
+        kui_value v[2];
+        kvg_u32 vn = 0;
+        const char * p = value, * t;
+        kvg_size tn;
+        while (vn < 2u && kui__token(&p, end, &t, &tn)) if (kui__value(ui, t, tn, &v[vn])) vn++;
+        if (vn == 0u) return kvg_true;
+        add[0] = (kui_decl){ kui_prop_overflow_x, v[0] };
+        add[1] = (kui_decl){ kui_prop_overflow_y, vn > 1u ? v[1] : v[0] };
+        add_n = 2;
+    }
+    else if (kui__word_is(name, name_n, "border"))
+    {
+        const char * p = value, * t;
+        kvg_size tn;
+        while (kui__token(&p, end, &t, &tn) && add_n < 2u)
+        {
+            kui_value v;
+            if (!kui__value(ui, t, tn, &v)) continue;
+            if (v.unit == kui_unit_px || v.unit == kui_unit_number) add[add_n++] = (kui_decl){ kui_prop_border_width, v };
+            else if (v.unit == kui_unit_color || v.unit == kui_unit_var) add[add_n++] = (kui_decl){ kui_prop_border_color, v };
+        }
+    }
+    else if (kui__word_is(name, name_n, "box-shadow"))
+    {
+        kui_value v[4];
+        kvg_u32 vn = 0;
+        const char * p = value, * t;
+        kvg_size tn;
+        while (vn < 4u && kui__token(&p, end, &t, &tn)) if (kui__value(ui, t, tn, &v[vn])) vn++;
+        if (vn == 1u && v[0].unit == kui_unit_keyword && v[0].keyword == kui_keyword_none)
+        {
+            add[0] = (kui_decl){ kui_prop_shadow_color, KUI_RGBA(0, 0, 0, 0) };
+            add_n = 1;
+        }
+        else if (vn == 4u)
+        {
+            add[0] = (kui_decl){ kui_prop_shadow_x, v[0] };
+            add[1] = (kui_decl){ kui_prop_shadow_y, v[1] };
+            add[2] = (kui_decl){ kui_prop_shadow_blur, v[2] };
+            add[3] = (kui_decl){ kui_prop_shadow_color, v[3] };
+            add_n = 4;
+        }
+    }
+    else
+    {
+        for (kvg_size i = 0; i < sizeof(kui__props) / sizeof(kui__props[0]); i++)
+        {
+            if (!kui__word_is(name, name_n, kui__props[i].name)) continue;
+            kui_value v;
+            // (a font family may have spaces; ratios a slash)
+            if (kui__props[i].prop == kui_prop_aspect_ratio)
+            {
+                const char * after;
+                const char * p = value;
+                while (p < end && kui__space(*p)) p++;
+                const float w = kui__number(p, end, &after);
+                if (after == NULL) break;
+                float h = 1.0f;
+                p = after;
+                while (p < end && kui__space(*p)) p++;
+                if (p < end && *p == '/')
+                {
+                    p++;
+                    while (p < end && kui__space(*p)) p++;
+                    h = kui__number(p, end, &after);
+                    if (after == NULL || !(h > 0.0f)) break;
+                }
+                add[add_n++] = (kui_decl){ kui_prop_aspect_ratio, KUI_NUMBER(w / h) };
+                break;
+            }
+            if (kui__value(ui, value, value_n, &v)) add[add_n++] = (kui_decl){ kui__props[i].prop, v };
+            break;
+        }
+    }
+    if (add_n == 0u) return kvg_true;
+    if (!kui__grow(ui, (void **)decls, cap, *n + add_n, sizeof(kui_decl))) return kvg_false;
+    for (kvg_u32 i = 0; i < add_n; i++) (*decls)[(*n)++] = add[i];
+    return kvg_true;
+}
+
+// declarations "a: b; c: d" appended; :root's variables (vars) kept
+static kvg_bool kui__parse_decls(kui * const ui, const char * s, const char * const end, kui_decl ** const decls, kvg_u32 * const n,
+    kvg_u32 * const cap, const kvg_bool vars)
+{
+    while (s < end)
+    {
+        s = kui__skip(s, end);
+        const char * const name = s;
+        while (s < end && *s != ':' && *s != ';') s++;
+        if (s >= end || *s == ';')
+        {
+            if (s < end) s++;
+            continue;
+        }
+        const kvg_size name_n = (kvg_size)(s - name);
+        s++;
+        const char * const value = s;
+        int depth = 0;
+        while (s < end && (depth > 0 || *s != ';'))
+        {
+            if (*s == '(') depth++;
+            if (*s == ')') depth--;
+            s++;
+        }
+        const kvg_size value_n = (kvg_size)(s - value);
+        if (s < end) s++;
+        if (vars && name_n > 2u && name[0] == '-' && name[1] == '-')
+        {
+            kvg_size nn = name_n;
+            while (nn > 0u && kui__space(name[nn - 1u])) nn--;
+            const kvg_u32 a = kui__atom_n(ui, name + 2, nn - 2u, kvg_true);
+            const char * v = value;
+            kvg_size vn = value_n;
+            while (vn > 0u && kui__space(*v)) v++, vn--;
+            while (vn > 0u && kui__space(v[vn - 1u])) vn--;
+            kvg_u32 i = 0;
+            while (i < ui->vars_n && ui->var_names[i] != a) i++;
+            kvg_u32 cap_names = ui->vars_cap, cap_values = ui->vars_cap;
+            if (i == ui->vars_n)
+            {
+                if (!kui__grow(ui, (void **)&ui->var_names, &cap_names, ui->vars_n + 1u, sizeof(kvg_u32))) return kvg_false;
+                if (!kui__grow(ui, (void **)&ui->var_values, &cap_values, ui->vars_n + 1u, sizeof(char *))) return kvg_false;
+                ui->vars_cap = cap_names;
+                ui->var_names[ui->vars_n] = a;
+                ui->var_values[ui->vars_n++] = NULL;
+            }
+            kui__free(ui, ui->var_values[i]);
+            ui->var_values[i] = kui__strndup(ui, v, vn);
+            continue;
+        }
+        if (!kui__parse_decl(ui, name, name_n, value, value_n, decls, n, cap)) return kvg_false;
+    }
+    return kvg_true;
+}
+
+// a selector ("a.b:hover > .c d") into rule's compounds (right to left)
+static kvg_bool kui__parse_selector(kui * const ui, const char * s, const char * const end, kui__rule * const rule)
+{
+    kui__compound parts[KUI__MAX_COMPOUNDS];
+    kvg_u32 n = 0;
+    kvg_bool child = kvg_false;
+    kvg_u32 ids = 0, classes = 0, tags = 0;
+    while (s < end)
+    {
+        s = kui__skip(s, end);
+        if (s >= end) break;
+        if (*s == '>')
+        {
+            child = kvg_true;
+            s++;
+            continue;
+        }
+        if (n == KUI__MAX_COMPOUNDS) return kvg_false;
+        kui__compound * const c = &parts[n];
+        *c = (kui__compound){0};
+        c->child = child;
+        child = kvg_false;
+        while (s < end && !kui__space(*s) && *s != '>')
+        {
+            char kind = 0;
+            if (*s == '.' || *s == '#' || *s == ':') kind = *s++;
+            const char * const w = s;
+            while (s < end && !kui__space(*s) && *s != '>' && *s != '.' && *s != '#' && *s != ':') s++;
+            const kvg_size wn = (kvg_size)(s - w);
+            if (wn == 0u) return kvg_false;
+            if (kind == 0)
+            {
+                if (!(wn == 1u && w[0] == '*')) c->tag = kui__atom_n(ui, w, wn, kvg_true), tags++;
+            }
+            else if (kind == '#') c->id = kui__atom_n(ui, w, wn, kvg_true), ids++;
+            else if (kind == '.')
+            {
+                if (c->classes_n == KUI__MAX_SELECTOR_CLASSES) return kvg_false;
+                c->classes[c->classes_n++] = kui__atom_n(ui, w, wn, kvg_true);
+                classes++;
+            }
+            else
+            {
+                kvg_u32 bit = 0;
+                if (kui__word_is(w, wn, "hover")) bit = KUI__HOVER;
+                else if (kui__word_is(w, wn, "active")) bit = KUI__ACTIVE;
+                else if (kui__word_is(w, wn, "focus")) bit = KUI__FOCUS;
+                else if (kui__word_is(w, wn, "disabled")) bit = KUI__DISABLED;
+                else if (kui__word_is(w, wn, "root")) bit = KUI__ROOT;
+                else return kvg_false;
+                c->states |= bit;
+                classes++;
+            }
+        }
+        n++;
+    }
+    if (n == 0u) return kvg_false;
+    // right to left: each compound's child flag says how it joins the one
+    // left of it (stored on the right one)
+    for (kvg_u32 i = 0; i < n; i++)
+    {
+        rule->compounds[i] = parts[n - 1u - i];
+        rule->compounds[i].child = i + 1u < n ? parts[n - 1u - i].child : kvg_false;
+    }
+    rule->compounds_n = n;
+    rule->specificity = ids * 10000u + classes * 100u + tags;
+    return kvg_true;
+}
+
+static kvg_bool kui__is_root_selector(const kui__rule * const r)
+{
+    return r->compounds_n == 1u && r->compounds[0].states == KUI__ROOT && r->compounds[0].tag == 0u &&
+        r->compounds[0].id == 0u && r->compounds[0].classes_n == 0u;
+}
+
+static kui_result kui__add_rule_decls(kui * const ui, const char * sel, const char * const sel_end, const kvg_u32 decls_at, const kvg_u32 decls_n)
+{
+    if (!kui__grow(ui, (void **)&ui->rules, &ui->rules_cap, ui->rules_n + 1u, sizeof(kui__rule))) return kui_alloc;
+    kui__rule * const r = &ui->rules[ui->rules_n];
+    *r = (kui__rule){0};
+    if (!kui__parse_selector(ui, sel, sel_end, r)) return kui_error;
+    r->order = ui->rules_n;
+    r->decls_at = decls_at;
+    r->decls_n = decls_n;
+    ui->rules_n++;
+    ui->restyle_all = kvg_true;
+    return kui_ok;
+}
+
+KUI_EXPORT kui_result kui_add_rules(kui * const ui, const char * const css)
+{
+    if (ui == NULL || css == NULL) return kui_error;
+    const char * s = css;
+    const char * const end = css + KVG_STRLEN(css);
+    kui_result result = kui_ok;
+    while (s < end)
+    {
+        s = kui__skip(s, end);
+        if (s >= end) break;
+        const char * const sel = s;
+        while (s < end && *s != '{') s++;
+        if (s >= end) return kui_error;
+        const char * const sel_end = s++;
+        const char * const body = s;
+        while (s < end && *s != '}') s++;
+        if (s >= end) return kui_error;
+        const char * const body_end = s++;
+        // :root's variables kept; every selector of the list the same decls
+        kui__rule probe = {0};
+        const kvg_bool root = kui__parse_selector(ui, sel, sel_end, &probe) && kui__is_root_selector(&probe);
+        const kvg_u32 at = ui->decls_n;
+        if (!kui__parse_decls(ui, body, body_end, &ui->decls, &ui->decls_n, &ui->decls_cap, root)) return kui_alloc;
+        const char * part = sel;
+        for (const char * p = sel; p <= sel_end; p++)
+        {
+            if (p < sel_end && *p != ',') continue;
+            const kui_result r = kui__add_rule_decls(ui, part, p, at, ui->decls_n - at);
+            if (r == kui_alloc) return r;
+            if (r != kui_ok) result = r;
+            part = p + 1;
+        }
+    }
+    return result;
+}
+
+KUI_EXPORT kui_result kui_add_rule(kui * const ui, const char * const selector, const kui_decl * const decls, const kvg_u32 decls_n)
+{
+    if (ui == NULL || selector == NULL || (decls_n > 0u && decls == NULL)) return kui_error;
+    if (!kui__grow(ui, (void **)&ui->decls, &ui->decls_cap, ui->decls_n + decls_n, sizeof(kui_decl))) return kui_alloc;
+    const kvg_u32 at = ui->decls_n;
+    for (kvg_u32 i = 0; i < decls_n; i++)
+    {
+        kui_decl d = decls[i];
+        // (strings interned: the caller's may not last)
+        if (d.value.string != NULL) d.value.string = kui__atom_string(ui, kui__atom(ui, d.value.string));
+        ui->decls[ui->decls_n++] = d;
+    }
+    return kui__add_rule_decls(ui, selector, selector + KVG_STRLEN(selector), at, decls_n);
+}
+
+/* ---- the cascade ---- */
+
+static kvg_bool kui__has_class_atom(const kui__element * const e, const kvg_u32 a)
+{
+    for (kvg_u32 i = 0; i < e->classes_n; i++) if (e->classes[i] == a) return kvg_true;
+    return kvg_false;
+}
+
+static kvg_bool kui__compound_matches(const kui__compound * const c, const kui__element * const e)
+{
+    if (c->tag != 0u && c->tag != e->tag) return kvg_false;
+    if (c->id != 0u && c->id != e->id) return kvg_false;
+    if ((c->states & e->state) != c->states) return kvg_false;
+    for (kvg_u32 i = 0; i < c->classes_n; i++) if (!kui__has_class_atom(e, c->classes[i])) return kvg_false;
+    return kvg_true;
+}
+
+// whether compounds [i, n) match from e up (backtracking over ancestors)
+static kvg_bool kui__matches_from(const kui__rule * const r, const kvg_u32 i, const kui__element * const e)
+{
+    if (!kui__compound_matches(&r->compounds[i], e)) return kvg_false;
+    if (i + 1u == r->compounds_n) return kvg_true;
+    if (r->compounds[i].child) return e->parent != NULL && kui__matches_from(r, i + 1u, e->parent);
+    for (const kui__element * a = e->parent; a != NULL; a = a->parent)
+    {
+        if (kui__matches_from(r, i + 1u, a)) return kvg_true;
+    }
+    return kvg_false;
+}
+
+// a var's value for a property (its text parsed as the property's)
+static kvg_bool kui__resolve(kui * const ui, kui_prop prop, kui_value * const v)
+{
+    for (int depth = 0; v->unit == kui_unit_var && depth < 8; depth++)
+    {
+        const kvg_u32 a = kui__atom(ui, v->string);
+        kvg_u32 i = 0;
+        while (i < ui->vars_n && ui->var_names[i] != a) i++;
+        if (i == ui->vars_n || ui->var_values[i] == NULL) return kvg_false;
+        kui_decl * scratch = NULL;
+        kvg_u32 n = 0, cap = 0;
+        // (as the property's own declaration, so shorthands' parts too)
+        const char * prop_name = NULL;
+        for (kvg_size k = 0; k < sizeof(kui__props) / sizeof(kui__props[0]); k++) if (kui__props[k].prop == prop) { prop_name = kui__props[k].name; break; }
+        if (prop_name == NULL) return kvg_false;
+        if (!kui__parse_decl(ui, prop_name, KVG_STRLEN(prop_name), ui->var_values[i], KVG_STRLEN(ui->var_values[i]), &scratch, &n, &cap) || n == 0u)
+        {
+            kui__free(ui, scratch);
+            return kvg_false;
+        }
+        *v = scratch[0].value;
+        kui__free(ui, scratch);
+    }
+    return v->unit != kui_unit_var;
+}
+
+static float kui__px(const kui_value * const v, const float fallback)
+{
+    return v->unit == kui_unit_px || v->unit == kui_unit_number ? v->number : fallback;
+}
+
+static layz_sizing kui__sizing(const kui_value * const size, const kui_value * const min, const kui_value * const max)
+{
+    layz_sizing s = { .kind = layz_sizing_fit };
+    if (size->unit == kui_unit_px || size->unit == kui_unit_number) s = (layz_sizing){ .kind = layz_sizing_fixed, .value = size->number };
+    else if (size->unit == kui_unit_percent) s = (layz_sizing){ .kind = layz_sizing_percent, .value = size->number };
+    else if (size->unit == kui_unit_keyword && size->keyword == kui_keyword_grow) s.kind = layz_sizing_grow;
+    s.min = kui__px(min, 0.0f) > 0.0f ? kui__px(min, 0.0f) : 0.0f;
+    s.max = kui__px(max, 0.0f) > 0.0f ? kui__px(max, 0.0f) : 0.0f;
+    return s;
+}
+
+static layz_align kui__align(const kui_value * const v)
+{
+    if (v->unit != kui_unit_keyword) return layz_align_start;
+    return v->keyword == kui_keyword_center ? (layz_align)layz_align_center : v->keyword == kui_keyword_end ? (layz_align)layz_align_end : (layz_align)layz_align_start;
+}
+
+// an element's style: its rules' declarations (specificity, then order),
+// its inline ones, inherited where unset, into its layz node and style
+static kui_result kui__restyle(kui * const ui, kui__element * const e)
+{
+    kui_value v[kui_prop_count];
+    KVG_MEMSET(v, 0, sizeof(v));
+    kvg_u32 n = 0;
+    for (kvg_u32 r = 0; r < ui->rules_n; r++)
+    {
+        if (!kui__matches_from(&ui->rules[r], 0u, e)) continue;
+        if (!kui__grow(ui, (void **)&ui->matched, &ui->matched_cap, n + 1u, sizeof(kvg_u32))) return kui_alloc;
+        // in order: specificity, then order (an insertion sort: few match)
+        kvg_u32 at = n++;
+        while (at > 0u)
+        {
+            const kui__rule * const a = &ui->rules[ui->matched[at - 1u]], * const b = &ui->rules[r];
+            if (a->specificity < b->specificity || (a->specificity == b->specificity && a->order < b->order)) break;
+            ui->matched[at] = ui->matched[at - 1u];
+            at--;
+        }
+        ui->matched[at] = r;
+    }
+    for (kvg_u32 m = 0; m < n; m++)
+    {
+        const kui__rule * const r = &ui->rules[ui->matched[m]];
+        for (kvg_u32 d = 0; d < r->decls_n; d++) v[ui->decls[r->decls_at + d].prop] = ui->decls[r->decls_at + d].value;
+    }
+    for (kvg_u32 d = 0; d < e->inline_n; d++) v[e->inline_decls[d].prop] = e->inline_decls[d].value;
+    for (kui_prop p = 0; p < kui_prop_count; p++)
+    {
+        if (v[p].unit == kui_unit_var && !kui__resolve(ui, p, &v[p])) v[p].unit = kui_unit_none;
+    }
+
+    // layout: into the node
+    layz_node * const node = &e->node;
+    node->width = kui__sizing(&v[kui_prop_width], &v[kui_prop_min_width], &v[kui_prop_max_width]);
+    node->height = kui__sizing(&v[kui_prop_height], &v[kui_prop_min_height], &v[kui_prop_max_height]);
+    node->padding = (layz_padding){ kui__px(&v[kui_prop_padding_left], 0), kui__px(&v[kui_prop_padding_top], 0),
+        kui__px(&v[kui_prop_padding_right], 0), kui__px(&v[kui_prop_padding_bottom], 0) };
+    node->gap = kui__px(&v[kui_prop_gap], 0);
+    node->direction = v[kui_prop_flex_direction].unit == kui_unit_keyword && v[kui_prop_flex_direction].keyword == kui_keyword_column ?
+        (layz_direction)layz_direction_column : (layz_direction)layz_direction_row;
+    // justify-content along the flow, align-items across it
+    const layz_align justify = kui__align(&v[kui_prop_justify_content]), align = kui__align(&v[kui_prop_align_items]);
+    node->align_x = node->direction == layz_direction_row ? justify : align;
+    node->align_y = node->direction == layz_direction_row ? align : justify;
+    const kvg_bool sx = v[kui_prop_overflow_x].unit == kui_unit_keyword && v[kui_prop_overflow_x].keyword == kui_keyword_scroll;
+    const kvg_bool sy = v[kui_prop_overflow_y].unit == kui_unit_keyword && v[kui_prop_overflow_y].keyword == kui_keyword_scroll;
+    const kvg_bool hx = sx || (v[kui_prop_overflow_x].unit == kui_unit_keyword && v[kui_prop_overflow_x].keyword == kui_keyword_hidden);
+    const kvg_bool hy = sy || (v[kui_prop_overflow_y].unit == kui_unit_keyword && v[kui_prop_overflow_y].keyword == kui_keyword_hidden);
+    node->clip = (hx ? layz_clip_x : 0u) | (hy ? layz_clip_y : 0u);
+    node->aspect = v[kui_prop_aspect_ratio].unit == kui_unit_number && v[kui_prop_aspect_ratio].number > 0.0f ? v[kui_prop_aspect_ratio].number : 0.0f;
+    node->order = (int)kui__px(&v[kui_prop_z_index], 0);
+    node->floating = layz_floating_none;
+    if (v[kui_prop_position].unit == kui_unit_keyword && v[kui_prop_position].keyword == kui_keyword_absolute)
+    {
+        // anchored at its parent's edges: left or right, top or bottom
+        const kvg_bool right = v[kui_prop_right].unit != kui_unit_none && v[kui_prop_left].unit == kui_unit_none;
+        const kvg_bool bottom = v[kui_prop_bottom].unit != kui_unit_none && v[kui_prop_top].unit == kui_unit_none;
+        node->floating = layz_floating_parent;
+        node->anchor = node->target_anchor = (right ? 2u : 0u) + (bottom ? 6u : 0u);
+        node->offset.x = right ? -kui__px(&v[kui_prop_right], 0) : kui__px(&v[kui_prop_left], 0);
+        node->offset.y = bottom ? -kui__px(&v[kui_prop_bottom], 0) : kui__px(&v[kui_prop_top], 0);
+    }
+
+    // paint, inherited where it does
+    const kui__style * const up = e->parent != NULL ? &e->parent->style : NULL;
+    kui__style * const s = &e->style;
+    const kvg_color clear = { .c = { 0, 0, 0, 0 } };
+    s->background = v[kui_prop_background].unit == kui_unit_color ? v[kui_prop_background].color : clear;
+    s->color = v[kui_prop_color].unit == kui_unit_color ? v[kui_prop_color].color : up != NULL ? up->color : (kvg_color){ .c = { 0, 0, 0, 1 } };
+    s->border_width = kui__px(&v[kui_prop_border_width], 0);
+    s->border_color = v[kui_prop_border_color].unit == kui_unit_color ? v[kui_prop_border_color].color : clear;
+    for (int i = 0; i < 4; i++) s->radii[i] = kui__px(&v[kui_prop_radius_top_left + i], 0);
+    s->shadow_x = kui__px(&v[kui_prop_shadow_x], 0);
+    s->shadow_y = kui__px(&v[kui_prop_shadow_y], 0);
+    s->shadow_blur = kui__px(&v[kui_prop_shadow_blur], 0);
+    s->shadow_color = v[kui_prop_shadow_color].unit == kui_unit_color ? v[kui_prop_shadow_color].color : clear;
+    s->opacity = (v[kui_prop_opacity].unit == kui_unit_number ? v[kui_prop_opacity].number : 1.0f) * (up != NULL ? up->opacity : 1.0f);
+    s->font_size = v[kui_prop_font_size].unit != kui_unit_none ? kui__px(&v[kui_prop_font_size], 16) : up != NULL ? up->font_size : 16.0f;
+    s->font_family = v[kui_prop_font_family].unit == kui_unit_string ? v[kui_prop_font_family].string : up != NULL ? up->font_family : NULL;
+    s->font_weight = v[kui_prop_font_weight].unit == kui_unit_number ? v[kui_prop_font_weight].number : up != NULL ? up->font_weight : 400.0f;
+    s->text_align = v[kui_prop_text_align].unit == kui_unit_keyword ?
+        (v[kui_prop_text_align].keyword == kui_keyword_center ? 1u : v[kui_prop_text_align].keyword == kui_keyword_right ? 2u : 0u) :
+        up != NULL ? up->text_align : 0u;
+    s->scrollbar_color = v[kui_prop_scrollbar_color].unit == kui_unit_color ? v[kui_prop_scrollbar_color].color : (kvg_color){ .c = { 0, 0, 0, 0.35f } };
+    s->hidden = v[kui_prop_display].unit == kui_unit_keyword && v[kui_prop_display].keyword == kui_keyword_none;
+    s->scrolls = sx || sy;
+    if (e->text != NULL && (e->shaped == NULL || e->shaped_family != s->font_family || e->shaped_size != s->font_size || e->shaped_weight != s->font_weight)) e->text_dirty = kvg_true;
+    return kui_ok;
+}
+
+/* ---- elements ---- */
+
+KUI_EXPORT void kui_options_init(kui_options * const options)
+{
+    if (options->is_initialized) return;
+    if (options->max_elements == 0u) options->max_elements = 4096u;
+    if (options->max_elements > KUI__SLOT_MASK) options->max_elements = KUI__SLOT_MASK;
+    layz_options_init(&options->input);
+    options->is_initialized = kvg_true;
+}
+
+static const char kui__default_sheet[] =
+    ":root { width: grow; height: grow; color: #111827; font-size: 16px; }"
+    "button { padding: 8px 14px; background: #e5e7eb; border-radius: 6px; }"
+    "button:hover { background: #d1d5db; }"
+    "button:active { background: #9ca3af; }"
+    "button:focus { border: 2px #3b82f6; }"
+    "button:disabled { opacity: 0.5; }"
+    "scroll { overflow: scroll; }";
+
+static kui__element * kui__new(kui * const ui, const kvg_u32 tag);
+
+KUI_EXPORT kui_result kui_init(kui ** const out, const kui_options * const options)
+{
+    if (out == NULL) return kui_error;
+    kui_options o;
+    if (options != NULL) o = *options;
+    else KVG_MEMSET(&o, 0, sizeof(o));
+    o.is_initialized = kvg_false;
+    kui_options_init(&o);
+    mems_allocator allocator;
+#ifndef KVG_NO_CRT
+    allocator = o.allocator != NULL ? *o.allocator : mems_system_allocator;
+#else
+    if (o.allocator == NULL) return kui_error;
+    allocator = *o.allocator;
+#endif
+    kui * const ui = (kui *)mems_allocator_alloc(&allocator, 16u, sizeof(kui));
+    if (ui == NULL) return kui_alloc;
+    KVG_MEMSET(ui, 0, sizeof(*ui));
+    ui->allocator = allocator;
+    ui->options = o;
+    ui->elements = (kui__element *)kui__alloc(ui, (kvg_size)o.max_elements * sizeof(kui__element));
+    layz_size size = 0;
+    layz_api_init(NULL, &o.input, 0, NULL, &size);
+    void * const input = kui__alloc(ui, size);
+    if (ui->elements == NULL || input == NULL || layz_api_init(&ui->input, &o.input, size, input, &size) != layz_ok)
+    {
+        kui_deinit(ui);
+        return kui_alloc;
+    }
+    KVG_MEMSET(ui->elements, 0, (kvg_size)o.max_elements * sizeof(kui__element));
+    for (kvg_u32 i = 0; i < o.max_elements; i++) ui->elements[i].next_free = i + 1u < o.max_elements ? i + 2u : 0u;
+    ui->free_first = 1u;
+    ui->tag_box = kui__atom(ui, "box");
+    ui->tag_text = kui__atom(ui, "text");
+    ui->tag_button = kui__atom(ui, "button");
+    ui->tag_scroll = kui__atom(ui, "scroll");
+    ui->root = kui__new(ui, ui->tag_box);
+    if (ui->root == NULL || kui_add_rules(ui, kui__default_sheet) != kui_ok)
+    {
+        kui_deinit(ui);
+        return kui_alloc;
+    }
+    ui->root->state |= KUI__ROOT;
+    *out = ui;
+    return kui_ok;
+}
+
+static void kui__release(kui * const ui, kui__element * const e)
+{
+    kui__free(ui, e->classes);
+    kui__free(ui, e->text);
+    kui__free(ui, e->inline_decls);
+    if (e->shaped != NULL) scripz_text_deinit_alloc(e->shaped, &ui->allocator);
+}
+
+KUI_EXPORT void kui_deinit(kui * const ui)
+{
+    if (ui == NULL) return;
+    if (ui->elements != NULL)
+    {
+        for (kvg_u32 i = 0; i < ui->options.max_elements; i++) if (ui->elements[i].alive) kui__release(ui, &ui->elements[i]);
+        kui__free(ui, ui->elements);
+    }
+    for (kvg_u32 i = 0; i < ui->atoms_n; i++) kui__free(ui, ui->atoms[i]);
+    for (kvg_u32 i = 0; i < ui->vars_n; i++) kui__free(ui, ui->var_values[i]);
+    kui__free(ui, ui->atoms);
+    kui__free(ui, ui->atom_table);
+    kui__free(ui, ui->rules);
+    kui__free(ui, ui->decls);
+    kui__free(ui, ui->var_names);
+    kui__free(ui, ui->var_values);
+    kui__free(ui, ui->matched);
+    kui__free(ui, ui->input);
+    mems_allocator allocator = ui->allocator;
+    mems_allocator_free(&allocator, ui);
+}
+
+static void kui__handle_event(layz_node * node, void * userdata, const layz_event * event);
+static void kui__text_width(const layz_node * node, void * userdata, float * min, float * width);
+static float kui__text_height(const layz_node * node, void * userdata, float width);
+static const layz_node_vtable kui__box_kind = { .kind = 1, .handle_event = kui__handle_event };
+static const layz_node_vtable kui__text_kind = { .kind = 2, .measure_width = kui__text_width, .measure_height = kui__text_height, .handle_event = kui__handle_event };
+static const layz_node_vtable kui__bar_kind = { .kind = 3, .handle_event = kui__handle_event };
+
+static kui__element * kui__new(kui * const ui, const kvg_u32 tag)
+{
+    if (ui->free_first == 0u) return NULL;
+    kui__element * const e = &ui->elements[ui->free_first - 1u];
+    ui->free_first = e->next_free;
+    const kvg_u32 generation = ((e->generation + 1u) & 0x7ffu) == 0u ? 1u : (e->generation + 1u) & 0x7ffu;
+    KVG_MEMSET(e, 0, sizeof(*e));
+    e->generation = generation;
+    e->alive = kvg_true;
+    e->tag = tag;
+    e->dirty = kvg_true;
+    layz_node_init(&e->node, &kui__box_kind);
+    e->node.id = kui__handle(ui, e);
+    layz_node_init(&e->bar, &kui__bar_kind);
+    e->bar.id = e->node.id | KUI__BAR_ID;
+    return e;
+}
+
+KUI_EXPORT kui_el kui_root(const kui * const ui)
+{
+    return ui != NULL ? kui__handle(ui, ui->root) : 0u;
+}
+
+KUI_EXPORT kui_el kui_create(kui * const ui, const char * const tag)
+{
+    if (ui == NULL) return 0u;
+    kui__element * const e = kui__new(ui, kui__atom(ui, tag != NULL ? tag : "box"));
+    return kui__handle(ui, e);
+}
+
+static void kui__unlink(kui__element * const e)
+{
+    kui__element * const p = e->parent;
+    if (p == NULL) return;
+    if (e->prev != NULL) e->prev->next = e->next;
+    else p->first = e->next;
+    if (e->next != NULL) e->next->prev = e->prev;
+    else p->last = e->prev;
+    e->parent = e->next = e->prev = NULL;
+    kui__dirty(e);
+}
+
+KUI_EXPORT void kui_remove(kui * const ui, const kui_el el)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL || e == ui->root) return;
+    kui__unlink(e);
+    if (!ui->updating) layz_remove(&e->node);
+}
+
+static void kui__destroy(kui * const ui, kui__element * const e)
+{
+    kui__unlink(e);
+    // (out of layz's tree too: drawn without it till the next update)
+    layz_remove(&e->node);
+    while (e->first != NULL) kui__destroy(ui, e->first);
+    kui__release(ui, e);
+    const kvg_u32 generation = e->generation;
+    const kvg_u32 slot = (kvg_u32)(e - ui->elements) + 1u;
+    KVG_MEMSET(e, 0, sizeof(*e));
+    e->generation = generation;
+    e->next_free = ui->free_first;
+    ui->free_first = slot;
+}
+
+KUI_EXPORT void kui_destroy(kui * const ui, const kui_el el)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL || e == ui->root) return;
+    if (!ui->updating)
+    {
+        kui__destroy(ui, e);
+        return;
+    }
+    // (layz's tree is being walked: out of kui's now, freed after)
+    kui__unlink(e);
+    e->doomed = kvg_true;
+    e->doomed_next = ui->doomed;
+    ui->doomed = e;
+}
+
+// whether child can go in parent: alive, out of any tree, not its own ancestor
+static kvg_bool kui__can_adopt(const kui * const ui, const kui__element * const parent, const kui__element * const child)
+{
+    if (parent == NULL || child == NULL || child == ui->root || child->parent != NULL) return kvg_false;
+    for (const kui__element * a = parent; a != NULL; a = a->parent) if (a == child) return kvg_false;
+    return kvg_true;
+}
+
+KUI_EXPORT kui_result kui_append(kui * const ui, const kui_el parent_el, const kui_el child_el)
+{
+    kui__element * const parent = kui__get(ui, parent_el), * const child = kui__get(ui, child_el);
+    if (!kui__can_adopt(ui, parent, child)) return kui_error;
+    child->parent = parent;
+    child->prev = parent->last;
+    if (parent->last != NULL) parent->last->next = child;
+    else parent->first = child;
+    parent->last = child;
+    kui__dirty(child);
+    return kui_ok;
+}
+
+KUI_EXPORT kui_result kui_insert_before(kui * const ui, const kui_el sibling_el, const kui_el child_el)
+{
+    kui__element * const sibling = kui__get(ui, sibling_el), * const child = kui__get(ui, child_el);
+    if (sibling == NULL || !kui__can_adopt(ui, sibling->parent, child)) return kui_error;
+    kui__element * const parent = sibling->parent;
+    child->parent = parent;
+    child->next = sibling;
+    child->prev = sibling->prev;
+    if (sibling->prev != NULL) sibling->prev->next = child;
+    else parent->first = child;
+    sibling->prev = child;
+    kui__dirty(child);
+    return kui_ok;
+}
+
+KUI_EXPORT kui_el kui_parent(const kui * const ui, const kui_el el)
+{
+    const kui__element * const e = kui__get(ui, el);
+    return e != NULL ? kui__handle(ui, e->parent) : 0u;
+}
+
+KUI_EXPORT kui_el kui_first_child(const kui * const ui, const kui_el el)
+{
+    const kui__element * const e = kui__get(ui, el);
+    return e != NULL ? kui__handle(ui, e->first) : 0u;
+}
+
+KUI_EXPORT kui_el kui_next_sibling(const kui * const ui, const kui_el el)
+{
+    const kui__element * const e = kui__get(ui, el);
+    return e != NULL ? kui__handle(ui, e->next) : 0u;
+}
+
+KUI_EXPORT kui_result kui_set_id(kui * const ui, const kui_el el, const char * const id)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL) return kui_error;
+    e->id = id != NULL ? kui__atom(ui, id) : 0u;
+    kui__dirty(e);
+    return kui_ok;
+}
+
+KUI_EXPORT kui_el kui_find(const kui * const ui, const char * const id)
+{
+    if (ui == NULL || id == NULL) return 0u;
+    const kvg_u32 a = kui__atom_n((kui *)ui, id, KVG_STRLEN(id), kvg_false);
+    if (a == 0u) return 0u;
+    for (kvg_u32 i = 0; i < ui->options.max_elements; i++)
+    {
+        if (ui->elements[i].alive && ui->elements[i].id == a) return kui__handle(ui, &ui->elements[i]);
+    }
+    return 0u;
+}
+
+KUI_EXPORT kui_result kui_add_class(kui * const ui, const kui_el el, const char * const name)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL || name == NULL) return kui_error;
+    const kvg_u32 a = kui__atom(ui, name);
+    if (a == 0u) return kui_error;
+    if (kui__has_class_atom(e, a)) return kui_ok;
+    if (!kui__grow(ui, (void **)&e->classes, &e->classes_cap, e->classes_n + 1u, sizeof(kvg_u32))) return kui_alloc;
+    e->classes[e->classes_n++] = a;
+    kui__dirty(e);
+    return kui_ok;
+}
+
+KUI_EXPORT kui_result kui_remove_class(kui * const ui, const kui_el el, const char * const name)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL || name == NULL) return kui_error;
+    const kvg_u32 a = kui__atom_n(ui, name, KVG_STRLEN(name), kvg_false);
+    for (kvg_u32 i = 0; i < e->classes_n; i++)
+    {
+        if (e->classes[i] != a) continue;
+        e->classes[i] = e->classes[--e->classes_n];
+        kui__dirty(e);
+        break;
+    }
+    return kui_ok;
+}
+
+KUI_EXPORT kvg_bool kui_has_class(const kui * const ui, const kui_el el, const char * const name)
+{
+    const kui__element * const e = kui__get(ui, el);
+    return e != NULL && name != NULL && kui__has_class_atom(e, kui__atom_n((kui *)ui, name, KVG_STRLEN(name), kvg_false));
+}
+
+KUI_EXPORT kui_result kui_set_text(kui * const ui, const kui_el el, const char * const text)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL) return kui_error;
+    if (text != NULL && e->text != NULL && kui__strcmp(text, e->text) == 0) return kui_ok;
+    kui__free(ui, e->text);
+    e->text = text != NULL ? kui__strndup(ui, text, KVG_STRLEN(text)) : NULL;
+    if (text != NULL && e->text == NULL) return kui_alloc;
+    e->text_dirty = kvg_true;
+    kui__dirty(e);
+    return kui_ok;
+}
+
+KUI_EXPORT kui_result kui_set_disabled(kui * const ui, const kui_el el, const kvg_bool disabled)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL) return kui_error;
+    e->state = disabled ? e->state | KUI__DISABLED : e->state & ~KUI__DISABLED;
+    kui__dirty(e);
+    return kui_ok;
+}
+
+KUI_EXPORT kui_result kui_set_style(kui * const ui, const kui_el el, const char * const declarations)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL) return kui_error;
+    e->inline_n = 0;
+    kvg_u32 cap = 0;
+    kui__free(ui, e->inline_decls);
+    e->inline_decls = NULL;
+    kui__dirty(e);
+    if (declarations == NULL) return kui_ok;
+    return kui__parse_decls(ui, declarations, declarations + KVG_STRLEN(declarations), &e->inline_decls, &e->inline_n, &cap, kvg_false) ? kui_ok : kui_alloc;
+}
+
+KUI_EXPORT kui_result kui_set_attr(kui * const ui, const kui_el el, const char * const name, const char * const value)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL || name == NULL) return kui_error;
+    if (kui__strcmp(name, "id") == 0) return kui_set_id(ui, el, value);
+    if (kui__strcmp(name, "style") == 0) return kui_set_style(ui, el, value);
+    if (kui__strcmp(name, "text") == 0) return kui_set_text(ui, el, value);
+    if (kui__strcmp(name, "disabled") == 0) return kui_set_disabled(ui, el, value != NULL && kui__strcmp(value, "false") != 0);
+    if (kui__strcmp(name, "class") == 0)
+    {
+        e->classes_n = 0;
+        kui__dirty(e);
+        for (const char * s = value; s != NULL && *s != '\0';)
+        {
+            while (*s != '\0' && kui__space(*s)) s++;
+            const char * const w = s;
+            while (*s != '\0' && !kui__space(*s)) s++;
+            if (s == w) break;
+            const kvg_u32 a = kui__atom_n(ui, w, (kvg_size)(s - w), kvg_true);
+            if (a == 0u || kui__has_class_atom(e, a)) continue;
+            if (!kui__grow(ui, (void **)&e->classes, &e->classes_cap, e->classes_n + 1u, sizeof(kvg_u32))) return kui_alloc;
+            e->classes[e->classes_n++] = a;
+        }
+        return kui_ok;
+    }
+    return kui_error;
+}
+
+KUI_EXPORT kui_result kui_listen(kui * const ui, const kui_el el, kui_listener * const listener, void * const userdata)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL) return kui_error;
+    e->listener = listener;
+    e->userdata = userdata;
+    return kui_ok;
+}
+
+KUI_EXPORT layz_bounds kui_bounds(const kui * const ui, const kui_el el)
+{
+    const kui__element * const e = kui__get(ui, el);
+    layz_bounds none = { { 0, 0 }, { 0, 0 } };
+    return e != NULL ? e->node.bounds : none;
+}
+
+KUI_EXPORT layz_api * kui_input(kui * const ui)
+{
+    return ui != NULL ? ui->input : NULL;
+}
+
+/* ---- text ---- */
+
+// an element's text shaped at its style's font (scripz, through koivg's)
+static kui_result kui__shape(kui * const ui, kui__element * const e)
+{
+    if (!e->text_dirty || e->text == NULL) return kui_ok;
+    scripz_api * const sz = kvg_get_text_builder();
+    if (sz == NULL) return kui_error;
+    for (;;)
+    {
+        if (e->shaped == NULL)
+        {
+            if (e->text_capacity == 0u) e->text_capacity = 4096u + 64u * (scripz_size)KVG_STRLEN(e->text);
+            if (scripz_text_init_alloc(&e->shaped, e->text_capacity, &ui->allocator) != scripz_ok) return kui_alloc;
+        }
+        scripz_text_reset(e->shaped);
+        scripz_begin(sz, e->shaped);
+        if (e->style.font_family != NULL) scripz_set_family(sz, e->style.font_family);
+        scripz_set_size(sz, e->style.font_size);
+        scripz_set_weight(sz, (scripz_u32)e->style.font_weight);
+        scripz_write(sz, e->text);
+        if (scripz_end(sz) == scripz_ok) break;
+        // (too long for its buffer: a bigger one)
+        scripz_text_deinit_alloc(e->shaped, &ui->allocator);
+        e->shaped = NULL;
+        if (e->text_capacity >= (1u << 26)) return kui_alloc;
+        e->text_capacity *= 2u;
+    }
+    e->shaped_family = e->style.font_family;
+    e->shaped_size = e->style.font_size;
+    e->shaped_weight = e->style.font_weight;
+    e->text_dirty = kvg_false;
+    return kui_ok;
+}
+
+static void kui__text_width(const layz_node * const n, void * const userdata, float * const min, float * const width)
+{
+    (void)userdata;
+    kui__element * const e = (kui__element *)n;
+    float h;
+    scripz_text_flow(e->shaped, 1.0f);
+    scripz_text_measure(e->shaped, min, &h);
+    scripz_text_flow(e->shaped, 1.0e6f);
+    scripz_text_measure(e->shaped, width, &h);
+    e->natural = *width;
+}
+
+static float kui__text_height(const layz_node * const n, void * const userdata, const float width)
+{
+    (void)userdata;
+    kui__element * const e = (kui__element *)n;
+    float w, h;
+    // (at its natural width, unwrapped: scripz wraps a hair before it)
+    scripz_text_flow(e->shaped, width >= e->natural ? 1.0e6f : width);
+    scripz_text_measure(e->shaped, &w, &h);
+    return h;
+}
+
+/* ---- a frame ---- */
+
+static kui__element * kui__element_of(layz_node * const node)
+{
+    if (node->vtable == &kui__bar_kind) return (kui__element *)(void *)((char *)node - offsetof(kui__element, bar));
+    return (kui__element *)node;
+}
+
+static void kui__set_state(kui__element * const e, const kvg_u32 bit, const kvg_bool on)
+{
+    const kvg_u32 state = on ? e->state | bit : e->state & ~bit;
+    if (state == e->state) return;
+    e->state = state;
+    kui__dirty(e);
+}
+
+static void kui__handle_event(layz_node * const node, void * const userdata, const layz_event * const event)
+{
+    kui * const ui = (kui *)userdata;
+    kui__element * const e = kui__element_of(node);
+    if (node->vtable == &kui__bar_kind)
+    {
+        // a scrollbar's thumb or page: its scroller's scroll
+        if (event->kind != layz_event_scroll) return;
+    }
+    switch (event->kind)
+    {
+        case layz_event_enter: kui__set_state(e, KUI__HOVER, kvg_true); break;
+        case layz_event_leave: kui__set_state(e, KUI__HOVER, kvg_false); break;
+        case layz_event_press: kui__set_state(e, KUI__ACTIVE, kvg_true); break;
+        case layz_event_release:
+        case layz_event_cancel: kui__set_state(e, KUI__ACTIVE, kvg_false); break;
+        case layz_event_focus: kui__set_state(e, KUI__FOCUS, kvg_true); break;
+        case layz_event_blur: kui__set_state(e, KUI__FOCUS, kvg_false); break;
+        case layz_event_scroll:
+            e->node.scroll.x += event->delta.x;
+            e->node.scroll.y += event->delta.y;
+            layz_clamp_scroll(&e->node);
+            break;
+        default: break;
+    }
+    if (e->listener == NULL || ((e->state & KUI__DISABLED) != 0u && event->kind != layz_event_enter && event->kind != layz_event_leave)) return;
+    // a button: Enter or Space a click
+    if (event->kind == layz_event_key && e->tag == ui->tag_button && event->action == layz_key_press && (event->key == 257u || event->key == 32u || event->key == 13u))
+    {
+        layz_event click = *event;
+        click.kind = layz_event_click;
+        click.clicks = 1u;
+        e->listener(ui, kui__handle(ui, e), &click, e->userdata);
+        return;
+    }
+    e->listener(ui, kui__handle(ui, e), event, e->userdata);
+}
+
+// layz's tree made again from kui's (hidden elements left out; scrollers
+// their bars); styles worked out where they changed
+static kui_result kui__prepare(kui * const ui)
+{
+    kui__element * const root = ui->root;
+    kui__element * e = root;
+    kvg_bool restyle_below = ui->restyle_all;
+    ui->restyle_all = kvg_false;
+    // (pre-order: a node's children linked as it's reached)
+    root->node.parent = root->node.next = root->node.prev = NULL;
+    while (e != NULL)
+    {
+        const kvg_bool restyle = restyle_below || e->dirty || (e->parent != NULL && e->parent->dirty);
+        if (restyle)
+        {
+            const kui_result r = kui__restyle(ui, e);
+            if (r != kui_ok) return r;
+        }
+        if (e->text != NULL)
+        {
+            const kui_result r = kui__shape(ui, e);
+            if (r != kui_ok) return r;
+        }
+        layz_node * const node = &e->node;
+        node->vtable = e->text != NULL && e->shaped != NULL ? &kui__text_kind : &kui__box_kind;
+        node->events = layz_events_hover | layz_events_click | layz_events_tap;
+        if (e->tag == ui->tag_button) node->events |= layz_events_focus | layz_events_key;
+        if (e->style.scrolls) node->events |= layz_events_scroll;
+        node->first_child = node->last_child = NULL;
+        for (kui__element * c = e->first; c != NULL; c = c->next)
+        {
+            if (c->dirty || restyle) c->dirty = kvg_true;
+            if (c->style.hidden && !c->dirty) continue;
+            c->node.parent = node;
+            c->node.next = NULL;
+            c->node.prev = node->last_child;
+            if (node->last_child != NULL) node->last_child->next = &c->node;
+            else node->first_child = &c->node;
+            node->last_child = &c->node;
+        }
+        if (e->style.scrolls)
+        {
+            layz_node * const bar = &e->bar;
+            bar->width = (layz_sizing){ .kind = layz_sizing_fixed, .value = 8.0f };
+            bar->height = (layz_sizing){ .kind = layz_sizing_percent, .value = 1.0f };
+            bar->floating = layz_floating_parent;
+            bar->anchor = bar->target_anchor = layz_anchor_top_right;
+            bar->scrollbar_of = node;
+            bar->scrollbar_axis = layz_direction_column;
+            bar->thumb_min = 24.0f;
+            bar->first_child = bar->last_child = NULL;
+            bar->parent = node;
+            bar->next = NULL;
+            bar->prev = node->last_child;
+            if (node->last_child != NULL) node->last_child->next = bar;
+            else node->first_child = bar;
+            node->last_child = bar;
+        }
+        e->dirty = kvg_false;
+        (void)restyle;
+        // next: the first child, else a next sibling up the tree
+        if (e->first != NULL) { e = e->first; continue; }
+        while (e != NULL && e != root && e->next == NULL) e = e->parent;
+        e = e != NULL && e != root ? e->next : NULL;
+    }
+    // hidden elements restyled (they may show) but left out: unlink them
+    for (kui__element * p = root; p != NULL;)
+    {
+        for (layz_node * c = p->node.first_child; c != NULL;)
+        {
+            layz_node * const next = c->next;
+            if (c->vtable != &kui__bar_kind && kui__element_of(c)->style.hidden) layz_remove(c);
+            c = next;
+        }
+        if (p->first != NULL) { p = p->first; continue; }
+        while (p != NULL && p != root && p->next == NULL) p = p->parent;
+        p = p != NULL && p != root ? p->next : NULL;
+    }
+    return kui_ok;
+}
+
+KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input, const float dt, const float width, const float height)
+{
+    if (ui == NULL) return kui_error;
+    {
+        kui_result r = kui__prepare(ui);
+        if (r != kui_ok) return r;
+        if (layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
+        if (input != NULL)
+        {
+            ui->updating = kvg_true;
+            const layz_result lr = layz_update(ui->input, &ui->root->node, input, dt, ui);
+            ui->updating = kvg_false;
+            while (ui->doomed != NULL)
+            {
+                kui__element * const d = ui->doomed;
+                ui->doomed = d->doomed_next;
+                kui__destroy(ui, d);
+            }
+            if (lr != layz_ok) return kui_error;
+            // what input changed (state, scroll, the tree): styled and laid out again
+            r = kui__prepare(ui);
+            if (r != kui_ok) return r;
+            if (layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
+        }
+    }
+    return kui_ok;
+}
+
+static kvg_color kui__faded(kvg_color c, const float opacity)
+{
+    c.c[3] *= opacity;
+    return c;
+}
+
+// a sharp edge: a blur this narrow is an antialiased rounded rect
+#define KUI__EDGE 0.5f
+
+static kvg_bounds kui__kvg_bounds(const layz_bounds b, const float inset)
+{
+    return (kvg_bounds){ { b.min.x + inset, b.min.y + inset }, { b.max.x - inset, b.max.y - inset } };
+}
+
+static void kui__fill_rounded(const layz_bounds b, const float * const r, const kvg_color c)
+{
+    if (!(c.c[3] > 0.0f) || !(b.max.x > b.min.x) || !(b.max.y > b.min.y)) return;
+    kvg_set_fill_color(c);
+    kvg_draw_blur(&(kvg_blur){ .rect = kui__kvg_bounds(b, 0.0f), .radii = { r[0], r[1], r[2], r[3] }, .stddev = KUI__EDGE });
+}
+
+static void kui__draw_element(const kui__element * const e)
+{
+    const layz_node * const n = &e->node;
+    const layz_bounds b = n->bounds, v = n->visible;
+    const kui__style * const s = &e->style;
+    const float o = s->opacity;
+    if (!(v.max.x > v.min.x) || !(v.max.y > v.min.y) || !(o > 0.0f)) return;
+    if (s->shadow_color.c[3] > 0.0f)
+    {
+        kvg_set_fill_color(kui__faded(s->shadow_color, o));
+        kvg_draw_blur(&(kvg_blur){
+            .rect = { { b.min.x + s->shadow_x, b.min.y + s->shadow_y }, { b.max.x + s->shadow_x, b.max.y + s->shadow_y } },
+            .radii = { s->radii[0], s->radii[1], s->radii[2], s->radii[3] }, .stddev = s->shadow_blur > 0.0f ? s->shadow_blur * 0.5f : KUI__EDGE,
+        });
+    }
+    const kvg_bool clipped = v.min.x > b.min.x || v.min.y > b.min.y || v.max.x < b.max.x || v.max.y < b.max.y;
+    if (clipped) kvg_clip_rect(v.min.x, v.min.y, v.max.x - v.min.x, v.max.y - v.min.y);
+    kui__fill_rounded(b, s->radii, kui__faded(s->background, o));
+    if (s->border_width > 0.0f && s->border_color.c[3] > 0.0f)
+    {
+        // a ring: its edge to the border's inside
+        const float w = s->border_width;
+        kvg_blur ring = {
+            .rect = kui__kvg_bounds(b, 0.0f), .stddev = KUI__EDGE, .border = kvg_true, .inner_rect = kui__kvg_bounds(b, w),
+        };
+        for (int i = 0; i < 4; i++)
+        {
+            ring.radii[i] = s->radii[i];
+            ring.inner_radii[i] = s->radii[i] > w ? s->radii[i] - w : 0.0f;
+        }
+        kvg_set_fill_color(kui__faded(s->border_color, o));
+        kvg_draw_blur(&ring);
+    }
+    if (e->shaped != NULL && n->vtable == &kui__text_kind)
+    {
+        const float x0 = b.min.x + n->padding.left, x1 = b.max.x - n->padding.right;
+        kvg_set_fill_color(kui__faded(s->color, o));
+        const scripz_align align = s->text_align == 1u ? scripz_align_center : s->text_align == 2u ? scripz_align_right : scripz_align_left;
+        const float x = s->text_align == 1u ? 0.5f * (x0 + x1) : s->text_align == 2u ? x1 : x0;
+        const kvg_anchor anchor = s->text_align == 1u ? kvg_anchor_top_center : s->text_align == 2u ? kvg_anchor_top_right : kvg_anchor_top_left;
+        kvg_draw_text(e->shaped, x, b.min.y + n->padding.top, anchor, align);
+    }
+    if (clipped) kvg_pop_clip();
+}
+
+static void kui__draw_bar(const kui__element * const e)
+{
+    const layz_node * const bar = &e->bar;
+    const layz_node * const n = &e->node;
+    if (!(layz_scroll_min(n).y < 0.0f)) return;
+    const layz_bounds thumb = layz_scrollbar_thumb(bar);
+    const layz_bounds v = bar->visible;
+    if (!(v.max.y > v.min.y)) return;
+    const layz_bounds inset = { { thumb.min.x + 2.0f, thumb.min.y + 2.0f }, { thumb.max.x - 2.0f, thumb.max.y - 2.0f } };
+    const float r[4] = { 3.0f, 3.0f, 3.0f, 3.0f };
+    kui__fill_rounded(inset, r, kui__faded(e->style.scrollbar_color, e->style.opacity));
+}
+
+KUI_EXPORT kui_result kui_draw(kui * const ui)
+{
+    if (ui == NULL) return kui_error;
+    kvg_push_scope();
+    layz_iter it;
+    layz_iter_init(&it, &ui->root->node);
+    for (layz_node * n; (n = layz_iter_next(&it)) != NULL;)
+    {
+        const kui__element * const e = kui__element_of(n);
+        if (n->vtable == &kui__bar_kind) kui__draw_bar(e);
+        else kui__draw_element(e);
+    }
+    kvg_pop_scope();
+    return kui_ok;
+}
+
+#endif // KUI_IMPLEMENTED
+#endif // KUI_IMPLEMENTATION
+
+#ifndef KUI_LICENSE
+#define KUI_LICENSE
+
+/*
+Zlib License
+
+Copyright (c) 2026 Hollin Wilkins
+
+This software is provided 'as-is', without any express or implied
+warranty. In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+*/
+
+#endif // KUI_LICENSE

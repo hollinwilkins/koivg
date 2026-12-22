@@ -47,6 +47,8 @@ kvg_bool harness_open_sans(void);
 
 // layz.h's demo (layz_demo.c): a UI laid out by layz, drawn with koivg
 void scene_layz_demo(float t);
+// kui.h's demo (kui_demo.c): the same UI as kui elements and a style sheet
+void scene_kui_demo(float t);
 
 const harness_scene * harness_find_scene(const char * name);
 
