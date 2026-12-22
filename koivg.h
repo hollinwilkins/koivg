@@ -43418,6 +43418,49 @@ static float kvg__encode_levels(const koi_format format)
 
 static kvg_result kvg__device_encode(kvg_api * api, koi_texture * texture, kvg_u32 layer, kvg_encoding encoding);
 
+// kvg_encode's on the CPU: a band of KVG__CPU_ENCODE_ROWS rows a job
+#define KVG__CPU_ENCODE_ROWS 32u
+
+typedef struct kvg__cpu_encode_job
+{
+    const kvg__cpu * cpu;
+    kvg_u8 * base;
+    kvg_size stride, texel;
+    kvg_pixel_format format;
+    kvg_encoding encoding;
+    kvg_u32 vx, vy, w, h;
+} kvg__cpu_encode_job;
+
+static void kvg__cpu_encode_rows(void * const data, const kvg_u32 band)
+{
+    const kvg__cpu_encode_job * const j = (const kvg__cpu_encode_job *)data;
+    const kvg__cpu * const cpu = j->cpu;
+    const kvg_bool bytes = j->format == kvg_pixel_format_rgba8 || j->format == kvg_pixel_format_rgba8_srgb;
+    // an rgba8_srgb destination encodes as it's written, as an _SRGB texture does
+    const kvg_bool store_srgb = j->format == kvg_pixel_format_rgba8_srgb;
+    const kvg_u32 y0 = band * KVG__CPU_ENCODE_ROWS, y1 = KVG_MIN(y0 + KVG__CPU_ENCODE_ROWS, j->h);
+    for (kvg_u32 y = y0; y < y1; y++)
+    {
+        for (kvg_u32 x = 0; x < j->w; x++)
+        {
+            const float * const s = &cpu->target[((kvg_size)(j->vy + y) * cpu->width + j->vx + x) * 4u];
+            koi_f32_4 c = kvg__encode_pixel(koi_f32_4_make(s[0], s[1], s[2], s[3]), j->encoding, x, y, bytes ? 255.0f : 0.0f, store_srgb ? 1u : 0u);
+            if (store_srgb)
+            {
+                c = koi_f32_4_make(kvg__encode_channel(c.x, kvg_encoding_srgb), kvg__encode_channel(c.y, kvg_encoding_srgb), kvg__encode_channel(c.z, kvg_encoding_srgb), c.w);
+            }
+            const float v[4] = { c.x, c.y, c.z, c.w };
+            kvg_u8 * const at = j->base + (kvg_size)y * j->stride + (kvg_size)x * j->texel;
+            if (bytes)
+            {
+                for (int k = 0; k < 4; k++) at[k] = (kvg_u8)(fminf(fmaxf(v[k], 0.0f), 1.0f) * 255.0f + 0.5f);
+            }
+            else if (j->format == kvg_pixel_format_rgba16f) kvg__float_to_halves(v, (kvg_u16 *)at);
+            else KVG_MEMCPY(at, v, sizeof(v));
+        }
+    }
+}
+
 KVG_EXPORT kvg_result kvg_encode(const kvg_texture * const target, const kvg_encoding encoding)
 {
     kvg_api * const api = kvg_get_api();
@@ -43439,29 +43482,12 @@ KVG_EXPORT kvg_result kvg_encode(const kvg_texture * const target, const kvg_enc
         const kvg_size layer_stride = out->layer_stride != 0u ? out->layer_stride : stride * out->height;
         const kvg_u32 w = KVG_MIN(out->width, (kvg_u32)api->viewport.width);
         const kvg_u32 h = KVG_MIN(out->height, (kvg_u32)api->viewport.height);
-        kvg_u8 * const base = (kvg_u8 *)out->pixels + (kvg_size)target->layer * layer_stride;
-        for (kvg_u32 y = 0; y < h; y++)
-        {
-            for (kvg_u32 x = 0; x < w; x++)
-            {
-                const float * const s = &cpu->target[((kvg_size)(vy + y) * cpu->width + vx + x) * 4u];
-                // an rgba8_srgb destination encodes as it's written, as an _SRGB texture does
-                const kvg_bool store_srgb = out->format == kvg_pixel_format_rgba8_srgb;
-                koi_f32_4 c = kvg__encode_pixel(koi_f32_4_make(s[0], s[1], s[2], s[3]), encoding, x, y, bytes ? 255.0f : 0.0f, store_srgb ? 1u : 0u);
-                if (store_srgb)
-                {
-                    c = koi_f32_4_make(kvg__encode_channel(c.x, kvg_encoding_srgb), kvg__encode_channel(c.y, kvg_encoding_srgb), kvg__encode_channel(c.z, kvg_encoding_srgb), c.w);
-                }
-                const float v[4] = { c.x, c.y, c.z, c.w };
-                kvg_u8 * const at = base + (kvg_size)y * stride + (kvg_size)x * texel;
-                if (bytes)
-                {
-                    for (int k = 0; k < 4; k++) at[k] = (kvg_u8)(fminf(fmaxf(v[k], 0.0f), 1.0f) * 255.0f + 0.5f);
-                }
-                else if (out->format == kvg_pixel_format_rgba16f) kvg__float_to_halves(v, (kvg_u16 *)at);
-                else KVG_MEMCPY(at, v, sizeof(v));
-            }
-        }
+        // (in bands of rows, on the CPU's jobs)
+        kvg__cpu_encode_job job = {
+            .cpu = cpu, .base = (kvg_u8 *)out->pixels + (kvg_size)target->layer * layer_stride, .stride = stride, .texel = texel,
+            .format = out->format, .encoding = encoding, .vx = vx, .vy = vy, .w = w, .h = h,
+        };
+        kvg__cpu_run(cpu, kvg__cpu_encode_rows, &job, (h + KVG__CPU_ENCODE_ROWS - 1u) / KVG__CPU_ENCODE_ROWS);
         return kvg_ok;
     }
 

@@ -1107,9 +1107,9 @@ static void test_textarea_wrapped(void)
     update(NULL);
     const float most = e->lines[5].top + e->lines[5].height - 48.0f;
     TEST_ASSERT_FLOAT_WITHIN(0.01f, most, e->scroll_y);
-    // the wheel up: scrolled up, the caret left where it is
+    // the wheel up (positive, as GLFW's): scrolled up, the caret left where it is
     const layz_bounds b = kui_bounds(ui, el);
-    layz_input in = { .mouse = { b.min.x + 20.0f, b.min.y + 20.0f }, .wheel = { 0.0f, -30.0f } };
+    layz_input in = { .mouse = { b.min.x + 20.0f, b.min.y + 20.0f }, .wheel = { 0.0f, 30.0f } };
     update(&in);
     in.wheel.y = 0.0f;
     update(&in);

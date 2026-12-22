@@ -328,6 +328,11 @@ KUI_EXPORT kui_result kui_add_rule(kui * ui, const char * selector, const kui_de
 // next update (an element destroyed or removed is gone at once).
 KUI_EXPORT kui_result kui_update(kui * ui, const layz_input * input, float dt, float width, float height);
 KUI_EXPORT kui_result kui_draw(kui * ui);
+// what kui_draw would draw (after kui_update): a hash of it (the same: no
+// need to draw again), and where (kui's elements' bounds, their shadows'
+// too; the root's own only where it draws: a background, border or shadow)
+KUI_EXPORT kvg_u64 kui_draw_hash(const kui * ui);
+KUI_EXPORT layz_bounds kui_draw_bounds(const kui * ui);
 // how many elements are mid-transition (frames still to draw if some are)
 KUI_EXPORT kvg_u32 kui_animating(const kui * ui);
 // kui's animations' api (animz.h): the app's own tweens and graphs, on
@@ -396,6 +401,9 @@ KUI_EXPORT kvg_u64 kui_hash(const char * s);
 // state now.
 KUI_EXPORT kvg_u32 kui_happened(const kui * ui, kui_el el);
 KUI_EXPORT int kui_clicked(const kui * ui, kui_el el);
+// the element under a point (laid out at the last update; a scroller for
+// its scrollbar; the root where nothing else is)
+KUI_EXPORT kui_el kui_hit(const kui * ui, float x, float y);
 KUI_EXPORT kvg_bool kui_hovered(const kui * ui, kui_el el);
 KUI_EXPORT kvg_bool kui_active(const kui * ui, kui_el el);
 KUI_EXPORT kvg_bool kui_focused(const kui * ui, kui_el el);
@@ -529,6 +537,8 @@ typedef struct kui__element
     float shaped_size, shaped_weight;
     kvg_bool shaped_italic;
     kvg_u32 shaped_decoration;
+    // its text shaped or flowed again (kui_draw_hash's)
+    kvg_u32 shape_gen;
     kui_decl * inline_decls;
     kvg_u32 inline_n;
     kui__style style;
@@ -2768,6 +2778,15 @@ static kvg_bool kui__state_is(const kui * const ui, const kui_el el, const kvg_u
     return e != NULL && (e->state & bit) != 0u;
 }
 
+static kui__element * kui__element_of(layz_node * node);
+
+KUI_EXPORT kui_el kui_hit(const kui * const ui, const float x, const float y)
+{
+    if (ui == NULL || ui->root == NULL) return 0u;
+    layz_node * const n = layz_hit(&ui->root->node, (layz_point){ x, y });
+    return n != NULL ? kui__handle(ui, kui__element_of(n)) : kui__handle(ui, ui->root);
+}
+
 KUI_EXPORT kvg_bool kui_hovered(const kui * const ui, const kui_el el) { return kui__state_is(ui, el, KUI__HOVER); }
 KUI_EXPORT kvg_bool kui_active(const kui * const ui, const kui_el el) { return kui__state_is(ui, el, KUI__ACTIVE); }
 KUI_EXPORT kvg_bool kui_focused(const kui * const ui, const kui_el el) { return kui__state_is(ui, el, KUI__FOCUS); }
@@ -2900,6 +2919,7 @@ static void kui__flow(kui * const ui, kui__element * const e, const kvg_bool pla
 {
     scripz_text ** const shaped = placeholder ? &e->placeholder_shaped : &e->shaped;
     scripz_size * const capacity = placeholder ? &e->placeholder_capacity : &e->text_capacity;
+    e->shape_gen++;
     for (int tries = 0; *shaped != NULL && tries < 12; tries++)
     {
         // (any failure: out of room, as it's reported or not)
@@ -2947,6 +2967,7 @@ static kui_result kui__shape(kui * const ui, kui__element * const e)
     e->shaped_weight = e->style.font_weight;
     e->text_dirty = kvg_false;
     e->carets_dirty = kvg_true;
+    e->shape_gen++;
     return kui_ok;
 }
 
@@ -3408,7 +3429,8 @@ static void kui__input_event(kui * const ui, kui__element * const e, const layz_
             e->reveal = kvg_true;
             return;
         case layz_event_scroll:
-            if (multiline) e->scroll_y += event->delta.y;
+            // (layz's scroll: content moved up is negative, as its scrollers')
+            if (multiline) e->scroll_y -= event->delta.y;
             return;
         case layz_event_click:
         case layz_event_tap:
@@ -4128,6 +4150,103 @@ static void kui__draw_bar(const kui__element * const e)
     const layz_bounds inset = { { thumb.min.x + dx + 2.0f, thumb.min.y + dy + 2.0f }, { thumb.max.x + dx - 2.0f, thumb.max.y + dy - 2.0f } };
     const float r[4] = { 3.0f, 3.0f, 3.0f, 3.0f };
     kui__fill_rounded(inset, r, kui__faded(e->shown.scrollbar_color, e->alpha));
+}
+
+static kvg_u64 kui__mix(kvg_u64 h, const void * const p, const kvg_size n)
+{
+    const unsigned char * const b = (const unsigned char *)p;
+    for (kvg_size i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+#define KUI__MIX(h, v) ((h) = kui__mix((h), &(v), sizeof(v)))
+
+KUI_EXPORT kvg_u64 kui_draw_hash(const kui * const ui)
+{
+    if (ui == NULL) return 0u;
+    kvg_u64 h = 0xcbf29ce484222325ull;
+    layz_iter it;
+    layz_iter_init(&it, &ui->root->node);
+    for (layz_node * n; (n = layz_iter_next(&it)) != NULL;)
+    {
+        const kui__element * const e = kui__element_of(n);
+        const kui__style * const s = &e->shown;
+        const kvg_bool bar = n->vtable == &kui__bar_kind;
+        KUI__MIX(h, e);
+        KUI__MIX(h, bar);
+        if (bar)
+        {
+            const layz_bounds thumb = layz_scrollbar_thumb(n);
+            KUI__MIX(h, thumb);
+            KUI__MIX(h, n->visible);
+            KUI__MIX(h, e->shown.scrollbar_color);
+            continue;
+        }
+        KUI__MIX(h, e->drawn);
+        KUI__MIX(h, e->drawn_visible);
+        KUI__MIX(h, e->alpha);
+        KUI__MIX(h, s->background);
+        KUI__MIX(h, s->color);
+        KUI__MIX(h, s->border_color);
+        KUI__MIX(h, s->border_width);
+        KUI__MIX(h, s->radii);
+        KUI__MIX(h, s->shadow);
+        KUI__MIX(h, s->shadow_color);
+        KUI__MIX(h, s->text_align);
+        KUI__MIX(h, n->padding);
+        KUI__MIX(h, n->vtable);
+        KUI__MIX(h, e->shaped);
+        KUI__MIX(h, e->shape_gen);
+        if (n->vtable == &kui__input_kind)
+        {
+            // (its caret and selection, scrolled, its caret's blink)
+            const kvg_bool focused = (e->state & KUI__FOCUS) != 0u;
+            const kvg_bool on = focused && e->blink - (float)(int)e->blink < 0.5f;
+            KUI__MIX(h, focused);
+            KUI__MIX(h, on);
+            KUI__MIX(h, e->caret);
+            KUI__MIX(h, e->anchor);
+            KUI__MIX(h, e->scroll_x);
+            KUI__MIX(h, e->scroll_y);
+            KUI__MIX(h, e->placeholder_shaped);
+            KUI__MIX(h, s->caret_color);
+            KUI__MIX(h, s->selection_color);
+            KUI__MIX(h, s->placeholder_color);
+        }
+    }
+    return h;
+}
+
+KUI_EXPORT layz_bounds kui_draw_bounds(const kui * const ui)
+{
+    layz_bounds b = { { 1e30f, 1e30f }, { -1e30f, -1e30f } };
+    if (ui == NULL) return (layz_bounds){ { 0, 0 }, { 0, 0 } };
+    layz_iter it;
+    layz_iter_init(&it, &ui->root->node);
+    for (layz_node * n; (n = layz_iter_next(&it)) != NULL;)
+    {
+        const kui__element * const e = kui__element_of(n);
+        const kui__style * const s = &e->shown;
+        if (n->vtable == &kui__bar_kind) continue;
+        const kvg_bool root = e == ui->root;
+        if (root && !(s->background.c[3] > 0.0f) && !(s->border_width > 0.0f) && !(s->shadow_color.c[3] > 0.0f)) continue;
+        layz_bounds v = e->drawn_visible;
+        if (!(v.max.x > v.min.x) || !(v.max.y > v.min.y)) continue;
+        // (its shadow: offset, and its blur's reach)
+        if (s->shadow_color.c[3] > 0.0f)
+        {
+            const float reach = 1.5f * s->shadow[2] + 1.0f;
+            v.min.x = kui__minf(v.min.x, e->drawn.min.x + s->shadow[0] - reach);
+            v.min.y = kui__minf(v.min.y, e->drawn.min.y + s->shadow[1] - reach);
+            v.max.x = kui__maxf(v.max.x, e->drawn.max.x + s->shadow[0] + reach);
+            v.max.y = kui__maxf(v.max.y, e->drawn.max.y + s->shadow[1] + reach);
+        }
+        b.min.x = kui__minf(b.min.x, v.min.x);
+        b.min.y = kui__minf(b.min.y, v.min.y);
+        b.max.x = kui__maxf(b.max.x, v.max.x);
+        b.max.y = kui__maxf(b.max.y, v.max.y);
+    }
+    if (!(b.max.x > b.min.x)) return (layz_bounds){ { 0, 0 }, { 0, 0 } };
+    return b;
 }
 
 KUI_EXPORT kui_result kui_draw(kui * const ui)
