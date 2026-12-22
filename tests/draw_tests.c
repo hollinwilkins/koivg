@@ -308,7 +308,7 @@ static float * composite(const kvg__bump bump)
     TEST_ASSERT_NOT_NULL(paints);
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_read(api->device.paints, 0, 0, paints, 0));
     // (a view into an upload: its size is the encoder's)
-    const kvg_size coverage_data_size = api->encoder.coverage_data.len * sizeof(koi_u32_4);
+    const kvg_size coverage_data_size = (api->encoder.coverage_data.len + api->encoder.mask_instances.len) * sizeof(koi_u32_4);
     koi_u32_4 * const coverage_data = read_back(b->coverage_data, coverage_data_size);
 
     // the ramps as the fragment shader reads them
@@ -1518,6 +1518,77 @@ void test_masks(void)
 
     const kvg_mask unknown = { .mask_id = 77 };
     TEST_ASSERT_EQUAL(kvg_error, kvg_draw_mask(&unknown));
+}
+
+// Upright masks with the same paint share a draw (a run of up to 64): a run
+// splits past 64, ends at another draw, and its instances are clipped one
+// by one (some wholly outside)
+void test_mask_runs(void)
+{
+    kvg_u32 id;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_mask(4, 4, &id));
+    kvg_u8 coverage[16];
+    for (int i = 0; i < 16; i++) coverage[i] = (kvg_u8)(i * 17);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_upload_mask(id, coverage));
+    no_stroke();
+    const kvg_color red = rgba(1.0f, 0.0f, 0.0f, 0.8f);
+    const kvg_color blue = rgba(0.0f, 0.0f, 1.0f, 1.0f);
+    const kvg_color green = rgba(0.0f, 0.8f, 0.2f, 0.9f);
+    const kvg_size draws = api->encoder.draw_tags.len;
+
+    // 70: two runs
+    fill_with(red);
+    record_color(red);
+    record_color(red);
+    for (int i = 0; i < 70; i++)
+    {
+        kvg_transform place;
+        kvg_transform_init_translate(&place, 4.0f + (float)(i % 14) * 13.0f, 4.0f + (float)(i / 14) * 13.0f + 0.25f * (float)(i % 3));
+        // (14 pixels wide, 13 apart: each overlaps the next)
+        kvg_transform_scale(&place, 3.5f, 2.5f);
+        const kvg_mask mask = { .transform = &place, .mask_id = id, .quality = kvg_quality_medium };
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_mask(&mask));
+    }
+    TEST_ASSERT_EQUAL_UINT32(draws + 2u, api->encoder.draw_tags.len);
+
+    // a path between: the masks after it are a run of their own
+    fill_with(blue);
+    record_color(blue);
+    rect_path(20.0f, 20.0f, 60.0f, 40.0f);
+    fill_with(red);
+    record_color(red);
+    for (int i = 0; i < 3; i++)
+    {
+        kvg_transform place;
+        kvg_transform_init_translate(&place, 30.0f + 9.0f * (float)i, 25.0f);
+        kvg_transform_scale(&place, 2.0f, 2.0f);
+        const kvg_mask mask = { .transform = &place, .mask_id = id, .quality = kvg_quality_low };
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_mask(&mask));
+    }
+    TEST_ASSERT_EQUAL_UINT32(draws + 4u, api->encoder.draw_tags.len);
+
+    // in a clip: across its edges, and past it
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(200.0f, 40.0f, 70.0f, 50.0f));
+    skip_draw();
+    fill_with(green);
+    record_color(green);
+    for (int i = 0; i < 24; i++)
+    {
+        kvg_transform place;
+        kvg_transform_init_translate(&place, 180.0f + (float)(i % 6) * 19.0f, 30.0f + (float)(i / 6) * 19.0f);
+        kvg_transform_scale(&place, 4.0f, 4.0f);
+        const kvg_mask mask = { .transform = &place, .mask_id = id, .quality = kvg_quality_high };
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_mask(&mask));
+    }
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+    skip_draw();
+    TEST_ASSERT_EQUAL_UINT32(draws + 7u, api->encoder.draw_tags.len);
+
+    float * const masks = read_masks();
+    float * const pixels = draw_and_check();
+    host.masks = NULL;
+    free(pixels);
+    free(masks);
 }
 
 static void wind_square(windz_api * const sapi, const float x0, const float y0, const float x1, const float y1)
@@ -3251,6 +3322,7 @@ static void run_coarse_tests(void)
     RUN_TEST(test_shape_helpers);
     RUN_TEST(test_blurs);
     RUN_TEST(test_masks);
+    RUN_TEST(test_mask_runs);
     RUN_TEST(test_winds);
     RUN_TEST(test_wind_star);
     RUN_TEST(test_mix_modes);
@@ -3301,6 +3373,7 @@ int main(void)
         RUN_TEST(test_shape_helpers);
         RUN_TEST(test_blurs);
         RUN_TEST(test_masks);
+        RUN_TEST(test_mask_runs);
         RUN_TEST(test_winds);
         RUN_TEST(test_wind_star);
         RUN_TEST(test_mix_modes);

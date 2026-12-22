@@ -43,6 +43,7 @@ static kvg_u32 reference_data_size(const kvg_u32 kind)
         case kvg__coverage_tag_mask: return 4;
         case kvg__coverage_tag_wind: return 6;
         case kvg__coverage_tag_rectangle: return 4;
+        case kvg__coverage_tag_masks: return 2;
         default: return 0;
     }
 }
