@@ -1228,6 +1228,184 @@ static void test_input_value_and_immediate(void)
     TEST_ASSERT_EQUAL_STRING("xy", kui_get_value(ui, el));
 }
 
+/* ---- selects ---- */
+
+static void click_at(const float x, const float y)
+{
+    layz_input in = { .mouse = { x, y } };
+    update(&in);
+    in.buttons = layz_button_left;
+    update(&in);
+    in.buttons = 0;
+    update(&in);
+}
+
+static kui_el option_of(const kui_el select, const char * const text, const char * const value)
+{
+    const kui_el o = add(select, "option", NULL);
+    kui_set_text(ui, o, text);
+    if (value != NULL) TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_value(ui, o, value));
+    return o;
+}
+
+static void test_select(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui, "select { width: 100px; height: 20px; } option { height: 20px; }"));
+    const kui_el select = add(kui_root(ui), "select", NULL);
+    const kui_el a = option_of(select, "Apple", "a");
+    const kui_el b = option_of(select, "Banana", NULL);
+    const kui_el c = option_of(select, "Cherry", "c");
+    update(NULL);
+    // its first option, the menu shut
+    TEST_ASSERT_EQUAL_STRING("a", kui_get_value(ui, select));
+    TEST_ASSERT_TRUE((kui__get(ui, a)->state & KUI__CHECKED) != 0u);
+    TEST_ASSERT_NOT_NULL(kui__get(ui, select)->picker);
+    TEST_ASSERT_NULL(kui__get(ui, a)->node.parent);
+    TEST_ASSERT_EQUAL_UINT32(a, kui_first_child(ui, select));
+
+    // a click opens it: its options laid out under it
+    click_at(50.0f, 10.0f);
+    TEST_ASSERT_TRUE((kui__get(ui, select)->state & KUI__OPEN) != 0u);
+    TEST_ASSERT_TRUE(kui_focused(ui, select));
+    const layz_bounds sb = kui_bounds(ui, select), cb = kui_bounds(ui, c);
+    TEST_ASSERT_TRUE(cb.min.y > sb.max.y);
+    TEST_ASSERT_TRUE(cb.max.x - cb.min.x >= 100.0f - 10.0f);
+    TEST_ASSERT_EQUAL_UINT32(c, kui_hit(ui, 0.5f * (cb.min.x + cb.max.x), 0.5f * (cb.min.y + cb.max.y)));
+
+    // one clicked: chosen (a change), closed
+    click_at(0.5f * (cb.min.x + cb.max.x), 0.5f * (cb.min.y + cb.max.y));
+    TEST_ASSERT_TRUE(kui_changed(ui, select));
+    TEST_ASSERT_EQUAL_STRING("c", kui_get_value(ui, select));
+    TEST_ASSERT_TRUE((kui__get(ui, select)->state & KUI__OPEN) == 0u);
+    update(NULL);
+    TEST_ASSERT_FALSE(kui_changed(ui, select));
+    TEST_ASSERT_TRUE((kui__get(ui, c)->state & KUI__CHECKED) != 0u);
+    TEST_ASSERT_TRUE((kui__get(ui, a)->state & KUI__CHECKED) == 0u);
+
+    // keys: Up (past a disabled one), Enter opens, Escape closes
+    kui_set_disabled(ui, b, kvg_true);
+    const layz_key up = key_of(KUI_KEY_UP, 0);
+    type_keys(&up, 1);
+    TEST_ASSERT_TRUE(kui_changed(ui, select));
+    TEST_ASSERT_EQUAL_STRING("a", kui_get_value(ui, select));
+    type_keys(&up, 1);
+    TEST_ASSERT_FALSE(kui_changed(ui, select));
+    const layz_key enter = key_of(KUI_KEY_ENTER, 0), escape = key_of(KUI_KEY_ESCAPE, 0);
+    type_keys(&enter, 1);
+    TEST_ASSERT_TRUE((kui__get(ui, select)->state & KUI__OPEN) != 0u);
+    type_keys(&escape, 1);
+    TEST_ASSERT_TRUE((kui__get(ui, select)->state & KUI__OPEN) == 0u);
+
+    // a press outside closes it, unchanged
+    click_at(50.0f, 10.0f);
+    TEST_ASSERT_TRUE((kui__get(ui, select)->state & KUI__OPEN) != 0u);
+    click_at(300.0f, 250.0f);
+    TEST_ASSERT_TRUE((kui__get(ui, select)->state & KUI__OPEN) == 0u);
+    TEST_ASSERT_FALSE(kui_changed(ui, select));
+    TEST_ASSERT_EQUAL_STRING("a", kui_get_value(ui, select));
+
+    // the app's value (an option's text when it has no value)
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_value(ui, select, "Banana"));
+    update(NULL);
+    TEST_ASSERT_EQUAL_STRING("Banana", kui_get_value(ui, select));
+    TEST_ASSERT_TRUE((kui__get(ui, b)->state & KUI__CHECKED) != 0u);
+    TEST_ASSERT_FALSE(kui_changed(ui, select));
+
+    // destroyed with its picker
+    const kvg_u32 picker = kui__handle(ui, kui__get(ui, select)->picker);
+    kui_destroy(ui, select);
+    TEST_ASSERT_NULL(kui__get(ui, picker));
+    update(NULL);
+}
+
+static void test_select_immediate(void)
+{
+    static const char * const labels[] = { "One", "Two", "Three" };
+    kvg_u32 chosen = 1;
+    for (int frame = 0; frame < 2; frame++)
+    {
+        kui_begin(ui, 0);
+        TEST_ASSERT_FALSE(kui_choose(ui, "pick", NULL, labels, 3, &chosen));
+        kui_end(ui);
+        update(NULL);
+    }
+    const kui_el select = kui_first_child(ui, kui_root(ui));
+    TEST_ASSERT_EQUAL_STRING("1", kui_get_value(ui, select));
+    kui_focus(ui, select);
+    update(NULL);
+    const layz_key down = key_of(KUI_KEY_DOWN, 0);
+    type_keys(&down, 1);
+    kui_begin(ui, 0);
+    TEST_ASSERT_TRUE(kui_choose(ui, "pick", NULL, labels, 3, &chosen));
+    kui_end(ui);
+    TEST_ASSERT_EQUAL_UINT32(2u, chosen);
+}
+
+static void test_backdrop_filter(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".a { color: #ff0000; backdrop-filter: blur(8px) hue-rotate(90deg) saturate(150%) grayscale() brightness(1) drop-shadow(2px 3px 4px rgba(0, 0, 0, 0.5)) sepia(0) nope(3); }"
+        ".b { backdrop-filter: blur(4px); }"
+        ".b.off { backdrop-filter: none; }"));
+    const kui_el a = add(kui_root(ui), "box", "a");
+    const kui_el b = add(kui_root(ui), "box", "b");
+    update(NULL);
+    kvg_filter f[KVG_MAX_FILTERS];
+    kui__filter_data data;
+    const layz_bounds box = { { 100, 50 }, { 300, 150 } };
+    TEST_ASSERT_EQUAL_UINT32(5u, kui__filters(ui, style_of(a)->backdrop, style_of(a)->color, box, f, &data));
+    TEST_ASSERT_EQUAL_UINT32(kvg_filter_blur, f[0].kind);
+    TEST_ASSERT_EQUAL_FLOAT(8.0f, f[0].amount);
+    TEST_ASSERT_EQUAL_UINT32(kvg_filter_hue_rotate, f[1].kind);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 1.5707963f, f[1].amount);
+    TEST_ASSERT_EQUAL_UINT32(kvg_filter_saturate, f[2].kind);
+    TEST_ASSERT_EQUAL_FLOAT(1.5f, f[2].amount);
+    TEST_ASSERT_EQUAL_UINT32(kvg_filter_grayscale, f[3].kind);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, f[3].amount);
+    TEST_ASSERT_EQUAL_UINT32(kvg_filter_drop_shadow, f[4].kind);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, f[4].offset.x);
+    TEST_ASSERT_EQUAL_FLOAT(3.0f, f[4].offset.y);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, f[4].amount);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, f[4].color.c[3]);
+    TEST_ASSERT_EQUAL_UINT32(1u, kui__filters(ui, style_of(b)->backdrop, style_of(b)->color, box, f, &data));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_attr(ui, b, "class", "b off"));
+    update(NULL);
+    TEST_ASSERT_NULL(style_of(b)->backdrop);
+
+    // koivg's own: SVG's primitives
+    const char * const svg = "dilate(3px) erode(0) convolve(0 -1 0 -1 5 -1 0 -1 0 bias 0.5 divisor 2 preserve-alpha) convolve(1 2) "
+        "color-matrix(0 1 0 0 0  0 0 1 0 0  1 0 0 0 0  0 0 0 1 0) luminance-to-alpha() "
+        "diffuse-lighting(spot 50% 20px 100 50% 100% 0 focus 4 cone 30deg rgba(255, 200, 100, 1) scale 2) "
+        "specular-lighting(distant 90deg 45deg shininess 20) diffuse-lighting(point 10px 10px) bogus(1)";
+    TEST_ASSERT_EQUAL_UINT32(6u, kui__filters(ui, svg, (kvg_color){0}, box, f, &data));
+    TEST_ASSERT_EQUAL_UINT32(kvg_filter_dilate, f[0].kind);
+    TEST_ASSERT_EQUAL_FLOAT(3.0f, f[0].amount);
+    TEST_ASSERT_EQUAL_UINT32(kvg_filter_convolve, f[1].kind);
+    TEST_ASSERT_EQUAL_UINT32(3u, f[1].convolution->width);
+    TEST_ASSERT_TRUE(f[1].convolution->preserve_alpha);
+    TEST_ASSERT_EQUAL_FLOAT(5.0f, f[1].convolution->kernel[4]);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, f[1].convolution->bias);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, f[1].convolution->divisor);
+    TEST_ASSERT_EQUAL_UINT32(kvg_filter_color_matrix, f[2].kind);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, f[2].matrix[1]);
+    TEST_ASSERT_EQUAL_UINT32(kvg_filter_luminance_to_alpha, f[3].kind);
+    TEST_ASSERT_EQUAL_UINT32(kvg_filter_diffuse_lighting, f[4].kind);
+    const kvg_lighting * const spot = f[4].lighting;
+    TEST_ASSERT_EQUAL_UINT32(kvg_light_spot, spot->light);
+    TEST_ASSERT_EQUAL_FLOAT(200.0f, spot->x);
+    TEST_ASSERT_EQUAL_FLOAT(70.0f, spot->y);
+    TEST_ASSERT_EQUAL_FLOAT(100.0f, spot->z);
+    TEST_ASSERT_EQUAL_FLOAT(150.0f, spot->to_y);
+    TEST_ASSERT_EQUAL_FLOAT(4.0f, spot->spot_exponent);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.5235988f, spot->cone);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, spot->surface_scale);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 200.0f / 255.0f, spot->color.c[1]);
+    TEST_ASSERT_EQUAL_UINT32(kvg_filter_specular_lighting, f[5].kind);
+    TEST_ASSERT_EQUAL_UINT32(kvg_light_distant, f[5].lighting->light);
+    TEST_ASSERT_EQUAL_FLOAT(20.0f, f[5].lighting->specular_exponent);
+    TEST_ASSERT_TRUE(f[4].lighting != f[5].lighting);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1266,5 +1444,8 @@ int main(void)
     RUN_TEST(test_textarea_long);
     RUN_TEST(test_input_mouse_and_scroll);
     RUN_TEST(test_input_value_and_immediate);
+    RUN_TEST(test_backdrop_filter);
+    RUN_TEST(test_select);
+    RUN_TEST(test_select_immediate);
     return UNITY_END();
 }

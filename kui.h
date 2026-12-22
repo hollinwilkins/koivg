@@ -14,11 +14,11 @@ SECURITY
 
 WHAT DOES THIS LIBRARY DO?
     A retained tree of UI elements, like a small DOM: tags with behaviours
-    (box, text, button, scroll, input), ids, classes and state, styled by
-    rules in a small CSS-like language (parsed, or built in C), laid out by
-    layz.h, drawn with koivg, text by scripz. Input (layz_input) goes to the
-    elements under it and their listeners. An immediate-mode API sits on it
-    (here), and JSX components (kuijs.h).
+    (box, text, button, scroll, input, textarea, select), ids, classes and
+    state, styled by rules in a small CSS-like language (parsed, or built
+    in C), laid out by layz.h, drawn with koivg, text by scripz. Input
+    (layz_input) goes to the elements under it and their listeners. An
+    immediate-mode API sits on it (here), and JSX components (kuijs.h).
 
 COMPILING & LINKING
     In one C file, before including this file (with koivg's and hw's
@@ -59,7 +59,7 @@ USING IT
 
 STYLES
     Rules: selectors (a tag, .class, #id, :hover :active :focus :disabled
-    :root, joined by a space (descendant) or > (child), and lists with ,)
+    :root :open (a select's) :checked (its option), joined by a space (descendant) or > (child), and lists with ,)
     and declarations. The cascade: specificity, then order (the default
     sheet first), then an element's inline style (kui_set_style).
     color, font-*, text-decoration and text-align inherit. var(--name)
@@ -84,9 +84,21 @@ STYLES
         border-color, border-radius (1-4: top left, top right, bottom
         right, bottom left, as padding's), border-top-left-radius (and the
         other corners'), box-shadow (<x> <y> <blur> <color> |
-        none), backdrop-filter (blur(<px>) saturate(<n>) brightness(<n>),
-        any of them, or none: what's drawn behind the element, filtered in
-        its rounded box, under its background; a frame has koivg's
+        none), backdrop-filter (none, or filter functions, in order:
+        CSS's blur(<px>), brightness, contrast, grayscale, invert, opacity,
+        saturate, sepia (<n> | <percent>), hue-rotate(<angle>),
+        drop-shadow(<x> <y> [<blur>] [<color>]); and koivg's, SVG's
+        primitives: dilate(<px>), erode(<px>), color-matrix(<20 numbers>),
+        luminance-to-alpha(), convolve(<1, 9 or 25 numbers, a square
+        kernel> [divisor <n>] [bias <n>] [preserve-alpha]),
+        diffuse-lighting(<light> [<color>]
+        [scale <n>] [constant <n>]), specular-lighting (the same, and
+        [shininess <n>]); a light: distant <azimuth> <elevation>, point
+        <x> <y> <z>, or spot <x> <y> <z> <to-x> <to-y> <to-z> [focus <n>]
+        [cone <angle>], x and y from the element's top left (px or
+        percents), z above it: what's drawn behind the element, filtered in
+        its rounded box, under its background, over what's behind it
+        (what it leaves transparent shows that); a frame has koivg's
         max_filter_layers of them), opacity (multiplied into an element's and its children's
         colors), font-size, font-family, font-weight, font-style (normal |
         italic), text-decoration (none | underline | line-through),
@@ -203,7 +215,7 @@ typedef enum kui_prop_enum
     kui_prop_translate_x, kui_prop_translate_y, kui_prop_transition,
     kui_prop_caret_color, kui_prop_selection_color, kui_prop_placeholder_color,
     kui_prop_font_style, kui_prop_text_decoration,
-    kui_prop_backdrop_blur, kui_prop_backdrop_saturate, kui_prop_backdrop_brightness,
+    kui_prop_backdrop_filter,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -265,7 +277,8 @@ KUI_EXPORT kui_result kui_init(kui ** ui, const kui_options * options);
 KUI_EXPORT void kui_deinit(kui * ui);
 
 // the tree: its root (a box filling the area), elements made by tag (box,
-// text, button, scroll, input, textarea, span; any other name a box), put
+// text, button, scroll, input, textarea, select, option, span; any other
+// name a box), put
 // in, moved and taken out. A text of spans (span, b, strong, i, em, u, s;
 // spans in spans too) is rich text: its spans' texts in their styles
 // (color, font-*, text-decoration), one text laid out and wrapped. An
@@ -277,7 +290,16 @@ KUI_EXPORT void kui_deinit(kui * ui);
 // submitting it. A textarea is paragraphs of text wrapped at its width, as
 // an input with Up and Down, Home and End its line's, Enter a newline (with
 // Control or Super submitting), three clicks a paragraph, scrolled (the
-// wheel, and to its caret).
+// wheel, and to its caret). A select is a choice of its options (option
+// elements: text, and a value, kui_set_value's, else their text): the
+// one of its value (kui_set_value; else its first) shown in it, the user's
+// choice (kui_changed) its value. Clicked, or Enter or Space when it's
+// focused, it opens (:open): its options in its picker (an element of its
+// own, styled as picker: select:open > picker shows it), under it (at
+// least as wide), its option :checked. A click on one chooses it; Up and
+// Down choose the one before or after; Escape, a press outside it, or the
+// focus leaving close it. It's as wide as its widest option, its arrow
+// drawn in its right padding.
 KUI_EXPORT kui_el kui_root(const kui * ui);
 KUI_EXPORT kui_el kui_create(kui * ui, const char * tag);
 // el and its children destroyed (out of the tree first)
@@ -297,14 +319,15 @@ KUI_EXPORT kvg_bool kui_has_class(const kui * ui, kui_el el, const char * name);
 KUI_EXPORT kui_result kui_set_text(kui * ui, kui_el el, const char * text);
 // an input's or textarea's: its value (its text: kui_set_text sets it
 // too), as the app sets it (its selection kept where it can be) and as it is
-// now; its placeholder; its selection (codepoints, from anchor to caret)
+// now; a select's (its option's) or an option's; its placeholder; its
+// selection (codepoints, from anchor to caret)
 KUI_EXPORT kui_result kui_set_value(kui * ui, kui_el el, const char * value);
 KUI_EXPORT const char * kui_get_value(const kui * ui, kui_el el);
 KUI_EXPORT kui_result kui_set_placeholder(kui * ui, kui_el el, const char * text);
 KUI_EXPORT kui_result kui_select(kui * ui, kui_el el, kvg_u32 anchor, kvg_u32 caret);
 KUI_EXPORT void kui_selection(const kui * ui, kui_el el, kvg_u32 * anchor, kvg_u32 * caret);
-// whether the user changed an input's value, or pressed Enter in it, in
-// the last update
+// whether the user changed an input's (or a select's) value, or pressed
+// Enter in it, in the last update
 KUI_EXPORT kvg_bool kui_changed(const kui * ui, kui_el el);
 KUI_EXPORT kvg_bool kui_submitted(const kui * ui, kui_el el);
 // the focus moved to el (0: none), at the next update
@@ -376,6 +399,9 @@ KUI_EXPORT int kui_button(kui * ui, const char * key, const char * classes, cons
 KUI_EXPORT kvg_bool kui_text_input(kui * ui, const char * key, const char * classes, char * buffer, kvg_size cap);
 // a textarea of buffer's text, as kui_text_input
 KUI_EXPORT kvg_bool kui_text_area(kui * ui, const char * key, const char * classes, char * buffer, kvg_size cap);
+// a select of labels' options: the user's choice in the last update into
+// chosen (an index; true), else it set from chosen
+KUI_EXPORT kvg_bool kui_choose(kui * ui, const char * key, const char * classes, const char * const * labels, kvg_u32 labels_n, kvg_u32 * chosen);
 // the next element's key's number (a loop's index, a record's id)
 KUI_EXPORT void kui_index(kui * ui, kvg_u32 index);
 // on the element last made (or closed): its handle, inline style, id,
@@ -433,6 +459,9 @@ KUI_EXPORT kvg_bool kui_dragged(const kui * ui, kui_el el, layz_point * delta);
 #define KUI__FOCUS (1u << 2)
 #define KUI__DISABLED (1u << 3)
 #define KUI__ROOT (1u << 4)
+// a select's menu shown; the option it has
+#define KUI__OPEN (1u << 5)
+#define KUI__CHECKED (1u << 6)
 
 // a compound selector (tag, #id, .classes, :states), and how it's joined
 // to the next one left (descendant or child)
@@ -486,8 +515,8 @@ typedef struct kui__style
     float radii[4];
     // its shadow's x, y and blur
     float shadow[3];
-    // its backdrop filter's blur (px), saturation and brightness
-    float backdrop[3];
+    // its backdrop filter's functions (as written; NULL: none)
+    const char * backdrop;
     // opacity: its own (its parents' multiplied in as it's drawn)
     float border_width, opacity, font_size, font_weight;
     // its width's and height's (layz_sizing's): value, min and max, and kind
@@ -593,6 +622,11 @@ typedef struct kui__element
     kvg_u32 breaks_cap, codepoints_cap;
     float blink;
     kvg_u32 changed_update, submitted_update;
+    // an option's value, a select's (its option's: NULL its first), and a
+    // select's menu (its picker: its options laid out in it, out of its
+    // children)
+    char * value;
+    struct kui__element * picker;
     // dragged (by input), and how far in its last update
     kvg_bool draggable;
     layz_point dragged;
@@ -703,7 +737,9 @@ struct kui
     kvg_u32 * matched;
     kvg_u32 matched_cap;
     // tags and keywords' atoms
-    kvg_u32 tag_box, tag_text, tag_button, tag_scroll, tag_input, tag_textarea;
+    kvg_u32 tag_box, tag_text, tag_button, tag_scroll, tag_input, tag_textarea, tag_select, tag_option, tag_picker;
+    // the select whose menu is open
+    kui_el open_select;
     // spans' tags (span, b, strong, i, em, u, s)
     kvg_u32 tag_spans[7];
     // text styles of spans' colors (koivg's: the tags their text carries)
@@ -1193,29 +1229,15 @@ static kvg_bool kui__parse_decl(kui * const ui, const char * name, kvg_size name
     }
     else if (kui__word_is(name, name_n, "backdrop-filter"))
     {
-        // (none, or functions: what's left out is as none)
-        add[0] = (kui_decl){ kui_prop_backdrop_blur, (kui_value){ .unit = kui_unit_px, .number = 0.0f } };
-        add[1] = (kui_decl){ kui_prop_backdrop_saturate, KUI_NUMBER(1) };
-        add[2] = (kui_decl){ kui_prop_backdrop_brightness, KUI_NUMBER(1) };
-        add_n = 3;
-        static const char * const fns[3] = { "blur(", "saturate(", "brightness(" };
-        static const kvg_size fns_n[3] = { 5u, 9u, 11u };
-        for (const char * q = value; q < end; q++)
-        {
-            for (int f = 0; f < 3; f++)
-            {
-                const kvg_size fn = fns_n[f];
-                if ((kvg_size)(end - q) <= fn || KVG_MEMCMP(q, fns[f], fn) != 0) continue;
-                const char * a = q + fn;
-                const char * b = a;
-                while (b < end && *b != ')') b++;
-                while (a < b && *a == ' ') a++;
-                kui_value v;
-                if (kui__value(ui, a, (kvg_size)(b - a), &v) && (v.unit == kui_unit_px || v.unit == kui_unit_number)) add[f].value = v;
-                q = b;
-                break;
-            }
-        }
+        // (its functions read as it's drawn)
+        const char * v = value;
+        kvg_size vn = value_n;
+        while (vn > 0u && kui__space(*v)) v++, vn--;
+        while (vn > 0u && kui__space(v[vn - 1u])) vn--;
+        kui_value var;
+        if (kui__word_is(v, vn, "none")) add[add_n++] = (kui_decl){ kui_prop_backdrop_filter, (kui_value){ .unit = kui_unit_keyword, .keyword = kui_keyword_none } };
+        else if (vn > 6u && kui__strncmp(v, "var(--", 6) == 0 && kui__value(ui, v, vn, &var)) add[add_n++] = (kui_decl){ kui_prop_backdrop_filter, var };
+        else if (vn > 0u) add[add_n++] = (kui_decl){ kui_prop_backdrop_filter, KUI_STRING(kui__atom_string(ui, kui__atom_n(ui, v, vn, kvg_true))) };
     }
     else if (kui__word_is(name, name_n, "box-shadow"))
     {
@@ -1379,6 +1401,8 @@ static kvg_bool kui__parse_selector(kui * const ui, const char * s, const char *
                 else if (kui__word_is(w, wn, "focus")) bit = KUI__FOCUS;
                 else if (kui__word_is(w, wn, "disabled")) bit = KUI__DISABLED;
                 else if (kui__word_is(w, wn, "root")) bit = KUI__ROOT;
+                else if (kui__word_is(w, wn, "open")) bit = KUI__OPEN;
+                else if (kui__word_is(w, wn, "checked")) bit = KUI__CHECKED;
                 else return kvg_false;
                 c->states |= bit;
                 classes++;
@@ -1725,6 +1749,8 @@ static void kui__start_transitions(kui * const ui, kui__element * const e, kui__
     }
 }
 
+static kui__element * kui__next(kui__element * root, kui__element * e, kvg_bool descend);
+
 // what's shown: the style, its transitions' values where they're running;
 // opacities with parents'; sizes into the nodes
 static void kui__animate(kui * const ui)
@@ -1751,9 +1777,13 @@ static void kui__animate(kui * const ui)
         const kui__style * const z = &e->shown;
         e->node.width = (layz_sizing){ .kind = z->size_kind[0], .value = z->size[0][0], .min = z->size[0][1], .max = z->size[0][2] };
         e->node.height = (layz_sizing){ .kind = z->size_kind[1], .value = z->size[1][0], .min = z->size[1][1], .max = z->size[1][2] };
-        if (e->first != NULL) { e = e->first; continue; }
-        while (e != NULL && e != root && e->next == NULL) e = e->parent;
-        e = e != NULL && e != root ? e->next : NULL;
+        if (e->parent != NULL && e->parent->picker == e)
+        {
+            // (a picker at least as wide as its select, as laid out last)
+            const float w = e->parent->node.bounds.max.x - e->parent->node.bounds.min.x;
+            if (w > e->node.width.min) e->node.width.min = w;
+        }
+        e = kui__next(root, e, kvg_true);
     }
 }
 
@@ -1853,9 +1883,7 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     s->shadow[1] = kui__px(&v[kui_prop_shadow_y], 0);
     s->shadow[2] = kui__px(&v[kui_prop_shadow_blur], 0);
     s->shadow_color = v[kui_prop_shadow_color].unit == kui_unit_color ? v[kui_prop_shadow_color].color : clear;
-    s->backdrop[0] = kui__px(&v[kui_prop_backdrop_blur], 0);
-    s->backdrop[1] = kui__px(&v[kui_prop_backdrop_saturate], 1);
-    s->backdrop[2] = kui__px(&v[kui_prop_backdrop_brightness], 1);
+    s->backdrop = v[kui_prop_backdrop_filter].unit == kui_unit_string ? v[kui_prop_backdrop_filter].string : NULL;
     s->opacity = v[kui_prop_opacity].unit == kui_unit_number ? v[kui_prop_opacity].number : 1.0f;
     kui__parse_transition(v[kui_prop_transition].unit == kui_unit_string ? v[kui_prop_transition].string : NULL, s);
     s->font_size = v[kui_prop_font_size].unit != kui_unit_none ? kui__px(&v[kui_prop_font_size], 16) : up != NULL ? up->font_size : 16.0f;
@@ -1909,7 +1937,18 @@ static const char kui__default_sheet[] =
     "textarea { width: 300px; height: 120px; padding: 6px 8px; background: #ffffff; border: 1px #9ca3af; border-radius: 4px; }"
     "textarea:focus { border: 2px #3b82f6; }"
     "b, strong { font-weight: 700; } i, em { font-style: italic; } u { text-decoration: underline; } s { text-decoration: line-through; }"
-    "input:disabled { opacity: 0.5; }";
+    "input:disabled { opacity: 0.5; }"
+    "select { padding: 6px 28px 6px 10px; background: #ffffff; border: 1px #9ca3af; border-radius: 4px; }"
+    "select:focus { border: 2px #3b82f6; }"
+    "select:disabled { opacity: 0.5; }"
+    "picker { display: none; position: absolute; top: calc(100% + 4px); left: 0; z-index: 1000;"
+    " flex-direction: column; padding: 4px; background: #ffffff; border: 1px #9ca3af; border-radius: 6px;"
+    " box-shadow: 0px 4px 12px rgba(0, 0, 0, 0.2); }"
+    "select:open > picker { display: flex; }"
+    "option { width: grow; padding: 4px 8px; border-radius: 4px; }"
+    "option:hover { background: #e5e7eb; }"
+    "option:checked { background: #dbeafe; }"
+    "option:disabled { opacity: 0.5; }";
 
 static kui__element * kui__new(kui * const ui, const kvg_u32 tag);
 static void kui__free_instances(kui * ui, kvg_bool all);
@@ -1975,6 +2014,9 @@ KUI_EXPORT kui_result kui_init(kui ** const out, const kui_options * const optio
     ui->tag_scroll = kui__atom(ui, "scroll");
     ui->tag_input = kui__atom(ui, "input");
     ui->tag_textarea = kui__atom(ui, "textarea");
+    ui->tag_select = kui__atom(ui, "select");
+    ui->tag_option = kui__atom(ui, "option");
+    ui->tag_picker = kui__atom(ui, "picker");
     static const char * const spans[] = { "span", "b", "strong", "i", "em", "u", "s" };
     for (int i = 0; i < 7; i++) ui->tag_spans[i] = kui__atom(ui, spans[i]);
     ui->root = kui__new(ui, ui->tag_box);
@@ -1996,6 +2038,7 @@ static void kui__release(kui * const ui, kui__element * const e)
     kui__free(ui, e->inline_decls);
     kui__free(ui, e->style_text);
     kui__free(ui, e->placeholder);
+    kui__free(ui, e->value);
     kui__free(ui, e->carets);
     kui__free(ui, e->lines);
     kui__free(ui, e->breaks);
@@ -2051,6 +2094,9 @@ static void kui__input_width(const layz_node * node, void * userdata, float * mi
 static float kui__input_height(const layz_node * node, void * userdata, float width);
 static const layz_node_vtable kui__input_kind = { .kind = 4, .measure_width = kui__input_width, .measure_height = kui__input_height, .handle_event = kui__handle_event };
 static const layz_node_vtable kui__bar_kind = { .kind = 3, .handle_event = kui__handle_event };
+static void kui__select_width(const layz_node * node, void * userdata, float * min, float * width);
+static float kui__select_height(const layz_node * node, void * userdata, float width);
+static const layz_node_vtable kui__select_kind = { .kind = 5, .measure_width = kui__select_width, .measure_height = kui__select_height, .handle_event = kui__handle_event };
 
 static kui__element * kui__new(kui * const ui, const kvg_u32 tag)
 {
@@ -2108,6 +2154,14 @@ static void kui__destroy(kui * const ui, kui__element * const e)
     // (out of layz's tree too: drawn without it till the next update)
     layz_remove(&e->node);
     while (e->first != NULL) kui__destroy(ui, e->first);
+    if (e->picker != NULL)
+    {
+        // (its picker isn't among its children)
+        kui__element * const picker = e->picker;
+        e->picker = NULL;
+        picker->parent = NULL;
+        kui__destroy(ui, picker);
+    }
     kui__release(ui, e);
     const kvg_u32 generation = e->generation;
     const kvg_u32 slot = (kvg_u32)(e - ui->elements) + 1u;
@@ -2262,15 +2316,50 @@ KUI_EXPORT kui_result kui_set_text(kui * const ui, const kui_el el, const char *
     return kui_ok;
 }
 
+// an option's value (its text if it has none)
+static const char * kui__option_value(const kui__element * const o)
+{
+    return o->value != NULL ? o->value : o->text != NULL ? o->text : "";
+}
+
+// a select's option: the one of its value, else its first
+static kui__element * kui__chosen(const kui * const ui, const kui__element * const select)
+{
+    kui__element * first = NULL;
+    for (kui__element * c = select->first; c != NULL; c = c->next)
+    {
+        if (c->tag != ui->tag_option) continue;
+        if (select->value != NULL && kui__strcmp(kui__option_value(c), select->value) == 0) return c;
+        if (first == NULL) first = c;
+    }
+    return first;
+}
+
 KUI_EXPORT kui_result kui_set_value(kui * const ui, const kui_el el, const char * const value)
 {
-    return kui_set_text(ui, el, value != NULL ? value : "");
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL) return kui_error;
+    if (e->tag != ui->tag_select && e->tag != ui->tag_option) return kui_set_text(ui, el, value != NULL ? value : "");
+    if (value == NULL ? e->value == NULL : e->value != NULL && kui__strcmp(value, e->value) == 0) return kui_ok;
+    kui__free(ui, e->value);
+    e->value = value != NULL ? kui__strndup(ui, value, KVG_STRLEN(value)) : NULL;
+    // (a select's options checked again; an option's select's)
+    kui__dirty(e);
+    if (e->tag == ui->tag_option && e->parent != NULL) kui__dirty(e->parent);
+    return value != NULL && e->value == NULL ? kui_alloc : kui_ok;
 }
 
 KUI_EXPORT const char * kui_get_value(const kui * const ui, const kui_el el)
 {
     const kui__element * const e = kui__get(ui, el);
-    return e != NULL && e->text != NULL ? e->text : "";
+    if (e == NULL) return "";
+    if (e->tag == ui->tag_option) return kui__option_value(e);
+    if (e->tag == ui->tag_select)
+    {
+        const kui__element * const c = kui__chosen(ui, e);
+        return c != NULL ? kui__option_value(c) : "";
+    }
+    return e->text != NULL ? e->text : "";
 }
 
 KUI_EXPORT kui_result kui_set_placeholder(kui * const ui, const kui_el el, const char * const text)
@@ -2763,6 +2852,32 @@ KUI_EXPORT kvg_bool kui_text_area(kui * const ui, const char * const key, const 
     return kui__text_edit(ui, "textarea", key, classes, buffer, cap);
 }
 
+KUI_EXPORT kvg_bool kui_choose(kui * const ui, const char * const key, const char * const classes, const char * const * const labels, const kvg_u32 labels_n, kvg_u32 * const chosen)
+{
+    const kui_el el = kui_open(ui, "select", key, classes);
+    if (el == 0u) return kvg_false;
+    for (kvg_u32 i = 0; i < labels_n; i++)
+    {
+        kui_index(ui, i);
+        const kui_el o = kui_leaf(ui, "option", "option", NULL);
+        if (o == 0u) continue;
+        kui_set_text(ui, o, labels[i]);
+        kui_set_value(ui, o, kui_fmt(ui, "%u", i));
+    }
+    kui_close(ui);
+    if (chosen == NULL) return kvg_false;
+    if (kui_changed(ui, el))
+    {
+        const char * v = kui_get_value(ui, el);
+        kvg_u32 i = 0;
+        for (; *v >= '0' && *v <= '9'; v++) i = 10u * i + (kvg_u32)(*v - '0');
+        *chosen = i;
+        return kvg_true;
+    }
+    kui_set_value(ui, el, kui_fmt(ui, "%u", *chosen));
+    return kvg_false;
+}
+
 KUI_EXPORT void kui_index(kui * const ui, const kvg_u32 index)
 {
     if (ui == NULL) return;
@@ -3027,6 +3142,34 @@ static float kui__text_height(const layz_node * const n, void * const userdata, 
     // (at its natural width, unwrapped: scripz wraps a hair before it)
     kui__flow(ui, e, kvg_false, width >= e->natural ? 1.0e6f : width);
     if (e->shaped != NULL) scripz_text_measure(e->shaped, &w, &h);
+    return h;
+}
+
+// a select: its widest option's text, as tall as its option's
+static void kui__select_width(const layz_node * const n, void * const userdata, float * const min, float * const width)
+{
+    kui * const ui = (kui *)userdata;
+    const kui__element * const e = (const kui__element *)n;
+    *min = *width = 0.0f;
+    for (kui__element * c = e->first; c != NULL; c = c->next)
+    {
+        if (c->tag != ui->tag_option || c->shaped == NULL || c->style.hidden) continue;
+        float m, w;
+        kui__text_width(&c->node, ui, &m, &w);
+        if (w > *width) *width = w;
+    }
+    *min = *width;
+}
+
+static float kui__select_height(const layz_node * const n, void * const userdata, const float width)
+{
+    kui * const ui = (kui *)userdata;
+    kui__element * const c = kui__chosen(ui, (const kui__element *)n);
+    (void)width;
+    if (c == NULL || c->shaped == NULL) return 0.0f;
+    float w = 0.0f, h = 0.0f;
+    kui__flow(ui, c, kvg_false, 1.0e6f);
+    scripz_text_measure(c->shaped, &w, &h);
     return h;
 }
 
@@ -3626,6 +3769,86 @@ static kui__element * kui__element_of(layz_node * const node)
     return (kui__element *)node;
 }
 
+// a select's menu opened or closed (one open at once)
+static void kui__open_select(kui * const ui, kui__element * const e, const kvg_bool open)
+{
+    const kui_el h = kui__handle(ui, e);
+    if (open)
+    {
+        kui__element * const other = kui__get(ui, ui->open_select);
+        if (other != NULL && other != e) kui__set_state(other, KUI__OPEN, kvg_false);
+        ui->open_select = h;
+    }
+    else if (ui->open_select == h) ui->open_select = 0u;
+    kui__set_state(e, KUI__OPEN, open);
+}
+
+// the user's choice of a select's option (a change, if it is one)
+static void kui__choose_option(kui * const ui, kui__element * const e, const kui__element * const o)
+{
+    if (o == NULL || (o->state & KUI__DISABLED) != 0u || o == kui__chosen(ui, e)) return;
+    const char * const v = kui__option_value(o);
+    char * const copy = kui__strndup(ui, v, KVG_STRLEN(v));
+    if (copy == NULL) return;
+    kui__free(ui, e->value);
+    e->value = copy;
+    e->changed_update = ui->updates;
+    kui__dirty(e);
+}
+
+// a select's: a click on it opens or closes it, on an option chooses it;
+// Enter or Space opens or closes it, Escape closes it, Up and Down choose
+// the option before or after; it closes as it loses the focus
+static void kui__select_event(kui * const ui, kui__element * const e, const layz_event * const event)
+{
+    switch (event->kind)
+    {
+        case layz_event_click:
+        case layz_event_tap:
+        {
+            kui__element * c = event->target != NULL ? kui__element_of(event->target) : NULL;
+            while (c != NULL && c != e && c->parent != e) c = c->parent;
+            if (c == e) kui__open_select(ui, e, (e->state & KUI__OPEN) == 0u);
+            else if (c != NULL && c != e->picker && c->tag == ui->tag_option && (c->state & KUI__DISABLED) == 0u)
+            {
+                kui__choose_option(ui, e, c);
+                kui__open_select(ui, e, kvg_false);
+            }
+            break;
+        }
+        case layz_event_key:
+        {
+            if (event->action == layz_key_release) break;
+            if (event->key == KUI_KEY_ENTER || event->key == KUI_KEY_SPACE) kui__open_select(ui, e, (e->state & KUI__OPEN) == 0u);
+            else if (event->key == KUI_KEY_ESCAPE) kui__open_select(ui, e, kvg_false);
+            else if (event->key == KUI_KEY_UP || event->key == KUI_KEY_DOWN)
+            {
+                const kvg_bool down = event->key == KUI_KEY_DOWN;
+                const kui__element * const at = kui__chosen(ui, e);
+                const kui__element * c = at == NULL ? (down ? e->first : NULL) : down ? at->next : at->prev;
+                while (c != NULL && (c->tag != ui->tag_option || (c->state & KUI__DISABLED) != 0u)) c = down ? c->next : c->prev;
+                kui__choose_option(ui, e, c);
+            }
+            break;
+        }
+        case layz_event_blur: kui__open_select(ui, e, kvg_false); break;
+        default: break;
+    }
+}
+
+// a press outside the open select's menu closes it
+static void kui__close_outside(kui * const ui, layz_node * const target)
+{
+    kui__element * const open = kui__get(ui, ui->open_select);
+    if (open == NULL)
+    {
+        ui->open_select = 0u;
+        return;
+    }
+    for (const kui__element * a = target != NULL ? kui__element_of(target) : NULL; a != NULL; a = a->parent) if (a == open) return;
+    kui__open_select(ui, open, kvg_false);
+}
+
 static void kui__handle_event(layz_node * const node, void * const userdata, const layz_event * const event)
 {
     kui * const ui = (kui *)userdata;
@@ -3654,6 +3877,8 @@ static void kui__handle_event(layz_node * const node, void * const userdata, con
     }
     if ((e->state & KUI__DISABLED) != 0u && event->kind != layz_event_enter && event->kind != layz_event_leave) return;
     if (kui__editable(ui, e) && node->vtable == &kui__input_kind) kui__input_event(ui, e, event);
+    if (node->vtable == &kui__select_kind) kui__select_event(ui, e, event);
+    if (e == ui->root && (event->kind == layz_event_press || event->kind == layz_event_tap)) kui__close_outside(ui, event->target);
     // a button: Enter or Space a click
     const kvg_bool key_click = event->kind == layz_event_key && e->tag == ui->tag_button && event->action == layz_key_press &&
         (event->key == 257u || event->key == 32u || event->key == 13u);
@@ -3746,25 +3971,60 @@ static kui_result kui__prepare(kui * const ui)
             const kui_result r = kui__shape(ui, e);
             if (r != kui_ok) return r;
         }
-        node->vtable = input ? &kui__input_kind : (e->text != NULL || rich) && e->shaped != NULL ? &kui__text_kind : &kui__box_kind;
+        const kvg_bool select = e->tag == ui->tag_select;
+        node->vtable = input ? &kui__input_kind : select ? &kui__select_kind :
+            (e->text != NULL || rich) && e->shaped != NULL ? &kui__text_kind : &kui__box_kind;
         node->events = layz_events_hover | layz_events_click | layz_events_tap;
-        if (e->tag == ui->tag_button) node->events |= layz_events_focus | layz_events_key;
+        if (e->tag == ui->tag_button || select) node->events |= layz_events_focus | layz_events_key;
         if (input) node->events |= layz_events_focus | layz_events_key | layz_events_drag;
         if (kui__multiline(ui, e)) node->events |= layz_events_scroll;
         if (e->style.scrolls) node->events |= layz_events_scroll;
         if (e->draggable) node->events |= layz_events_drag;
         node->first_child = node->last_child = NULL;
+        // (a select's children in its picker, its option checked)
+        layz_node * into = node;
+        kui__element * const picker = select ? e->picker != NULL ? e->picker : (e->picker = kui__new(ui, ui->tag_picker)) : NULL;
+        if (select)
+        {
+            if (picker == NULL) return kui_alloc;
+            picker->parent = e;
+            if (restyle || picker->dirty)
+            {
+                const kui_result r = kui__restyle(ui, picker);
+                if (r != kui_ok) return r;
+            }
+            picker->dirty = kvg_false;
+            picker->node.vtable = &kui__box_kind;
+            picker->node.events = layz_events_hover | layz_events_click | layz_events_tap;
+            picker->node.first_child = picker->node.last_child = NULL;
+            const kui__element * const chosen = kui__chosen(ui, e);
+            for (kui__element * c = e->first; c != NULL; c = c->next) kui__set_state(c, KUI__CHECKED, c == chosen);
+            into = &picker->node;
+        }
         for (kui__element * c = rich ? NULL : e->first; c != NULL; c = c->next)
         {
             if (c->dirty || restyle) c->dirty = kvg_true;
+            if (select && picker->style.hidden)
+            {
+                // (a shut select's options: not laid out)
+                c->node.parent = c->node.next = c->node.prev = NULL;
+                continue;
+            }
             if (c->style.hidden && !c->dirty) continue;
-            c->node.parent = node;
+            c->node.parent = into;
             c->node.next = NULL;
-            c->node.prev = node->last_child;
-            if (node->last_child != NULL) node->last_child->next = &c->node;
-            else node->first_child = &c->node;
-            node->last_child = &c->node;
+            c->node.prev = into->last_child;
+            if (into->last_child != NULL) into->last_child->next = &c->node;
+            else into->first_child = &c->node;
+            into->last_child = &c->node;
         }
+        if (select && !picker->style.hidden)
+        {
+            picker->node.parent = node;
+            picker->node.next = picker->node.prev = NULL;
+            node->first_child = node->last_child = &picker->node;
+        }
+        else if (select) picker->node.parent = picker->node.next = picker->node.prev = NULL;
         if (e->style.scrolls)
         {
             layz_node * const bar = &e->bar;
@@ -3793,7 +4053,7 @@ static kui_result kui__prepare(kui * const ui)
     // hidden elements restyled (they may show) but left out: unlink them
     for (kui__element * p = root; p != NULL;)
     {
-        for (layz_node * c = p->node.first_child; c != NULL;)
+        for (layz_node * c = (p->picker != NULL ? &p->picker->node : &p->node)->first_child; c != NULL;)
         {
             layz_node * const next = c->next;
             if (c->vtable != &kui__bar_kind && kui__element_of(c)->style.hidden) layz_remove(c);
@@ -3809,9 +4069,19 @@ static kui_result kui__prepare(kui * const ui)
 static float kui__maxf(const float a, const float b) { return a > b ? a : b; }
 static float kui__minf(const float a, const float b) { return a < b ? a : b; }
 
+// the element e's laid out in: its parent (a select's children: its picker)
+static kui__element * kui__laid_parent(const kui__element * const e)
+{
+    kui__element * const p = e->parent;
+    return p != NULL && p->picker != NULL && p->picker != e ? p->picker : p;
+}
+
 // the next element after e (pre-order), its children too if descend
 static kui__element * kui__next(kui__element * const root, kui__element * e, const kvg_bool descend)
 {
+    // (a select's picker first: its options inside it, as they're laid out)
+    if (descend && e->picker != NULL) return e->picker;
+    if (descend && e->parent != NULL && e->parent->picker == e && e->parent->first != NULL) return e->parent->first;
     if (descend && e->first != NULL) return e->first;
     while (e != NULL && e != root && e->next == NULL) e = e->parent;
     return e != NULL && e != root ? e->next : NULL;
@@ -3847,7 +4117,7 @@ static kvg_bool kui__animate_layout(kui * const ui, const animz_u64 dt, const kv
             continue;
         }
         const layz_bounds b = e->node.bounds;
-        const kui__element * const p = e->parent;
+        const kui__element * const p = kui__laid_parent(e);
         const float target[4] = {
             p != NULL ? b.min.x - p->node.bounds.min.x - p->node.scroll.x : b.min.x,
             p != NULL ? b.min.y - p->node.bounds.min.y - p->node.scroll.y : b.min.y,
@@ -3919,7 +4189,7 @@ static void kui__place_drawn(kui * const ui)
             continue;
         }
         const layz_bounds b = e->node.bounds;
-        const kui__element * const p = e->parent;
+        const kui__element * const p = kui__laid_parent(e);
         layz_point at = b.min;
         layz_bounds clip = all;
         if (p != NULL)
@@ -4117,6 +4387,197 @@ static void kui__draw_input(kui * const ui, kui__element * const e, const layz_b
     kvg_pop_clip();
 }
 
+// an angle (deg, rad, grad, turn; 0 bare) in radians
+static kvg_bool kui__angle(const char * const s, const kvg_size n, float * const out)
+{
+    const char * after;
+    const float x = kui__number(s, s + n, &after);
+    if (after == NULL) return kvg_false;
+    const kvg_size rest = (kvg_size)(s + n - after);
+    const float pi = 3.14159265f;
+    if (kui__word_is(after, rest, "deg") || (rest == 0u && x == 0.0f)) *out = x * pi / 180.0f;
+    else if (kui__word_is(after, rest, "rad")) *out = x;
+    else if (kui__word_is(after, rest, "grad")) *out = x * pi / 200.0f;
+    else if (kui__word_is(after, rest, "turn")) *out = x * 2.0f * pi;
+    else return kvg_false;
+    return kvg_true;
+}
+
+// what kui__filters' filters point to: kernels and matrices, lights
+typedef struct kui__filter_data
+{
+    float numbers[KVG_MAX_FILTERS][KVG_MAX_KERNEL * KVG_MAX_KERNEL];
+    kvg_convolution convolutions[KVG_MAX_FILTERS];
+    kvg_lighting lights[KVG_MAX_FILTERS];
+} kui__filter_data;
+
+#define KUI__MAX_FILTER_ARGS 32u
+
+// A filter list, in order (at most KVG_MAX_FILTERS; functions it can't
+// read left out, and those that change nothing): CSS's blur(<px>),
+// brightness, contrast, grayscale, invert, opacity, saturate, sepia (<n> or
+// <percent>), hue-rotate(<angle>), drop-shadow(<x> <y> [<blur>] [<color>]);
+// and kui's, koivg's (SVG's primitives): dilate(<px>), erode(<px>),
+// color-matrix(<20 numbers>), luminance-to-alpha(), convolve(<1, 9 or 25
+// numbers: a square kernel> [divisor <n>] [bias <n>] [preserve-alpha]),
+// diffuse-lighting and
+// specular-lighting(<light> [<color>] [scale <n>] [constant <n>]
+// [shininess <n>]), the light: distant <azimuth> <elevation> (angles),
+// point <x> <y> <z>, or spot <x> <y> <z> <to-x> <to-y> <to-z> [focus <n>]
+// [cone <angle>]; x and y from box's top left (px, or percents of it), z
+// above it (px). data holds what they point to.
+static kvg_size kui__filters(kui * const ui, const char * const text, const kvg_color color, const layz_bounds box,
+    kvg_filter * const out, kui__filter_data * const data)
+{
+    static const struct { const char * name; kvg_filter_kind kind; float amount; } fns[] = {
+        { "blur", kvg_filter_blur, 0 }, { "brightness", kvg_filter_brightness, 1 }, { "contrast", kvg_filter_contrast, 1 },
+        { "grayscale", kvg_filter_grayscale, 1 }, { "invert", kvg_filter_invert, 1 }, { "opacity", kvg_filter_opacity, 1 },
+        { "saturate", kvg_filter_saturate, 1 }, { "sepia", kvg_filter_sepia, 1 }, { "hue-rotate", kvg_filter_hue_rotate, 0 },
+        { "drop-shadow", kvg_filter_drop_shadow, 0 }, { "dilate", kvg_filter_dilate, 0 }, { "erode", kvg_filter_erode, 0 },
+        { "color-matrix", kvg_filter_color_matrix, 0 }, { "luminance-to-alpha", kvg_filter_luminance_to_alpha, 0 },
+        { "convolve", kvg_filter_convolve, 0 }, { "diffuse-lighting", kvg_filter_diffuse_lighting, 0 },
+        { "specular-lighting", kvg_filter_specular_lighting, 0 },
+    };
+    if (text == NULL) return 0;
+    kvg_size n = 0;
+    const char * p = text, * const end = text + KVG_STRLEN(text), * t;
+    kvg_size tn;
+    while (n < KVG_MAX_FILTERS && kui__token(&p, end, &t, &tn))
+    {
+        const char * open = t;
+        while (open < t + tn && *open != '(') open++;
+        if (open == t + tn || t[tn - 1u] != ')') continue;
+        kvg_size f = 0;
+        while (f < sizeof(fns) / sizeof(fns[0]) && !kui__word_is(t, (kvg_size)(open - t), fns[f].name)) f++;
+        if (f == sizeof(fns) / sizeof(fns[0])) continue;
+        // its arguments: tokens, and their values (if they're values)
+        const char * arg[KUI__MAX_FILTER_ARGS];
+        kvg_size arg_n[KUI__MAX_FILTER_ARGS];
+        kui_value v[KUI__MAX_FILTER_ARGS];
+        kvg_u32 args = 0;
+        kvg_bool ok = kvg_true;
+        for (const char * q = open + 1; kui__token(&q, t + tn - 1u, &arg[args], &arg_n[args]);)
+        {
+            if (args == KUI__MAX_FILTER_ARGS) { ok = kvg_false; break; }
+            if (!kui__value(ui, arg[args], arg_n[args], &v[args])) v[args] = (kui_value){0};
+            args++;
+        }
+        #define KUI__NUMBER(i) (v[i].unit == kui_unit_number || v[i].unit == kui_unit_px)
+        kvg_filter filter = { .kind = fns[f].kind, .amount = fns[f].amount };
+        const kvg_filter_kind k = filter.kind;
+        kvg_bool none = kvg_false;
+        if (k == kvg_filter_drop_shadow)
+        {
+            // (CSS's blur radius is twice the stddev)
+            float lengths[3] = { 0, 0, 0 };
+            kvg_u32 lengths_n = 0;
+            filter.color = color;
+            for (kvg_u32 i = 0; i < args && ok; i++)
+            {
+                if (v[i].unit == kui_unit_color) filter.color = v[i].color;
+                else if (KUI__NUMBER(i) && lengths_n < 3u) lengths[lengths_n++] = v[i].number;
+                else ok = kvg_false;
+            }
+            ok = ok && lengths_n >= 2u;
+            filter.offset = (kvg_point){ lengths[0], lengths[1] };
+            filter.amount = lengths[2] * 0.5f;
+        }
+        else if (k == kvg_filter_hue_rotate)
+        {
+            ok = args <= 1u && (args == 0u || kui__angle(arg[0], arg_n[0], &filter.amount));
+            none = filter.amount == 0.0f;
+        }
+        else if (k == kvg_filter_color_matrix)
+        {
+            ok = args == 20u;
+            for (kvg_u32 i = 0; i < args && ok; i++) ok = v[i].unit == kui_unit_number, data->numbers[n][i] = v[i].number;
+            filter.matrix = data->numbers[n];
+        }
+        else if (k == kvg_filter_luminance_to_alpha) ok = args == 0u;
+        else if (k == kvg_filter_convolve)
+        {
+            kvg_convolution * const c = &data->convolutions[n];
+            *c = (kvg_convolution){ .kernel = data->numbers[n] };
+            kvg_u32 taps = 0;
+            for (kvg_u32 i = 0; i < args && ok; i++)
+            {
+                if (kui__word_is(arg[i], arg_n[i], "preserve-alpha")) c->preserve_alpha = kvg_true;
+                else if (i + 1u < args && v[i + 1u].unit == kui_unit_number && kui__word_is(arg[i], arg_n[i], "divisor")) c->divisor = v[++i].number;
+                else if (i + 1u < args && v[i + 1u].unit == kui_unit_number && kui__word_is(arg[i], arg_n[i], "bias")) c->bias = v[++i].number;
+                else if (v[i].unit == kui_unit_number && taps < KVG_MAX_KERNEL * KVG_MAX_KERNEL) data->numbers[n][taps++] = v[i].number;
+                else ok = kvg_false;
+            }
+            c->width = c->height = taps == 1u ? 1u : taps == 9u ? 3u : taps == 25u ? 5u : 0u;
+            ok = ok && c->width != 0u;
+            filter.convolution = c;
+        }
+        else if (k == kvg_filter_diffuse_lighting || k == kvg_filter_specular_lighting)
+        {
+            kvg_lighting * const l = &data->lights[n];
+            *l = (kvg_lighting){ .color = { .c = { 1, 1, 1, 1 } }, .surface_scale = 1, .constant = 1, .specular_exponent = 1, .spot_exponent = 1 };
+            const float w = box.max.x - box.min.x, h = box.max.y - box.min.y;
+            kvg_u32 i = 1;
+            // (a place: x and y in the box, z above it)
+            #define KUI__AT(j, axis) (v[j].unit == kui_unit_percent ? (axis == 0 ? box.min.x + v[j].number * w : box.min.y + v[j].number * h) : \
+                (axis == 0 ? box.min.x : axis == 1 ? box.min.y : 0.0f) + v[j].number)
+            #define KUI__PLACE(j) ((v[j].unit == kui_unit_percent) || KUI__NUMBER(j))
+            if (args >= 3u && kui__word_is(arg[0], arg_n[0], "distant"))
+            {
+                l->light = kvg_light_distant;
+                ok = kui__angle(arg[1], arg_n[1], &l->azimuth) && kui__angle(arg[2], arg_n[2], &l->elevation);
+                i = 3;
+            }
+            else if (args >= 4u && kui__word_is(arg[0], arg_n[0], "point"))
+            {
+                l->light = kvg_light_point;
+                ok = KUI__PLACE(1) && KUI__PLACE(2) && KUI__NUMBER(3);
+                l->x = KUI__AT(1, 0), l->y = KUI__AT(2, 1), l->z = v[3].number;
+                i = 4;
+            }
+            else if (args >= 7u && kui__word_is(arg[0], arg_n[0], "spot"))
+            {
+                l->light = kvg_light_spot;
+                ok = KUI__PLACE(1) && KUI__PLACE(2) && KUI__NUMBER(3) && KUI__PLACE(4) && KUI__PLACE(5) && KUI__NUMBER(6);
+                l->x = KUI__AT(1, 0), l->y = KUI__AT(2, 1), l->z = v[3].number;
+                l->to_x = KUI__AT(4, 0), l->to_y = KUI__AT(5, 1), l->to_z = v[6].number;
+                i = 7;
+            }
+            else ok = kvg_false;
+            #undef KUI__AT
+            #undef KUI__PLACE
+            for (; i < args && ok; i++)
+            {
+                if (v[i].unit == kui_unit_color) { l->color = v[i].color; continue; }
+                if (i + 1u >= args) { ok = kvg_false; break; }
+                const char * const name = arg[i];
+                const kvg_size name_n = arg_n[i];
+                i++;
+                if (kui__word_is(name, name_n, "cone")) ok = kui__angle(arg[i], arg_n[i], &l->cone);
+                else if (!KUI__NUMBER(i)) ok = kvg_false;
+                else if (kui__word_is(name, name_n, "scale")) l->surface_scale = v[i].number;
+                else if (kui__word_is(name, name_n, "constant")) l->constant = v[i].number;
+                else if (kui__word_is(name, name_n, "shininess")) l->specular_exponent = v[i].number;
+                else if (kui__word_is(name, name_n, "focus")) l->spot_exponent = v[i].number;
+                else ok = kvg_false;
+            }
+            filter.lighting = l;
+        }
+        else
+        {
+            // one amount: a length (blur, dilate, erode), else a number or percent
+            const kvg_bool length = k == kvg_filter_blur || k == kvg_filter_dilate || k == kvg_filter_erode;
+            ok = args <= 1u && (args == 0u ||
+                ((v[0].unit == kui_unit_number || v[0].unit == (length ? kui_unit_px : kui_unit_percent)) && v[0].number >= 0.0f));
+            if (args == 1u) filter.amount = v[0].number;
+            const float unchanged = k == kvg_filter_grayscale || k == kvg_filter_invert || k == kvg_filter_sepia ? 0.0f : fns[f].amount;
+            none = filter.amount == unchanged;
+        }
+        #undef KUI__NUMBER
+        if (ok && !none) out[n++] = filter;
+    }
+    return n;
+}
+
 static void kui__draw_element(kui * const ui, const kui__element * const e)
 {
     const layz_node * const n = &e->node;
@@ -4135,11 +4596,9 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
     const kvg_bool clipped = v.min.x > b.min.x || v.min.y > b.min.y || v.max.x < b.max.x || v.max.y < b.max.y;
     if (clipped) kvg_clip_rect(v.min.x, v.min.y, v.max.x - v.min.x, v.max.y - v.min.y);
     // its backdrop filtered, in its rounded box (faded with it)
-    kvg_filter filters[3];
-    kvg_size filters_n = 0;
-    if (s->backdrop[0] > 0.0f) filters[filters_n++] = (kvg_filter){ .kind = kvg_filter_blur, .amount = s->backdrop[0] };
-    if (s->backdrop[1] != 1.0f) filters[filters_n++] = (kvg_filter){ .kind = kvg_filter_saturate, .amount = s->backdrop[1] };
-    if (s->backdrop[2] != 1.0f) filters[filters_n++] = (kvg_filter){ .kind = kvg_filter_brightness, .amount = s->backdrop[2] };
+    kvg_filter filters[KVG_MAX_FILTERS];
+    kui__filter_data filter_data;
+    const kvg_size filters_n = kui__filters(ui, s->backdrop, s->color, b, filters, &filter_data);
     if (filters_n > 0u)
     {
         kvg_clip_blur(&(kvg_blur){ .rect = kui__kvg_bounds(b, 0.0f), .radii = { s->radii[0], s->radii[1], s->radii[2], s->radii[3] }, .stddev = KUI__EDGE });
@@ -4164,6 +4623,28 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
         kvg_draw_blur(&ring);
     }
     if (n->vtable == &kui__input_kind) kui__draw_input(ui, (kui__element *)e, b, o);
+    if (n->vtable == &kui__select_kind)
+    {
+        // its option's text, and an arrow in its right padding (up while open)
+        kvg_set_fill_color(kui__faded(s->color, o));
+        const kui__element * const c = kui__chosen(ui, e);
+        if (c != NULL && kui__drawable(c->shaped))
+        {
+            kvg_draw_text(c->shaped, b.min.x + n->padding.left, b.min.y + n->padding.top, kvg_anchor_top_left, scripz_align_left);
+        }
+        const float half = 0.25f * s->font_size, tall = 0.15f * s->font_size;
+        const float cx = b.max.x - 0.5f * n->padding.right, cy = 0.5f * (b.min.y + b.max.y);
+        const float flip = (e->state & KUI__OPEN) != 0u ? -1.0f : 1.0f;
+        if (n->padding.right >= 2.0f * half)
+        {
+            kvg_begin_path();
+            kvg_move_to(cx - half, cy - flip * tall);
+            kvg_line_to(cx + half, cy - flip * tall);
+            kvg_line_to(cx, cy + flip * tall);
+            kvg_close();
+            kvg_end_path();
+        }
+    }
     if (n->vtable == &kui__text_kind && kui__drawable(e->shaped))
     {
         const float x0 = b.min.x + n->padding.left, x1 = b.max.x - n->padding.right;
@@ -4244,6 +4725,15 @@ KUI_EXPORT kvg_u64 kui_draw_hash(const kui * const ui)
         KUI__MIX(h, n->vtable);
         KUI__MIX(h, e->shaped);
         KUI__MIX(h, e->shape_gen);
+        if (n->vtable == &kui__select_kind)
+        {
+            // (its option's text, and its arrow's way)
+            const kui__element * const c = kui__chosen(ui, e);
+            const kvg_u32 open = e->state & KUI__OPEN;
+            KUI__MIX(h, c);
+            KUI__MIX(h, open);
+            if (c != NULL) KUI__MIX(h, c->shape_gen);
+        }
         if (n->vtable == &kui__input_kind)
         {
             // (its caret and selection, scrolled, its caret's blink)

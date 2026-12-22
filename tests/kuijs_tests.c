@@ -269,6 +269,38 @@ static void test_input(void)
     TEST_ASSERT_EQUAL_STRING("KUIJS|KUIJS", text_of("echo"));
 }
 
+static void test_select(void)
+{
+    load(
+        "import { useState, mount } from 'kui';\n"
+        "function Picker() {\n"
+        "  const [fruit, setFruit] = useState('b');\n"
+        "  return (\n"
+        "    <box>\n"
+        "      <select id='fruit' value={fruit} autoFocus onChange={(e) => setFruit(e.value)}>\n"
+        "        {['a', 'b', 'c'].map((v) => <option key={v} value={v}>Fruit {v}</option>)}\n"
+        "      </select>\n"
+        "      <text id='echo'>{fruit}</text>\n"
+        "    </box>\n"
+        "  );\n"
+        "}\n"
+        "mount(<Picker />);\n");
+    frame(NULL);
+    frame(NULL);
+    const kui_el el = kui_find(ui, "fruit");
+    TEST_ASSERT_TRUE(kui_focused(ui, el));
+    TEST_ASSERT_EQUAL_STRING("b", kui_get_value(ui, el));
+    TEST_ASSERT_EQUAL_STRING("Fruit a", kui__get(ui, kui_first_child(ui, el))->text);
+    layz_key down[] = { { .key = KUI_KEY_DOWN, .action = layz_key_press } };
+    const layz_input in = { .mouse = { -10.0f, -10.0f }, .keys = down, .keys_n = 1 };
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kuijs_ok, kuijs_frame(js), kuijs_last_error(js));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in, 1.0f / 60.0f, 400.0f, 300.0f));
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("c", kui_get_value(ui, el));
+    TEST_ASSERT_EQUAL_STRING("c", text_of("echo"));
+}
+
 static void test_textarea(void)
 {
     load(
@@ -528,6 +560,7 @@ int main(void)
     RUN_TEST(test_errors);
     RUN_TEST(test_reload);
     RUN_TEST(test_input);
+    RUN_TEST(test_select);
     RUN_TEST(test_textarea);
     RUN_TEST(test_rich_text);
     RUN_TEST(test_stack_overflow);

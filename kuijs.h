@@ -62,7 +62,9 @@ THE MODULE "kui"
     in its own style. Other text is a text element of its own. <input> (one line of
     editable text; <textarea> paragraphs of it, wrapped): value (controlled: kept until the user edits it; their
     edit goes to onChange, and the value next given), or defaultValue,
-    placeholder, onChange ({ value }), onSubmit ({ value }: Enter).
+    placeholder, onChange ({ value }), onSubmit ({ value }: Enter). <select>
+    (a choice of its <option>s: their text, and value): value (controlled, as
+    an input's: its option's), or defaultValue, onChange ({ value }).
 
 THE MODULE "ffi" (after quickjs-ffi)
     new CFunction(name, nfixed, ret, ...args)     a C function: by a name
@@ -1025,7 +1027,7 @@ static const char kuijs__runtime_js[] =
     "  const classes = classText(props.class !== undefined ? props.class : props.className);\n"
     "  // text (buttons and spans of text) a leaf with its text; else children\n"
     "  // inside: a text's (or span's) text in spans of their own\n"
-    "  const holds = type === \"text\" || type === \"button\" || SPANS.has(type);\n"
+    "  const holds = type === \"text\" || type === \"button\" || type === \"option\" || SPANS.has(type);\n"
     "  const text = holds && children.length > 0 && children.every(isText);\n"
     "  const rich = !text && children.length > 0 && (type === \"text\" || SPANS.has(type));\n"
     "  let el;\n"
@@ -1037,7 +1039,8 @@ static const char kuijs__runtime_js[] =
     "  if (props.id !== undefined) N.setId(el, String(props.id));\n"
     "  if (props.disabled !== undefined) N.setDisabled(el, !!props.disabled);\n"
     "  if (props.draggable !== undefined || props.onDrag !== undefined) N.setDraggable(el, props.draggable !== undefined ? !!props.draggable : true);\n"
-    "  if (type === \"input\" || type === \"textarea\") input(el, props);\n"
+    "  if (type === \"input\" || type === \"textarea\" || type === \"select\") input(el, props);\n"
+    "  else if (type === \"option\" && props.value !== undefined) N.setValue(el, String(props.value));\n"
     "  else if (props.autoFocus && !started.has(el)) {\n"
     "    started.add(el);\n"
     "    N.focus(el);\n"

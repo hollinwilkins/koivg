@@ -91,6 +91,10 @@ typedef struct kuiray_options
     int threads;
     // fonts' memory (0: 32 MB)
     size_t fonts_capacity;
+    // koivg's frame memory (0: 64 MB; on the CPU, 8 float images at the
+    // most pixels more, 16 bytes a pixel each: its target, backdrops and
+    // filtered layers)
+    size_t frame_capacity;
     // koivg on the CPU even when it can use the GPU
     kvg_bool cpu;
 } kuiray_options;
@@ -208,6 +212,8 @@ KUI_RAYLIB_EXPORT kvg_result kuiray_init(kuiray ** const out, const kuiray_optio
         .backend = kr->gpu ? kvg_backend_hybrid : kvg_backend_cpu,
         .fonts_options = { .capacity = o.fonts_capacity > 0 ? (scripz_size)o.fonts_capacity : (scripz_size)32 << 20 },
         .max_filter_layers = 8,
+        .cpu_frame_capacity = o.frame_capacity > 0 ? (kvg_size)o.frame_capacity :
+            ((kvg_size)64 << 20) + (kr->gpu ? 0u : (kvg_size)8u * 16u * (kvg_size)kr->max_width * (kvg_size)kr->max_height),
     };
 #ifdef KVG_CPU_POOL
     int threads = o.threads;
