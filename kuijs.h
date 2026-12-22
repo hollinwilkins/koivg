@@ -57,7 +57,9 @@ THE MODULE "kui"
     onDrag ({ dx, dy }), onMouseDown, onMouseUp, onMouseEnter, onMouseLeave,
     onFocus, onBlur. Handlers are called as the element renders, with what
     kui's last update had. A <text>, or a <button> of only text, holds its
-    text; other text is a text element of its own. <input> (one line of
+    text; a <text> of elements too is rich text: its spans (<span>, <b>,
+    <strong>, <i>, <em>, <u>, <s>; in each other too) and bare text, each
+    in its own style. Other text is a text element of its own. <input> (one line of
     editable text; <textarea> paragraphs of it, wrapped): value (controlled: kept until the user edits it; their
     edit goes to onChange, and the value next given), or defaultValue,
     placeholder, onChange ({ value }), onSubmit ({ value }: Enter).
@@ -1013,14 +1015,19 @@ static const char kuijs__runtime_js[] =
     "  if (N.submitted(el) && props.onSubmit !== undefined) props.onSubmit({ type: \"submit\", target: el, value: N.getValue(el) });\n"
     "}\n"
     "\n"
+    "// spans: parts of a text's text in their own styles (rich text)\n"
+    "const SPANS = new Set([\"span\", \"b\", \"strong\", \"i\", \"em\", \"u\", \"s\"]);\n"
+    "\n"
     "function element(node) {\n"
     "  const { type, props } = node;\n"
     "  const children = flatten(node.children.length > 0 ? node.children : props.children !== undefined ? [props.children] : [], []);\n"
     "  const key = keyOf(props);\n"
     "  const classes = classText(props.class !== undefined ? props.class : props.className);\n"
-    "  // text (and buttons of text) a leaf with its text; else children inside\n"
-    "  const text = (type === \"text\" || type === \"button\") && children.length > 0 && children.every(isText);\n"
-    "  if (type === \"text\" && !text && children.length > 0) throw new Error(\"<text> holds text\");\n"
+    "  // text (buttons and spans of text) a leaf with its text; else children\n"
+    "  // inside: a text's (or span's) text in spans of their own\n"
+    "  const holds = type === \"text\" || type === \"button\" || SPANS.has(type);\n"
+    "  const text = holds && children.length > 0 && children.every(isText);\n"
+    "  const rich = !text && children.length > 0 && (type === \"text\" || SPANS.has(type));\n"
     "  let el;\n"
     "  if (text) {\n"
     "    el = N.leaf(type, key, classes);\n"
@@ -1041,7 +1048,10 @@ static const char kuijs__runtime_js[] =
     "  }\n"
     "  events(el, props);\n"
     "  if (!text && children.length > 0) {\n"
-    "    for (const child of children) render(child);\n"
+    "    for (const child of children) {\n"
+    "      if (rich && isText(child)) N.setText(N.leaf(\"span\", null, null), String(child));\n"
+    "      else render(child);\n"
+    "    }\n"
     "    N.close();\n"
     "  }\n"
     "}\n"

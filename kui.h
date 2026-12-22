@@ -62,8 +62,8 @@ STYLES
     :root, joined by a space (descendant) or > (child), and lists with ,)
     and declarations. The cascade: specificity, then order (the default
     sheet first), then an element's inline style (kui_set_style).
-    color, font-* and text-align inherit. var(--name) reads a variable of
-    :root's (variables are global for now).
+    color, font-*, text-decoration and text-align inherit. var(--name)
+    reads a variable of :root's (variables are global for now).
 
     Layout (layz.h's, flexbox-like):
         width, height, min-width, max-width, min-height, max-height:
@@ -85,8 +85,9 @@ STYLES
         right, bottom left, as padding's), border-top-left-radius (and the
         other corners'), box-shadow (<x> <y> <blur> <color> |
         none), opacity (multiplied into an element's and its children's
-        colors), font-size, font-family, font-weight, text-align (left |
-        center | right), scrollbar-color, caret-color, selection-color,
+        colors), font-size, font-family, font-weight, font-style (normal |
+        italic), text-decoration (none | underline | line-through),
+        text-align (left | center | right), scrollbar-color, caret-color, selection-color,
         placeholder-color (an input's)
         transition: <what> <duration> [<ease>], ...: what (background,
             color, border, border-color, border-width, border-radius,
@@ -198,6 +199,7 @@ typedef enum kui_prop_enum
     kui_prop_font_size, kui_prop_font_family, kui_prop_font_weight, kui_prop_text_align, kui_prop_scrollbar_color,
     kui_prop_translate_x, kui_prop_translate_y, kui_prop_transition,
     kui_prop_caret_color, kui_prop_selection_color, kui_prop_placeholder_color,
+    kui_prop_font_style, kui_prop_text_decoration,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -224,6 +226,7 @@ typedef enum kui_keyword_enum
     kui_keyword_visible, kui_keyword_hidden, kui_keyword_scroll,
     kui_keyword_flex, kui_keyword_none, kui_keyword_static, kui_keyword_absolute,
     kui_keyword_left, kui_keyword_right, kui_keyword_fixed,
+    kui_keyword_normal, kui_keyword_italic, kui_keyword_underline, kui_keyword_line_through,
 } kui_keyword_enum;
 typedef kvg_u32 kui_keyword;
 
@@ -258,10 +261,13 @@ KUI_EXPORT kui_result kui_init(kui ** ui, const kui_options * options);
 KUI_EXPORT void kui_deinit(kui * ui);
 
 // the tree: its root (a box filling the area), elements made by tag (box,
-// text, button, scroll, input, textarea; any other name a box), put in,
-// moved and taken out. An input is a line of text the user edits: focused
-// (a press, Tab, kui_focus), typed into (keys with codepoints), its caret
-// moved (arrows over graphemes, by words with Alt or Control, Home, End),
+// text, button, scroll, input, textarea, span; any other name a box), put
+// in, moved and taken out. A text of spans (span, b, strong, i, em, u, s;
+// spans in spans too) is rich text: its spans' texts in their styles
+// (color, font-*, text-decoration), one text laid out and wrapped. An
+// input is a line of text the user edits: focused (a press, Tab,
+// kui_focus), typed into (keys with codepoints), its caret moved (arrows
+// over graphemes, by words with Alt or Control, Home, End),
 // selected (Shift, the mouse, two and three clicks), copied, cut and pasted
 // (Control or Super with C, X, V; the clipboard kui_options gives), Enter
 // submitting it. A textarea is paragraphs of text wrapped at its width, as
@@ -350,6 +356,9 @@ KUI_EXPORT void kui_close(kui * ui);
 // an element without
 KUI_EXPORT kui_el kui_leaf(kui * ui, const char * tag, const char * key, const char * classes);
 KUI_EXPORT kui_el kui_text(kui * ui, const char * key, const char * classes, const char * text);
+// a span of text (tag: span, b, strong, i, em, u or s; NULL: span) in a
+// text opened with kui_open: rich text, each span in its own style
+KUI_EXPORT kui_el kui_span(kui * ui, const char * tag, const char * key, const char * classes, const char * text);
 // a button: its clicks in the last update (0: none; 2: a double click, 3
 // a triple; Enter or Space 1)
 KUI_EXPORT int kui_button(kui * ui, const char * key, const char * classes, const char * label);
@@ -474,8 +483,11 @@ typedef struct kui__style
     // (animz's)
     float transition[kui__groups + 1];
     animz_u16 ease[kui__groups + 1];
-    // font-family (an atom's string, NULL: the default)
+    // font-family (an atom's string, NULL: the default); italic, and
+    // decorations (1 underline, 2 line-through)
     const char * font_family;
+    kvg_bool italic;
+    kvg_u32 decoration;
     kvg_u32 text_align;
     kvg_bool hidden;
     kvg_bool scrolls;
@@ -515,6 +527,8 @@ typedef struct kui__element
     float natural;
     const char * shaped_family;
     float shaped_size, shaped_weight;
+    kvg_bool shaped_italic;
+    kvg_u32 shaped_decoration;
     kui_decl * inline_decls;
     kvg_u32 inline_n;
     kui__style style;
@@ -674,6 +688,11 @@ struct kui
     kvg_u32 matched_cap;
     // tags and keywords' atoms
     kvg_u32 tag_box, tag_text, tag_button, tag_scroll, tag_input, tag_textarea;
+    // spans' tags (span, b, strong, i, em, u, s)
+    kvg_u32 tag_spans[7];
+    // text styles of spans' colors (koivg's: the tags their text carries)
+    struct kui__text_style { kvg_color color; kvg_u32 id; } * text_styles;
+    kvg_u32 text_styles_n, text_styles_cap;
     // inputs': scripz's display iterator (caret places), kui's clipboard
     // (no app's), and a focus asked for (at the next update)
     scripz_display_iter * display_iter;
@@ -943,6 +962,7 @@ static kvg_bool kui__keyword(const char * const s, const kvg_size n, kui_keyword
     static const char * const words[] = {
         "auto", "grow", "row", "column", "flex-start", "center", "flex-end", "visible", "hidden", "scroll",
         "flex", "none", "static", "absolute", "left", "right", "fixed",
+        "normal", "italic", "underline", "line-through",
     };
     for (kui_keyword k = 0; k < sizeof(words) / sizeof(words[0]); k++)
     {
@@ -1072,6 +1092,7 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
     { "font-family", kui_prop_font_family }, { "font-weight", kui_prop_font_weight }, { "text-align", kui_prop_text_align },
     { "scrollbar-color", kui_prop_scrollbar_color }, { "caret-color", kui_prop_caret_color },
     { "selection-color", kui_prop_selection_color }, { "placeholder-color", kui_prop_placeholder_color },
+    { "font-style", kui_prop_font_style }, { "text-decoration", kui_prop_text_decoration },
     // (parsed as a shorthand's are; here for var())
     { "transition", kui_prop_transition },
 };
@@ -1795,6 +1816,12 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     s->font_size = v[kui_prop_font_size].unit != kui_unit_none ? kui__px(&v[kui_prop_font_size], 16) : up != NULL ? up->font_size : 16.0f;
     s->font_family = v[kui_prop_font_family].unit == kui_unit_string ? v[kui_prop_font_family].string : up != NULL ? up->font_family : NULL;
     s->font_weight = v[kui_prop_font_weight].unit == kui_unit_number ? v[kui_prop_font_weight].number : up != NULL ? up->font_weight : 400.0f;
+    const kui_value * const fs = &v[kui_prop_font_style];
+    s->italic = fs->unit == kui_unit_keyword ? fs->keyword == kui_keyword_italic : up != NULL ? up->italic : kvg_false;
+    // (text-decoration carried into what's inside, as CSS's propagates)
+    const kui_value * const td = &v[kui_prop_text_decoration];
+    s->decoration = td->unit == kui_unit_keyword ?
+        (td->keyword == kui_keyword_underline ? 1u : td->keyword == kui_keyword_line_through ? 2u : 0u) : up != NULL ? up->decoration : 0u;
     s->text_align = v[kui_prop_text_align].unit == kui_unit_keyword ?
         (v[kui_prop_text_align].keyword == kui_keyword_center ? 1u : v[kui_prop_text_align].keyword == kui_keyword_right ? 2u : 0u) :
         up != NULL ? up->text_align : 0u;
@@ -1805,7 +1832,8 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
         (kvg_color){ .c = { s->color.c[0], s->color.c[1], s->color.c[2], s->color.c[3] * 0.45f } };
     s->hidden = v[kui_prop_display].unit == kui_unit_keyword && v[kui_prop_display].keyword == kui_keyword_none;
     s->scrolls = sx || sy;
-    if (e->text != NULL && (e->shaped == NULL || e->shaped_family != s->font_family || e->shaped_size != s->font_size || e->shaped_weight != s->font_weight)) e->text_dirty = kvg_true;
+    if (e->text != NULL && (e->shaped == NULL || e->shaped_family != s->font_family || e->shaped_size != s->font_size ||
+        e->shaped_weight != s->font_weight || e->shaped_italic != s->italic || e->shaped_decoration != s->decoration)) e->text_dirty = kvg_true;
     kui__start_transitions(ui, e, &old);
     e->styled = kvg_true;
     return kui_ok;
@@ -1835,6 +1863,7 @@ static const char kui__default_sheet[] =
     "input:focus { border: 2px #3b82f6; }"
     "textarea { width: 300px; height: 120px; padding: 6px 8px; background: #ffffff; border: 1px #9ca3af; border-radius: 4px; }"
     "textarea:focus { border: 2px #3b82f6; }"
+    "b, strong { font-weight: 700; } i, em { font-style: italic; } u { text-decoration: underline; } s { text-decoration: line-through; }"
     "input:disabled { opacity: 0.5; }";
 
 static kui__element * kui__new(kui * const ui, const kvg_u32 tag);
@@ -1901,6 +1930,8 @@ KUI_EXPORT kui_result kui_init(kui ** const out, const kui_options * const optio
     ui->tag_scroll = kui__atom(ui, "scroll");
     ui->tag_input = kui__atom(ui, "input");
     ui->tag_textarea = kui__atom(ui, "textarea");
+    static const char * const spans[] = { "span", "b", "strong", "i", "em", "u", "s" };
+    for (int i = 0; i < 7; i++) ui->tag_spans[i] = kui__atom(ui, spans[i]);
     ui->root = kui__new(ui, ui->tag_box);
     if (ui->root == NULL || kui_add_rules(ui, kui__default_sheet) != kui_ok)
     {
@@ -1936,6 +1967,9 @@ KUI_EXPORT void kui_deinit(kui * const ui)
         for (kvg_u32 i = 0; i < ui->options.max_elements; i++) if (ui->elements[i].alive) kui__release(ui, &ui->elements[i]);
         kui__free(ui, ui->elements);
     }
+    // (its text styles: koivg's, while its api is current)
+    for (kvg_u32 i = 0; i < ui->text_styles_n; i++) if (kvg_get_api() != NULL) kvg_delete_text_style(ui->text_styles[i].id);
+    kui__free(ui, ui->text_styles);
     for (kvg_u32 i = 0; i < ui->atoms_n; i++) kui__free(ui, ui->atoms[i]);
     for (kvg_u32 i = 0; i < ui->vars_n; i++) kui__free(ui, ui->var_values[i]);
     kui__free(ui, ui->atoms);
@@ -2637,6 +2671,13 @@ KUI_EXPORT kui_el kui_text(kui * const ui, const char * const key, const char * 
     return el;
 }
 
+KUI_EXPORT kui_el kui_span(kui * const ui, const char * const tag, const char * const key, const char * const classes, const char * const text)
+{
+    const kui_el el = kui_leaf(ui, tag != NULL ? tag : "span", key, classes);
+    if (el != 0u) kui_set_text(ui, el, text);
+    return el;
+}
+
 KUI_EXPORT int kui_button(kui * const ui, const char * const key, const char * const classes, const char * const label)
 {
     const kui_el el = kui_leaf(ui, "button", key, classes);
@@ -2751,8 +2792,81 @@ static kvg_bool kui__multiline(const kui * const ui, const kui__element * const 
     return e->tag == ui->tag_textarea;
 }
 
-// an element's text shaped at its style's font (scripz, through koivg's)
-// a string shaped at e's font into *shaped (its capacity grown as needed)
+// a span (span, b, strong, i, em, u, s): in a text, a part of its text
+// in its own style
+static kvg_bool kui__span(const kui * const ui, const kui__element * const e)
+{
+    for (int i = 0; i < 7; i++) if (e->tag == ui->tag_spans[i]) return kvg_true;
+    return kvg_false;
+}
+
+// a text of spans (rich text: shaped from them)
+static kvg_bool kui__rich(const kui * const ui, const kui__element * const e)
+{
+    if (e->tag != ui->tag_text) return kvg_false;
+    for (const kui__element * c = e->first; c != NULL; c = c->next) if (kui__span(ui, c)) return kvg_true;
+    return kvg_false;
+}
+
+static void kui__set_font(scripz_api * const sz, const kui__style * const s)
+{
+    if (s->font_family != NULL) scripz_set_family(sz, s->font_family);
+    scripz_set_size(sz, s->font_size);
+    scripz_set_weight(sz, (scripz_u32)s->font_weight);
+    scripz_set_italic(sz, s->italic);
+    scripz_set_underline(sz, (s->decoration & 1u) != 0u);
+    scripz_set_strike(sz, (s->decoration & 2u) != 0u);
+}
+
+// a span's tag: its text's own color's (0: the text's, drawn as it's shown),
+// else a koivg text style of its color (made once)
+static kvg_u32 kui__color_tag(kui * const ui, const kui__element * const text, const kvg_color color)
+{
+    if (kvg_color_equal(color, text->style.color) || kvg_get_api() == NULL) return 0u;
+    for (kvg_u32 i = 0; i < ui->text_styles_n; i++) if (kvg_color_equal(ui->text_styles[i].color, color)) return ui->text_styles[i].id;
+    const kvg_paint paint = { .kind = kvg_paint_color, .data.color = color };
+    const kvg_text_style style = { .text = { .fill = paint }, .underline = { .fill = paint }, .strike = { .fill = paint } };
+    kvg_u32 id = 0;
+    if (kvg_create_text_style(&style, &id) != kvg_ok) return 0u;
+    if (!kui__grow(ui, (void **)&ui->text_styles, &ui->text_styles_cap, ui->text_styles_n + 1u, sizeof(ui->text_styles[0])))
+    {
+        kvg_delete_text_style(id);
+        return 0u;
+    }
+    ui->text_styles[ui->text_styles_n].color = color;
+    ui->text_styles[ui->text_styles_n++].id = id;
+    return id;
+}
+
+// a text's spans (those in spans nested) written, each in a scope of its own
+static void kui__write_spans(kui * const ui, scripz_api * const sz, const kui__element * const text, const kui__element * const parent)
+{
+    for (const kui__element * c = parent->first; c != NULL; c = c->next)
+    {
+        if (!kui__span(ui, c) || c->style.hidden) continue;
+        scripz_push_scope(sz);
+        kui__set_font(sz, &c->style);
+        scripz_set_tag(sz, kui__color_tag(ui, text, c->style.color));
+        if (c->text != NULL) scripz_write(sz, c->text);
+        kui__write_spans(ui, sz, text, c);
+        scripz_pop_scope(sz);
+    }
+}
+
+// a span's text's bytes, its spans' with it
+static kvg_size kui__spans_len(const kui * const ui, const kui__element * const parent)
+{
+    kvg_size n = 0;
+    for (const kui__element * c = parent->first; c != NULL; c = c->next)
+    {
+        if (!kui__span(ui, c)) continue;
+        n += (c->text != NULL ? KVG_STRLEN(c->text) : 0u) + kui__spans_len(ui, c);
+    }
+    return n;
+}
+
+// a string shaped at e's font into *shaped (its capacity grown as needed);
+// text NULL: e's spans (rich text)
 static kui_result kui__shape_text(kui * const ui, const kui__element * const e, const char * const text, scripz_text ** const shaped,
     scripz_size * const capacity)
 {
@@ -2762,21 +2876,41 @@ static kui_result kui__shape_text(kui * const ui, const kui__element * const e, 
     {
         if (*shaped == NULL)
         {
-            if (*capacity == 0u) *capacity = 4096u + 64u * (scripz_size)KVG_STRLEN(text);
+            if (*capacity == 0u) *capacity = 4096u + 64u * (scripz_size)(text != NULL ? KVG_STRLEN(text) : kui__spans_len(ui, e));
             if (scripz_text_init_alloc(shaped, *capacity, &ui->allocator) != scripz_ok) return kui_alloc;
         }
         scripz_text_reset(*shaped);
         scripz_begin(sz, *shaped);
-        if (e->style.font_family != NULL) scripz_set_family(sz, e->style.font_family);
-        scripz_set_size(sz, e->style.font_size);
-        scripz_set_weight(sz, (scripz_u32)e->style.font_weight);
-        scripz_write(sz, text);
+        kui__set_font(sz, &e->style);
+        if (text != NULL) scripz_write(sz, text);
+        else kui__write_spans(ui, sz, e, e);
         if (scripz_end(sz) == scripz_ok) return kui_ok;
         // (too long for its buffer: a bigger one)
         scripz_text_deinit_alloc(*shaped, &ui->allocator);
         *shaped = NULL;
         if (*capacity >= (1u << 26)) return kui_alloc;
         *capacity *= 2u;
+    }
+}
+
+// an element's text (or its placeholder) flowed at width; out of room (its
+// lines need more than its shaping did: a wrapped textarea's), shaped again
+// in twice as much, and flowed again
+static void kui__flow(kui * const ui, kui__element * const e, const kvg_bool placeholder, const float width)
+{
+    scripz_text ** const shaped = placeholder ? &e->placeholder_shaped : &e->shaped;
+    scripz_size * const capacity = placeholder ? &e->placeholder_capacity : &e->text_capacity;
+    for (int tries = 0; *shaped != NULL && tries < 12; tries++)
+    {
+        // (any failure: out of room, as it's reported or not)
+        if (scripz_text_flow(*shaped, width) == scripz_ok || *capacity >= (1u << 26)) return;
+        scripz_text_deinit_alloc(*shaped, &ui->allocator);
+        *shaped = NULL;
+        *capacity *= 2u;
+        const char * const text = placeholder ? (e->placeholder != NULL && e->placeholder[0] != '\0' ? e->placeholder : " ") :
+            kui__rich(ui, e) ? NULL : e->text;
+        if (!placeholder) e->carets_dirty = kvg_true;
+        if (kui__shape_text(ui, e, text, shaped, capacity) != kui_ok) return;
     }
 }
 
@@ -2792,20 +2926,23 @@ static kui_result kui__shape(kui * const ui, kui__element * const e)
         const kui_result r = kui__shape_text(ui, e, e->placeholder != NULL && e->placeholder[0] != '\0' ? e->placeholder : " ",
             &e->placeholder_shaped, &e->placeholder_capacity);
         if (r != kui_ok) return r;
-        if (e->placeholder_shaped != NULL) scripz_text_flow(e->placeholder_shaped, flow);
+        kui__flow(ui, e, kvg_true, flow);
         e->placeholder_dirty = kvg_false;
     }
-    if (!e->text_dirty || e->text == NULL) return kui_ok;
+    const kvg_bool rich = !input && kui__rich(ui, e);
+    if (!e->text_dirty || (e->text == NULL && !rich)) return kui_ok;
     // (no koivg api: not shaped, nor measured; kui's logic without drawing)
     if (kvg_get_text_builder() == NULL)
     {
         e->carets_dirty = kvg_true;
         return kui_ok;
     }
-    const kui_result r = kui__shape_text(ui, e, e->text, &e->shaped, &e->text_capacity);
+    const kui_result r = kui__shape_text(ui, e, rich ? NULL : e->text, &e->shaped, &e->text_capacity);
     if (r != kui_ok) return r;
-    if (input && e->shaped != NULL) scripz_text_flow(e->shaped, flow);
+    if (input) kui__flow(ui, e, kvg_false, flow);
     e->shaped_family = e->style.font_family;
+    e->shaped_italic = e->style.italic;
+    e->shaped_decoration = e->style.decoration;
     e->shaped_size = e->style.font_size;
     e->shaped_weight = e->style.font_weight;
     e->text_dirty = kvg_false;
@@ -2815,24 +2952,25 @@ static kui_result kui__shape(kui * const ui, kui__element * const e)
 
 static void kui__text_width(const layz_node * const n, void * const userdata, float * const min, float * const width)
 {
-    (void)userdata;
+    kui * const ui = (kui *)userdata;
     kui__element * const e = (kui__element *)n;
     float h;
-    scripz_text_flow(e->shaped, 1.0f);
-    scripz_text_measure(e->shaped, min, &h);
-    scripz_text_flow(e->shaped, 1.0e6f);
-    scripz_text_measure(e->shaped, width, &h);
+    *min = *width = 0.0f;
+    kui__flow(ui, e, kvg_false, 1.0f);
+    if (e->shaped != NULL) scripz_text_measure(e->shaped, min, &h);
+    kui__flow(ui, e, kvg_false, 1.0e6f);
+    if (e->shaped != NULL) scripz_text_measure(e->shaped, width, &h);
     e->natural = *width;
 }
 
 static float kui__text_height(const layz_node * const n, void * const userdata, const float width)
 {
-    (void)userdata;
+    kui * const ui = (kui *)userdata;
     kui__element * const e = (kui__element *)n;
-    float w, h;
+    float w = 0.0f, h = 0.0f;
     // (at its natural width, unwrapped: scripz wraps a hair before it)
-    scripz_text_flow(e->shaped, width >= e->natural ? 1.0e6f : width);
-    scripz_text_measure(e->shaped, &w, &h);
+    kui__flow(ui, e, kvg_false, width >= e->natural ? 1.0e6f : width);
+    if (e->shaped != NULL) scripz_text_measure(e->shaped, &w, &h);
     return h;
 }
 
@@ -2900,10 +3038,10 @@ static float kui__input_height(const layz_node * const n, void * const userdata,
     kui__element * const e = (kui__element *)n;
     const float line = kui__input_line(e);
     if (!kui__multiline(ui, e) || e->shaped == NULL || !(width > 0.0f)) return line;
-    float w, h;
-    scripz_text_flow(e->shaped, width);
-    scripz_text_measure(e->shaped, &w, &h);
-    scripz_text_flow(e->shaped, e->flow_width > 0.0f ? e->flow_width : 1.0e6f);
+    float w = 0.0f, h = 0.0f;
+    kui__flow(ui, e, kvg_false, width);
+    if (e->shaped != NULL) scripz_text_measure(e->shaped, &w, &h);
+    kui__flow(ui, e, kvg_false, e->flow_width > 0.0f ? e->flow_width : 1.0e6f);
     // (its last line's newline: a line after it)
     const kvg_size len = KVG_STRLEN(e->text);
     if (len > 0u && e->text[len - 1u] == '\n') h += line;
@@ -3489,6 +3627,29 @@ static void kui__handle_event(layz_node * const node, void * const userdata, con
     e->listener(ui, kui__handle(ui, e), event, e->userdata);
 }
 
+// a rich text's spans restyled where they changed (not laid out: no layz
+// node of their own); whether any changed (its text to be shaped again)
+static kui_result kui__prepare_spans(kui * const ui, kui__element * const parent, const kvg_bool restyle, kvg_bool * const changed)
+{
+    for (kui__element * c = parent->first; c != NULL; c = c->next)
+    {
+        const kvg_bool again = restyle || c->dirty;
+        if (again)
+        {
+            const kui_result r = kui__restyle(ui, c);
+            if (r != kui_ok) return r;
+            *changed = kvg_true;
+        }
+        if (c->text_dirty) *changed = kvg_true;
+        c->text_dirty = kvg_false;
+        c->dirty = kvg_false;
+        c->node.parent = c->node.next = c->node.prev = c->node.first_child = c->node.last_child = NULL;
+        const kui_result r = kui__prepare_spans(ui, c, again, changed);
+        if (r != kui_ok) return r;
+    }
+    return kui_ok;
+}
+
 // layz's tree made again from kui's (hidden elements left out; scrollers
 // their bars); styles worked out where they changed
 static kui_result kui__prepare(kui * const ui)
@@ -3507,7 +3668,16 @@ static kui_result kui__prepare(kui * const ui)
             const kui_result r = kui__restyle(ui, e);
             if (r != kui_ok) return r;
         }
-        if (e->text != NULL)
+        // (a text of spans: they're its text)
+        const kvg_bool rich = kui__rich(ui, e);
+        if (rich)
+        {
+            kvg_bool changed = restyle || e->shaped == NULL;
+            const kui_result r = kui__prepare_spans(ui, e, restyle, &changed);
+            if (r != kui_ok) return r;
+            if (changed) e->text_dirty = kvg_true;
+        }
+        if (e->text != NULL || rich)
         {
             const kui_result r = kui__shape(ui, e);
             if (r != kui_ok) return r;
@@ -3519,7 +3689,7 @@ static kui_result kui__prepare(kui * const ui)
             const kui_result r = kui__shape(ui, e);
             if (r != kui_ok) return r;
         }
-        node->vtable = input ? &kui__input_kind : e->text != NULL && e->shaped != NULL ? &kui__text_kind : &kui__box_kind;
+        node->vtable = input ? &kui__input_kind : (e->text != NULL || rich) && e->shaped != NULL ? &kui__text_kind : &kui__box_kind;
         node->events = layz_events_hover | layz_events_click | layz_events_tap;
         if (e->tag == ui->tag_button) node->events |= layz_events_focus | layz_events_key;
         if (input) node->events |= layz_events_focus | layz_events_key | layz_events_drag;
@@ -3527,7 +3697,7 @@ static kui_result kui__prepare(kui * const ui)
         if (e->style.scrolls) node->events |= layz_events_scroll;
         if (e->draggable) node->events |= layz_events_drag;
         node->first_child = node->last_child = NULL;
-        for (kui__element * c = e->first; c != NULL; c = c->next)
+        for (kui__element * c = rich ? NULL : e->first; c != NULL; c = c->next)
         {
             if (c->dirty || restyle) c->dirty = kvg_true;
             if (c->style.hidden && !c->dirty) continue;
@@ -3559,7 +3729,7 @@ static kui_result kui__prepare(kui * const ui)
         e->dirty = kvg_false;
         (void)restyle;
         // next: the first child, else a next sibling up the tree
-        if (e->first != NULL) { e = e->first; continue; }
+        if (e->first != NULL && !rich) { e = e->first; continue; }
         while (e != NULL && e != root && e->next == NULL) e = e->parent;
         e = e != NULL && e != root ? e->next : NULL;
     }
@@ -3792,8 +3962,8 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
         if (kui__multiline(ui, e) && w > 0.0f && w != e->flow_width)
         {
             e->flow_width = w;
-            if (e->shaped != NULL) scripz_text_flow(e->shaped, w);
-            if (e->placeholder_shaped != NULL) scripz_text_flow(e->placeholder_shaped, w);
+            kui__flow(ui, e, kvg_false, w);
+            kui__flow(ui, e, kvg_true, w);
             e->carets_dirty = kvg_true;
         }
         kui__input_scroll(ui, e);
@@ -3832,6 +4002,14 @@ static void kui__fill_rounded(const layz_bounds b, const float * const r, const 
     kvg_draw_blur(&(kvg_blur){ .rect = kui__kvg_bounds(b, 0.0f), .radii = { r[0], r[1], r[2], r[3] }, .stddev = KUI__EDGE });
 }
 
+// a shaped text that can be drawn (not in error: one whose flow failed
+// would put koivg's api in error)
+static kvg_bool kui__drawable(const scripz_text * const text)
+{
+    float w, h;
+    return text != NULL && scripz_text_measure(text, &w, &h) == scripz_ok;
+}
+
 // an input's: its selection (a rect on each of its lines), its text (or
 // placeholder) scrolled, its caret
 static void kui__draw_input(kui * const ui, kui__element * const e, const layz_bounds b, const float o)
@@ -3862,12 +4040,12 @@ static void kui__draw_input(kui * const ui, kui__element * const e, const layz_b
             }
         }
     }
-    if (e->text != NULL && e->text[0] != ' ' && e->shaped != NULL)
+    if (e->text != NULL && e->text[0] != '\0' && kui__drawable(e->shaped))
     {
         kvg_set_fill_color(kui__faded(s->color, o));
         kvg_draw_text(e->shaped, tx, ty, kvg_anchor_top_left, scripz_align_left);
     }
-    else if (e->placeholder != NULL && e->placeholder_shaped != NULL)
+    else if (e->placeholder != NULL && kui__drawable(e->placeholder_shaped))
     {
         kvg_set_fill_color(kui__faded(s->placeholder_color, o));
         kvg_draw_text(e->placeholder_shaped, x, ty + e->scroll_y * (kui__multiline(ui, e) ? 1.0f : 0.0f), kvg_anchor_top_left, scripz_align_left);
@@ -3916,14 +4094,23 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
         kvg_draw_blur(&ring);
     }
     if (n->vtable == &kui__input_kind) kui__draw_input(ui, (kui__element *)e, b, o);
-    if (e->shaped != NULL && n->vtable == &kui__text_kind)
+    if (n->vtable == &kui__text_kind && kui__drawable(e->shaped))
     {
         const float x0 = b.min.x + n->padding.left, x1 = b.max.x - n->padding.right;
         kvg_set_fill_color(kui__faded(s->color, o));
         const scripz_align align = s->text_align == 1u ? scripz_align_center : s->text_align == 2u ? scripz_align_right : scripz_align_left;
         const float x = s->text_align == 1u ? 0.5f * (x0 + x1) : s->text_align == 2u ? x1 : x0;
         const kvg_anchor anchor = s->text_align == 1u ? kvg_anchor_top_center : s->text_align == 2u ? kvg_anchor_top_right : kvg_anchor_top_left;
+        // (rich: its spans' styles faded with it, by the scope's opacity)
+        const kvg_bool rich = kui__rich(ui, e);
+        if (rich)
+        {
+            kvg_push_scope();
+            kvg_set_object_opacity(o);
+            kvg_set_fill_color(s->color);
+        }
         kvg_draw_text(e->shaped, x, b.min.y + n->padding.top, anchor, align);
+        if (rich) kvg_pop_scope();
     }
     if (clipped) kvg_pop_clip();
 }

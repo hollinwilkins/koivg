@@ -300,6 +300,36 @@ static void test_textarea(void)
     TEST_ASSERT_EQUAL_STRING("2 lines|one\nt", text_of("echo"));
 }
 
+// rich text: a text's bare text and its spans, each a span of kui's
+static void test_rich_text(void)
+{
+    load(
+        "import { useState, mount } from 'kui';\n"
+        "function Note() {\n"
+        "  const [n, setN] = useState(1);\n"
+        "  return <text id='note'>Saw <b>{n}</b> of <span class='red'>them <i>today</i></span>!</text>;\n"
+        "}\n"
+        "mount(<Note />);\n");
+    frame(NULL);
+    const kui_el el = kui_find(ui, "note");
+    const char * const tags[] = { "span", "b", "span", "span", "span" };
+    const char * const texts[] = { "Saw ", "1", " of ", NULL, "!" };
+    kui_el c = kui_first_child(ui, el);
+    for (int i = 0; i < 5; i++, c = kui_next_sibling(ui, c))
+    {
+        TEST_ASSERT_NOT_EQUAL_UINT32(0u, c);
+        TEST_ASSERT_EQUAL_UINT32(kui__atom(ui, tags[i]), kui__get(ui, c)->tag);
+        if (texts[i] != NULL) TEST_ASSERT_EQUAL_STRING(texts[i], kui__get(ui, c)->text);
+    }
+    TEST_ASSERT_EQUAL_UINT32(0u, c);
+    // (the red span: "them ", then the i)
+    const kui_el red = kui_next_sibling(ui, kui_next_sibling(ui, kui_next_sibling(ui, kui_first_child(ui, el))));
+    TEST_ASSERT_TRUE(kui_has_class(ui, red, "red"));
+    const kui_el them = kui_first_child(ui, red);
+    TEST_ASSERT_EQUAL_STRING("them ", kui__get(ui, them)->text);
+    TEST_ASSERT_EQUAL_STRING("today", kui__get(ui, kui_next_sibling(ui, them))->text);
+}
+
 // runaway recursion a JS error (on the web too, with its small C stack)
 static void test_stack_overflow(void)
 {
@@ -499,6 +529,7 @@ int main(void)
     RUN_TEST(test_reload);
     RUN_TEST(test_input);
     RUN_TEST(test_textarea);
+    RUN_TEST(test_rich_text);
     RUN_TEST(test_stack_overflow);
 #ifndef KUIJS_NO_FFI
 #   ifndef KUIJS_FFI_ADAPTERS_ONLY

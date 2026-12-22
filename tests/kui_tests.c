@@ -969,6 +969,46 @@ static void test_input_graphemes_and_words(void)
     stop_shaping(api);
 }
 
+// rich text: a text of spans, each in its own style, shaped as one (spans
+// not laid out); a span changed, the text shaped again
+static void test_rich_text(void)
+{
+    kvg_api * const api = start_shaping();
+    kui_add_rules(ui, ".red { color: #ff0000; } .big { font-size: 32px; }");
+    kui_el text = 0, word = 0;
+    for (int frame = 0; frame < 2; frame++)
+    {
+        kui_begin(ui, 0);
+        text = kui_open(ui, "text", "t", NULL);
+        kui_span(ui, NULL, NULL, NULL, "Hello ");
+        word = kui_span(ui, "b", NULL, "red", "world");
+        kui_open(ui, "i", NULL, NULL);
+        kui_span(ui, NULL, NULL, "big", " big");
+        kui_close(ui);
+        kui_close(ui);
+        kui_end(ui);
+        update(NULL);
+    }
+    const kui__element * const e = kui__get(ui, text);
+    TEST_ASSERT_NOT_NULL(e->shaped);
+    TEST_ASSERT_EQUAL_PTR(&kui__text_kind, e->node.vtable);
+    TEST_ASSERT_FALSE(kui__laid_out(ui, kui__get(ui, word)));
+    TEST_ASSERT_TRUE(kui__get(ui, word)->style.font_weight > 600.0f);
+    TEST_ASSERT_EQUAL_UINT32(1u, scripz_text_get_paragraphs_len(e->shaped));
+    TEST_ASSERT_EQUAL_UINT32(15u, scripz_paragraph_get_codepoints_len(scripz_text_get_paragraph(e->shaped, 0)));
+    // the red span a text style of its own; the others the text's color
+    TEST_ASSERT_EQUAL_UINT32(1u, ui->text_styles_n);
+    // the big span's line: taller than one at 16 px; as wide as its glyphs
+    const layz_bounds b = kui_bounds(ui, text);
+    TEST_ASSERT_TRUE(b.max.y - b.min.y > 30.0f);
+    TEST_ASSERT_FLOAT_WITHIN(2.0f, 11.0f * 9.6f + 4.0f * 19.2f, b.max.x - b.min.x);
+    // a span's text changed: shaped again
+    kui_set_text(ui, word, "kui");
+    update(NULL);
+    TEST_ASSERT_EQUAL_UINT32(13u, scripz_paragraph_get_codepoints_len(scripz_text_get_paragraph(e->shaped, 0)));
+    stop_shaping(api);
+}
+
 static kui_el make_textarea(void)
 {
     const kui_el el = add(kui_root(ui), "textarea", NULL);
@@ -1085,6 +1125,38 @@ static void test_textarea_wrapped(void)
     stop_shaping(api);
 }
 
+// a narrow textarea of long text: its lines need more room than its
+// shaping did (its text shaped again in more), its carets and drawing fine
+static void test_textarea_long(void)
+{
+    kvg_api * const api = start_shaping();
+    const kui_el el = make_textarea();
+    kui_set_style(ui, el, "width: 60px; height: 80px");
+    char text[1601];
+    for (int i = 0; i < 1600; i++) text[i] = i % 7 == 6 ? (i % 49 == 48 ? '\n' : ' ') : (char)('a' + i % 26);
+    text[1600] = '\0';
+    // (grown a little at a time, as typed: its buffer just as big as its
+    // shaping needs)
+    for (int n = 4; n <= 1600; n += 4)
+    {
+        const char c = text[n];
+        text[n] = '\0';
+        kui_set_value(ui, el, text);
+        text[n] = c;
+        update(NULL);
+    }
+    const kui__element * const e = kui__get(ui, el);
+    TEST_ASSERT_TRUE(e->lines_n > 200u);
+    const layz_key end[] = { key_of(KUI_KEY_END, KUI_MOD_CONTROL), key_of(KUI_KEY_UP, 0) };
+    type_keys(end, 2);
+    TEST_ASSERT_EQUAL_UINT32(e->lines_n - 2u, e->carets[caret_of(el)].line);
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_begin_frame());
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_draw(ui));
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, api->last_error);
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
+    stop_shaping(api);
+}
+
 static void test_input_mouse_and_scroll(void)
 {
     const kui_el el = make_input();
@@ -1188,8 +1260,10 @@ int main(void)
     RUN_TEST(test_fmt_and_headless_text);
     RUN_TEST(test_input_typing);
     RUN_TEST(test_input_graphemes_and_words);
+    RUN_TEST(test_rich_text);
     RUN_TEST(test_textarea_lines);
     RUN_TEST(test_textarea_wrapped);
+    RUN_TEST(test_textarea_long);
     RUN_TEST(test_input_mouse_and_scroll);
     RUN_TEST(test_input_value_and_immediate);
     return UNITY_END();

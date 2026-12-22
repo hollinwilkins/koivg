@@ -194,14 +194,19 @@ function input(el, props) {
   if (N.submitted(el) && props.onSubmit !== undefined) props.onSubmit({ type: "submit", target: el, value: N.getValue(el) });
 }
 
+// spans: parts of a text's text in their own styles (rich text)
+const SPANS = new Set(["span", "b", "strong", "i", "em", "u", "s"]);
+
 function element(node) {
   const { type, props } = node;
   const children = flatten(node.children.length > 0 ? node.children : props.children !== undefined ? [props.children] : [], []);
   const key = keyOf(props);
   const classes = classText(props.class !== undefined ? props.class : props.className);
-  // text (and buttons of text) a leaf with its text; else children inside
-  const text = (type === "text" || type === "button") && children.length > 0 && children.every(isText);
-  if (type === "text" && !text && children.length > 0) throw new Error("<text> holds text");
+  // text (buttons and spans of text) a leaf with its text; else children
+  // inside: a text's (or span's) text in spans of their own
+  const holds = type === "text" || type === "button" || SPANS.has(type);
+  const text = holds && children.length > 0 && children.every(isText);
+  const rich = !text && children.length > 0 && (type === "text" || SPANS.has(type));
   let el;
   if (text) {
     el = N.leaf(type, key, classes);
@@ -222,7 +227,10 @@ function element(node) {
   }
   events(el, props);
   if (!text && children.length > 0) {
-    for (const child of children) render(child);
+    for (const child of children) {
+      if (rich && isText(child)) N.setText(N.leaf("span", null, null), String(child));
+      else render(child);
+    }
     N.close();
   }
 }

@@ -14,6 +14,7 @@ addRules(`
     box-shadow: 0px 2px 10px rgba(0, 0, 0, 0.12); }
   .title { font-size: 30px; }
   .hint { color: var(--muted); }
+  .key { color: var(--accent); font-weight: 700; }
   .field { width: grow; flex-direction: column; gap: 6px; }
   .label { font-size: 15px; color: var(--muted); }
   input, textarea { width: grow; padding: 10px 12px; border-radius: 8px; border: 1px #c3c8d2; font-size: 18px;
@@ -63,7 +64,8 @@ function Form() {
     <>
       <box class="card">
         <text class="title">Sign up</text>
-        <text class="hint">Type, select with the mouse or Shift, copy and paste; Enter adds.</text>
+        <text class="hint">Type, select with the <b>mouse</b> or <b>Shift</b>, copy and paste; <span class="key">Enter</span> adds.
+          <i> Rich text: </i><u>underlined</u>, <s>struck</s>.</text>
         <Field label="Name" value={name} onChange={setName} onSubmit={add} placeholder="Grace Hopper" autoFocus />
         <Field label="Email" value={email} onChange={setEmail} onSubmit={add} placeholder="grace@navy.mil"
           invalid={emailBad} error="That doesn't look like an email address" />
