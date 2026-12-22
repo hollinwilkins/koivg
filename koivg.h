@@ -508,6 +508,10 @@ KVG_INLINE kvg_size kvg__strlen(const char * const str)
 #include "koi.h"
 #include "hw_mems.h"
 #include "hw_ds.h"
+// SIMD where the target has it (NEON, SSE4.1, wasm SIMD); KVG_NO_SIMD for scalar
+#if !defined(KVG_NO_SIMD) && !defined(HWSIMD_ENABLED)
+#   define HWSIMD_ENABLED
+#endif
 #include "hw_simd.h"
 #include "hw_rectpack.h"
 #include "windz.h"
@@ -2857,39 +2861,50 @@ typedef struct kvg__text_style_slot
     kvg_brush brushes[KVG__TEXT_STYLE_PAINTS];
 } kvg__text_style_slot;
 
+static kvg_u32 kvg__hash_mix(kvg_u32 h)
+{
+    h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u;
+    return h ^ (h >> 16);
+}
+
+static kvg_u32 kvg__f32_bits(const float f)
+{
+    kvg_u32 u;
+    KVG_MEMCPY(&u, &f, 4u);
+    return u;
+}
+
 // a glyph's cache: by font and instance, glyph, mask or wind, fill or stroke,
-// strike and stroke style
+// strike and stroke style, or a color glyph's palette and foreground
 typedef struct kvg__glyph_key
 {
-    kvg_u32 font_id;
-    // the variable font instance (scripz_display_segment.coords), zeros for the default
-    scripz_i16 coords[SCRIPZ_MAX_AXES];
+    // a hash of the rest but glyph_id (kvg__glyph_key_seal): a run's glyphs
+    // share it, so a glyph's hash is a mix of it and its id
+    kvg_u32 seed;
     kvg_u32 glyph_id;
-    kvg_u32 kind;
-    kvg_u32 is_stroke;
+    kvg_u32 font_id;
+    // the variable font instance (scripz_display_segment.instance_id's low
+    // and high words), 0 for the default
+    kvg_u32 instance[2];
+    // kind | is_stroke << 8 | join << 12 | start cap << 16 | end cap << 20,
+    // or a color bitmap's kind | phase << 24
+    kvg_u32 style;
     float strike;
-    float width;
-    float miter_limit;
-    kvg_u32 joins_caps;
-    // a color glyph's: its palette and foreground (sRGB 8 bits, packed)
-    kvg_u32 palette;
-    kvg_u32 foreground;
+    // a stroke's width and miter limit (float bits), or a color glyph's
+    // palette and foreground (sRGB 8 bits, packed)
+    kvg_u32 params[2];
 } kvg__glyph_key;
+
+// key with its seed: the rest (after seed and glyph_id) hashed
+static kvg__glyph_key kvg__glyph_key_seal(kvg__glyph_key key)
+{
+    key.seed = hwsimd_hash32(&key.font_id, (kvg_u32)(sizeof(key) - 2u * sizeof(kvg_u32)), 0u);
+    return key;
+}
 
 static kvg_u32 kvg__glyph_key_hash(const kvg__glyph_key key)
 {
-    kvg_u32 words[sizeof(key) / 4u];
-    KVG_MEMCPY(words, &key, sizeof(words));
-    kvg_u32 h = 0x9e3779b9u;
-    for (kvg_size i = 0; i < sizeof(words) / 4u; i++)
-    {
-        kvg_u32 k = words[i] * 0xcc9e2d51u;
-        k = (k << 15) | (k >> 17);
-        h ^= k * 0x1b873593u;
-        h = ((h << 13) | (h >> 19)) * 5u + 0xe6546b64u;
-    }
-    h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u;
-    return h ^ (h >> 16);
+    return kvg__hash_mix(key.seed ^ key.glyph_id * 0x9e3779b1u);
 }
 
 static kvg_bool kvg__glyph_key_equal(const kvg__glyph_key a, const kvg__glyph_key b)
@@ -14767,11 +14782,28 @@ typedef struct kvg__text_font
 {
     const hwotf_font * otf;
     kvg_u32 font_id;
+    // scripz_display_segment.instance_id's words, 0 for the default instance
+    kvg_u32 instance[2];
     // NULL for the default instance
     const float * coords;
     float coords_storage[HWOTF_MAX_AXES];
-    scripz_i16 key_coords[SCRIPZ_MAX_AXES];
+    // the last fill and stroke keys sealed for its glyphs (glyph_id 0)
+    kvg__glyph_key sealed[2];
 } kvg__text_font;
+
+// a glyph's key from its font's: key (seed and glyph_id 0) sealed, or its
+// seed the last one's (slot 0 fill, 1 stroke) while the rest is the same
+static kvg__glyph_key kvg__text_glyph_key(kvg__text_font * const font, const kvg_u32 slot, kvg__glyph_key key, const kvg_u32 glyph_id)
+{
+    kvg__glyph_key * const sealed = &font->sealed[slot];
+    const kvg_u32 seed = sealed->seed;
+    sealed->seed = 0u;
+    if (seed != 0u && KVG_MEMCMP(sealed, &key, sizeof(key)) == 0) sealed->seed = seed;
+    else *sealed = kvg__glyph_key_seal(key);
+    key.seed = sealed->seed;
+    key.glyph_id = glyph_id;
+    return key;
+}
 
 static void kvg__text_sink_move(void * user, float x, float y) { (void)user; kvg_move_to(x, y); }
 static void kvg__text_sink_line(void * user, float x, float y) { (void)user; kvg_line_to(x, y); }
@@ -15086,12 +15118,20 @@ static kvg_result kvg__text_color_glyph_direct(
     return result != kvg_ok ? result : popped;
 }
 
-static kvg__glyph_key kvg__colr_key(const kvg__text_font * const font, const kvg_u32 glyph_id, const kvg_u32 kind, const float strike, const hwotf_paint_options * const options)
+static kvg__glyph_key kvg__colr_key(
+    const kvg__text_font * const font,
+    const kvg_u32 glyph_id,
+    const kvg_u32 kind,
+    const kvg_u32 phase,
+    const float strike,
+    const hwotf_paint_options * const options
+)
 {
-    kvg__glyph_key key = { .font_id = font->font_id, .glyph_id = glyph_id, .kind = kind, .strike = strike };
-    KVG_MEMCPY(key.coords, font->key_coords, sizeof(key.coords));
-    key.palette = options->palette;
-    key.foreground = kvg__colr_pack(options->foreground);
+    kvg__glyph_key key = kvg__glyph_key_seal((kvg__glyph_key){
+        .font_id = font->font_id, .instance = { font->instance[0], font->instance[1] }, .style = kind | phase << 24, .strike = strike,
+        .params = { options->palette, kvg__colr_pack(options->foreground) },
+    });
+    key.glyph_id = glyph_id;
     return key;
 }
 
@@ -15119,8 +15159,7 @@ static kvg_result kvg__text_color_bitmap(
     const float whole_x = floorf(pen_x) + (quarters >= 4.0f ? 1.0f : 0.0f);
     // target pixels a strike pixel
     const float target_per_strike = to_target.c[0] * scale / strike;
-    kvg__glyph_key key = kvg__colr_key(font, glyph_id, KVG__CACHE_COLOR, strike, options);
-    key.joins_caps = phase;
+    const kvg__glyph_key key = kvg__colr_key(font, glyph_id, KVG__CACHE_COLOR, phase, strike, options);
     kvg_cache_state * const state = kvg__glyph_cache(api, key);
     if (state == KVG_NULL) return kvg_alloc;
 
@@ -15222,7 +15261,7 @@ static kvg_result kvg__text_color_scene(
     const hwotf_paint_options * const options
 )
 {
-    const kvg__glyph_key key = kvg__colr_key(font, glyph_id, KVG__CACHE_COLOR + 1u, 0.0f, options);
+    const kvg__glyph_key key = kvg__colr_key(font, glyph_id, KVG__CACHE_COLOR + 1u, 0u, 0.0f, options);
     kvg__color_scene * found = kvg__color_scene_map_get(&api->color_scene_map, key);
     if (found == KVG_NULL)
     {
@@ -15309,7 +15348,7 @@ static kvg_result kvg__text_color_glyph(
 // a mask's fill to a wind, and either to the glyph's path.
 static kvg_result kvg__text_glyph(
     kvg_api * const api,
-    const kvg__text_font * const font,
+    kvg__text_font * const font,
     const kvg_u32 glyph_id,
     const float scale,
     const float x, const float y
@@ -15352,15 +15391,17 @@ static kvg_result kvg__text_glyph(
         kvg_result drawn = kvg_error;
         if (masks)
         {
-            kvg__glyph_key key = { .font_id = font->font_id, .glyph_id = glyph_id, .kind = kvg_cache_mask, .strike = strike };
-            KVG_MEMCPY(key.coords, font->key_coords, sizeof(key.coords));
+            const kvg__glyph_key key = kvg__text_glyph_key(font, 0u, (kvg__glyph_key){
+                .font_id = font->font_id, .instance = { font->instance[0], font->instance[1] }, .style = kvg_cache_mask, .strike = strike,
+            }, glyph_id);
             kvg_cache_state * const state = kvg__glyph_cache(api, key);
             drawn = state == KVG_NULL ? kvg_alloc : kvg__text_glyph_cached(api, font, glyph_id, kvg_cache_mask, scale, state, kvg_false, &place);
         }
         if (drawn != kvg_ok && (!masks || (features & kvg_feature_glyph_fallback_wind) != 0u) && api->last_error == kvg_ok)
         {
-            kvg__glyph_key key = { .font_id = font->font_id, .glyph_id = glyph_id, .kind = kvg_cache_wind };
-            KVG_MEMCPY(key.coords, font->key_coords, sizeof(key.coords));
+            const kvg__glyph_key key = kvg__text_glyph_key(font, 0u, (kvg__glyph_key){
+                .font_id = font->font_id, .instance = { font->instance[0], font->instance[1] }, .style = kvg_cache_wind,
+            }, glyph_id);
             kvg_cache_state * const state = kvg__glyph_cache(api, key);
             drawn = state == KVG_NULL ? kvg_alloc : kvg__text_glyph_cached(api, font, glyph_id, kvg_cache_wind, scale, state, kvg_false, &place);
         }
@@ -15380,12 +15421,11 @@ static kvg_result kvg__text_glyph(
         kvg_result drawn = kvg_error;
         if (masks)
         {
-            kvg__glyph_key key = {
-                .font_id = font->font_id, .glyph_id = glyph_id, .kind = kvg_cache_mask, .is_stroke = 1u, .strike = strike,
-                .width = font_style.width, .miter_limit = style.miter_limit,
-                .joins_caps = style.join | style.start_cap << 8u | style.end_cap << 16u,
-            };
-            KVG_MEMCPY(key.coords, font->key_coords, sizeof(key.coords));
+            const kvg__glyph_key key = kvg__text_glyph_key(font, 1u, (kvg__glyph_key){
+                .font_id = font->font_id, .instance = { font->instance[0], font->instance[1] }, .strike = strike,
+                .style = kvg_cache_mask | 1u << 8 | (kvg_u32)style.join << 12 | (kvg_u32)style.start_cap << 16 | (kvg_u32)style.end_cap << 20,
+                .params = { kvg__f32_bits(font_style.width), kvg__f32_bits(style.miter_limit) },
+            }, glyph_id);
             kvg_cache_state * const state = kvg__glyph_cache(api, key);
             scope->stroke = font_style;
             drawn = state == KVG_NULL ? kvg_alloc : kvg__text_glyph_cached(api, font, glyph_id, kvg_cache_mask, scale, state, kvg_true, &place);
@@ -15507,10 +15547,9 @@ KVG_EXPORT kvg_result kvg_draw_text(
                 {
                     hwotf_font * otf = KVG_NULL;
                     KVG_ENSURE_GUARD(api, kvg_error, scripz_fonts_get_font_otf(api->fonts, segment.font_id, &otf) == scripz_ok);
-                    font = (kvg__text_font){ .otf = otf, .font_id = segment.font_id };
+                    font = (kvg__text_font){ .otf = otf, .font_id = segment.font_id, .instance = { (kvg_u32)segment.instance_id, (kvg_u32)(segment.instance_id >> 32) } };
                     for (kvg_u32 a = 0; a < segment.axis_count && a < SCRIPZ_MAX_AXES; a++)
                     {
-                        font.key_coords[a] = segment.coords[a];
                         font.coords_storage[a] = (float)segment.coords[a] / 16384.0f;
                     }
                     if (segment.axis_count > 0u) font.coords = font.coords_storage;

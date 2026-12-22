@@ -230,6 +230,109 @@ static void test_too_many_variations(void)
     scripz_text_deinit_alloc(text, &mems_system_allocator);
 }
 
+// a narrow Open Sans text's first segment's instance id
+static scripz_u64 narrow_instance(scripz_text * text, float width)
+{
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+    scripz_set_family(sz, "Open Sans");
+    scripz_set_variation(sz, SCRIPZ_TAG('w', 'd', 't', 'h'), width);
+    scripz_write(sz, "Wdth");
+    finish(text);
+    return first_segment(text).instance_id;
+}
+
+static void test_instance_ids(void)
+{
+    // the same font and coords share an id across texts; others don't; the default is 0
+    scripz_text * a = text_new();
+    scripz_text * b = text_new();
+    scripz_text * c = text_new();
+    scripz_text * d = text_new();
+    const scripz_u64 id = narrow_instance(a, 75.0f);
+    TEST_ASSERT_NOT_EQUAL_UINT64(0u, id);
+    TEST_ASSERT_EQUAL_UINT64(id, narrow_instance(b, 75.0f));
+    TEST_ASSERT_NOT_EQUAL_UINT64(id, narrow_instance(c, 87.5f));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, d));
+    scripz_set_family(sz, "Open Sans");
+    scripz_write(sz, "Wdth");
+    finish(d);
+    TEST_ASSERT_EQUAL_UINT64(0u, first_segment(d).instance_id);
+    TEST_ASSERT_EQUAL_UINT64(id, scripz_text_get_run(a, 0)->instance_id);
+    scripz_text_deinit_alloc(a, &mems_system_allocator);
+    scripz_text_deinit_alloc(b, &mems_system_allocator);
+    scripz_text_deinit_alloc(c, &mems_system_allocator);
+    scripz_text_deinit_alloc(d, &mems_system_allocator);
+}
+
+static void test_instance_slots_reused(void)
+{
+    // three slots: a fourth instance reuses the oldest's at its next
+    // generation, so no id ever names two instances
+    scripz_fonts * small = NULL;
+    scripz_fonts_options options = { .capacity = 1 << 16, .max_instances = 3 };
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_fonts_init_alloc(&small, &options, &mems_system_allocator));
+    scripz_i16 coords[SCRIPZ_MAX_AXES] = {0};
+    scripz_u64 ids[8];
+    for (int i = 0; i < 8; i++)
+    {
+        coords[0] = (scripz_i16)(100 + i);
+        ids[i] = scripz__fonts_instance(small, 1u, coords);
+        TEST_ASSERT_EQUAL_UINT64((scripz_u64)(i % 3) + 1u, ids[i] & 0xffffffffu);
+        TEST_ASSERT_EQUAL_UINT64((scripz_u64)(i / 3), ids[i] >> 32);
+        for (int j = 0; j < i; j++) TEST_ASSERT_NOT_EQUAL_UINT64(ids[j], ids[i]);
+    }
+    // the live ones are found again; an evicted one gets a new id
+    for (int i = 5; i < 8; i++)
+    {
+        coords[0] = (scripz_i16)(100 + i);
+        TEST_ASSERT_EQUAL_UINT64(ids[i], scripz__fonts_instance(small, 1u, coords));
+    }
+    coords[0] = 100;
+    const scripz_u64 again = scripz__fonts_instance(small, 1u, coords);
+    for (int j = 0; j < 8; j++) TEST_ASSERT_NOT_EQUAL_UINT64(ids[j], again);
+    // another font with the same coords is another instance; zero coords are the default
+    TEST_ASSERT_NOT_EQUAL_UINT64(again, scripz__fonts_instance(small, 2u, coords));
+    coords[0] = 0;
+    TEST_ASSERT_EQUAL_UINT64(0u, scripz__fonts_instance(small, 1u, coords));
+    scripz_fonts_deinit_alloc(small, &mems_system_allocator);
+}
+
+static void test_instance_index_model(void)
+{
+    // random interning against a model of the live slots: a live instance
+    // keeps its id, a new one takes the oldest's slot
+    scripz_fonts * small = NULL;
+    scripz_fonts_options options = { .capacity = 1 << 16, .max_instances = 5 };
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_fonts_init_alloc(&small, &options, &mems_system_allocator));
+    int live_value[5];
+    scripz_u64 live_id[5];
+    int live_n = 0, next = 0;
+    scripz_u32 seed = 12345u;
+    for (int step = 0; step < 5000; step++)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        const int value = 1 + (int)((seed >> 16) % 13u);
+        scripz_i16 coords[SCRIPZ_MAX_AXES] = {0};
+        coords[(seed >> 8) & 1u] = (scripz_i16)value;
+        const int key = value * 2 + (int)((seed >> 8) & 1u);
+        const scripz_u64 id = scripz__fonts_instance(small, 7u, coords);
+        int found = -1;
+        for (int i = 0; i < live_n; i++) if (live_value[i] == key) found = i;
+        if (found >= 0)
+        {
+            TEST_ASSERT_EQUAL_UINT64(live_id[found], id);
+            continue;
+        }
+        int slot;
+        if (live_n < 5) slot = live_n++;
+        else { slot = next; next = (next + 1) % 5; }
+        TEST_ASSERT_EQUAL_UINT64((scripz_u64)slot + 1u, id & 0xffffffffu);
+        live_value[slot] = key;
+        live_id[slot] = id;
+    }
+    scripz_fonts_deinit_alloc(small, &mems_system_allocator);
+}
+
 int main(void)
 {
     scripz_fonts_options fonts_options = { .capacity = (scripz_size)64 << 20 };
@@ -249,5 +352,8 @@ int main(void)
     RUN_TEST(test_variation_coordinates);
     RUN_TEST(test_static_fonts_have_no_coordinates);
     RUN_TEST(test_too_many_variations);
+    RUN_TEST(test_instance_ids);
+    RUN_TEST(test_instance_slots_reused);
+    RUN_TEST(test_instance_index_model);
     return UNITY_END();
 }
