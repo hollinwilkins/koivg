@@ -23,6 +23,7 @@ add_executable(
   main.c
   scenes.c
   tiger.c
+  layz_demo.c
 )
 include(LibPNG)
 target_link_libraries(glfw3-harness PRIVATE koivg_headers glfw libpng)

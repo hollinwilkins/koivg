@@ -21,6 +21,33 @@ typedef struct harness_scene
 extern const harness_scene harness_scenes[];
 extern const int harness_scenes_n;
 
+// The window's input for interactive scenes (main.c's, each frame; none
+// headless): the cursor in the target's pixels, buttons (bit 0 left, 1
+// right, 2 middle), the wheel since the last frame (pixels, positive up or
+// left) and the keys (GLFW's codes; Tab as 9; mods' bit 0 Shift; action 0
+// press, 1 repeat, 2 release).
+typedef struct harness_key
+{
+    unsigned key, mods, action, codepoint;
+} harness_key;
+
+typedef struct harness_input
+{
+    float mouse_x, mouse_y;
+    unsigned buttons;
+    float wheel_x, wheel_y;
+    harness_key keys[32];
+    int keys_n;
+} harness_input;
+
+extern harness_input harness_now;
+
+// Open Sans added to the api (once): kvg_false if it couldn't be
+kvg_bool harness_open_sans(void);
+
+// layz.h's demo (layz_demo.c): a UI laid out by layz, drawn with koivg
+void scene_layz_demo(float t);
+
 const harness_scene * harness_find_scene(const char * name);
 
 // the tiger scenes (tiger.c): an SVG file, given with --svg; not in "all"

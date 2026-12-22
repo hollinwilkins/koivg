@@ -4,9 +4,6 @@
 [submodule "dependencies/b_stacktrace"]
 	path = dependencies/b_stacktrace
 	url = https://github.com/iboB/b_stacktrace.git
-[submodule "dependencies/unity"]
-	path = dependencies/unity
-	url = https://github.com/ThrowTheSwitch/Unity.git
 [submodule "dependencies/koicc"]
 	path = dependencies/koicc
 	url = https://github.com/hollinwilkins/koicc.git

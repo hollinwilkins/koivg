@@ -916,24 +916,29 @@ static kvg_bool fast_text(scripz_text ** const text, const float size, const cha
     return scripz_end(sz) == scripz_ok && scripz_text_flow(*text, 0.0f) == scripz_ok;
 }
 
-static kvg_bool fast_texts_init(void)
+harness_input harness_now;
+
+kvg_bool harness_open_sans(void)
 {
     static kvg_bool font_added;
+    if (font_added) return kvg_true;
+    FILE * const file = fopen("tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf", "rb");
+    if (file == KVG_NULL) return kvg_false;
+    fseek(file, 0, SEEK_END);
+    const long size = ftell(file);
+    fseek(file, 0, SEEK_SET);
+    void * const ttf = malloc((size_t)size);
+    const kvg_bool read = ttf != KVG_NULL && fread(ttf, (size_t)size, 1, file) == 1;
+    fclose(file);
+    font_added = read && kvg_add_font(ttf, (kvg_size)size) == kvg_ok;
+    free(ttf);
+    return font_added;
+}
+
+static kvg_bool fast_texts_init(void)
+{
     if (fast_titles[0] != KVG_NULL) return kvg_true;
-    if (!font_added)
-    {
-        FILE * const file = fopen("tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf", "rb");
-        if (file == KVG_NULL) return kvg_false;
-        fseek(file, 0, SEEK_END);
-        const long size = ftell(file);
-        fseek(file, 0, SEEK_SET);
-        void * const ttf = malloc((size_t)size);
-        const kvg_bool read = ttf != KVG_NULL && fread(ttf, (size_t)size, 1, file) == 1;
-        fclose(file);
-        font_added = read && kvg_add_font(ttf, (kvg_size)size) == kvg_ok;
-        free(ttf);
-        if (!font_added) return kvg_false;
-    }
+    if (!harness_open_sans()) return kvg_false;
     for (int i = 0; i < FAST_TEXTS; i++)
     {
         char s[128];
@@ -1263,6 +1268,7 @@ const harness_scene harness_scenes[] = {
     { "fast-path", "a UI: 3,700 rects, 60 rect clips, 60 blurs (scrolling), on the fast path", scene_fast_path },
     { "fast-path-paths", "fast-path's rects and clips as paths", scene_fast_path_paths },
     { "fast-path-large", "fast-path's UI filling the target (120 panels at 2048), with text: about 7,000 text runs", scene_fast_path_large },
+    { "layz-demo", "a UI laid out by layz.h: buttons, a menu, a scroll list with a scrollbar, wrapping text, a slider (interactive in a window)", scene_layz_demo },
 };
 
 const int harness_scenes_n = (int)(sizeof(harness_scenes) / sizeof(harness_scenes[0]));

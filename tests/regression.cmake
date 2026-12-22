@@ -6,6 +6,7 @@ add_executable(
   regression/scenes.c
   ${CMAKE_SOURCE_DIR}/examples/glfw3-harness/scenes.c
   ${CMAKE_SOURCE_DIR}/examples/glfw3-harness/tiger.c
+  ${CMAKE_SOURCE_DIR}/examples/glfw3-harness/layz_demo.c
 )
 
 if (NOT TARGET libpng)

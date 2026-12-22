@@ -381,6 +381,40 @@ static void glfw_error(const int code, const char * const description)
     fprintf(stderr, "glfw3-harness: GLFW error %d: %s\n", code, description);
 }
 
+// input for interactive scenes (harness_now): the wheel and keys since the
+// last frame (the cursor and buttons read each frame)
+static void glfw_scroll(GLFWwindow * const window, const double x, const double y)
+{
+    (void)window;
+    harness_now.wheel_x += (float)x * 60.0f;
+    harness_now.wheel_y += (float)y * 60.0f;
+}
+
+static void glfw_key(GLFWwindow * const window, const int key, const int scancode, const int action, const int mods)
+{
+    (void)window, (void)scancode;
+    if (harness_now.keys_n >= (int)(sizeof(harness_now.keys) / sizeof(harness_now.keys[0]))) return;
+    harness_now.keys[harness_now.keys_n++] = (harness_key){
+        .key = key == GLFW_KEY_TAB ? 9u : (unsigned)key,
+        .mods = (mods & GLFW_MOD_SHIFT) != 0 ? 1u : 0u,
+        .action = action == GLFW_PRESS ? 0u : action == GLFW_REPEAT ? 1u : 2u,
+    };
+}
+
+static void read_input(GLFWwindow * const window)
+{
+    double x, y;
+    int width, height;
+    glfwGetCursorPos(window, &x, &y);
+    glfwGetWindowSize(window, &width, &height);
+    harness_now.mouse_x = width > 0 ? (float)(x * HARNESS_SIZE / width) : 0.0f;
+    harness_now.mouse_y = height > 0 ? (float)(y * HARNESS_SIZE / height) : 0.0f;
+    harness_now.buttons =
+        (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS ? 1u : 0u) |
+        (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS ? 2u : 0u) |
+        (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS ? 4u : 0u);
+}
+
 typedef struct harness
 {
     kvg_bool headless;
@@ -724,6 +758,7 @@ static int run_scene(harness * const h, const harness_scene * const scene)
         {
             glfwPollEvents();
             if (glfwWindowShouldClose(h->window)) break;
+            read_input(h->window);
         }
         if (kvg_begin_frame() != kvg_ok || kvg_clear_viewport(background) != kvg_ok)
         {
@@ -731,6 +766,8 @@ static int run_scene(harness * const h, const harness_scene * const scene)
             return 0;
         }
         scene->draw(h->headless ? (float)frame / 60.0f : (float)glfwGetTime());
+        harness_now.wheel_x = harness_now.wheel_y = 0.0f;
+        harness_now.keys_n = 0;
         if (kvg_end_frame() != kvg_ok)
         {
             fprintf(stderr, "glfw3-harness: %s: kvg_end_frame failed (%s)\n", scene->name, koi_get_error_string());
@@ -925,6 +962,8 @@ int main(int argc, char ** argv)
         }
         glfwMakeContextCurrent(h.window);
         glfwSwapInterval(1);
+        glfwSetScrollCallback(h.window, glfw_scroll);
+        glfwSetKeyCallback(h.window, glfw_key);
     }
 
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
