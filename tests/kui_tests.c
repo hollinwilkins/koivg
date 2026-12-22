@@ -15,6 +15,7 @@
 #define HWOTF_IMPLEMENTATION
 #define LAYZ_IMPLEMENTATION
 #define KUI_IMPLEMENTATION
+#define ANIMZ_IMPLEMENTATION
 
 #include "koivg.h"
 #include "layz.h"
@@ -673,6 +674,45 @@ static void test_layout_collapse(void)
     TEST_ASSERT_FLOAT_WITHIN(1e-3f, 40.0f, height_of(wrap));
 }
 
+static void test_eases_and_animz(void)
+{
+    kui_add_rules(ui,
+        ".e { transition: background 1s ease-in-out, opacity 1s back-out, border-width 1s; }"
+        ".l { transition: layout 2s bounce-in-out; }");
+    const kui_el e = add(kui_root(ui), "box", "e"), l = add(kui_root(ui), "box", "l");
+    step(0.0f);
+    TEST_ASSERT_EQUAL_UINT16(animz_builtin_ease_cubic_inout, style_of(e)->ease[kui__group_background]);
+    TEST_ASSERT_EQUAL_UINT16(animz_builtin_ease_back_out, style_of(e)->ease[kui__group_opacity]);
+    TEST_ASSERT_EQUAL_UINT16(animz_builtin_ease_cubic_out, style_of(e)->ease[kui__group_border_width]);
+    TEST_ASSERT_EQUAL_UINT16(animz_builtin_ease_bounce_inout, style_of(l)->ease[kui__group_layout]);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, style_of(l)->transition[kui__group_layout]);
+
+    // the app's own tween on kui's clock
+    float value = 0.0f;
+    animz_u64 id;
+    TEST_ASSERT_EQUAL(animz_ok, animz_run_tween(kui_animz(ui), &(animz_tween){
+        .values = (float[8]){ 0, 0, 0, 0, 100, 0, 0, 0 }, .pool_id = ui->pool, .duration = 1000, .tag = (animz_u64)(mems_ptr)&value,
+    }, &id));
+    step(0.25f);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 25.0f, value);
+}
+
+static void test_destroyed_mid_transition(void)
+{
+    kui_add_rules(ui, ".t { background: #000; transition: background 1s linear; } .t.on { background: #fff; }");
+    kui_el el = add(kui_root(ui), "box", "t");
+    step(0.0f);
+    kui_add_class(ui, el, "on");
+    step(0.25f);
+    TEST_ASSERT_EQUAL_UINT32(1u, kui_animating(ui));
+    // its slot used again: the old tween gone, not writing into it
+    kui_destroy(ui, el);
+    const kui_el again = add(kui_root(ui), "box", NULL);
+    step(0.25f);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_animating(ui));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui__get(ui, again)->anim_value[kui__group_background][0]);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -699,5 +739,7 @@ int main(void)
     RUN_TEST(test_layout_transitions);
     RUN_TEST(test_layout_moves);
     RUN_TEST(test_layout_collapse);
+    RUN_TEST(test_eases_and_animz);
+    RUN_TEST(test_destroyed_mid_transition);
     return UNITY_END();
 }

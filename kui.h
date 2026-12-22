@@ -25,6 +25,7 @@ COMPILING & LINKING
     implementations, as koivg.h says):
         #define KUI_IMPLEMENTATION
         #define LAYZ_IMPLEMENTATION
+        #define ANIMZ_IMPLEMENTATION
     kui uses an api of koivg's (kvg_get_api) for text and drawing.
 
 USING IT
@@ -86,10 +87,14 @@ STYLES
         none), opacity (multiplied into an element's and its children's
         colors), font-size, font-family, font-weight, text-align (left |
         center | right), scrollbar-color
-        transition: <what> <duration> [linear], ...: what (background,
+        transition: <what> <duration> [<ease>], ...: what (background,
             color, border, border-color, border-width, border-radius,
-            box-shadow, opacity, width, height, all) eases (out) from
-            what's shown to its new value over the duration (0.2s, 150ms).
+            box-shadow, opacity, width, height, all) eases from what's
+            shown to its new value over the duration (0.2s, 150ms), as
+            animz.h tweens (kui's animz_api, kui_animz). Eases: linear,
+            ease (the default; cubic out), ease-in, ease-out, ease-in-out,
+            and animz's: quad, cubic, quart, quint, sin, expo, circ, back,
+            elastic or bounce, each -in, -out or -in-out (back-out).
             width and height as CSS's: between two lengths or two percents
             (else at once). kui_animating says whether any is still going.
             layout (kui's own; not in all): its laid-out size and place,
@@ -103,6 +108,7 @@ STYLES
 
 #include "koivg.h"
 #include "layz.h"
+#include "animz.h"
 
 #ifndef KUI_EXPORT
 #   ifdef KUI_STATIC
@@ -139,6 +145,9 @@ typedef struct kui_options
     kvg_u32 max_elements;
     // input's (layz_options: LAYZ_NULL fields their defaults)
     layz_options input;
+    // animations' (animz_options: 0 fields their defaults; kui's animz_api,
+    // kui_animz, made with them)
+    animz_options animz;
     kvg_bool is_initialized;
 } kui_options;
 
@@ -258,6 +267,9 @@ KUI_EXPORT kui_result kui_update(kui * ui, const layz_input * input, float dt, f
 KUI_EXPORT kui_result kui_draw(kui * ui);
 // how many elements are mid-transition (frames still to draw if some are)
 KUI_EXPORT kvg_u32 kui_animating(const kui * ui);
+// kui's animations' api (animz.h): the app's own tweens and graphs, on
+// kui's clock (kui_update ticks it)
+KUI_EXPORT animz_api * kui_animz(kui * ui);
 // its input's (layz_api: focus, options)
 KUI_EXPORT layz_api * kui_input(kui * ui);
 
@@ -381,10 +393,10 @@ typedef struct kui__style
     // its width's and height's (layz_sizing's): value, min and max, and kind
     float size[2][3];
     kvg_u32 size_kind[2];
-    // its transitions' durations (0: none; layout's last), and those
-    // linear (a mask)
+    // its transitions' durations (0: none; layout's last), and eases
+    // (animz's)
     float transition[kui__groups + 1];
-    kvg_u32 linear;
+    animz_u16 ease[kui__groups + 1];
     // font-family (an atom's string, NULL: the default)
     const char * font_family;
     kvg_u32 text_align;
@@ -420,17 +432,17 @@ typedef struct kui__element
     kui__style shown;
     float alpha;
     kvg_bool styled;
-    // its transitions: running (a mask), each from where and how far
+    // its transitions (layout's last): running (a mask), each an animz
+    // tween writing its value here, done at its end (kui's clock, ms)
     kvg_u32 animating;
-    float from[kui__groups][4];
-    float elapsed[kui__groups];
+    float anim_value[kui__groups + 1][4];
+    animz_u64 anim_id[kui__groups + 1];
+    animz_u64 anim_end[kui__groups + 1];
     // its layout transition: its size and place in its parent (scroll
     // aside) laid out, shown, and from where; laid out before (else shown
     // where it's laid out)
     kvg_bool laid;
-    kvg_bool layout_animating;
-    float layout_elapsed;
-    float layout_target[4], layout_shown[4], layout_from[4];
+    float layout_target[4], layout_shown[4];
     // where it's drawn (layout's place, its and its parents' layout
     // transitions moving it), and what's seen of that (its parents' clips)
     layz_bounds drawn, drawn_visible, drawn_clip;
@@ -489,6 +501,12 @@ struct kui
     // elements mid-transition (at the last update), and the last area
     kvg_u32 animating;
     float area[2];
+    // its animations: animz's api (kui's), its pool of 4-float tweens, and
+    // the clock (seconds; ms as animz had it)
+    animz_api * animz;
+    animz_u32 pool;
+    double clock;
+    animz_u64 clock_ms;
     // the immediate API's: builds so far, the elements open (a stack), the
     // next key's index, and the element last made
     kvg_u32 builds;
@@ -1346,12 +1364,39 @@ static float * kui__group(kui__style * const s, const kvg_u32 g, kvg_u32 * const
     }
 }
 
+// an ease's name: CSS's (linear, ease, ease-in, ease-out, ease-in-out) or
+// animz's (quad, cubic, quart, quint, sin, expo, circ, back, elastic,
+// bounce, each -in, -out or -in-out)
+static kvg_bool kui__ease(const char * const t, const kvg_size n, animz_u16 * const ease)
+{
+    static const struct { const char * name; animz_u16 ease; } css[] = {
+        { "linear", animz_builtin_ease_linear }, { "ease", animz_builtin_ease_cubic_out },
+        { "ease-in", animz_builtin_ease_cubic_in }, { "ease-out", animz_builtin_ease_cubic_out },
+        { "ease-in-out", animz_builtin_ease_cubic_inout },
+    };
+    for (kvg_size i = 0; i < sizeof(css) / sizeof(css[0]); i++)
+    {
+        if (kui__word_is(t, n, css[i].name)) return *ease = css[i].ease, kvg_true;
+    }
+    static const char * const curves[] = { "quad", "cubic", "quart", "quint", "sin", "expo", "circ", "back", "elastic", "bounce" };
+    static const char * const ends[] = { "-in", "-out", "-in-out" };
+    for (kvg_size c = 0; c < sizeof(curves) / sizeof(curves[0]); c++)
+    {
+        const kvg_size cn = KVG_STRLEN(curves[c]);
+        if (n <= cn || kui__strncmp(t, curves[c], cn) != 0) continue;
+        for (kvg_size e = 0; e < 3; e++)
+        {
+            if (kui__word_is(t + cn, n - cn, ends[e])) return *ease = (animz_u16)(animz_builtin_ease_quad_in + 3u * c + e), kvg_true;
+        }
+    }
+    return kvg_false;
+}
+
 // a transition's text ("background 0.2s, opacity 300ms linear", "all
-// 0.15s") into the style's durations
+// 0.15s back-out") into the style's durations and eases
 static void kui__parse_transition(const char * p, kui__style * const s)
 {
-    for (kvg_u32 g = 0; g <= kui__groups; g++) s->transition[g] = 0.0f;
-    s->linear = 0u;
+    for (kvg_u32 g = 0; g <= kui__groups; g++) s->transition[g] = 0.0f, s->ease[g] = animz_builtin_ease_cubic_out;
     if (p == NULL) return;
     const char * const end = p + KVG_STRLEN(p);
     while (p < end)
@@ -1360,7 +1405,7 @@ static void kui__parse_transition(const char * p, kui__style * const s)
         while (item_end < end && *item_end != ',') item_end++;
         kvg_u32 groups = 0u;
         float duration = 0.0f;
-        kvg_bool linear = kvg_false;
+        animz_u16 ease = animz_builtin_ease_cubic_out;
         const char * t;
         kvg_size tn;
         for (const char * q = p; kui__token(&q, item_end, &t, &tn);)
@@ -1372,7 +1417,7 @@ static void kui__parse_transition(const char * p, kui__style * const s)
                 if (after != NULL && kui__word_is(after, (kvg_size)(t + tn - after), "s")) duration = number;
                 else if (after != NULL && kui__word_is(after, (kvg_size)(t + tn - after), "ms")) duration = number * 0.001f;
             }
-            else if (kui__word_is(t, tn, "linear")) linear = kvg_true;
+            else if (kui__ease(t, tn, &ease)) continue;
             else if (kui__word_is(t, tn, "all")) groups = (1u << kui__groups) - 1u;
             else if (kui__word_is(t, tn, "background") || kui__word_is(t, tn, "background-color")) groups |= 1u << kui__group_background;
             else if (kui__word_is(t, tn, "color")) groups |= 1u << kui__group_color;
@@ -1392,15 +1437,46 @@ static void kui__parse_transition(const char * p, kui__style * const s)
         {
             if ((groups & 1u << g) == 0u) continue;
             s->transition[g] = duration;
-            s->linear = linear ? s->linear | 1u << g : s->linear & ~(1u << g);
+            s->ease[g] = ease;
         }
         p = item_end + 1;
     }
 }
 
+// a transition (of group g) started: from where it's shown to its target,
+// over duration (s), as far in as elapsed (ms); an animz tween writing its
+// value into the element (the last one of g stopped)
+static void kui__start(kui * const ui, kui__element * const e, const kvg_u32 g, const float * const from, const float * const to,
+    const kvg_u32 n, const float duration, const animz_u16 ease, const animz_u64 elapsed)
+{
+    if ((e->animating & 1u << g) != 0u) animz_stop(ui->animz, e->anim_id[g]);
+    e->animating &= ~(1u << g);
+    const animz_u64 ms = (animz_u64)(duration * 1000.0f + 0.5f);
+    if (ms == 0u) return;
+    float values[8] = { 0 };
+    for (kvg_u32 i = 0; i < n; i++) values[i] = from[i], values[4 + i] = to[i], e->anim_value[g][i] = from[i];
+    animz_u64 id;
+    const animz_tween tween = {
+        .elapsed = elapsed < ms ? elapsed : ms, .duration = ms, .values = values,
+        .tag = (animz_u64)(mems_ptr)e->anim_value[g], .pool_id = ui->pool, .ease = ease,
+    };
+    // (no room for it: shown at its target at once)
+    if (animz_run_tween(ui->animz, &tween, &id) != animz_ok) return;
+    e->anim_id[g] = id;
+    e->anim_end[g] = ui->clock_ms + ms - tween.elapsed;
+    e->animating |= 1u << g;
+}
+
+// an element's transitions stopped (destroyed, or hidden)
+static void kui__stop_all(kui * const ui, kui__element * const e)
+{
+    for (kvg_u32 g = 0; g <= kui__groups; g++) if ((e->animating & 1u << g) != 0u) animz_stop(ui->animz, e->anim_id[g]);
+    e->animating = 0u;
+}
+
 // an element's style worked out: what changed transitions (from what's
 // shown) where it has a transition, else shows at once
-static void kui__start_transitions(kui__element * const e, kui__style * const old)
+static void kui__start_transitions(kui * const ui, kui__element * const e, kui__style * const old)
 {
     for (kvg_u32 g = 0; g < kui__groups; g++)
     {
@@ -1417,18 +1493,17 @@ static void kui__start_transitions(kui__element * const e, kui__style * const ol
             (kind == layz_sizing_fixed || kind == layz_sizing_percent));
         if (!(e->style.transition[g] > 0.0f) || !e->styled || !sizes_tween)
         {
+            if ((e->animating & 1u << g) != 0u) animz_stop(ui->animz, e->anim_id[g]);
             e->animating &= ~(1u << g);
             continue;
         }
-        if (!changed) continue;
-        for (kvg_u32 i = 0; i < n; i++) e->from[g][i] = shown[i];
-        e->elapsed[g] = 0.0f;
-        e->animating |= 1u << g;
+        if (changed) kui__start(ui, e, g, shown, now, n, e->style.transition[g], e->style.ease[g], 0u);
     }
 }
 
-// transitions moved on by dt; what's shown, and opacities with parents'
-static void kui__animate(kui * const ui, const float dt)
+// what's shown: the style, its transitions' values where they're running;
+// opacities with parents'; sizes into the nodes
+static void kui__animate(kui * const ui)
 {
     ui->animating = 0u;
     kui__element * const root = ui->root;
@@ -1438,23 +1513,16 @@ static void kui__animate(kui * const ui, const float dt)
         for (kvg_u32 g = 0; g < kui__groups && e->animating != 0u; g++)
         {
             if ((e->animating & 1u << g) == 0u) continue;
-            const float d = e->style.transition[g];
-            e->elapsed[g] += dt;
-            float t = d > 0.0f ? e->elapsed[g] / d : 1.0f;
-            if (t >= 1.0f)
+            if (ui->clock_ms >= e->anim_end[g])
             {
                 e->animating &= ~(1u << g);
                 continue;
             }
-            t = t < 0.0f ? 0.0f : t;
-            // (ease: out, as CSS's mostly is)
-            if ((e->style.linear & 1u << g) == 0u) t = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
             kvg_u32 n;
-            const float * const to = kui__group(&e->style, g, &n);
             float * const out = kui__group(&e->shown, g, &n);
-            for (kvg_u32 i = 0; i < n; i++) out[i] = e->from[g][i] + (to[i] - e->from[g][i]) * t;
+            for (kvg_u32 i = 0; i < n; i++) out[i] = e->anim_value[g][i];
         }
-        if (e->animating != 0u) ui->animating++;
+        if ((e->animating & ((1u << kui__groups) - 1u)) != 0u) ui->animating++;
         e->alpha = e->shown.opacity * (e->parent != NULL ? e->parent->alpha : 1.0f);
         const kui__style * const z = &e->shown;
         e->node.width = (layz_sizing){ .kind = z->size_kind[0], .value = z->size[0][0], .min = z->size[0][1], .max = z->size[0][2] };
@@ -1573,7 +1641,7 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     s->hidden = v[kui_prop_display].unit == kui_unit_keyword && v[kui_prop_display].keyword == kui_keyword_none;
     s->scrolls = sx || sy;
     if (e->text != NULL && (e->shaped == NULL || e->shaped_family != s->font_family || e->shaped_size != s->font_size || e->shaped_weight != s->font_weight)) e->text_dirty = kvg_true;
-    kui__start_transitions(e, &old);
+    kui__start_transitions(ui, e, &old);
     e->styled = kvg_true;
     return kui_ok;
 }
@@ -1586,6 +1654,7 @@ KUI_EXPORT void kui_options_init(kui_options * const options)
     if (options->max_elements == 0u) options->max_elements = 4096u;
     if (options->max_elements > KUI__SLOT_MASK) options->max_elements = KUI__SLOT_MASK;
     layz_options_init(&options->input);
+    animz_options_init(&options->animz);
     options->is_initialized = kvg_true;
 }
 
@@ -1599,6 +1668,17 @@ static const char kui__default_sheet[] =
     "scroll { overflow: scroll; }";
 
 static kui__element * kui__new(kui * const ui, const kvg_u32 tag);
+
+// 4 floats from (state's first 4) to (its last 4), at each t
+static void kui__lerp4(const animz_size len, const float * const t, const void * const state, void * const output)
+{
+    const float * const s = (const float *)state;
+    float * const o = (float *)output;
+    for (animz_size i = 0; i < len; i++)
+    {
+        for (int k = 0; k < 4; k++) o[4u * i + k] = s[8u * i + k] + (s[8u * i + 4u + k] - s[8u * i + k]) * t[i];
+    }
+}
 
 KUI_EXPORT kui_result kui_init(kui ** const out, const kui_options * const options)
 {
@@ -1632,6 +1712,17 @@ KUI_EXPORT kui_result kui_init(kui ** const out, const kui_options * const optio
     KVG_MEMSET(ui->elements, 0, (kvg_size)o.max_elements * sizeof(kui__element));
     for (kvg_u32 i = 0; i < o.max_elements; i++) ui->elements[i].next_free = i + 1u < o.max_elements ? i + 2u : 0u;
     ui->free_first = 1u;
+    if (animz_api_init_alloc(&ui->animz, &o.animz, &ui->allocator) != animz_ok ||
+        animz_register_tween(ui->animz, &(animz_tween_pool_options){
+            .sample = kui__lerp4,
+            .input_size = sizeof(float[8]), .input_align = MEMS_ALIGNOF(float[8]),
+            .state_size = sizeof(float[8]), .state_align = MEMS_ALIGNOF(float[8]),
+            .output_size = sizeof(float[4]), .output_align = MEMS_ALIGNOF(float[4]),
+        }, &ui->pool) != animz_ok)
+    {
+        kui_deinit(ui);
+        return kui_alloc;
+    }
     ui->tag_box = kui__atom(ui, "box");
     ui->tag_text = kui__atom(ui, "text");
     ui->tag_button = kui__atom(ui, "button");
@@ -1649,6 +1740,7 @@ KUI_EXPORT kui_result kui_init(kui ** const out, const kui_options * const optio
 
 static void kui__release(kui * const ui, kui__element * const e)
 {
+    if (ui->animz != NULL) kui__stop_all(ui, e);
     kui__free(ui, e->classes);
     kui__free(ui, e->text);
     kui__free(ui, e->inline_decls);
@@ -1675,6 +1767,7 @@ KUI_EXPORT void kui_deinit(kui * const ui)
     kui__free(ui, ui->matched);
     kui__free(ui, ui->stack);
     kui__free(ui, ui->input);
+    if (ui->animz != NULL) animz_api_deinit_alloc(ui->animz, &ui->allocator);
     mems_allocator allocator = ui->allocator;
     mems_allocator_free(&allocator, ui);
 }
@@ -2434,15 +2527,22 @@ static kvg_bool kui__laid_out(const kui * const ui, const kui__element * const e
 // scroll aside) as laid out; those that changed (not with the area) ease
 // there from where they're shown. Sizes mid-way pinned (fixed): whether
 // any was, to lay out again.
-static kvg_bool kui__animate_layout(kui * const ui, const float dt, const kvg_bool resized)
+static kvg_bool kui__animate_layout(kui * const ui, const animz_u64 dt, const kvg_bool resized)
 {
-    kvg_bool pinned = kvg_false;
+    const kvg_u32 bit = 1u << kui__group_layout;
+    // the targets, and transitions started (as far in as this update's dt)
+    kvg_bool started = kvg_false;
     for (kui__element * e = ui->root; e != NULL;)
     {
         if (!kui__laid_out(ui, e))
         {
             // (hidden: shown where it's laid out when it's back)
-            for (kui__element * c = e; c != NULL; c = kui__next(e, c, kvg_true)) c->laid = kvg_false, c->layout_animating = kvg_false;
+            for (kui__element * c = e; c != NULL; c = kui__next(e, c, kvg_true))
+            {
+                if ((c->animating & bit) != 0u) animz_stop(ui->animz, c->anim_id[kui__group_layout]);
+                c->animating &= ~bit;
+                c->laid = kvg_false;
+            }
             e = kui__next(ui->root, e, kvg_false);
             continue;
         }
@@ -2460,33 +2560,41 @@ static kvg_bool kui__animate_layout(kui * const ui, const float dt, const kvg_bo
         {
             if (changed)
             {
-                for (int i = 0; i < 4; i++) e->layout_from[i] = e->layout_shown[i];
-                e->layout_elapsed = 0.0f;
-                e->layout_animating = kvg_true;
+                kui__start(ui, e, kui__group_layout, e->layout_shown, target, 4u, duration, e->style.ease[kui__group_layout], dt);
+                started = kvg_true;
             }
         }
-        else
+        else if ((e->animating & bit) != 0u)
         {
-            e->layout_animating = kvg_false;
+            animz_stop(ui->animz, e->anim_id[kui__group_layout]);
+            e->animating &= ~bit;
         }
         for (int i = 0; i < 4; i++) e->layout_target[i] = target[i];
         e->laid = kvg_true;
-        if (e->layout_animating)
+        e = kui__next(ui->root, e, kvg_true);
+    }
+    // (those started sampled where they are)
+    if (started) animz_tick(ui->animz, 0u);
+
+    // what's shown: sizes mid-way pinned
+    kvg_bool pinned = kvg_false;
+    for (kui__element * e = ui->root; e != NULL;)
+    {
+        if (!kui__laid_out(ui, e))
         {
-            e->layout_elapsed += dt;
-            float t = e->layout_elapsed / duration;
-            if (t >= 1.0f) e->layout_animating = kvg_false;
-            else
-            {
-                if ((e->style.linear & 1u << kui__group_layout) == 0u) t = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
-                for (int i = 0; i < 4; i++) e->layout_shown[i] = e->layout_from[i] + (target[i] - e->layout_from[i]) * t;
-            }
+            e = kui__next(ui->root, e, kvg_false);
+            continue;
         }
-        if (!e->layout_animating) for (int i = 0; i < 4; i++) e->layout_shown[i] = target[i];
+        if ((e->animating & bit) != 0u && ui->clock_ms >= e->anim_end[kui__group_layout]) e->animating &= ~bit;
+        if ((e->animating & bit) == 0u)
+        {
+            for (int i = 0; i < 4; i++) e->layout_shown[i] = e->layout_target[i];
+        }
         else
         {
-            ui->animating++;
-            if (e->layout_shown[2] != target[2] || e->layout_shown[3] != target[3])
+            for (int i = 0; i < 4; i++) e->layout_shown[i] = e->anim_value[kui__group_layout][i];
+            if ((e->animating & ((1u << kui__groups) - 1u)) == 0u) ui->animating++;
+            if (e->layout_shown[2] != e->layout_target[2] || e->layout_shown[3] != e->layout_target[3])
             {
                 e->node.width = (layz_sizing){ .kind = layz_sizing_fixed, .value = e->layout_shown[2] };
                 e->node.height = (layz_sizing){ .kind = layz_sizing_fixed, .value = e->layout_shown[3] };
@@ -2516,8 +2624,9 @@ static void kui__place_drawn(kui * const ui)
         layz_bounds clip = all;
         if (p != NULL)
         {
-            const float x = e->layout_animating ? e->layout_shown[0] : b.min.x - p->node.bounds.min.x - p->node.scroll.x;
-            const float y = e->layout_animating ? e->layout_shown[1] : b.min.y - p->node.bounds.min.y - p->node.scroll.y;
+            const kvg_bool moving = (e->animating & 1u << kui__group_layout) != 0u;
+            const float x = moving ? e->layout_shown[0] : b.min.x - p->node.bounds.min.x - p->node.scroll.x;
+            const float y = moving ? e->layout_shown[1] : b.min.y - p->node.bounds.min.y - p->node.scroll.y;
             at = (layz_point){ p->drawn.min.x + p->node.scroll.x + x, p->drawn.min.y + p->node.scroll.y + y };
             // (floating ones escape their parents' clips, unless kept in)
             if (e->node.floating == layz_floating_none || e->node.floating_clipped)
@@ -2552,7 +2661,7 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
         if (input != NULL)
         {
             // (laid out as shown, for input; then again after it)
-            kui__animate(ui, 0.0f);
+            kui__animate(ui);
             if (layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
             ui->updating = kvg_true;
             const layz_result lr = layz_update(ui->input, &ui->root->node, input, dt, ui);
@@ -2569,11 +2678,17 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
             if (r != kui_ok) return r;
         }
     }
-    // transitions on, laid out (where layout transitions are mid-way, again,
-    // their sizes pinned), then where it's all drawn
-    kui__animate(ui, step);
+    // animz on (its ms a running sum's, not to drift), laid out as shown
+    // (where layout transitions are mid-way, again, their sizes pinned),
+    // then where it's all drawn
+    ui->clock += step;
+    const animz_u64 now = (animz_u64)(ui->clock * 1000.0 + 0.5);
+    const animz_u64 tick = now - ui->clock_ms;
+    ui->clock_ms = now;
+    animz_tick(ui->animz, tick);
+    kui__animate(ui);
     if (layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
-    if (kui__animate_layout(ui, step, resized) && layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
+    if (kui__animate_layout(ui, tick, resized) && layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
     kui__place_drawn(ui);
     return kui_ok;
 }
@@ -2581,6 +2696,11 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
 KUI_EXPORT kvg_u32 kui_animating(const kui * const ui)
 {
     return ui != NULL ? ui->animating : 0u;
+}
+
+KUI_EXPORT animz_api * kui_animz(kui * const ui)
+{
+    return ui != NULL ? ui->animz : NULL;
 }
 
 static kvg_color kui__faded(kvg_color c, const float opacity)

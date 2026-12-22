@@ -7,6 +7,7 @@
 #include "scenes.h"
 
 #define KUI_IMPLEMENTATION
+#define ANIMZ_IMPLEMENTATION
 #include "kui.h"
 
 #include <stdio.h>
