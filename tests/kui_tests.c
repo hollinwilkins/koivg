@@ -1,3 +1,5 @@
+#include <stdlib.h>
+
 #include "unity.h"
 #include "unity_internals.h"
 
@@ -713,6 +715,87 @@ static void test_destroyed_mid_transition(void)
     TEST_ASSERT_EQUAL_FLOAT(0.0f, kui__get(ui, again)->anim_value[kui__group_background][0]);
 }
 
+typedef struct counter_state
+{
+    int count;
+} counter_state;
+
+// a component: its state, and an element keyed in it
+static kui_el counter(const kvg_u64 key, kvg_bool * const fresh)
+{
+    counter_state * const st = kui_component_begin(ui, "counter", key, sizeof(counter_state), fresh);
+    TEST_ASSERT_NOT_NULL(st);
+    st->count++;
+    const kui_el el = kui_leaf(ui, "box", "label", NULL);
+    kui_component_end(ui);
+    return el;
+}
+
+static void test_components(void)
+{
+    kvg_bool fresh;
+    kui_el a, b, a2, b2;
+    kui_begin(ui, 0);
+    a = counter(1, &fresh);
+    TEST_ASSERT_TRUE(fresh);
+    b = counter(2, &fresh);
+    TEST_ASSERT_TRUE(fresh);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_end(ui));
+    // (the same key "label" in each: their own elements)
+    TEST_ASSERT_NOT_EQUAL_UINT32(a, b);
+
+    kui_begin(ui, 0);
+    a2 = counter(1, &fresh);
+    TEST_ASSERT_FALSE(fresh);
+    b2 = counter(2, &fresh);
+    TEST_ASSERT_FALSE(fresh);
+    kui_end(ui);
+    TEST_ASSERT_EQUAL_UINT32(a, a2);
+    TEST_ASSERT_EQUAL_UINT32(b, b2);
+
+    // b not made: its state gone, made fresh when it's back
+    kui_begin(ui, 0);
+    counter(1, &fresh);
+    kui_end(ui);
+    kui_begin(ui, 0);
+    counter(1, &fresh);
+    TEST_ASSERT_FALSE(fresh);
+    counter(2, &fresh);
+    TEST_ASSERT_TRUE(fresh);
+    kui_end(ui);
+
+    // the same name and key twice: two instances
+    kui_begin(ui, 0);
+    counter(7, &fresh);
+    TEST_ASSERT_TRUE(fresh);
+    counter(7, &fresh);
+    TEST_ASSERT_TRUE(fresh);
+    kui_end(ui);
+
+    // unbalanced: an error
+    kui_begin(ui, 0);
+    kui_component_begin(ui, "open", 0, 4, &fresh);
+    TEST_ASSERT_EQUAL_UINT32(kui_error, kui_end(ui));
+}
+
+static void test_fmt_and_headless_text(void)
+{
+    kui_begin(ui, 0);
+    const char * const a = kui_fmt(ui, "n=%d %s", 42, "x");
+    TEST_ASSERT_EQUAL_STRING("n=42 x", a);
+    // (many: none moved)
+    const char * strings[200];
+    for (int i = 0; i < 200; i++) strings[i] = kui_fmt(ui, "%0100d", i);
+    TEST_ASSERT_EQUAL_STRING("n=42 x", a);
+    for (int i = 0; i < 200; i++) TEST_ASSERT_EQUAL_INT(i, atoi(strings[i]));
+    const kui_el t = kui_text(ui, "t", NULL, a);
+    kui_end(ui);
+    // no koivg api: text kept, not shaped, and the update fine
+    update(NULL);
+    TEST_ASSERT_EQUAL_STRING("n=42 x", kui__get(ui, t)->text);
+    TEST_ASSERT_NULL(kui__get(ui, t)->shaped);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -741,5 +824,7 @@ int main(void)
     RUN_TEST(test_layout_collapse);
     RUN_TEST(test_eases_and_animz);
     RUN_TEST(test_destroyed_mid_transition);
+    RUN_TEST(test_components);
+    RUN_TEST(test_fmt_and_headless_text);
     return UNITY_END();
 }

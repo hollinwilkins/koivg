@@ -109,6 +109,10 @@ STYLES
 #include "koivg.h"
 #include "layz.h"
 #include "animz.h"
+#ifndef KVG_NO_CRT
+#   include <stdarg.h>
+#   include <stdio.h>
+#endif
 
 #ifndef KUI_EXPORT
 #   ifdef KUI_STATIC
@@ -306,6 +310,19 @@ KUI_EXPORT void kui_id(kui * ui, const char * id);
 KUI_EXPORT void kui_disabled(kui * ui, kvg_bool disabled);
 KUI_EXPORT void kui_draggable(kui * ui, kvg_bool draggable);
 
+// Components (kuix's, or the app's): state kept for an instance of name
+// with key (0: none) under the element open, as long as it's made each
+// build (freed at the end of one it isn't); fresh: just made (zeroed).
+// Keys of the elements made inside it are its own (the same keys in
+// another instance apart). Each begin its end.
+KUI_EXPORT void * kui_component_begin(kui * ui, const char * name, kvg_u64 key, kvg_size state_size, kvg_bool * fresh);
+KUI_EXPORT void kui_component_end(kui * ui);
+// a string formatted (printf's) into the build's memory: good until the
+// next kui_begin (set text, styles and classes copy it)
+KUI_EXPORT const char * kui_fmt(kui * ui, const char * format, ...);
+// a string's 64-bit hash (keys)
+KUI_EXPORT kvg_u64 kui_hash(const char * s);
+
 // What happened to an element in the last update (any API's): its events
 // (a mask of 1 << layz_event_kind; a button's Enter or Space a click),
 // its clicks (or taps: 0 none, 2 a double click, 3 a triple), and its
@@ -473,6 +490,29 @@ typedef struct kui__element
     kvg_u32 next_free;
 } kui__element;
 
+typedef struct kui__build
+{
+    kui__element * parent;
+    // the child made last (the next goes after it), and how many unkeyed
+    kui__element * last;
+    kvg_u32 auto_n;
+} kui__build;
+
+typedef struct kui__instance
+{
+    kvg_u64 id;
+    // the build's root it was made under, and the build it was last made in
+    kui__element * root;
+    kvg_u32 seen;
+    void * state;
+} kui__instance;
+
+typedef struct kui__chunk
+{
+    struct kui__chunk * next;
+    kvg_size size, used;
+} kui__chunk;
+
 struct kui
 {
     mems_allocator allocator;
@@ -515,6 +555,18 @@ struct kui
     kvg_u32 next_index;
     kvg_bool has_index;
     kui__element * last;
+    // the build's root, and components': their instances (a table of them
+    // by id), the keys' salt (the instance made inside), its stack
+    kui__element * build_root;
+    struct kui__instance * instances;
+    kvg_u32 instances_n, instances_cap;
+    kvg_u32 * instance_table;
+    kvg_u32 instance_table_cap;
+    kvg_u64 salt;
+    kvg_u64 * salts;
+    kvg_u32 salts_n, salts_cap;
+    // kui_fmt's memory: chunks, reset each build
+    struct kui__chunk * chunks;
     // scratch: matched rules
     kvg_u32 * matched;
     kvg_u32 matched_cap;
@@ -1668,6 +1720,7 @@ static const char kui__default_sheet[] =
     "scroll { overflow: scroll; }";
 
 static kui__element * kui__new(kui * const ui, const kvg_u32 tag);
+static void kui__free_instances(kui * ui, kvg_bool all);
 
 // 4 floats from (state's first 4) to (its last 4), at each t
 static void kui__lerp4(const animz_size len, const float * const t, const void * const state, void * const output)
@@ -1767,6 +1820,15 @@ KUI_EXPORT void kui_deinit(kui * const ui)
     kui__free(ui, ui->matched);
     kui__free(ui, ui->stack);
     kui__free(ui, ui->input);
+    kui__free_instances(ui, kvg_true);
+    kui__free(ui, ui->instance_table);
+    kui__free(ui, ui->salts);
+    for (struct kui__chunk * c = ui->chunks; c != NULL;)
+    {
+        struct kui__chunk * const next = c->next;
+        kui__free(ui, c);
+        c = next;
+    }
     if (ui->animz != NULL) animz_api_deinit_alloc(ui->animz, &ui->allocator);
     mems_allocator allocator = ui->allocator;
     mems_allocator_free(&allocator, ui);
@@ -2083,15 +2145,140 @@ KUI_EXPORT layz_api * kui_input(kui * const ui)
     return ui != NULL ? ui->input : NULL;
 }
 
-/* ---- immediate ---- */
+/* ---- components ---- */
 
-typedef struct kui__build
+// the instances' table made again (ids to index + 1)
+static kvg_bool kui__index_instances(kui * const ui)
 {
-    kui__element * parent;
-    // the child made last (the next goes after it), and how many unkeyed
-    kui__element * last;
-    kvg_u32 auto_n;
-} kui__build;
+    kvg_u32 cap = ui->instance_table_cap > 0u ? ui->instance_table_cap : 64u;
+    while (cap < ui->instances_n * 2u + 2u) cap *= 2u;
+    if (cap != ui->instance_table_cap)
+    {
+        kvg_u32 * const table = (kvg_u32 *)kui__alloc(ui, cap * sizeof(kvg_u32));
+        if (table == NULL) return kvg_false;
+        kui__free(ui, ui->instance_table);
+        ui->instance_table = table;
+        ui->instance_table_cap = cap;
+    }
+    KVG_MEMSET(ui->instance_table, 0, cap * sizeof(kvg_u32));
+    for (kvg_u32 i = 0; i < ui->instances_n; i++)
+    {
+        kvg_u32 h = (kvg_u32)(ui->instances[i].id ^ ui->instances[i].id >> 32) & (cap - 1u);
+        while (ui->instance_table[h] != 0u) h = (h + 1u) & (cap - 1u);
+        ui->instance_table[h] = i + 1u;
+    }
+    return kvg_true;
+}
+
+static kui__instance * kui__find_instance(const kui * const ui, const kvg_u64 id)
+{
+    if (ui->instance_table_cap == 0u) return NULL;
+    for (kvg_u32 h = (kvg_u32)(id ^ id >> 32) & (ui->instance_table_cap - 1u);; h = (h + 1u) & (ui->instance_table_cap - 1u))
+    {
+        const kvg_u32 i = ui->instance_table[h];
+        if (i == 0u) return NULL;
+        if (ui->instances[i - 1u].id == id) return &ui->instances[i - 1u];
+    }
+}
+
+// instances freed: all, or the build root's not made in this build
+static void kui__free_instances(kui * const ui, const kvg_bool all)
+{
+    kvg_u32 kept = 0;
+    for (kvg_u32 i = 0; i < ui->instances_n; i++)
+    {
+        kui__instance * const c = &ui->instances[i];
+        if (all || (c->root == ui->build_root && c->seen != ui->builds))
+        {
+            kui__free(ui, c->state);
+            continue;
+        }
+        ui->instances[kept++] = *c;
+    }
+    const kvg_bool changed = kept != ui->instances_n;
+    ui->instances_n = kept;
+    if (all)
+    {
+        kui__free(ui, ui->instances);
+        ui->instances = NULL;
+        ui->instances_cap = 0u;
+    }
+    else if (changed) kui__index_instances(ui);
+}
+
+KUI_EXPORT kvg_u64 kui_hash(const char * s)
+{
+    kvg_u64 h = 14695981039346656037ull;
+    for (; s != NULL && *s != '\0'; s++) h = (h ^ (kvg_u8)*s) * 1099511628211ull;
+    return h;
+}
+
+KUI_EXPORT void * kui_component_begin(kui * const ui, const char * const name, const kvg_u64 key, const kvg_size state_size, kvg_bool * const fresh)
+{
+    if (fresh != NULL) *fresh = kvg_false;
+    if (ui == NULL || ui->stack_n == 0u) return NULL;
+    // who it is: its name, key, the element it's in and the component around
+    // it; the same again in this build: the next of them
+    const kui__element * const parent = ui->stack[ui->stack_n - 1u].parent;
+    kvg_u64 id = kui_hash(name) ^ key * 0x9e3779b97f4a7c15ull ^ (kvg_u64)kui__handle(ui, parent) * 0xc2b2ae3d27d4eb4full ^
+        ui->salt * 0x165667b19e3779f9ull;
+    kui__instance * c;
+    while ((c = kui__find_instance(ui, id)) != NULL && c->seen == ui->builds) id = id * 0x2545f4914f6cdd1dull + 1u;
+    if (c == NULL)
+    {
+        if (!kui__grow(ui, (void **)&ui->instances, &ui->instances_cap, ui->instances_n + 1u, sizeof(kui__instance))) return NULL;
+        void * const state = kui__alloc(ui, state_size > 0u ? state_size : 1u);
+        if (state == NULL) return NULL;
+        KVG_MEMSET(state, 0, state_size > 0u ? state_size : 1u);
+        ui->instances[ui->instances_n++] = (kui__instance){ .id = id, .root = ui->build_root, .seen = ui->builds, .state = state };
+        if (!kui__index_instances(ui)) return NULL;
+        c = kui__find_instance(ui, id);
+        if (fresh != NULL) *fresh = kvg_true;
+    }
+    c->seen = ui->builds;
+    if (!kui__grow(ui, (void **)&ui->salts, &ui->salts_cap, ui->salts_n + 1u, sizeof(kvg_u64))) return NULL;
+    ui->salts[ui->salts_n++] = ui->salt;
+    ui->salt = id;
+    return c->state;
+}
+
+KUI_EXPORT void kui_component_end(kui * const ui)
+{
+    if (ui != NULL && ui->salts_n > 0u) ui->salt = ui->salts[--ui->salts_n];
+}
+
+#ifndef KVG_NO_CRT
+KUI_EXPORT const char * kui_fmt(kui * const ui, const char * const format, ...)
+{
+    if (ui == NULL || format == NULL) return "";
+    va_list args;
+    va_start(args, format);
+    const int n = vsnprintf(NULL, 0, format, args);
+    va_end(args);
+    if (n < 0) return "";
+    // (a chunk with room, else a new one)
+    kui__chunk * c = ui->chunks;
+    while (c != NULL && c->size - c->used < (kvg_size)n + 1u) c = c->next;
+    if (c == NULL)
+    {
+        const kvg_size size = (kvg_size)n + 1u > 4096u ? (kvg_size)n + 1u : 4096u;
+        c = (kui__chunk *)kui__alloc(ui, sizeof(kui__chunk) + size);
+        if (c == NULL) return "";
+        c->size = size;
+        c->used = 0u;
+        c->next = ui->chunks;
+        ui->chunks = c;
+    }
+    char * const out = (char *)(c + 1) + c->used;
+    va_start(args, format);
+    vsnprintf(out, (size_t)n + 1u, format, args);
+    va_end(args);
+    c->used += (kvg_size)n + 1u;
+    return out;
+}
+#endif
+
+/* ---- immediate ---- */
 
 static kvg_u64 kui__key_hash(const char * s)
 {
@@ -2141,8 +2328,10 @@ static kui__element * kui__place(kui * const ui, const char * const tag, const c
     const kvg_u32 tag_atom = kui__atom(ui, tag != NULL ? tag : "box");
     // (keyed, indexed and unkeyed keys apart by their top bits)
     kvg_u64 k;
-    if (key != NULL) k = (kui__key_hash(key) ^ (ui->has_index ? (kvg_u64)ui->next_index * 0x9e3779b97f4a7c15ull : 0u)) | (1ull << 63);
-    else if (ui->has_index) k = ((kvg_u64)ui->next_index << 1) | (1ull << 62);
+    // (keyed and indexed ones a component's own: its salt mixed in)
+    const kvg_u64 salt = ui->salt * 0xd6e8feb86659fd93ull;
+    if (key != NULL) k = (kui__key_hash(key) ^ (ui->has_index ? (kvg_u64)ui->next_index * 0x9e3779b97f4a7c15ull : 0u) ^ salt) | (1ull << 63);
+    else if (ui->has_index) k = ((((kvg_u64)ui->next_index << 1) ^ salt) & ~(3ull << 62)) | (1ull << 62);
     else k = (kvg_u64)b->auto_n++ << 1;
     ui->has_index = kvg_false;
 
@@ -2186,15 +2375,23 @@ KUI_EXPORT kui_result kui_begin(kui * const ui, const kui_el parent)
     ui->builds++;
     ui->has_index = kvg_false;
     ui->last = NULL;
+    ui->build_root = p;
+    ui->salt = 0u;
+    ui->salts_n = 0u;
+    for (struct kui__chunk * c = ui->chunks; c != NULL; c = c->next) c->used = 0u;
     return kui__push(ui, p);
 }
 
 KUI_EXPORT kui_result kui_end(kui * const ui)
 {
     if (ui == NULL || ui->stack_n == 0u) return kui_error;
-    const kui_result r = ui->stack_n == 1u ? kui_ok : kui_error;
+    const kui_result r = ui->stack_n == 1u && ui->salts_n == 0u ? kui_ok : kui_error;
     while (ui->stack_n > 0u) kui__pop(ui);
     ui->last = NULL;
+    ui->salt = 0u;
+    ui->salts_n = 0u;
+    // (components of this build's root not made in it: gone)
+    kui__free_instances(ui, kvg_false);
     return r;
 }
 
@@ -2307,8 +2504,9 @@ KUI_EXPORT kvg_bool kui_dragged(const kui * const ui, const kui_el el, layz_poin
 static kui_result kui__shape(kui * const ui, kui__element * const e)
 {
     if (!e->text_dirty || e->text == NULL) return kui_ok;
+    // (no koivg api: not shaped, nor measured; kui's logic without drawing)
     scripz_api * const sz = kvg_get_text_builder();
-    if (sz == NULL) return kui_error;
+    if (sz == NULL) return kui_ok;
     for (;;)
     {
         if (e->shaped == NULL)
