@@ -1,7 +1,9 @@
 // kvg_present (kvg_present.h): Metal through kvg_present_metal.m's layer,
 // WebGPU through a surface on the window, its device the program's own
-// (made here, with what koi asks for) and handed to koi; GL through the
-// window's own context; the CPU's pixels through either of the first two.
+// (made here, with what koi asks for) and handed to koi; Vulkan the same
+// way, through a swapchain (on macOS, MoltenVK's, on the same layer); GL
+// through the window's own context; the CPU's pixels through either of the
+// first two.
 
 #include "kvg_present.h"
 
@@ -19,6 +21,12 @@
 #ifdef __EMSCRIPTEN__
 #   include <GLES3/gl3.h>
 #endif
+#ifdef KOI_VULKAN
+#   include <dlfcn.h>
+#   ifdef __APPLE__
+#       include <vulkan/vulkan_metal.h>
+#   endif
+#endif
 
 #include <pthread.h>
 #include <stdint.h>
@@ -29,10 +37,62 @@
 
 #ifdef __APPLE__
 void * kvg_present__metal_layer(GLFWwindow * window, void * device);
+void kvg_present__metal_scale(void * layer, double scale);
 int kvg_present__metal_frame(void * layer, void * queue, int width, int height, double scale,
     int (* encode)(void * command_buffer, void * texture, void * user), void * user, unsigned char * capture);
 int kvg_present__metal_upload(void * layer, void * queue, int width, int height, double scale, const void * bgra, size_t stride,
     unsigned char * capture);
+#endif
+
+#ifdef KOI_VULKAN
+// what's loaded of Vulkan (instance functions, through the loader's
+// vkGetInstanceProcAddr)
+#define KVG_PRESENT__VK_FNS(X) \
+    X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) \
+    X(vkGetPhysicalDeviceQueueFamilyProperties) \
+    X(vkCreateDevice) X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkDeviceWaitIdle) X(vkDestroySurfaceKHR) \
+    X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) \
+    X(vkGetPhysicalDeviceSurfaceFormatsKHR) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) \
+    X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateCommandPool) \
+    X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkResetCommandBuffer) X(vkBeginCommandBuffer) \
+    X(vkEndCommandBuffer) X(vkCmdPipelineBarrier) X(vkCmdCopyImageToBuffer) X(vkCreateSemaphore) X(vkDestroySemaphore) \
+    X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences)
+#define KVG_PRESENT__VK_FRAMES 2u
+#define KVG_PRESENT__VK_IMAGES 8u
+typedef struct kvg_present__vk
+{
+    void * library;
+    PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;
+#define KVG_PRESENT__VK_DECLARE(name) PFN_##name name;
+    KVG_PRESENT__VK_FNS(KVG_PRESENT__VK_DECLARE)
+#undef KVG_PRESENT__VK_DECLARE
+    VkInstance instance;
+    VkPhysicalDevice physical;
+    VkDevice device;
+    uint32_t family;
+    VkQueue queue;
+    VkSurfaceKHR surface;
+    VkSwapchainKHR swapchain;
+    VkSurfaceFormatKHR format;
+    VkImageUsageFlags usage;
+    uint32_t images_n;
+    VkImage images[KVG_PRESENT__VK_IMAGES];
+    VkImageView views[KVG_PRESENT__VK_IMAGES];
+    // signalled as an image is drawn (one an image: it's waited for as it's
+    // presented), and as a frame's image is acquired (one a frame in flight)
+    VkSemaphore drawn[KVG_PRESENT__VK_IMAGES];
+    VkCommandPool pool;
+    VkCommandBuffer commands[KVG_PRESENT__VK_FRAMES];
+    VkFence fences[KVG_PRESENT__VK_FRAMES];
+    VkSemaphore acquired[KVG_PRESENT__VK_FRAMES];
+    uint32_t frame;
+    // what koi asks of the device (its feature chain points into it, so it
+    // stays here, unmoved)
+    koiv_device_config config;
+    // the capture's buffer (koi's) and its size
+    koi_dptr(void) capture;
+    size_t capture_size;
+} kvg_present__vk;
 #endif
 
 struct kvg_present
@@ -84,6 +144,9 @@ struct kvg_present
     WGPUTexture drawn;
     int drawn_width, drawn_height;
     kvg_bool configured;
+#endif
+#ifdef KOI_VULKAN
+    kvg_present__vk vk;
 #endif
 };
 
@@ -477,6 +540,443 @@ static kvg_result kvg_present__webgpu_frame(kvg_present * const p, const int wid
 
 #endif
 
+/* ---- Vulkan ---- */
+
+#ifdef KOI_VULKAN
+
+// the loader, found where koi finds it (on macOS: with MoltenVK, also where
+// Homebrew and the Vulkan SDK put it, which dlopen doesn't search)
+static kvg_bool kvg_present__vk_load(kvg_present__vk * const v)
+{
+#ifdef __APPLE__
+    static const char * const names[] = {
+        "libvulkan.1.dylib", "libvulkan.dylib", "/opt/homebrew/lib/libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib",
+    };
+#else
+    static const char * const names[] = { "libvulkan.so.1", "libvulkan.so" };
+#endif
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]) && v->library == NULL; i++) v->library = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
+    if (v->library != NULL) *(void **)&v->vkGetInstanceProcAddr = dlsym(v->library, "vkGetInstanceProcAddr");
+    return v->vkGetInstanceProcAddr != NULL;
+}
+
+static kvg_bool kvg_present__vk_has(const VkExtensionProperties * const e, const uint32_t n, const char * const name)
+{
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if (strcmp(e[i].extensionName, name) == 0) return kvg_true;
+    }
+    return kvg_false;
+}
+
+// the window's surface (macOS: on its CAMetalLayer, as Metal's is)
+static VkResult kvg_present__vk_surface(kvg_present * const p)
+{
+    kvg_present__vk * const v = &p->vk;
+#ifdef __APPLE__
+    PFN_vkCreateMetalSurfaceEXT create = (PFN_vkCreateMetalSurfaceEXT)v->vkGetInstanceProcAddr(v->instance, "vkCreateMetalSurfaceEXT");
+    p->layer = kvg_present__metal_layer(p->window, NULL);
+    if (create == NULL || p->layer == NULL) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    VkMetalSurfaceCreateInfoEXT info = { .sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT, .pLayer = p->layer };
+    return create(v->instance, &info, NULL, &v->surface);
+#else
+    return glfwCreateWindowSurface(v->instance, p->window, NULL, &v->surface);
+#endif
+}
+
+// an instance with the window's surfaces (and MoltenVK's portability
+// enumeration), a device that shows in it with a queue that draws, computes
+// and presents, what koi asks for of it (koiv_device_config_get) and a
+// swapchain, and koi's context on it (told what's enabled)
+static kvg_result kvg_present__vulkan(kvg_present * const p)
+{
+    kvg_present__vk * const v = &p->vk;
+    if (!kvg_present__vk_load(v))
+    {
+        fprintf(stderr, "kvg_present: no Vulkan loader%s\n",
+#ifdef __APPLE__
+            " (libvulkan.1.dylib, with MoltenVK: brew install molten-vk vulkan-loader)"
+#else
+            " (libvulkan.so.1)"
+#endif
+        );
+        return kvg_error;
+    }
+    PFN_vkCreateInstance create_instance = (PFN_vkCreateInstance)v->vkGetInstanceProcAddr(NULL, "vkCreateInstance");
+    PFN_vkEnumerateInstanceExtensionProperties instance_extensions =
+        (PFN_vkEnumerateInstanceExtensionProperties)v->vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceExtensionProperties");
+    if (create_instance == NULL || instance_extensions == NULL) return kvg_error;
+
+    const char * extensions[16];
+    uint32_t extensions_n = 0;
+#ifdef __APPLE__
+    extensions[extensions_n++] = VK_KHR_SURFACE_EXTENSION_NAME;
+    extensions[extensions_n++] = VK_EXT_METAL_SURFACE_EXTENSION_NAME;
+#else
+    uint32_t glfw_n = 0;
+    const char ** const glfw = glfwGetRequiredInstanceExtensions(&glfw_n);
+    if (glfw == NULL) return kvg_error;
+    for (uint32_t i = 0; i < glfw_n && extensions_n < 14u; i++) extensions[extensions_n++] = glfw[i];
+#endif
+    VkInstanceCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    uint32_t n = 0;
+    instance_extensions(NULL, &n, NULL);
+    VkExtensionProperties * const ie = (VkExtensionProperties *)calloc(n > 0u ? n : 1u, sizeof(VkExtensionProperties));
+    if (ie == NULL) return kvg_alloc;
+    instance_extensions(NULL, &n, ie);
+    if (kvg_present__vk_has(ie, n, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME))
+    {
+        extensions[extensions_n++] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+        ii.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
+    free(ie);
+    const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "kvg_present", .apiVersion = VK_API_VERSION_1_3 };
+    ii.pApplicationInfo = &app;
+    ii.enabledExtensionCount = extensions_n;
+    ii.ppEnabledExtensionNames = extensions;
+    VkResult vr = create_instance(&ii, NULL, &v->instance);
+    if (vr != VK_SUCCESS)
+    {
+        fprintf(stderr, "kvg_present: vkCreateInstance failed (%d)\n", (int)vr);
+        return kvg_error;
+    }
+#define KVG_PRESENT__VK_LOAD(name) v->name = (PFN_##name)v->vkGetInstanceProcAddr(v->instance, #name); if (v->name == NULL) return kvg_error;
+    KVG_PRESENT__VK_FNS(KVG_PRESENT__VK_LOAD)
+#undef KVG_PRESENT__VK_LOAD
+    vr = kvg_present__vk_surface(p);
+    if (vr != VK_SUCCESS)
+    {
+        fprintf(stderr, "kvg_present: no Vulkan surface on the window (%d)\n", (int)vr);
+        return kvg_error;
+    }
+
+    // the device: one koi runs on (discrete first), with a queue that
+    // draws, computes and shows in the window
+    VkPhysicalDevice devices[16];
+    n = 16u;
+    v->vkEnumeratePhysicalDevices(v->instance, &n, devices);
+    int best = -1, best_score = -1;
+    uint32_t best_family = 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if (koiv_device_config_get(v->instance, devices[i], &v->config) != KOI_SUCCESS) continue;
+        VkPhysicalDeviceProperties props;
+        v->vkGetPhysicalDeviceProperties(devices[i], &props);
+        VkQueueFamilyProperties families[32];
+        uint32_t families_n = 32u;
+        v->vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &families_n, families);
+        for (uint32_t f = 0; f < families_n; f++)
+        {
+            VkBool32 shows = VK_FALSE;
+            v->vkGetPhysicalDeviceSurfaceSupportKHR(devices[i], f, v->surface, &shows);
+            const VkQueueFlags want = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+            if (!shows || (families[f].queueFlags & want) != want) continue;
+            const int score = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 :
+                props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : 1;
+            if (score > best_score) best = (int)i, best_score = score, best_family = f;
+            break;
+        }
+    }
+    if (best < 0)
+    {
+        fprintf(stderr, "kvg_present: no Vulkan device koi runs on that shows in the window\n");
+        return kvg_error;
+    }
+    v->physical = devices[best];
+    v->family = best_family;
+
+    // what koi enables (its extensions and features, as koiv_init's
+    // device has them), and the swapchain's extension
+    if (koiv_device_config_get(v->instance, v->physical, &v->config) != KOI_SUCCESS) return kvg_error;
+    const char * device_extensions[16];
+    uint32_t device_extensions_n = 0;
+    kvg_bool swapchain = kvg_false;
+    for (uint32_t i = 0; i < v->config.extension_count && device_extensions_n < 15u; i++)
+    {
+        device_extensions[device_extensions_n++] = v->config.extensions[i];
+        if (strcmp(v->config.extensions[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) swapchain = kvg_true;
+    }
+    if (!swapchain) device_extensions[device_extensions_n++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    const float priority = 1.0f;
+    const VkDeviceQueueCreateInfo qi = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = v->family, .queueCount = 1, .pQueuePriorities = &priority,
+    };
+    const VkDeviceCreateInfo di = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &v->config.features, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi,
+        .enabledExtensionCount = device_extensions_n, .ppEnabledExtensionNames = device_extensions,
+    };
+    vr = v->vkCreateDevice(v->physical, &di, NULL, &v->device);
+    if (vr != VK_SUCCESS)
+    {
+        fprintf(stderr, "kvg_present: vkCreateDevice failed (%d)\n", (int)vr);
+        return kvg_error;
+    }
+    v->vkGetDeviceQueue(v->device, v->family, 0, &v->queue);
+
+    // its format: an 8-bit UNORM one (koivg encodes sRGB into it), else the
+    // surface's first (an sRGB one: written linear, it encodes itself)
+    VkSurfaceFormatKHR formats[64];
+    n = 64u;
+    v->vkGetPhysicalDeviceSurfaceFormatsKHR(v->physical, v->surface, &n, formats);
+    if (n == 0u) return kvg_error;
+    v->format = formats[0];
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if ((formats[i].format == VK_FORMAT_B8G8R8A8_UNORM || formats[i].format == VK_FORMAT_R8G8B8A8_UNORM) &&
+            formats[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+        {
+            v->format = formats[i];
+            break;
+        }
+    }
+    p->encoding = v->format.format == VK_FORMAT_B8G8R8A8_SRGB || v->format.format == VK_FORMAT_R8G8B8A8_SRGB ?
+        kvg_encoding_linear : kvg_encoding_srgb;
+    v->usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+
+    const VkCommandPoolCreateInfo pi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = v->family,
+    };
+    if (v->vkCreateCommandPool(v->device, &pi, NULL, &v->pool) != VK_SUCCESS) return kvg_error;
+    const VkCommandBufferAllocateInfo ai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = v->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = KVG_PRESENT__VK_FRAMES,
+    };
+    if (v->vkAllocateCommandBuffers(v->device, &ai, v->commands) != VK_SUCCESS) return kvg_error;
+    const VkSemaphoreCreateInfo si = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+    const VkFenceCreateInfo fi = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT };
+    for (uint32_t i = 0; i < KVG_PRESENT__VK_FRAMES; i++)
+    {
+        if (v->vkCreateSemaphore(v->device, &si, NULL, &v->acquired[i]) != VK_SUCCESS) return kvg_error;
+        if (v->vkCreateFence(v->device, &fi, NULL, &v->fences[i]) != VK_SUCCESS) return kvg_error;
+    }
+    for (uint32_t i = 0; i < KVG_PRESENT__VK_IMAGES; i++)
+    {
+        if (v->vkCreateSemaphore(v->device, &si, NULL, &v->drawn[i]) != VK_SUCCESS) return kvg_error;
+    }
+    const koiv_context_options co = {
+        .enabled_extension_count = device_extensions_n, .enabled_extensions = device_extensions, .enabled_features = &v->config.features,
+    };
+    return koiv_context_create2(v->instance, v->physical, v->device, v->family, &co, &p->context) == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+static void kvg_present__vk_release_swapchain(kvg_present__vk * const v, const kvg_bool swapchain)
+{
+    for (uint32_t i = 0; i < v->images_n; i++)
+    {
+        if (v->views[i] != VK_NULL_HANDLE) v->vkDestroyImageView(v->device, v->views[i], NULL);
+        v->views[i] = VK_NULL_HANDLE;
+    }
+    v->images_n = 0;
+    if (swapchain && v->swapchain != VK_NULL_HANDLE) v->vkDestroySwapchainKHR(v->device, v->swapchain, NULL);
+    if (swapchain) v->swapchain = VK_NULL_HANDLE;
+}
+
+// the swapchain (made again at width by height, from the old one), FIFO
+static kvg_result kvg_present__vk_configure(kvg_present * const p, const int width, const int height)
+{
+    kvg_present__vk * const v = &p->vk;
+    // (the old one's images, nothing drawing into them)
+    v->vkDeviceWaitIdle(v->device);
+    kvg_present__vk_release_swapchain(v, kvg_false);
+    VkSurfaceCapabilitiesKHR caps;
+    if (v->vkGetPhysicalDeviceSurfaceCapabilitiesKHR(v->physical, v->surface, &caps) != VK_SUCCESS) return kvg_error;
+    uint32_t images = caps.minImageCount + 1u;
+    if (caps.maxImageCount > 0u && images > caps.maxImageCount) images = caps.maxImageCount;
+    if (images > KVG_PRESENT__VK_IMAGES) images = KVG_PRESENT__VK_IMAGES;
+    const VkCompositeAlphaFlagBitsKHR alpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) != 0u ?
+        VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    const VkSwapchainKHR old = v->swapchain;
+    const VkSwapchainCreateInfoKHR ci = {
+        .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = v->surface, .minImageCount = images,
+        .imageFormat = v->format.format, .imageColorSpace = v->format.colorSpace,
+        .imageExtent = { (uint32_t)width, (uint32_t)height }, .imageArrayLayers = 1,
+        .imageUsage = v->usage & caps.supportedUsageFlags, .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .preTransform = caps.currentTransform, .compositeAlpha = alpha, .presentMode = VK_PRESENT_MODE_FIFO_KHR,
+        .clipped = VK_TRUE, .oldSwapchain = old,
+    };
+    const VkResult vr = v->vkCreateSwapchainKHR(v->device, &ci, NULL, &v->swapchain);
+    if (old != VK_NULL_HANDLE) v->vkDestroySwapchainKHR(v->device, old, NULL);
+    if (vr != VK_SUCCESS)
+    {
+        v->swapchain = VK_NULL_HANDLE;
+        return kvg_error;
+    }
+    v->images_n = KVG_PRESENT__VK_IMAGES;
+    v->vkGetSwapchainImagesKHR(v->device, v->swapchain, &v->images_n, v->images);
+    for (uint32_t i = 0; i < v->images_n; i++)
+    {
+        const VkImageViewCreateInfo vi = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = v->images[i], .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = v->format.format, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+        };
+        if (v->vkCreateImageView(v->device, &vi, NULL, &v->views[i]) != VK_SUCCESS) return kvg_error;
+    }
+    p->shown_width = width, p->shown_height = height;
+    return kvg_ok;
+}
+
+static void kvg_present__vk_barrier(const kvg_present__vk * const v, const VkCommandBuffer commands, const VkImage image,
+    const VkImageLayout from, const VkImageLayout to, const VkPipelineStageFlags src_stage, const VkAccessFlags src_access,
+    const VkPipelineStageFlags dst_stage, const VkAccessFlags dst_access)
+{
+    const VkImageMemoryBarrier b = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = src_access, .dstAccessMask = dst_access,
+        .oldLayout = from, .newLayout = to, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 },
+    };
+    v->vkCmdPipelineBarrier(commands, src_stage, dst_stage, 0, 0, NULL, 0, NULL, 1, &b);
+}
+
+// koivg's frame into the swapchain's next image (in the layout koi draws
+// in, then the one it's shown in), submitted on koi's queue, presented
+static kvg_result kvg_present__vulkan_frame(kvg_present * const p, const int width, const int height)
+{
+    kvg_present__vk * const v = &p->vk;
+    if (v->swapchain == VK_NULL_HANDLE || width != p->shown_width || height != p->shown_height)
+    {
+        if (kvg_present__vk_configure(p, width, height) != kvg_ok) return kvg_ok;
+    }
+#ifdef __APPLE__
+    pthread_mutex_lock(&p->lock);
+    const double scale = p->scale;
+    pthread_mutex_unlock(&p->lock);
+    kvg_present__metal_scale(p->layer, scale);
+#endif
+    const uint32_t frame = v->frame;
+    v->vkWaitForFences(v->device, 1, &v->fences[frame], VK_TRUE, UINT64_MAX);
+    uint32_t image = 0;
+    VkResult vr = v->vkAcquireNextImageKHR(v->device, v->swapchain, UINT64_MAX, v->acquired[frame], VK_NULL_HANDLE, &image);
+    if (vr == VK_ERROR_OUT_OF_DATE_KHR)
+    {
+        // (made again, and shown next frame)
+        kvg_present__vk_configure(p, width, height);
+        return kvg_ok;
+    }
+    if (vr != VK_SUCCESS && vr != VK_SUBOPTIMAL_KHR) return kvg_ok;
+    v->vkResetFences(v->device, 1, &v->fences[frame]);
+
+    // (a capture: a buffer of koi's, the image copied into it)
+    const size_t capture_size = (size_t)width * (size_t)height * 4u;
+    VkBuffer capture = VK_NULL_HANDLE;
+    VkDeviceSize capture_offset = 0;
+    if (p->capture != NULL)
+    {
+        if (v->capture_size < capture_size)
+        {
+            if (v->capture != NULL) koi_free(v->capture);
+            v->capture = NULL, v->capture_size = 0;
+            if (koi_malloc(&v->capture, capture_size) == KOI_SUCCESS) v->capture_size = capture_size;
+        }
+        if (v->capture != NULL) koiv_get_buffer(v->capture, &capture, &capture_offset);
+    }
+
+    const VkCommandBuffer commands = v->commands[frame];
+    v->vkResetCommandBuffer(commands, 0);
+    const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    v->vkBeginCommandBuffer(commands, &bi);
+    kvg_present__vk_barrier(v, commands, v->images[image], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT);
+    const kvg_result r = kvg_encode_vulkan(commands, v->images[image], v->views[image], v->format.format, (kvg_u32)width,
+        (kvg_u32)height, 0u, p->encoding);
+    if (capture != VK_NULL_HANDLE)
+    {
+        kvg_present__vk_barrier(v, commands, v->images[image], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT);
+        const VkBufferImageCopy copy = {
+            .bufferOffset = capture_offset, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+            .imageExtent = { (uint32_t)width, (uint32_t)height, 1u },
+        };
+        v->vkCmdCopyImageToBuffer(commands, v->images[image], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, capture, 1, &copy);
+        const VkMemoryBarrier host = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_MEMORY_READ_BIT,
+        };
+        v->vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+            1, &host, 0, NULL, 0, NULL);
+        kvg_present__vk_barrier(v, commands, v->images[image], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
+    }
+    else
+    {
+        kvg_present__vk_barrier(v, commands, v->images[image], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
+    }
+    v->vkEndCommandBuffer(commands);
+    const VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const VkSubmitInfo submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &v->acquired[frame],
+        .pWaitDstStageMask = &wait, .commandBufferCount = 1, .pCommandBuffers = &commands, .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &v->drawn[image],
+    };
+    if (koiv_queue_submit(1, &submit, v->fences[frame]) != KOI_SUCCESS) return kvg_error;
+    const VkPresentInfoKHR present = {
+        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &v->drawn[image],
+        .swapchainCount = 1, .pSwapchains = &v->swapchain, .pImageIndices = &image,
+    };
+    vr = v->vkQueuePresentKHR(v->queue, &present);
+    v->frame = (frame + 1u) % KVG_PRESENT__VK_FRAMES;
+    // (made again next frame)
+    if (vr == VK_ERROR_OUT_OF_DATE_KHR) p->shown_width = 0;
+    if (capture != VK_NULL_HANDLE)
+    {
+        v->vkWaitForFences(v->device, 1, &v->fences[frame], VK_TRUE, UINT64_MAX);
+        if (koi_memcpy(p->capture, v->capture, capture_size) == KOI_SUCCESS)
+        {
+            // (BGRA to RGBA)
+            if (v->format.format == VK_FORMAT_B8G8R8A8_UNORM || v->format.format == VK_FORMAT_B8G8R8A8_SRGB)
+            {
+                for (size_t i = 0; i < capture_size; i += 4u)
+                {
+                    const unsigned char t = p->capture[i];
+                    p->capture[i] = p->capture[i + 2u], p->capture[i + 2u] = t;
+                }
+            }
+            p->capture_done[0] = 1;
+        }
+    }
+    return r;
+}
+
+// (on the thread that drew: koi's capture buffer freed, and nothing left
+// drawing)
+static void kvg_present__vulkan_detach(kvg_present * const p)
+{
+    kvg_present__vk * const v = &p->vk;
+    if (v->device != VK_NULL_HANDLE) v->vkDeviceWaitIdle(v->device);
+    if (v->capture != NULL) koi_free(v->capture);
+    v->capture = NULL, v->capture_size = 0;
+}
+
+static void kvg_present__vulkan_destroy(kvg_present * const p)
+{
+    kvg_present__vk * const v = &p->vk;
+    if (v->device != VK_NULL_HANDLE)
+    {
+        v->vkDeviceWaitIdle(v->device);
+        kvg_present__vk_release_swapchain(v, kvg_true);
+        for (uint32_t i = 0; i < KVG_PRESENT__VK_FRAMES; i++)
+        {
+            if (v->acquired[i] != VK_NULL_HANDLE) v->vkDestroySemaphore(v->device, v->acquired[i], NULL);
+            if (v->fences[i] != VK_NULL_HANDLE) v->vkDestroyFence(v->device, v->fences[i], NULL);
+        }
+        for (uint32_t i = 0; i < KVG_PRESENT__VK_IMAGES; i++)
+        {
+            if (v->drawn[i] != VK_NULL_HANDLE) v->vkDestroySemaphore(v->device, v->drawn[i], NULL);
+        }
+        if (v->pool != VK_NULL_HANDLE) v->vkDestroyCommandPool(v->device, v->pool, NULL);
+        v->vkDestroyDevice(v->device, NULL);
+    }
+    if (v->surface != VK_NULL_HANDLE) v->vkDestroySurfaceKHR(v->instance, v->surface, NULL);
+    // (its functions loaded, unless that's what failed)
+    if (v->instance != VK_NULL_HANDLE && v->vkDestroyInstance != NULL) v->vkDestroyInstance(v->instance, NULL);
+    // (the loader stays: koi's is the same library, and may yet be used)
+}
+
+#endif
+
 /* ---- Metal ---- */
 
 #if defined(__APPLE__) && defined(KOI_METAL)
@@ -693,6 +1193,11 @@ kvg_result kvg_present_create(kvg_present ** const out, GLFWwindow * const windo
             r = kvg_present__webgpu(p, &p->context, !cpu);
             break;
 #endif
+#ifdef KOI_VULKAN
+        case kvg_present_vulkan:
+            r = kvg_present__vulkan(p);
+            break;
+#endif
 #ifdef KOI_GLES30
         case kvg_present_gl:
             // (its context made where it draws: kvg_present_attach)
@@ -700,8 +1205,7 @@ kvg_result kvg_present_create(kvg_present ** const out, GLFWwindow * const windo
             break;
 #endif
         default:
-            fprintf(stderr, "kvg_present: this build can't show koivg on %s%s\n", kvg_present_name(p->kind),
-                p->kind == kvg_present_vulkan ? " (koi's Vulkan backend isn't in it)" : "");
+            fprintf(stderr, "kvg_present: this build can't show koivg on %s\n", kvg_present_name(p->kind));
             break;
     }
     if (r != kvg_ok)
@@ -727,6 +1231,9 @@ void kvg_present_detach(kvg_present * const p)
 {
     if (p == NULL) return;
     if (p->context != NULL) koi_device_synchronize();
+#ifdef KOI_VULKAN
+    if (p->kind == kvg_present_vulkan) kvg_present__vulkan_detach(p);
+#endif
 #ifdef KOI_GLES30
     if (p->kind == kvg_present_gl)
     {
@@ -755,6 +1262,9 @@ void kvg_present_destroy(kvg_present * const p)
 #endif
     // (koi's context before the device it's on)
     if (p->context != NULL) koi_context_destroy(p->context);
+#ifdef KOI_VULKAN
+    if (p->kind == kvg_present_vulkan) kvg_present__vulkan_destroy(p);
+#endif
 #ifdef KOI_WEBGPU
     if (p->wqueue != NULL) wgpuQueueRelease(p->wqueue);
     if (p->device != NULL) wgpuDeviceRelease(p->device);
@@ -851,6 +1361,10 @@ static kvg_result kvg_present__frame(kvg_present * const p, const int w, const i
                 if (r != kvg_ok) return r;
             }
             return kvg_present__webgpu_frame(p, w, h);
+#endif
+#ifdef KOI_VULKAN
+        case kvg_present_vulkan:
+            return kvg_present__vulkan_frame(p, w, h);
 #endif
 #ifdef KOI_GLES30
         case kvg_present_gl:

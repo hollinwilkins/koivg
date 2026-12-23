@@ -3,7 +3,8 @@
 //
 //   metal   koi's Metal: encoded straight into the window's CAMetalLayer
 //   webgpu  koi's WebGPU: encoded straight into a surface on the window
-//   vulkan  koi's Vulkan (needs a koi with Vulkan: Linux, for now)
+//   vulkan  koi's Vulkan (Linux; macOS through MoltenVK): encoded straight
+//           into a swapchain on the window
 //   gl      koivg's hybrid backend on koi's OpenGL ES 3.0 (desktop GL 3.3,
 //           WebGL 2 on the web): encoded into a texture, blitted into the
 //           window's framebuffer, swapped

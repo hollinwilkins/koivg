@@ -32,6 +32,13 @@ void * kvg_present__metal_layer(GLFWwindow * const window, void * const device)
     return layer;
 }
 
+// the layer's contents' scale (MoltenVK's swapchain sizes its drawables)
+void kvg_present__metal_scale(void * const layer_, const double scale)
+{
+    CAMetalLayer * const layer = (CAMetalLayer *)layer_;
+    if (layer.contentsScale != scale) layer.contentsScale = scale;
+}
+
 // a frame: the layer's drawable (at width by height, scale its contents'),
 // encode(command buffer, its texture) recorded into a command buffer of
 // queue, which presents it and is committed. 0: no drawable (nothing shown).
