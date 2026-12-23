@@ -35596,29 +35596,12 @@ __host__ __device__ static koi_f32_4 kvg__unpack_rgba8(const unsigned w)
     return koi_unorm8x4_unpack(p);
 }
 
-#ifdef __KOI_BACKEND_GLES30__
-// (desktop GL 3.3's GLSL 3.30 has no unpackHalf2x16)
-__device__ static float kvg__half_bits(const unsigned h)
-{
-    const unsigned e = (h >> 10u) & 31u;
-    const unsigned m = h & 1023u;
-    const float s = (h & 0x8000u) != 0u ? -1.0f : 1.0f;
-    if (e == 0u) return s * (float)m * 5.9604645e-8f;
-    if (e == 31u) return koi_u32_as_f32(((h & 0x8000u) << 16u) | 0x7f800000u | (m << 13u));
-    return koi_u32_as_f32(((h & 0x8000u) << 16u) | ((e + 112u) << 23u) | (m << 13u));
-}
-#endif
-
 __host__ __device__ static koi_f32_4 kvg__unpack_halves(const unsigned w0, const unsigned w1)
 {
-#ifdef __KOI_BACKEND_GLES30__
-    return koi_f32_4_make(kvg__half_bits(w0 & 0xffffu), kvg__half_bits(w0 >> 16u), kvg__half_bits(w1 & 0xffffu), kvg__half_bits(w1 >> 16u));
-#else
     koi_float16x4 p;
     p.bits[0] = w0;
     p.bits[1] = w1;
     return koi_float16x4_unpack(p);
-#endif
 }
 
 __host__ __device__ static koi_f32_4 kvg__premultiply(const koi_f32_4 c)
