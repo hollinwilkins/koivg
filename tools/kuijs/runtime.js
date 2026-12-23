@@ -6,6 +6,7 @@
 // siblings, or key), components run with their hooks, and handlers see
 // what kui's last update had (a click, a drag) as they render.
 import * as N from "kui:native";
+import * as koivg from "koivg";
 
 export const Fragment = Symbol("kui.Fragment");
 
@@ -214,8 +215,21 @@ function element(node) {
   } else el = children.length > 0 ? N.open(type, key, classes) : N.leaf(type, key, classes);
   if (props.style !== undefined) N.setStyle(el, styleText(props.style));
   if (props.id !== undefined) N.setId(el, String(props.id));
+  // (a painter: JS's, a tag's or its paint prop's; else C's by name, and
+  // data for it: a string, else as JSON)
+  const tag = tags.get(type);
+  const paint = tag !== undefined ? tag.paint : props.paint;
+  if (typeof paint === "function") {
+    N.setJsPaint(el);
+    paints.set(el, { paint, props, onHit: tag !== undefined ? tag.onHit : undefined });
+  } else if (props.paint !== undefined || type === "canvas") N.setPaint(el, props.paint != null ? String(props.paint) : "");
+  if (props.data !== undefined || type === "canvas") {
+    const d = props.data;
+    N.setData(el, d == null ? null : typeof d === "string" ? d : JSON.stringify(d));
+  }
   if (props.disabled !== undefined) N.setDisabled(el, !!props.disabled);
   if (props.draggable !== undefined || props.onDrag !== undefined) N.setDraggable(el, props.draggable !== undefined ? !!props.draggable : true);
+  else if (tag !== undefined && tag.draggable) N.setDraggable(el, true);
   if (type === "input" || type === "textarea" || type === "select") input(el, props);
   else if (type === "option" && props.value !== undefined) N.setValue(el, String(props.value));
   else if (props.autoFocus && !started.has(el)) {
@@ -309,6 +323,7 @@ function cleanup(instance) {
 }
 
 globalThis.__kuiFrame = function frame() {
+  paints = new Map();
   if (root === null) return;
   seen = new Set();
   effects = [];
@@ -398,6 +413,85 @@ globalThis.__kuiHostForget = function forget(name) {
 /* ---- kui's own ---- */
 
 // an element's box (from the last update): { x, y, width, height }
+/* ---- painters: koivg's calls (the module "koivg") ---- */
+
+// canvases this frame painted, by element: { paint, props, onHit (its
+// tag's) }; tags (defineTag's); each canvas's latest hit
+let paints = new Map();
+const tags = new Map();
+const lastHits = new Map();
+
+// A tag of its own: an element (a box: children, styles by its name, as
+// "dial { width: 80px }"), painted by paint({ kvg, width, height, props,
+// style, event, events, hit }), as a canvas's paint prop is:
+// - kvg: the module "koivg", in its content box (width by height)
+// - props: its props
+// - event: the pointer's on it this frame (null none), in its box: { type,
+//   x, y, dx, dy, button, clicks }, type a layz event's or "move"; events:
+//   all of them
+// - hit: its latest hit test's (null none)
+// - style: its style as computed and shown (mid-transition): color,
+//   background, borderColor (as kui's colors: [r, g, b, a]), borderWidth,
+//   borderRadius, fontSize, fontWeight, fontFamily, opacity, hover, active,
+//   focus, disabled
+// It runs each frame after layout; it's drawn again only when its calls
+// change. Draws given hit ids (kvg.setHitId(1 to 65535); setHitOnly for
+// unseen ones) are hit tested at events' points as it's drawn: a hit
+// ({ id: the top one's, null none; hits: [{ id, distance }]; event }) goes
+// to onHit(hit, props) (options'), then its onHit prop, once, and is its
+// hit prop until the next (or the pointer leaving). Hits come an update
+// after the event (on koivg's GPU backends, another later). Options'
+// draggable: its elements dragged (drag events), unless their draggable
+// prop says not.
+export function defineTag(name, paint, options) {
+  if (typeof name !== "string" || typeof paint !== "function") throw new TypeError("defineTag(name, ({ kvg, width, height, props, style, event, hit }) => ...)");
+  const o = options !== undefined ? options : {};
+  tags.set(name, { paint, onHit: o.onHit, draggable: !!o.draggable });
+}
+
+// a CSS color as kui's rules read it ([r, g, b, a]: sRGB, as kui gives
+// koivg its colors)
+export function color(css) {
+  const c = N.color(String(css));
+  if (c === null) throw new TypeError(`not a color: ${css}`);
+  return c;
+}
+
+// (kui laid out: each canvas's hits handled, then its calls recorded, at
+// its size, with its events)
+globalThis.__kuiPaint = function paint() {
+  let error = null;
+  for (const el of lastHits.keys()) if (!paints.has(el)) lastHits.delete(el);
+  for (const [el, { paint, props, onHit }] of paints) {
+    try {
+      for (const hit of N.paintHits(el)) {
+        lastHits.set(el, hit.id !== null ? hit : null);
+        if (hit.id === null) continue;
+        if (onHit !== undefined) onHit(hit, props);
+        if (typeof props.onHit === "function") props.onHit(hit);
+      }
+    } catch (e) {
+      if (error === null) error = e;
+    }
+    const [w, h] = N.paintSize(el);
+    const style = N.paintStyle(el);
+    const events = N.paintEvents(el);
+    if (events.some((e) => e.type === "leave")) lastHits.delete(el);
+    // (its event: the last that isn't a move, else the last)
+    let event = null;
+    for (const e of events) if (event === null || e.type !== "move" || event.type === "move") event = e;
+    if (!N.paintBegin(el)) continue;
+    try {
+      paint({ kvg: koivg, width: w, height: h, props, style, event, events, hit: lastHits.get(el) ?? null });
+    } catch (e) {
+      if (error === null) error = e;
+    } finally {
+      N.paintEnd(el);
+    }
+  }
+  if (error !== null) throw error;
+};
+
 export const bounds = N.bounds;
 // style rules (kui's CSS-like text)
 export const addRules = N.addRules;

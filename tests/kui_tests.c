@@ -1441,11 +1441,117 @@ static void test_backdrop_filter(void)
     TEST_ASSERT_EQUAL_FLOAT(4.0f, spot->spot_exponent);
     TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.5235988f, spot->cone);
     TEST_ASSERT_EQUAL_FLOAT(2.0f, spot->surface_scale);
-    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 200.0f / 255.0f, spot->color.c[1]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, kvg_color_srgba(1.0f, 200.0f / 255.0f, 100.0f / 255.0f, 1.0f).c[1], spot->color.c[1]);
     TEST_ASSERT_EQUAL_UINT32(kvg_filter_specular_lighting, f[5].kind);
     TEST_ASSERT_EQUAL_UINT32(kvg_light_distant, f[5].lighting->light);
     TEST_ASSERT_EQUAL_FLOAT(20.0f, f[5].lighting->specular_exponent);
     TEST_ASSERT_TRUE(f[4].lighting != f[5].lighting);
+}
+
+static struct { int calls; kui_el el; float w, h; void * userdata; } painted;
+
+static void paint_rect(kui * const at, const kui_el el, const float w, const float h, void * const userdata)
+{
+    (void)at;
+    painted.calls++;
+    painted.el = el, painted.w = w, painted.h = h, painted.userdata = userdata;
+    kvg_set_fill_color((kvg_color){ .c = { 1, 0, 0, 1 } });
+    kvg_draw_rect(0, 0, w, h);
+}
+
+static void draw_frame(kvg_api * const api)
+{
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_begin_frame());
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_draw(ui));
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, api->last_error);
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
+}
+
+static void test_painter(void)
+{
+    kvg_api * const api = start_shaping();
+    int mine = 0;
+    const kui_el c = add(kui_root(ui), "canvas", NULL);
+    kui_set_style(ui, c, "width: 120px; height: 80px; padding: 10px");
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_painter(ui, c, paint_rect, &mine));
+    update(NULL);
+    KVG_MEMSET(&painted, 0, sizeof(painted));
+    draw_frame(api);
+    TEST_ASSERT_EQUAL_INT(1, painted.calls);
+    TEST_ASSERT_EQUAL_UINT32(c, painted.el);
+    TEST_ASSERT_EQUAL_FLOAT(100.0f, painted.w);
+    TEST_ASSERT_EQUAL_FLOAT(60.0f, painted.h);
+    TEST_ASSERT_EQUAL_PTR(&mine, painted.userdata);
+
+    // repainted, or new data: a new hash; the same data: the same
+    kvg_u64 h = kui_draw_hash(ui);
+    kui_repaint(ui, c);
+    TEST_ASSERT_TRUE(h != kui_draw_hash(ui));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_attr(ui, c, "data", "42"));
+    TEST_ASSERT_EQUAL_STRING("42", kui_get_data(ui, c));
+    h = kui_draw_hash(ui);
+    kui_set_data(ui, c, "42");
+    TEST_ASSERT_TRUE(h == kui_draw_hash(ui));
+    kui_set_data(ui, c, NULL);
+    TEST_ASSERT_NULL(kui_get_data(ui, c));
+    TEST_ASSERT_TRUE(h != kui_draw_hash(ui));
+
+    // by name: drawn once it's added
+    const kui_el d = add(kui_root(ui), "canvas", NULL);
+    kui_set_style(ui, d, "width: 50px; height: 40px");
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_attr(ui, d, "paint", "gauge"));
+    update(NULL);
+    KVG_MEMSET(&painted, 0, sizeof(painted));
+    draw_frame(api);
+    TEST_ASSERT_EQUAL_INT(1, painted.calls);
+    h = kui_draw_hash(ui);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_painter(ui, "gauge", paint_rect, NULL));
+    TEST_ASSERT_TRUE(h != kui_draw_hash(ui));
+    KVG_MEMSET(&painted, 0, sizeof(painted));
+    draw_frame(api);
+    TEST_ASSERT_EQUAL_INT(2, painted.calls);
+    TEST_ASSERT_EQUAL_UINT32(d, painted.el);
+    TEST_ASSERT_EQUAL_FLOAT(50.0f, painted.w);
+    kui_destroy(ui, c);
+    kui_destroy(ui, d);
+
+    // immediate: the same element each frame, its hash unchanged
+    for (int frame = 0; frame < 2; frame++)
+    {
+        kui_begin(ui, 0);
+        const kui_el e = kui_canvas(ui, "chart", NULL, paint_rect, &mine);
+        kui_style(ui, "width: 30px; height: 20px");
+        TEST_ASSERT_TRUE(e != 0u);
+        kui_end(ui);
+        update(NULL);
+        if (frame == 0) h = kui_draw_hash(ui);
+    }
+    TEST_ASSERT_TRUE(h == kui_draw_hash(ui));
+    KVG_MEMSET(&painted, 0, sizeof(painted));
+    draw_frame(api);
+    TEST_ASSERT_EQUAL_INT(1, painted.calls);
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, painted.w);
+    stop_shaping(api);
+}
+
+static void test_color_spaces(void)
+{
+    // (linear, the default: CSS's sRGB decoded; srgb: as written)
+    kvg_color c;
+    TEST_ASSERT_EQUAL_UINT32(kui_colors_linear, kui_colors(ui));
+    TEST_ASSERT_TRUE(kui_parse_color(ui, " #808080 ", &c));
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, kvg_color_srgba(128.0f / 255.0f, 0, 0, 1).c[0], c.c[0]);
+    TEST_ASSERT_FALSE(kui_parse_color(ui, "nope", &c));
+    const kui_el a = add(kui_root(ui), "box", NULL);
+    kui_set_style(ui, a, "background: rgba(255, 128, 0, 0.5)");
+    update(NULL);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, kvg_color_srgba(0, 128.0f / 255.0f, 0, 1).c[1], style_of(a)->background.c[1]);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, style_of(a)->background.c[3]);
+    kui_deinit(ui);
+    kui_options options = { .colors = kui_colors_srgb };
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_init(&ui, &options));
+    TEST_ASSERT_TRUE(kui_parse_color(ui, "#808080", &c));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 128.0f / 255.0f, c.c[0]);
 }
 
 int main(void)
@@ -1490,5 +1596,7 @@ int main(void)
     RUN_TEST(test_select);
     RUN_TEST(test_select_immediate);
     RUN_TEST(test_select_scrolls);
+    RUN_TEST(test_painter);
+    RUN_TEST(test_color_spaces);
     return UNITY_END();
 }

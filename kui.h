@@ -162,6 +162,9 @@ typedef struct kui_options
 {
     // memory (NULL: the system's)
     const mems_allocator * allocator;
+    // what koivg's colors are (kui_colors_*): CSS's colors as koivg is to
+    // have them, and painters' (kuijs's)
+    kvg_u32 colors;
     // the most elements at once (4096)
     kvg_u32 max_elements;
     // input's (layz_options: LAYZ_NULL fields their defaults)
@@ -176,6 +179,20 @@ typedef struct kui_options
     void * clipboard_userdata;
     kvg_bool is_initialized;
 } kui_options;
+
+// kui_options.colors:
+// - linear (the default): koivg works in linear light, as it's made to
+//   (blended, filtered and antialiased in it), its target encoded as it's
+//   written: kvg_encode's sRGB, or an _SRGB format (UNORM_SRGB: the GPU
+//   decodes and encodes as it blends). CSS's sRGB colors are decoded.
+// - srgb: koivg works in sRGB's values, as browsers blend: CSS's colors
+//   as written, its target written as is (kvg_encoding_linear, a UNORM
+//   format)
+typedef enum kui_colors_enum
+{
+    kui_colors_linear = 0,
+    kui_colors_srgb = 1,
+} kui_colors_enum;
 
 // keys (layz_key.key, as GLFW's) and modifiers (layz_key.mods, as GLFW's)
 // inputs and buttons know; text typed comes as a key with a codepoint
@@ -339,12 +356,53 @@ KUI_EXPORT kui_result kui_set_disabled(kui * ui, kui_el el, kvg_bool disabled);
 KUI_EXPORT kui_result kui_set_draggable(kui * ui, kui_el el, kvg_bool draggable);
 // its inline style ("width: 10px; color: red"), after its rules'
 KUI_EXPORT kui_result kui_set_style(kui * ui, kui_el el, const char * declarations);
-// by name: id, class (space separated, all of them), style, text,
-// disabled, draggable
+// by name: id, class (space separated, all of them), style, text, value,
+// placeholder, disabled, draggable, paint (a painter's name), data
 KUI_EXPORT kui_result kui_set_attr(kui * ui, kui_el el, const char * name, const char * value);
 KUI_EXPORT kui_result kui_listen(kui * ui, kui_el el, kui_listener * listener, void * userdata);
 // its layout (after kui_update): its box and what of it is visible
 KUI_EXPORT layz_bounds kui_bounds(const kui * ui, kui_el el);
+
+// A painter: the app's own koivg drawing on an element (a canvas, say; any
+// element can have one), in its content box: the origin its top left,
+// width by height, clipped to its box and faded with it, over its
+// background and border, under its children. It's called in kui_draw, so
+// it paints only when kui is drawn: kui_repaint (or new data) changes
+// kui_draw_hash, for a host drawing only when that changes.
+typedef void kui_painter(kui * ui, kui_el el, float width, float height, void * userdata);
+KUI_EXPORT kui_result kui_set_painter(kui * ui, kui_el el, kui_painter * painter, void * userdata);
+// a painter by name, for elements' paint attributes (kui_set_attr's, JSX's
+// <canvas paint="name">): looked up as they're drawn (NULL: none)
+KUI_EXPORT kui_result kui_add_painter(kui * ui, const char * name, kui_painter * painter, void * userdata);
+KUI_EXPORT void kui_repaint(kui * ui, kui_el el);
+// where its painter paints: its content box, as drawn (after kui_update;
+// x and y in kui's space, as input's)
+KUI_EXPORT void kui_paint_box(const kui * ui, kui_el el, float * x, float * y, float * width, float * height);
+// its style as computed and shown (mid-transition), for a painter: colors
+// as kui's rules have them (sRGB, unconverted), its opacity its own, and its
+// state
+typedef struct kui_computed
+{
+    kvg_color color, background, border_color;
+    float border_width, radii[4], font_size, font_weight, opacity;
+    const char * font_family;
+    kvg_bool hover, active, focus, disabled;
+} kui_computed;
+KUI_EXPORT kvg_bool kui_get_computed(const kui * ui, kui_el el, kui_computed * computed);
+// the pointer, as the last update's input had it (false: none yet)
+KUI_EXPORT kvg_bool kui_pointer(const kui * ui, layz_point * point);
+// called at the end of each kui_update, laid out, before it's drawn
+// (kuijs's: its JS painters paint here, at their sizes); one at a time,
+// NULL none
+typedef void kui_laid_out(kui * ui, void * userdata);
+KUI_EXPORT void kui_on_laid_out(kui * ui, kui_laid_out * laid_out, void * userdata);
+// a CSS color, as kui's rules have it (in kui_options.colors's space)
+KUI_EXPORT kvg_bool kui_parse_color(const kui * ui, const char * css, kvg_color * color);
+// kui_options.colors
+KUI_EXPORT kvg_u32 kui_colors(const kui * ui);
+// its data attribute (the painter's to read; NULL: none): a new one repaints it
+KUI_EXPORT kui_result kui_set_data(kui * ui, kui_el el, const char * data);
+KUI_EXPORT const char * kui_get_data(const kui * ui, kui_el el);
 KUI_EXPORT kui_el kui_find(const kui * ui, const char * id);
 
 // rules: parsed ("selector, selector { prop: value; ... } ..."), or one
@@ -404,6 +462,8 @@ KUI_EXPORT kvg_bool kui_text_area(kui * ui, const char * key, const char * class
 // a select of labels' options: the user's choice in the last update into
 // chosen (an index; true), else it set from chosen
 KUI_EXPORT kvg_bool kui_choose(kui * ui, const char * key, const char * classes, const char * const * labels, kvg_u32 labels_n, kvg_u32 * chosen);
+// a canvas painted by painter (its size its style's)
+KUI_EXPORT kui_el kui_canvas(kui * ui, const char * key, const char * classes, kui_painter * painter, void * userdata);
 // the next element's key's number (a loop's index, a record's id)
 KUI_EXPORT void kui_index(kui * ui, kvg_u32 index);
 // on the element last made (or closed): its handle, inline style, id,
@@ -629,6 +689,13 @@ typedef struct kui__element
     // children)
     char * value;
     struct kui__element * picker;
+    // its painter (its own, else its paint attribute's by name), its data,
+    // and its paints asked for (kui_draw_hash's)
+    kui_painter * painter;
+    void * painter_userdata;
+    kvg_u32 paint_name;
+    char * data;
+    kvg_u32 paint_gen;
     // dragged (by input), and how far in its last update
     kvg_bool draggable;
     layz_point dragged;
@@ -742,6 +809,13 @@ struct kui
     kvg_u32 tag_box, tag_text, tag_button, tag_scroll, tag_input, tag_textarea, tag_select, tag_option, tag_picker;
     // the select whose menu is open
     kui_el open_select;
+    // painters by name
+    struct kui__painter { kvg_u32 name; kui_painter * painter; void * userdata; } * painters;
+    kvg_u32 painters_n, painters_cap;
+    kui_laid_out * laid_out;
+    void * laid_out_userdata;
+    layz_point pointer;
+    kvg_bool pointer_known;
     // spans' tags (span, b, strong, i, em, u, s)
     kvg_u32 tag_spans[7];
     // text styles of spans' colors (koivg's: the tags their text carries)
@@ -949,14 +1023,15 @@ static float kui__number(const char * s, const char * const end, const char ** c
     return sign * (scale > 0.0f ? v / scale : v);
 }
 
-static kvg_color kui__srgb(const float r, const float g, const float b, const float a)
+// (colors are written sRGB, as in CSS; koivg's in kui_options.colors's space)
+static kvg_color kui__srgb(const kui * const ui, const float r, const float g, const float b, const float a)
 {
-    // (colors are written sRGB, as in CSS; koivg's are as the app manages them)
-    return (kvg_color){ .c = { r, g, b, a } };
+    if (ui->options.colors == kui_colors_srgb) return (kvg_color){ .c = { r, g, b, a } };
+    return kvg_color_srgba(r, g, b, a);
 }
 
 // a color: #rgb, #rrggbb, #rrggbbaa, rgb(), rgba(), or a name
-static kvg_bool kui__color(const char * s, const kvg_size n, kvg_color * const out)
+static kvg_bool kui__color(const kui * const ui, const char * s, const kvg_size n, kvg_color * const out)
 {
     if (n > 1u && s[0] == '#')
     {
@@ -968,12 +1043,12 @@ static kvg_bool kui__color(const char * s, const kvg_size n, kvg_color * const o
         }
         if (n == 4u || n == 5u)
         {
-            *out = kui__srgb((float)d[0] / 15.0f, (float)d[1] / 15.0f, (float)d[2] / 15.0f, n == 5u ? (float)d[3] / 15.0f : 1.0f);
+            *out = kui__srgb(ui, (float)d[0] / 15.0f, (float)d[1] / 15.0f, (float)d[2] / 15.0f, n == 5u ? (float)d[3] / 15.0f : 1.0f);
             return kvg_true;
         }
         if (n == 7u || n == 9u)
         {
-            *out = kui__srgb((float)(d[0] * 16 + d[1]) / 255.0f, (float)(d[2] * 16 + d[3]) / 255.0f, (float)(d[4] * 16 + d[5]) / 255.0f,
+            *out = kui__srgb(ui, (float)(d[0] * 16 + d[1]) / 255.0f, (float)(d[2] * 16 + d[3]) / 255.0f, (float)(d[4] * 16 + d[5]) / 255.0f,
                 n == 9u ? (float)(d[6] * 16 + d[7]) / 255.0f : 1.0f);
             return kvg_true;
         }
@@ -993,7 +1068,7 @@ static kvg_bool kui__color(const char * s, const kvg_size n, kvg_color * const o
             if (after == NULL) return kvg_false;
             p = after;
         }
-        *out = kui__srgb(c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f, c[3]);
+        *out = kui__srgb(ui, c[0] / 255.0f, c[1] / 255.0f, c[2] / 255.0f, c[3]);
         return kvg_true;
     }
     static const struct { const char * name; float r, g, b, a; } names[] = {
@@ -1004,7 +1079,7 @@ static kvg_bool kui__color(const char * s, const kvg_size n, kvg_color * const o
     {
         if (kui__word_is(s, n, names[i].name))
         {
-            *out = kui__srgb(names[i].r, names[i].g, names[i].b, names[i].a);
+            *out = kui__srgb(ui, names[i].r, names[i].g, names[i].b, names[i].a);
             return kvg_true;
         }
     }
@@ -1046,7 +1121,7 @@ static kvg_bool kui__value(kui * const ui, const char * s, kvg_size n, kui_value
         out->string = kui__atom_string(ui, kui__atom_n(ui, s + 6, n - 7u, kvg_true));
         return out->string != NULL;
     }
-    if (kui__color(s, n, &out->color))
+    if (kui__color(ui, s, n, &out->color))
     {
         out->unit = kui_unit_color;
         return kvg_true;
@@ -1902,7 +1977,7 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
         up != NULL ? up->text_align : 0u;
     s->scrollbar_color = v[kui_prop_scrollbar_color].unit == kui_unit_color ? v[kui_prop_scrollbar_color].color : (kvg_color){ .c = { 0, 0, 0, 0.35f } };
     s->caret_color = v[kui_prop_caret_color].unit == kui_unit_color ? v[kui_prop_caret_color].color : s->color;
-    s->selection_color = v[kui_prop_selection_color].unit == kui_unit_color ? v[kui_prop_selection_color].color : (kvg_color){ .c = { 0.23f, 0.51f, 0.96f, 0.3f } };
+    s->selection_color = v[kui_prop_selection_color].unit == kui_unit_color ? v[kui_prop_selection_color].color : kui__srgb(ui, 0.23f, 0.51f, 0.96f, 0.3f);
     s->placeholder_color = v[kui_prop_placeholder_color].unit == kui_unit_color ? v[kui_prop_placeholder_color].color :
         (kvg_color){ .c = { s->color.c[0], s->color.c[1], s->color.c[2], s->color.c[3] * 0.45f } };
     s->hidden = v[kui_prop_display].unit == kui_unit_keyword && v[kui_prop_display].keyword == kui_keyword_none;
@@ -2041,6 +2116,7 @@ static void kui__release(kui * const ui, kui__element * const e)
     kui__free(ui, e->style_text);
     kui__free(ui, e->placeholder);
     kui__free(ui, e->value);
+    kui__free(ui, e->data);
     kui__free(ui, e->carets);
     kui__free(ui, e->lines);
     kui__free(ui, e->breaks);
@@ -2060,6 +2136,7 @@ KUI_EXPORT void kui_deinit(kui * const ui)
     // (its text styles: koivg's, while its api is current)
     for (kvg_u32 i = 0; i < ui->text_styles_n; i++) if (kvg_get_api() != NULL) kvg_delete_text_style(ui->text_styles[i].id);
     kui__free(ui, ui->text_styles);
+    kui__free(ui, ui->painters);
     for (kvg_u32 i = 0; i < ui->atoms_n; i++) kui__free(ui, ui->atoms[i]);
     for (kvg_u32 i = 0; i < ui->vars_n; i++) kui__free(ui, ui->var_values[i]);
     kui__free(ui, ui->atoms);
@@ -2461,6 +2538,14 @@ KUI_EXPORT kui_result kui_set_attr(kui * const ui, const kui_el el, const char *
     if (kui__strcmp(name, "placeholder") == 0) return kui_set_placeholder(ui, el, value);
     if (kui__strcmp(name, "disabled") == 0) return kui_set_disabled(ui, el, value != NULL && kui__strcmp(value, "false") != 0);
     if (kui__strcmp(name, "draggable") == 0) return kui_set_draggable(ui, el, value != NULL && kui__strcmp(value, "false") != 0);
+    if (kui__strcmp(name, "data") == 0) return kui_set_data(ui, el, value);
+    if (kui__strcmp(name, "paint") == 0)
+    {
+        const kvg_u32 a = value != NULL && *value != '\0' ? kui__atom(ui, value) : 0u;
+        if (value != NULL && *value != '\0' && a == 0u) return kui_alloc;
+        if (a != e->paint_name) e->paint_name = a, e->paint_gen++;
+        return kui_ok;
+    }
     if (kui__strcmp(name, "class") == 0)
     {
         // the same classes (in any order): nothing to do
@@ -2493,6 +2578,138 @@ KUI_EXPORT kui_result kui_set_attr(kui * const ui, const kui_el el, const char *
         return kui_ok;
     }
     return kui_error;
+}
+
+KUI_EXPORT kui_result kui_set_painter(kui * const ui, const kui_el el, kui_painter * const painter, void * const userdata)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL) return kui_error;
+    if (e->painter != painter || e->painter_userdata != userdata) e->paint_gen++;
+    e->painter = painter;
+    e->painter_userdata = userdata;
+    return kui_ok;
+}
+
+KUI_EXPORT kui_result kui_add_painter(kui * const ui, const char * const name, kui_painter * const painter, void * const userdata)
+{
+    if (ui == NULL || name == NULL) return kui_error;
+    const kvg_u32 a = kui__atom(ui, name);
+    if (a == 0u) return kui_alloc;
+    kvg_u32 i = 0;
+    while (i < ui->painters_n && ui->painters[i].name != a) i++;
+    if (i == ui->painters_n)
+    {
+        if (!kui__grow(ui, (void **)&ui->painters, &ui->painters_cap, ui->painters_n + 1u, sizeof(*ui->painters))) return kui_alloc;
+        ui->painters_n++;
+    }
+    ui->painters[i] = (struct kui__painter){ a, painter, userdata };
+    // (the elements painted by it painted again)
+    for (kvg_u32 j = 0; j < ui->options.max_elements; j++) if (ui->elements[j].alive && ui->elements[j].paint_name == a) ui->elements[j].paint_gen++;
+    return kui_ok;
+}
+
+KUI_EXPORT void kui_repaint(kui * const ui, const kui_el el)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e != NULL) e->paint_gen++;
+}
+
+KUI_EXPORT kui_result kui_set_data(kui * const ui, const kui_el el, const char * const data)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL) return kui_error;
+    if (data == NULL ? e->data == NULL : e->data != NULL && kui__strcmp(data, e->data) == 0) return kui_ok;
+    char * const copy = data != NULL ? kui__strndup(ui, data, KVG_STRLEN(data)) : NULL;
+    if (data != NULL && copy == NULL) return kui_alloc;
+    kui__free(ui, e->data);
+    e->data = copy;
+    e->paint_gen++;
+    return kui_ok;
+}
+
+KUI_EXPORT const char * kui_get_data(const kui * const ui, const kui_el el)
+{
+    const kui__element * const e = kui__get(ui, el);
+    return e != NULL ? e->data : NULL;
+}
+
+// its painter's box: its content box, as drawn
+static void kui__paint_box(const kui__element * const e, float * const x, float * const y, float * const w, float * const h)
+{
+    const layz_node * const n = &e->node;
+    const layz_bounds b = e->drawn;
+    *x = b.min.x + n->padding.left, *y = b.min.y + n->padding.top;
+    *w = b.max.x - n->padding.right - *x, *h = b.max.y - n->padding.bottom - *y;
+    if (!(*w > 0.0f)) *w = 0.0f;
+    if (!(*h > 0.0f)) *h = 0.0f;
+}
+
+KUI_EXPORT void kui_paint_box(const kui * const ui, const kui_el el, float * const x, float * const y, float * const width, float * const height)
+{
+    const kui__element * const e = kui__get(ui, el);
+    float bx = 0.0f, by = 0.0f, w = 0.0f, h = 0.0f;
+    if (e != NULL) kui__paint_box(e, &bx, &by, &w, &h);
+    if (x != NULL) *x = bx;
+    if (y != NULL) *y = by;
+    if (width != NULL) *width = w;
+    if (height != NULL) *height = h;
+}
+
+KUI_EXPORT kvg_bool kui_get_computed(const kui * const ui, const kui_el el, kui_computed * const computed)
+{
+    const kui__element * const e = kui__get(ui, el);
+    if (e == NULL || computed == NULL) return kvg_false;
+    const kui__style * const s = &e->shown;
+    *computed = (kui_computed){
+        .color = s->color, .background = s->background, .border_color = s->border_color, .border_width = s->border_width,
+        .radii = { s->radii[0], s->radii[1], s->radii[2], s->radii[3] }, .font_size = s->font_size, .font_weight = s->font_weight,
+        .opacity = s->opacity, .font_family = s->font_family,
+        .hover = (e->state & KUI__HOVER) != 0u, .active = (e->state & KUI__ACTIVE) != 0u,
+        .focus = (e->state & KUI__FOCUS) != 0u, .disabled = (e->state & KUI__DISABLED) != 0u,
+    };
+    return kvg_true;
+}
+
+KUI_EXPORT kvg_bool kui_pointer(const kui * const ui, layz_point * const point)
+{
+    if (ui == NULL || !ui->pointer_known) return kvg_false;
+    if (point != NULL) *point = ui->pointer;
+    return kvg_true;
+}
+
+KUI_EXPORT void kui_on_laid_out(kui * const ui, kui_laid_out * const laid_out, void * const userdata)
+{
+    if (ui == NULL) return;
+    ui->laid_out = laid_out;
+    ui->laid_out_userdata = userdata;
+}
+
+KUI_EXPORT kvg_u32 kui_colors(const kui * const ui)
+{
+    return ui != NULL ? ui->options.colors : kui_colors_linear;
+}
+
+KUI_EXPORT kvg_bool kui_parse_color(const kui * const ui, const char * const css, kvg_color * const color)
+{
+    if (ui == NULL || css == NULL || color == NULL) return kvg_false;
+    const char * s = css;
+    while (kui__space(*s)) s++;
+    kvg_size n = KVG_STRLEN(s);
+    while (n > 0u && kui__space(s[n - 1u])) n--;
+    return kui__color(ui, s, n, color);
+}
+
+// its painter: its own, else its paint attribute's
+static const struct kui__painter * kui__painter_of(const kui * const ui, const kui__element * const e, struct kui__painter * const own)
+{
+    if (e->painter != NULL)
+    {
+        *own = (struct kui__painter){ 0u, e->painter, e->painter_userdata };
+        return own;
+    }
+    if (e->paint_name == 0u) return NULL;
+    for (kvg_u32 i = 0; i < ui->painters_n; i++) if (ui->painters[i].name == e->paint_name && ui->painters[i].painter != NULL) return &ui->painters[i];
+    return NULL;
 }
 
 KUI_EXPORT kui_result kui_listen(kui * const ui, const kui_el el, kui_listener * const listener, void * const userdata)
@@ -2798,6 +3015,13 @@ KUI_EXPORT kui_el kui_leaf(kui * const ui, const char * const tag, const char * 
         c = next;
     }
     return kui__handle(ui, e);
+}
+
+KUI_EXPORT kui_el kui_canvas(kui * const ui, const char * const key, const char * const classes, kui_painter * const painter, void * const userdata)
+{
+    const kui_el el = kui_leaf(ui, "canvas", key, classes);
+    if (el != 0u) kui_set_painter(ui, el, painter, userdata);
+    return el;
 }
 
 KUI_EXPORT kui_el kui_text(kui * const ui, const char * const key, const char * const classes, const char * const text)
@@ -3141,8 +3365,10 @@ static float kui__text_height(const layz_node * const n, void * const userdata, 
     kui * const ui = (kui *)userdata;
     kui__element * const e = (kui__element *)n;
     float w = 0.0f, h = 0.0f;
-    // (at its natural width, unwrapped: scripz wraps a hair before it)
-    kui__flow(ui, e, kvg_false, width >= e->natural ? 1.0e6f : width);
+    // (at its natural width, unwrapped: scripz wraps a hair before it; lines
+    // centered or to the right are aligned in its width, so flowed in it)
+    const float room = e->natural + 1.0f > width ? e->natural + 1.0f : width;
+    kui__flow(ui, e, kvg_false, width < e->natural ? width : e->style.text_align != 0u ? room : 1.0e6f);
     if (e->shaped != NULL) scripz_text_measure(e->shaped, &w, &h);
     return h;
 }
@@ -4281,6 +4507,8 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
         }
         if (input != NULL)
         {
+            ui->pointer = input->mouse;
+            ui->pointer_known = kvg_true;
             // (laid out as shown, for input; then again after it)
             kui__animate(ui);
             if (layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
@@ -4335,6 +4563,7 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
         }
         kui__input_scroll(ui, e);
     }
+    if (ui->laid_out != NULL) ui->laid_out(ui, ui->laid_out_userdata);
     return kui_ok;
 }
 
@@ -4662,6 +4891,21 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
         kvg_set_fill_color(kui__faded(s->border_color, o));
         kvg_draw_blur(&ring);
     }
+    struct kui__painter own;
+    const struct kui__painter * const painter = kui__painter_of(ui, e, &own);
+    if (painter != NULL)
+    {
+        float x, y, w, h;
+        kui__paint_box(e, &x, &y, &w, &h);
+        kvg_clip_rect(kui__maxf(b.min.x, v.min.x), kui__maxf(b.min.y, v.min.y),
+            kui__minf(b.max.x, v.max.x) - kui__maxf(b.min.x, v.min.x), kui__minf(b.max.y, v.max.y) - kui__maxf(b.min.y, v.min.y));
+        kvg_push_scope();
+        kvg_translate(x, y);
+        if (o < 1.0f) kvg_set_object_opacity(o);
+        painter->painter(ui, kui__handle(ui, e), w, h, painter->userdata);
+        kvg_pop_scope();
+        kvg_pop_clip();
+    }
     if (n->vtable == &kui__input_kind) kui__draw_input(ui, (kui__element *)e, b, o);
     if (n->vtable == &kui__select_kind)
     {
@@ -4687,11 +4931,9 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
     }
     if (n->vtable == &kui__text_kind && kui__drawable(e->shaped))
     {
-        const float x0 = b.min.x + n->padding.left, x1 = b.max.x - n->padding.right;
         kvg_set_fill_color(kui__faded(s->color, o));
+        // (its lines aligned by scripz, in the width it was flowed in)
         const scripz_align align = s->text_align == 1u ? scripz_align_center : s->text_align == 2u ? scripz_align_right : scripz_align_left;
-        const float x = s->text_align == 1u ? 0.5f * (x0 + x1) : s->text_align == 2u ? x1 : x0;
-        const kvg_anchor anchor = s->text_align == 1u ? kvg_anchor_top_center : s->text_align == 2u ? kvg_anchor_top_right : kvg_anchor_top_left;
         // (rich: its spans' styles faded with it, by the scope's opacity)
         const kvg_bool rich = kui__rich(ui, e);
         if (rich)
@@ -4700,7 +4942,7 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
             kvg_set_object_opacity(o);
             kvg_set_fill_color(s->color);
         }
-        kvg_draw_text(e->shaped, x, b.min.y + n->padding.top, anchor, align);
+        kvg_draw_text(e->shaped, b.min.x + n->padding.left, b.min.y + n->padding.top, kvg_anchor_top_left, align);
         if (rich) kvg_pop_scope();
     }
     if (clipped) kvg_pop_clip();
@@ -4765,6 +5007,15 @@ KUI_EXPORT kvg_u64 kui_draw_hash(const kui * const ui)
         KUI__MIX(h, n->vtable);
         KUI__MIX(h, e->shaped);
         KUI__MIX(h, e->shape_gen);
+        {
+            struct kui__painter own;
+            const struct kui__painter * const painter = kui__painter_of(ui, e, &own);
+            const struct kui__painter none = { 0u, NULL, NULL };
+            const struct kui__painter p = painter != NULL ? *painter : none;
+            KUI__MIX(h, p.painter);
+            KUI__MIX(h, p.userdata);
+            KUI__MIX(h, e->paint_gen);
+        }
         if (n->vtable == &kui__select_kind)
         {
             // (its option's text, and its arrow's way)

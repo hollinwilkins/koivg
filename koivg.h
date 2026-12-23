@@ -1390,6 +1390,8 @@ KVG_EXPORT kvg_result kvg_set_feature(kvg_feature feature, kvg_bool enabled);
 
 KVG_EXPORT kvg_result kvg_set_name(const char * name);
 KVG_EXPORT kvg_result kvg_set_transform(const kvg_transform * transform);
+// the scope's transform (its space to the target's pixels)
+KVG_EXPORT kvg_result kvg_get_transform(kvg_transform * transform);
 KVG_EXPORT kvg_result kvg_mul_transform(const kvg_transform * transform);
 KVG_EXPORT kvg_result kvg_mul_transform_reverse(const kvg_transform * transform);
 KVG_EXPORT kvg_result kvg_scale(float x, float y);
@@ -5434,6 +5436,15 @@ KVG_EXPORT kvg_result kvg_translate_uniform(const float s)
     kvg__scope * const scope = kvg__api_get_current_scope();
     kvg_transform_translate_uniform(&scope->transform, s);
 
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_get_transform(kvg_transform * const transform)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, transform != KVG_NULL);
+    *transform = kvg__api_get_current_scope()->transform;
     return kvg_ok;
 }
 

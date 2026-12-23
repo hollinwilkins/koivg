@@ -3,7 +3,7 @@
 // file while it runs: it's loaded again. The scene's state is C's (main.c
 // binds its structs): useHost reads it, and its set changes it. Its styles
 // are style.css's (main.c's).
-import { useState, useHost, mount } from "kui";
+import { useState, useHost, mount, defineTag } from "kui";
 
 // (0xrrggbb, as the scene's color)
 const COLORS = [
@@ -37,6 +37,76 @@ const FILTERS = [
   { name: "Sheen", css: "blur(8px) specular-lighting(point 75% 25% 90 shininess 20 constant 1.2)" },
 ];
 
+// a tag of its own, painted with koivg's calls (the module "koivg"): the
+// spin as a dial, -180 to 180°/s over its top half. It paints again each
+// frame, after layout; kui draws it again only when its calls change.
+// Pressed or dragged, its wedges (unseen, hit tested: an id a step) set it.
+const STEPS = 25;
+const valueOf = (id) => (id - 1) * 15 - 180;
+defineTag("dial", ({ kvg, width: w, height: h, props: { value, rgb }, style, hit }) => {
+  const stroke = 8;
+  const r = Math.min(w / 2, h) - stroke;
+  if (!(r > 0)) return;
+  const cx = w / 2, cy = h - stroke / 2;
+  const at = (v, d) => {
+    const a = Math.PI * (1 - Math.min(1, Math.max(0, (v + 180) / 360)));
+    return [cx + d * Math.cos(a), cy - d * Math.sin(a)];
+  };
+  // (its wedges, hit tested, not drawn)
+  kvg.pushScope();
+  kvg.setHitOnly(true);
+  kvg.setFill(kvg.FILL_NON_ZERO);
+  kvg.setStroke(0);
+  for (let i = 0; i < STEPS; i++) {
+    const v = valueOf(i + 1), R = r + stroke;
+    kvg.setHitId(i + 1);
+    kvg.beginPath();
+    kvg.moveTo(cx, cy);
+    kvg.lineTo(...at(v - 7.5, R));
+    kvg.arcTo(...at(v + 7.5, R), R, R, 0, false, true);
+    kvg.close();
+    kvg.endPath();
+  }
+  kvg.popScope();
+  const round = { width: stroke, startCap: kvg.CAP_ROUND, endCap: kvg.CAP_ROUND };
+  kvg.setFill(kvg.FILL_NONE);
+  kvg.setStroke(round);
+  kvg.setStrokeColor(kvg.hex(0x3a4256));
+  kvg.beginPath();
+  kvg.moveTo(cx - r, cy);
+  kvg.arcTo(cx, cy - r, r, r, 0, false, true);
+  kvg.arcTo(cx + r, cy, r, r, 0, false, true);
+  kvg.endPath();
+  kvg.setStrokeColor(kvg.hex(rgb));
+  kvg.beginPath();
+  kvg.moveTo(cx - r, cy);
+  kvg.arcTo(...at(value, r), r, r, 0, false, true);
+  kvg.endPath();
+  // (the step under the pointer)
+  if (hit !== null && style.hover) {
+    kvg.setFill(kvg.FILL_NON_ZERO);
+    kvg.setStroke(0);
+    kvg.setFillColor(kvg.hex(0xe8ebf2, 0.6));
+    kvg.beginPath();
+    kvg.moveTo(...at(valueOf(hit.id), r));
+    kvg.drawCircle(stroke / 2 + 1);
+    kvg.endPath();
+    kvg.setFill(kvg.FILL_NONE);
+  }
+  kvg.setStroke({ ...round, width: 3 });
+  kvg.setStrokeColor(kvg.hex(style.hover ? 0xffffff : 0xc8ccd6));
+  kvg.beginPath();
+  kvg.moveTo(cx, cy);
+  kvg.lineTo(...at(value, 0.7 * r));
+  kvg.endPath();
+}, {
+  draggable: true,
+  onHit: (hit, props) => {
+    const t = hit.event.type;
+    if (t === "press" || t === "drag" || t === "tap") props.onChange?.(valueOf(hit.id));
+  },
+});
+
 function Swatches() {
   const scene = useHost("scene");
   return (
@@ -53,7 +123,7 @@ function Swatches() {
 // kui draws every frame, and kui would be drawn again every frame to show it)
 function Stats() {
   const stats = useHost("stats");
-  return <text class="muted">{`${stats.fps} fps · kui drawn ${stats.renders} times, last in ${stats.render_ms.toFixed(1)} ms`}</text>;
+  return <text class="muted">{`${stats.fps} fps · ${stats.render_ms.toFixed(1)} ms/frame · frame count ${stats.renders}`}</text>;
 }
 
 function Panel({ filter, setFilter }) {
@@ -61,13 +131,14 @@ function Panel({ filter, setFilter }) {
   return (
     <box class="panel">
       <text class="title">Cube</text>
-      <text class="muted">Drawn by <b>raylib</b>; this panel by <span class="key">kui</span>, in JSX.</text>
+      <text class="muted">Drawn by <b>raylib</b>. JSX UI by <span class="key">kui</span>.</text>
       <Swatches />
       <box class="row">
         <button onClick={() => scene.set((now) => ({ spin: now.spin - 15 }))}>Slower</button>
         <text>{Math.round(scene.spin)}°/s</text>
         <button onClick={() => scene.set((now) => ({ spin: now.spin + 15 }))}>Faster</button>
       </box>
+      <dial class="dial" value={scene.spin} rgb={scene.color} onChange={(spin) => scene.set({ spin })} />
       <input value={scene.label} placeholder="A label over the cube"
         onChange={(e) => scene.set({ label: e.value })}
         onSubmit={(e) => scene.set({ title: `kui-raylib: ${e.value}` })} />
@@ -88,8 +159,9 @@ function App() {
     <box>
       <Panel filter={filter} setFilter={setFilter} />
       <box class="glass" style={{ backdropFilter: filter.css }}>
-        <text class="title">Behind the glass</text>
-        <text class="muted">raylib's scene shows through, filtered by kui's backdrop-filter. Pick one from the panel.</text>
+        <box style={{ height: 80, justifyContent: "center", alignItems: "center", width: "grow" }}>
+          <text class="title" style={{ textAlign: "center", width: "grow" }}>{filter.name}</text>
+        </box>
       </box>
     </box>
   );

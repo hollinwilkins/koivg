@@ -31,6 +31,7 @@
 #include "kui_raylib.h"
 #include "rlgl.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,7 +59,7 @@ typedef struct scene_state
     char title[128];
 } scene_state;
 
-static scene_state scene = { 0xe6783cu, 45.0f, "kui + raylib", "kui-raylib" };
+static scene_state scene = { 0xe6783cu, 45.0f, "Kui w/ Raylib", "kui-raylib" };
 
 static const kuijs_field scene_fields[] = {
     KUIJS_FIELD(scene_state, color, KUIJS_UINT),
@@ -83,6 +84,46 @@ static const kuijs_field stats_fields[] = {
     KUIJS_FIELD(stats_state, renders, KUIJS_UINT),
     KUIJS_FIELD(stats_state, render_ms, KUIJS_FLOAT),
 };
+
+/* ---- a canvas: kui's element drawn by C's koivg ---- */
+
+// the spin as a dial (-180 to 180 degrees a second, over its top half), in
+// the cube's color: C's panel's (kui_canvas; app.jsx's dial tag is its JS
+// twin). It reads the scene: its data is set to the spin and color, so kui
+// knows to draw it again when they change.
+static void paint_dial(kui * ui, kui_el el, float w, float h, void * userdata)
+{
+    (void)ui, (void)el, (void)userdata;
+    const float stroke_w = 8.0f;
+    const float r = fminf(0.5f * w, h) - stroke_w;
+    if (!(r > 0.0f)) return;
+    const float cx = 0.5f * w, cy = h - 0.5f * stroke_w;
+    float t = (scene.spin + 180.0f) / 360.0f;
+    t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+    const float a = 3.14159265f * (1.0f - t);
+    kvg_set_fill(kvg_fill_none);
+    kvg_set_stroke(&(kvg_stroke){ .width = stroke_w, .start_cap = kvg_cap_round, .end_cap = kvg_cap_round });
+    // (its track: left, top, right)
+    kvg_set_stroke_color(kvg_color_srgba8(58, 66, 86, 255));
+    kvg_begin_path();
+    kvg_move_to(cx - r, cy);
+    kvg_arc_to(cx, cy - r, r, r, 0.0f, kvg_false, kvg_true);
+    kvg_arc_to(cx + r, cy, r, r, 0.0f, kvg_false, kvg_true);
+    kvg_end_path();
+    // (the spin: from the left, clockwise)
+    kvg_set_stroke_color(kvg_color_srgba8((kvg_u8)(scene.color >> 16), (kvg_u8)(scene.color >> 8), (kvg_u8)scene.color, 255));
+    kvg_begin_path();
+    kvg_move_to(cx - r, cy);
+    kvg_arc_to(cx + r * cosf(a), cy - r * sinf(a), r, r, 0.0f, kvg_false, kvg_true);
+    kvg_end_path();
+    // (a needle's hub, and the needle)
+    kvg_set_stroke(&(kvg_stroke){ .width = 3.0f, .start_cap = kvg_cap_round, .end_cap = kvg_cap_round });
+    kvg_set_stroke_color(kvg_color_srgba8(232, 235, 242, 255));
+    kvg_begin_path();
+    kvg_move_to(cx, cy);
+    kvg_line_to(cx + 0.7f * r * cosf(a), cy - 0.7f * r * sinf(a));
+    kvg_end_path();
+}
 
 /* ---- the panel in C: kui's immediate API (--immediate) ---- */
 
@@ -131,9 +172,9 @@ static void build_panel(kui * const ui)
     kui_open(ui, "text", NULL, "muted");
     kui_span(ui, NULL, NULL, NULL, "Drawn by ");
     kui_span(ui, "b", NULL, NULL, "raylib");
-    kui_span(ui, NULL, NULL, NULL, "; this panel by ");
+    kui_span(ui, NULL, NULL, NULL, ". C IMGUI by ");
     kui_span(ui, NULL, NULL, "key", "kui");
-    kui_span(ui, NULL, NULL, NULL, ", in C.");
+    kui_span(ui, NULL, NULL, NULL, ".");
     kui_close(ui);
 
     kui_open(ui, "box", "swatches", "row");
@@ -151,6 +192,7 @@ static void build_panel(kui * const ui)
     kui_text(ui, "spin", NULL, kui_fmt(ui, "%d°/s", (int)(scene.spin + (scene.spin < 0.0f ? -0.5f : 0.5f))));
     if (kui_button(ui, "faster", NULL, "Faster")) scene.spin += 15.0f;
     kui_close(ui);
+    kui_set_data(ui, kui_canvas(ui, "dial", "dial", paint_dial, NULL), kui_fmt(ui, "%g %06x", scene.spin, scene.color));
 
     // (the label edited in place; Enter its text into the window's title)
     kui_text_input(ui, "label", NULL, scene.label, sizeof(scene.label));
@@ -167,13 +209,16 @@ static void build_panel(kui * const ui)
     kui_choose(ui, "filter", NULL, filter_names, (kvg_u32)FILTERS, &filter);
     if (filter >= FILTERS) filter = 0u;
     kui_text(ui, "css", "code", kui_fmt(ui, "backdrop-filter: %s;", filter_css[filter]));
-    kui_text(ui, "stats", "muted", kui_fmt(ui, "%d fps · kui drawn %u times, last in %.1f ms", stats.fps, stats.renders, stats.render_ms));
+    kui_text(ui, "stats", "muted", kui_fmt(ui, "%d fps · %.1f ms/frame · frame count %u", stats.fps, stats.render_ms, stats.renders));
     kui_close(ui);
 
     kui_open(ui, "box", "glass", "glass");
     kui_style(ui, kui_fmt(ui, "backdrop-filter: %s", filter_css[filter]));
-    kui_text(ui, NULL, "title", "Behind the glass");
-    kui_text(ui, NULL, "muted", "raylib's scene shows through, filtered by kui's backdrop-filter. Pick one from the panel.");
+    kui_open(ui, "box", "name", NULL);
+    kui_style(ui, "height: 80px; justify-content: center; align-items: center; width: grow");
+    kui_text(ui, NULL, "title", filter_names[filter]);
+    kui_style(ui, "text-align: center; width: grow");
+    kui_close(ui);
     kui_close(ui);
     kui_close(ui);
     kui_end(ui);

@@ -301,6 +301,144 @@ static void test_select(void)
     TEST_ASSERT_EQUAL_STRING("c", text_of("echo"));
 }
 
+static void test_canvas(void)
+{
+    load(
+        "import { useState, mount } from 'kui';\n"
+        "function Chart() {\n"
+        "  const [n, setN] = useState(1);\n"
+        "  return <box><canvas id='c' paint='gauge' data={{ value: n }} onClick={() => setN(n + 1)} />"
+        "<canvas id='d' data='raw' /></box>;\n"
+        "}\n"
+        "mount(<Chart />);\n");
+    frame(NULL);
+    frame(NULL);
+    const kui_el c = kui_find(ui, "c");
+    TEST_ASSERT_EQUAL_STRING("{\"value\":1}", kui_get_data(ui, c));
+    TEST_ASSERT_EQUAL_UINT32(kui__atom(ui, "gauge"), kui__get(ui, c)->paint_name);
+    const kui_el d = kui_find(ui, "d");
+    TEST_ASSERT_EQUAL_STRING("raw", kui_get_data(ui, d));
+    TEST_ASSERT_EQUAL_UINT32(0u, kui__get(ui, d)->paint_name);
+}
+
+typedef struct paint_state
+{
+    float value;
+} paint_state;
+
+static const kuijs_field paint_fields[] = { KUIJS_FIELD(paint_state, value, KUIJS_FLOAT) };
+
+static const kuijs__canvas * canvas_of(const char * const id)
+{
+    return kuijs__canvas_of(js, kui_find(ui, id));
+}
+
+static void test_js_painters(void)
+{
+    paint_state state = { 0.5f };
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_bind(js, "paint", &state, paint_fields, 1));
+    load(
+        "import { mount, defineTag, color, useHost } from 'kui';\n"
+        "import * as kvg from 'koivg';\n"
+        "try { kvg.beginPath(); console.log('drew'); } catch (e) { console.log('outside a painter: ' + e.message); }\n"
+        "defineTag('dial', ({ kvg, width: w, height: h, props }) => {\n"
+        "  kvg.setFillColor(color(props.color));\n"
+        "  kvg.drawRect(0, 0, w * props.value, h);\n"
+        "});\n"
+        "function App() {\n"
+        "  const s = useHost('paint');\n"
+        "  return <box>\n"
+        "    <canvas id='c' style={{ width: 50, height: 20, padding: 5 }} paint={({ kvg, width: w, height: h }) => {\n"
+        "      kvg.pushScope(); kvg.setFillLinearGradient(0, 0, w, 0, [[0, kvg.hex(0xff0000)], [1, kvg.srgba(0, 0, 1)]]);\n"
+        "      kvg.beginPath(); kvg.moveTo(0, 0); kvg.lineTo(w, h); kvg.arcTo(0, h, 4, 4, 0, false, true); kvg.close(); kvg.endPath();\n"
+        "      kvg.drawBlur(0, 0, w, h, 4); kvg.clipRect(0, 0, w, h);\n"
+        "    }} />\n"
+        "    <dial id='d' value={s.value} color='#00ff00' style={{ width: 100, height: 10 }}><text id='in'>inside</text></dial>\n"
+        "  </box>;\n"
+        "}\n"
+        "mount(<App />);\n");
+    TEST_ASSERT_EQUAL_STRING("outside a painter: koivg: draw calls are made in a painter\n", printed);
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_UINT32(2u, (kvg_u32)js->canvases_n);
+    const kuijs__canvas * const d = canvas_of("d");
+    TEST_ASSERT_NOT_NULL(d);
+    // (the dial: its color, then its rect, half its width)
+    TEST_ASSERT_EQUAL_size_t(5u + 5u, d->drawn.n);
+    TEST_ASSERT_EQUAL_FLOAT(50.0f, d->drawn.ops[8]);
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, d->drawn.ops[9]);
+    TEST_ASSERT_EQUAL_STRING("inside", text_of("in"));
+    const kuijs__canvas * const c = canvas_of("c");
+    TEST_ASSERT_TRUE(c != NULL && c->drawn.n > 30u);
+    // (the same calls: the same hash; new ones: a new one)
+    const kvg_u64 h = kui_draw_hash(ui);
+    frame(NULL);
+    TEST_ASSERT_TRUE(h == kui_draw_hash(ui));
+    state.value = 0.25f;
+    frame(NULL);
+    TEST_ASSERT_TRUE(h != kui_draw_hash(ui));
+    TEST_ASSERT_EQUAL_FLOAT(25.0f, canvas_of("d")->drawn.ops[8]);
+
+    // drawn: replayed into koivg (what they left open ended)
+    const kvg_options options = { .max_dimensions = { .x = 128, .y = 64 }, .backend = kvg_backend_cpu };
+    kvg_api * api = NULL;
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_api_init_alloc(&api, &options, &mems_system_allocator));
+    kvg_set_api(api);
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_begin_frame());
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_draw(ui));
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, api->last_error);
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
+    kvg_set_api(NULL);
+    kvg_api_deinit_alloc(api, &mems_system_allocator);
+
+    // a canvas not rendered: kui's painter for it gone
+    state.value = 0.0f;
+    load("import { mount } from 'kui';\nmount(<box />);\n");
+    frame(NULL);
+    TEST_ASSERT_EQUAL_UINT32(0u, (kvg_u32)js->canvases_n);
+}
+
+static void test_js_hits(void)
+{
+    const kvg_options options = { .max_dimensions = { .x = 128, .y = 64 }, .backend = kvg_backend_cpu };
+    kvg_api * api = NULL;
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_api_init_alloc(&api, &options, &mems_system_allocator));
+    kvg_set_api(api);
+    load(
+        "import { mount, defineTag, useState, useEffect } from 'kui';\n"
+        "defineTag('pads', ({ kvg, width, height, style, event, hit }) => {\n"
+        "  if (event !== null) console.log(`event ${event.type} ${event.x} ${event.y} hover ${style.hover}`);\n"
+        "  if (hit !== null) console.log(`painted with hit ${hit.id}`);\n"
+        "  kvg.setHitId(1); kvg.drawRect(0, 0, width / 2, height);\n"
+        "  kvg.setHitId(2); kvg.drawRect(width / 2, 0, width / 2, height);\n"
+        "}, { onHit: (hit, props) => console.log(`tag hit ${hit.id} ${hit.event.type} ${props.name}`) });\n"
+        "function App() {\n"
+        "  const [last, setLast] = useState(0);\n"
+        "  useEffect(() => { if (last !== 0) console.log(`state ${last}`); }, [last]);\n"
+        "  return <box>\n"
+        "    <pads name='p' style={{ width: 100, height: 20 }} onHit={(hit) => setLast(hit.id)} />\n"
+
+        "  </box>;\n"
+        "}\n"
+        "mount(<App />);\n");
+    frame(NULL);
+    frame(NULL);
+    const layz_input over = { .mouse = { 75.0f, 10.0f } };
+    for (int i = 0; i < 3; i++)
+    {
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(kuijs_ok, kuijs_frame(js), kuijs_last_error(js));
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &over, 1.0f / 60.0f, 400.0f, 300.0f));
+        TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_begin_frame());
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_draw(ui));
+        TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
+    }
+    // (its event: the enter over the move; its hit (the move's), handled once,
+    // painted with until the next)
+    TEST_ASSERT_EQUAL_STRING("event enter 75 10 hover true\ntag hit 2 move p\npainted with hit 2\nstate 2\npainted with hit 2\n", printed);
+    kvg_set_api(NULL);
+    kvg_api_deinit_alloc(api, &mems_system_allocator);
+}
+
 typedef struct host_scene
 {
     float spin;
@@ -643,6 +781,9 @@ int main(void)
     RUN_TEST(test_host_state);
     RUN_TEST(test_textarea);
     RUN_TEST(test_rich_text);
+    RUN_TEST(test_canvas);
+    RUN_TEST(test_js_painters);
+    RUN_TEST(test_js_hits);
     RUN_TEST(test_stack_overflow);
 #ifndef KUIJS_NO_FFI
 #   ifndef KUIJS_FFI_ADAPTERS_ONLY

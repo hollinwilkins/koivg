@@ -139,6 +139,7 @@ KUIJS_EXPORT char * kuijs_jsx(const char * source, size_t len, const char * file
 
 #include "kui.h"
 #include "quickjs.h"
+#include "koivg_js.h"
 
 typedef struct kuijs kuijs;
 
@@ -831,6 +832,12 @@ KUIJS_EXPORT char * kuijs_jsx(const char * const source, const size_t len, const
 
 #ifndef KUIJS_JSX_ONLY
 
+// (koivg's JS module: koivg_js.h's, here unless it's elsewhere)
+#ifndef KOIVG_JS_IMPLEMENTED
+#   define KOIVG_JS_IMPLEMENTATION
+#   include "koivg_js.h"
+#endif
+
 // the ffi module's calls: typed adapters, then libffi (natively) or JS (on
 // the web); KUIJS_FFI_ADAPTERS_ONLY: typed adapters alone
 #ifndef KUIJS_NO_FFI
@@ -868,6 +875,7 @@ static const char kuijs__runtime_js[] =
     "// siblings, or key), components run with their hooks, and handlers see\n"
     "// what kui's last update had (a click, a drag) as they render.\n"
     "import * as N from \"kui:native\";\n"
+    "import * as koivg from \"koivg\";\n"
     "\n"
     "export const Fragment = Symbol(\"kui.Fragment\");\n"
     "\n"
@@ -1076,8 +1084,21 @@ static const char kuijs__runtime_js[] =
     "  } else el = children.length > 0 ? N.open(type, key, classes) : N.leaf(type, key, classes);\n"
     "  if (props.style !== undefined) N.setStyle(el, styleText(props.style));\n"
     "  if (props.id !== undefined) N.setId(el, String(props.id));\n"
+    "  // (a painter: JS's, a tag's or its paint prop's; else C's by name, and\n"
+    "  // data for it: a string, else as JSON)\n"
+    "  const tag = tags.get(type);\n"
+    "  const paint = tag !== undefined ? tag.paint : props.paint;\n"
+    "  if (typeof paint === \"function\") {\n"
+    "    N.setJsPaint(el);\n"
+    "    paints.set(el, { paint, props, onHit: tag !== undefined ? tag.onHit : undefined });\n"
+    "  } else if (props.paint !== undefined || type === \"canvas\") N.setPaint(el, props.paint != null ? String(props.paint) : \"\");\n"
+    "  if (props.data !== undefined || type === \"canvas\") {\n"
+    "    const d = props.data;\n"
+    "    N.setData(el, d == null ? null : typeof d === \"string\" ? d : JSON.stringify(d));\n"
+    "  }\n"
     "  if (props.disabled !== undefined) N.setDisabled(el, !!props.disabled);\n"
     "  if (props.draggable !== undefined || props.onDrag !== undefined) N.setDraggable(el, props.draggable !== undefined ? !!props.draggable : true);\n"
+    "  else if (tag !== undefined && tag.draggable) N.setDraggable(el, true);\n"
     "  if (type === \"input\" || type === \"textarea\" || type === \"select\") input(el, props);\n"
     "  else if (type === \"option\" && props.value !== undefined) N.setValue(el, String(props.value));\n"
     "  else if (props.autoFocus && !started.has(el)) {\n"
@@ -1171,6 +1192,7 @@ static const char kuijs__runtime_js[] =
     "}\n"
     "\n"
     "globalThis.__kuiFrame = function frame() {\n"
+    "  paints = new Map();\n"
     "  if (root === null) return;\n"
     "  seen = new Set();\n"
     "  effects = [];\n"
@@ -1260,6 +1282,85 @@ static const char kuijs__runtime_js[] =
     "/* ---- kui's own ---- */\n"
     "\n"
     "// an element's box (from the last update): { x, y, width, height }\n"
+    "/* ---- painters: koivg's calls (the module \"koivg\") ---- */\n"
+    "\n"
+    "// canvases this frame painted, by element: { paint, props, onHit (its\n"
+    "// tag's) }; tags (defineTag's); each canvas's latest hit\n"
+    "let paints = new Map();\n"
+    "const tags = new Map();\n"
+    "const lastHits = new Map();\n"
+    "\n"
+    "// A tag of its own: an element (a box: children, styles by its name, as\n"
+    "// \"dial { width: 80px }\"), painted by paint({ kvg, width, height, props,\n"
+    "// style, event, events, hit }), as a canvas's paint prop is:\n"
+    "// - kvg: the module \"koivg\", in its content box (width by height)\n"
+    "// - props: its props\n"
+    "// - event: the pointer's on it this frame (null none), in its box: { type,\n"
+    "//   x, y, dx, dy, button, clicks }, type a layz event's or \"move\"; events:\n"
+    "//   all of them\n"
+    "// - hit: its latest hit test's (null none)\n"
+    "// - style: its style as computed and shown (mid-transition): color,\n"
+    "//   background, borderColor (as kui's colors: [r, g, b, a]), borderWidth,\n"
+    "//   borderRadius, fontSize, fontWeight, fontFamily, opacity, hover, active,\n"
+    "//   focus, disabled\n"
+    "// It runs each frame after layout; it's drawn again only when its calls\n"
+    "// change. Draws given hit ids (kvg.setHitId(1 to 65535); setHitOnly for\n"
+    "// unseen ones) are hit tested at events' points as it's drawn: a hit\n"
+    "// ({ id: the top one's, null none; hits: [{ id, distance }]; event }) goes\n"
+    "// to onHit(hit, props) (options'), then its onHit prop, once, and is its\n"
+    "// hit prop until the next (or the pointer leaving). Hits come an update\n"
+    "// after the event (on koivg's GPU backends, another later). Options'\n"
+    "// draggable: its elements dragged (drag events), unless their draggable\n"
+    "// prop says not.\n"
+    "export function defineTag(name, paint, options) {\n"
+    "  if (typeof name !== \"string\" || typeof paint !== \"function\") throw new TypeError(\"defineTag(name, ({ kvg, width, height, props, style, event, hit }) => ...)\");\n"
+    "  const o = options !== undefined ? options : {};\n"
+    "  tags.set(name, { paint, onHit: o.onHit, draggable: !!o.draggable });\n"
+    "}\n"
+    "\n"
+    "// a CSS color as kui's rules read it ([r, g, b, a]: sRGB, as kui gives\n"
+    "// koivg its colors)\n"
+    "export function color(css) {\n"
+    "  const c = N.color(String(css));\n"
+    "  if (c === null) throw new TypeError(`not a color: ${css}`);\n"
+    "  return c;\n"
+    "}\n"
+    "\n"
+    "// (kui laid out: each canvas's hits handled, then its calls recorded, at\n"
+    "// its size, with its events)\n"
+    "globalThis.__kuiPaint = function paint() {\n"
+    "  let error = null;\n"
+    "  for (const el of lastHits.keys()) if (!paints.has(el)) lastHits.delete(el);\n"
+    "  for (const [el, { paint, props, onHit }] of paints) {\n"
+    "    try {\n"
+    "      for (const hit of N.paintHits(el)) {\n"
+    "        lastHits.set(el, hit.id !== null ? hit : null);\n"
+    "        if (hit.id === null) continue;\n"
+    "        if (onHit !== undefined) onHit(hit, props);\n"
+    "        if (typeof props.onHit === \"function\") props.onHit(hit);\n"
+    "      }\n"
+    "    } catch (e) {\n"
+    "      if (error === null) error = e;\n"
+    "    }\n"
+    "    const [w, h] = N.paintSize(el);\n"
+    "    const style = N.paintStyle(el);\n"
+    "    const events = N.paintEvents(el);\n"
+    "    if (events.some((e) => e.type === \"leave\")) lastHits.delete(el);\n"
+    "    // (its event: the last that isn't a move, else the last)\n"
+    "    let event = null;\n"
+    "    for (const e of events) if (event === null || e.type !== \"move\" || event.type === \"move\") event = e;\n"
+    "    if (!N.paintBegin(el)) continue;\n"
+    "    try {\n"
+    "      paint({ kvg: koivg, width: w, height: h, props, style, event, events, hit: lastHits.get(el) ?? null });\n"
+    "    } catch (e) {\n"
+    "      if (error === null) error = e;\n"
+    "    } finally {\n"
+    "      N.paintEnd(el);\n"
+    "    }\n"
+    "  }\n"
+    "  if (error !== null) throw error;\n"
+    "};\n"
+    "\n"
     "export const bounds = N.bounds;\n"
     "// style rules (kui's CSS-like text)\n"
     "export const addRules = N.addRules;\n"
@@ -1437,7 +1538,50 @@ struct kuijs
     // the host's state (kuijs_bind)
     struct kuijs__binding * bindings;
     size_t bindings_n, bindings_cap;
+    // koivg's module, and canvases JS paints: their recordings (drawn,
+    // and the next), and the frame each was last rendered in
+    kvgjs * kvg;
+    struct kuijs__canvas * canvases;
+    size_t canvases_n, canvases_cap;
+    unsigned frames;
+    // koivg's hit probes out (at events' points, as canvases were drawn),
+    // their next id, and canvases' next hit id base
+    struct kuijs__probe { kvg_hit_probe probe; kui_el el; struct kuijs__event { int kind; float x, y, dx, dy; int button, clicks; } event; unsigned age; } probes[KVG_MAX_HIT_PROBES];
+    size_t probes_n;
+    kvg_u32 probe_ids, hit_bases;
 };
+
+typedef struct kuijs__event kuijs__event;
+
+// a canvas JS paints: its recordings; its draws' hit ids' base; the
+// pointer's events on it since it was painted, those it was painted with
+// (to be probed as it's drawn), and their hits (for onHit); the pointer
+// over it, last pass
+typedef struct kuijs__canvas
+{
+    kui_el el;
+    kvgjs_recording drawn, next;
+    unsigned frame;
+    kvg_u32 hit_base;
+    kuijs__event * events, * probing;
+    size_t events_n, events_cap, probing_n, probing_cap;
+    struct kuijs__hit { kuijs__event event; kvg_u32 id; kvg_u32 ids[KVG_MAX_HITS]; float distances[KVG_MAX_HITS]; kvg_u32 n; } * hits;
+    size_t hits_n, hits_cap;
+    kvg_bool hovered;
+    layz_point pointer;
+} kuijs__canvas;
+
+static int kuijs__grow(void ** const items, size_t * const cap, const size_t n, const size_t size)
+{
+    if (n <= *cap) return 1;
+    size_t c = *cap > 0 ? *cap : 4;
+    while (c < n) c *= 2;
+    void * const grown = realloc(*items, c * size);
+    if (grown == NULL) return 0;
+    *items = grown;
+    *cap = c;
+    return 1;
+}
 
 typedef struct kuijs__binding
 {
@@ -1617,6 +1761,262 @@ static JSValue kuijs__n_set_style(JSContext * ctx, JSValueConst self, int argc, 
 static JSValue kuijs__n_set_id(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv) { (void)self; return kuijs__n_set_string(ctx, argc, argv, kui_set_id); }
 static JSValue kuijs__n_set_value(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv) { (void)self; return kuijs__n_set_string(ctx, argc, argv, kui_set_value); }
 static JSValue kuijs__n_set_placeholder(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv) { (void)self; return kuijs__n_set_string(ctx, argc, argv, kui_set_placeholder); }
+
+// (a painter by name: JS's gone)
+static kui_result kuijs__set_paint(kui * const ui, const kui_el el, const char * const name)
+{
+    kui_set_painter(ui, el, NULL, NULL);
+    return kui_set_attr(ui, el, "paint", name);
+}
+
+static kuijs__canvas * kuijs__canvas_of(kuijs * const js, const kui_el el)
+{
+    for (size_t i = 0; i < js->canvases_n; i++) if (js->canvases[i].el == el) return &js->canvases[i];
+    return NULL;
+}
+
+// a canvas JS paints: its recording drawn, its hit ids its own; the points
+// of the events it was painted with probed (as the target's pixels, through
+// the transform it's drawn with)
+static void kuijs__js_paint(kui * ui, kui_el el, float width, float height, void * userdata)
+{
+    (void)ui, (void)width, (void)height;
+    kuijs * const js = (kuijs *)userdata;
+    kuijs__canvas * const c = kuijs__canvas_of(js, el);
+    if (c == NULL) return;
+    kvgjs_replay_hits(&c->drawn, c->hit_base);
+    kvg_transform t;
+    if (c->probing_n == 0 || kvg_get_transform(&t) != kvg_ok) return;
+    // (the latest, as many as fit)
+    const size_t room = KVG_MAX_HIT_PROBES - js->probes_n;
+    for (size_t i = c->probing_n > room ? c->probing_n - room : 0; i < c->probing_n; i++)
+    {
+        struct kuijs__probe * const p = &js->probes[js->probes_n++];
+        float x = c->probing[i].x, y = c->probing[i].y;
+        kvg_transform_apply_xy(&t, &x, &y);
+        js->probe_ids = js->probe_ids + 1u == 0u ? 1u : js->probe_ids + 1u;
+        *p = (struct kuijs__probe){ .probe = { .id = js->probe_ids, .point = { x, y }, .slop = 1.0f }, .el = el, .event = c->probing[i] };
+    }
+    c->probing_n = 0;
+    kvg_hit_probe probes[KVG_MAX_HIT_PROBES];
+    for (size_t i = 0; i < js->probes_n; i++) probes[i] = js->probes[i].probe;
+    kvg_set_hit_probes(probes, js->probes_n);
+}
+
+// the pointer's events on a canvas (or its children), in its content box's
+// space, for its painter
+static void kuijs__canvas_listen(kui * ui, kui_el el, const layz_event * event, void * userdata)
+{
+    kuijs__canvas * const c = kuijs__canvas_of((kuijs *)userdata, el);
+    switch (event->kind)
+    {
+    case layz_event_press: case layz_event_release: case layz_event_click: case layz_event_tap: case layz_event_long_press:
+    case layz_event_drag: case layz_event_scroll: case layz_event_enter: case layz_event_leave: case layz_event_cancel:
+        break;
+    default:
+        return;
+    }
+    if (c == NULL || !kuijs__grow((void **)&c->events, &c->events_cap, c->events_n + 1, sizeof(kuijs__event))) return;
+    float x, y;
+    kui_paint_box(ui, el, &x, &y, NULL, NULL);
+    c->events[c->events_n++] = (kuijs__event){
+        (int)event->kind, event->position.x - x, event->position.y - y, event->delta.x, event->delta.y, (int)event->button, (int)event->clicks,
+    };
+}
+
+static JSValue kuijs__n_set_js_paint(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kuijs * const js = kuijs__of(ctx);
+    const kui_el el = kuijs__el(ctx, KUIJS__ARG(0));
+    kuijs__canvas * c = kuijs__canvas_of(js, el);
+    if (c == NULL)
+    {
+        if (js->canvases_n == js->canvases_cap)
+        {
+            const size_t cap = js->canvases_cap > 0 ? 2 * js->canvases_cap : 8;
+            kuijs__canvas * const grown = (kuijs__canvas *)realloc(js->canvases, cap * sizeof(kuijs__canvas));
+            if (grown == NULL) return JS_ThrowOutOfMemory(ctx);
+            js->canvases = grown;
+            js->canvases_cap = cap;
+        }
+        c = &js->canvases[js->canvases_n++];
+        memset(c, 0, sizeof(*c));
+        c->el = el;
+        // (a base no other canvas has)
+        for (;;)
+        {
+            js->hit_bases = js->hit_bases % 65535u + 1u;
+            size_t i = 0;
+            while (i + 1 < js->canvases_n && js->canvases[i].hit_base != js->hit_bases) i++;
+            if (i + 1 >= js->canvases_n) break;
+        }
+        c->hit_base = js->hit_bases;
+    }
+    c->frame = js->frames;
+    kui_set_attr(js->ui, el, "paint", NULL);
+    kui_set_painter(js->ui, el, kuijs__js_paint, js);
+    kui_listen(js->ui, el, kuijs__canvas_listen, js);
+    return JS_UNDEFINED;
+}
+
+static JSValue kuijs__n_paint_size(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    float w, h;
+    kui_paint_box(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0)), NULL, NULL, &w, &h);
+    JSValue a = JS_NewArray(ctx);
+    JS_SetPropertyUint32(ctx, a, 0, JS_NewFloat64(ctx, w));
+    JS_SetPropertyUint32(ctx, a, 1, JS_NewFloat64(ctx, h));
+    return a;
+}
+
+// koivg's calls recorded for a canvas, from paintBegin to paintEnd: drawn
+// again (kui_repaint) only if they changed
+static JSValue kuijs__n_paint_begin(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kuijs * const js = kuijs__of(ctx);
+    kuijs__canvas * const c = kuijs__canvas_of(js, kuijs__el(ctx, KUIJS__ARG(0)));
+    kvgjs_record(js->kvg, c != NULL ? &c->next : NULL);
+    return JS_NewBool(ctx, c != NULL);
+}
+
+// (its events probed, if it has draws to hit: drawn again for it)
+static JSValue kuijs__n_paint_end(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kuijs * const js = kuijs__of(ctx);
+    kvgjs_record(js->kvg, NULL);
+    kuijs__canvas * const c = kuijs__canvas_of(js, kuijs__el(ctx, KUIJS__ARG(0)));
+    if (c == NULL) return JS_UNDEFINED;
+    if (!kvgjs_recording_equal(&c->drawn, &c->next))
+    {
+        const kvgjs_recording t = c->drawn;
+        c->drawn = c->next;
+        c->next = t;
+        kui_repaint(js->ui, c->el);
+    }
+    // (events to probe, and draws to hit: drawn, to be hit tested)
+    if (c->probing_n > 0 && kvgjs_recording_hits(&c->drawn)) kui_repaint(js->ui, c->el);
+    else c->probing_n = 0;
+    return JS_UNDEFINED;
+}
+
+static const char * const kuijs__event_names[] = {
+    "press", "release", "click", "scroll", "enter", "leave", "tap", "longpress", "cancel", "drag",
+};
+
+static JSValue kuijs__event_value(JSContext * const ctx, const kuijs__event * const e)
+{
+    JSValue o = JS_NewObject(ctx);
+    const size_t names = sizeof(kuijs__event_names) / sizeof(kuijs__event_names[0]);
+    JS_SetPropertyStr(ctx, o, "type", JS_NewString(ctx, e->kind >= 0 && (size_t)e->kind < names ? kuijs__event_names[e->kind] : "move"));
+    JS_SetPropertyStr(ctx, o, "x", JS_NewFloat64(ctx, e->x));
+    JS_SetPropertyStr(ctx, o, "y", JS_NewFloat64(ctx, e->y));
+    JS_SetPropertyStr(ctx, o, "dx", JS_NewFloat64(ctx, e->dx));
+    JS_SetPropertyStr(ctx, o, "dy", JS_NewFloat64(ctx, e->dy));
+    JS_SetPropertyStr(ctx, o, "button", JS_NewInt32(ctx, e->button));
+    JS_SetPropertyStr(ctx, o, "clicks", JS_NewInt32(ctx, e->clicks));
+    return o;
+}
+
+// a canvas's events since it was painted (taken: probed as it's drawn;
+// scrolls, enters and leaves aren't)
+static JSValue kuijs__n_paint_events(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kuijs__canvas * const c = kuijs__canvas_of(kuijs__of(ctx), kuijs__el(ctx, KUIJS__ARG(0)));
+    JSValue a = JS_NewArray(ctx);
+    if (c == NULL) return a;
+    c->probing_n = 0;
+    for (size_t i = 0; i < c->events_n; i++)
+    {
+        const kuijs__event * const e = &c->events[i];
+        JS_SetPropertyUint32(ctx, a, (uint32_t)i, kuijs__event_value(ctx, e));
+        const int pointed = e->kind != layz_event_scroll && e->kind != layz_event_enter && e->kind != layz_event_leave;
+        if (pointed && kuijs__grow((void **)&c->probing, &c->probing_cap, c->probing_n + 1, sizeof(kuijs__event))) c->probing[c->probing_n++] = *e;
+    }
+    c->events_n = 0;
+    return a;
+}
+
+// a canvas's hits found (taken): { event, id (its top hit's, null none),
+// hits: [{ id, distance }] }
+static JSValue kuijs__n_paint_hits(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kuijs__canvas * const c = kuijs__canvas_of(kuijs__of(ctx), kuijs__el(ctx, KUIJS__ARG(0)));
+    JSValue a = JS_NewArray(ctx);
+    if (c == NULL) return a;
+    for (size_t i = 0; i < c->hits_n; i++)
+    {
+        const struct kuijs__hit * const h = &c->hits[i];
+        JSValue o = JS_NewObject(ctx);
+        JS_SetPropertyStr(ctx, o, "event", kuijs__event_value(ctx, &h->event));
+        JS_SetPropertyStr(ctx, o, "id", h->n > 0 ? JS_NewUint32(ctx, h->ids[0]) : JS_NULL);
+        JSValue hits = JS_NewArray(ctx);
+        for (kvg_u32 k = 0; k < h->n; k++)
+        {
+            JSValue one = JS_NewObject(ctx);
+            JS_SetPropertyStr(ctx, one, "id", JS_NewUint32(ctx, h->ids[k]));
+            JS_SetPropertyStr(ctx, one, "distance", JS_NewFloat64(ctx, h->distances[k]));
+            JS_SetPropertyUint32(ctx, hits, k, one);
+        }
+        JS_SetPropertyStr(ctx, o, "hits", hits);
+        JS_SetPropertyUint32(ctx, a, (uint32_t)i, o);
+    }
+    c->hits_n = 0;
+    return a;
+}
+
+// its style, computed (kui_get_computed's)
+static JSValue kuijs__color_array(JSContext * const ctx, const kvg_color c)
+{
+    JSValue a = JS_NewArray(ctx);
+    for (uint32_t i = 0; i < 4; i++) JS_SetPropertyUint32(ctx, a, i, JS_NewFloat64(ctx, c.c[i]));
+    return a;
+}
+
+static JSValue kuijs__n_paint_style(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kui_computed s;
+    if (!kui_get_computed(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0)), &s)) return JS_NULL;
+    JSValue o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "color", kuijs__color_array(ctx, s.color));
+    JS_SetPropertyStr(ctx, o, "background", kuijs__color_array(ctx, s.background));
+    JS_SetPropertyStr(ctx, o, "borderColor", kuijs__color_array(ctx, s.border_color));
+    JS_SetPropertyStr(ctx, o, "borderWidth", JS_NewFloat64(ctx, s.border_width));
+    JSValue radii = JS_NewArray(ctx);
+    for (uint32_t i = 0; i < 4; i++) JS_SetPropertyUint32(ctx, radii, i, JS_NewFloat64(ctx, s.radii[i]));
+    JS_SetPropertyStr(ctx, o, "borderRadius", radii);
+    JS_SetPropertyStr(ctx, o, "fontSize", JS_NewFloat64(ctx, s.font_size));
+    JS_SetPropertyStr(ctx, o, "fontWeight", JS_NewFloat64(ctx, s.font_weight));
+    JS_SetPropertyStr(ctx, o, "fontFamily", s.font_family != NULL ? JS_NewString(ctx, s.font_family) : JS_NULL);
+    JS_SetPropertyStr(ctx, o, "opacity", JS_NewFloat64(ctx, s.opacity));
+    JS_SetPropertyStr(ctx, o, "hover", JS_NewBool(ctx, s.hover));
+    JS_SetPropertyStr(ctx, o, "active", JS_NewBool(ctx, s.active));
+    JS_SetPropertyStr(ctx, o, "focus", JS_NewBool(ctx, s.focus));
+    JS_SetPropertyStr(ctx, o, "disabled", JS_NewBool(ctx, s.disabled));
+    return o;
+}
+
+// a CSS color, as koivg's module's ([r, g, b, a], linear; null: not one)
+static JSValue kuijs__n_color(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    const char * const s = kuijs__str(ctx, KUIJS__ARG(0));
+    kvg_color c;
+    const kvg_bool ok = kui_parse_color(kuijs__of(ctx)->ui, s, &c);
+    kuijs__unstr(ctx, s);
+    if (!ok) return JS_NULL;
+    JSValue a = JS_NewArray(ctx);
+    for (uint32_t i = 0; i < 4; i++) JS_SetPropertyUint32(ctx, a, i, JS_NewFloat64(ctx, c.c[i]));
+    return a;
+}
+static JSValue kuijs__n_set_paint(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv) { (void)self; return kuijs__n_set_string(ctx, argc, argv, kuijs__set_paint); }
+static JSValue kuijs__n_set_data(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv) { (void)self; return kuijs__n_set_string(ctx, argc, argv, kui_set_data); }
 
 static JSValue kuijs__n_get_value(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
@@ -1899,6 +2299,16 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("setValue", 2, kuijs__n_set_value),
     JS_CFUNC_DEF("getValue", 1, kuijs__n_get_value),
     JS_CFUNC_DEF("setPlaceholder", 2, kuijs__n_set_placeholder),
+    JS_CFUNC_DEF("setPaint", 2, kuijs__n_set_paint),
+    JS_CFUNC_DEF("setJsPaint", 1, kuijs__n_set_js_paint),
+    JS_CFUNC_DEF("paintSize", 1, kuijs__n_paint_size),
+    JS_CFUNC_DEF("paintBegin", 1, kuijs__n_paint_begin),
+    JS_CFUNC_DEF("paintEnd", 1, kuijs__n_paint_end),
+    JS_CFUNC_DEF("paintEvents", 1, kuijs__n_paint_events),
+    JS_CFUNC_DEF("paintHits", 1, kuijs__n_paint_hits),
+    JS_CFUNC_DEF("paintStyle", 1, kuijs__n_paint_style),
+    JS_CFUNC_DEF("color", 1, kuijs__n_color),
+    JS_CFUNC_DEF("setData", 2, kuijs__n_set_data),
     JS_CFUNC_DEF("changed", 1, kuijs__n_changed),
     JS_CFUNC_DEF("submitted", 1, kuijs__n_submitted),
     JS_CFUNC_DEF("focus", 1, kuijs__n_focus),
@@ -2881,6 +3291,7 @@ static JSModuleDef * kuijs__load_module(JSContext * ctx, const char * name, void
         return m;
     }
     if (strcmp(name, "kui") == 0) return kuijs__compile(ctx, "kui", kuijs__runtime_js, sizeof(kuijs__runtime_js) - 1);
+    if (strcmp(name, "koivg") == 0) return kvgjs_module(ctx, name);
 #ifndef KUIJS_NO_FFI
     if (strcmp(name, "ffi") == 0)
     {
@@ -2966,6 +3377,11 @@ static kuijs_result kuijs__start(kuijs * const js)
     js->ctx = JS_NewContext(js->rt);
     if (js->ctx == NULL) return kuijs_alloc;
     JS_SetContextOpaque(js->ctx, js);
+    js->kvg = kvgjs_init(js->ctx);
+    if (js->kvg == NULL) return kuijs_alloc;
+    kvgjs_set_direct(js->kvg, 0);
+    // (its colors' helpers: in kui's space)
+    kvgjs_set_srgb(js->kvg, kui_colors(js->ui) == kui_colors_srgb);
 #ifndef KUIJS_NO_FFI
     JS_NewClassID(js->rt, &js->function_class);
     JS_NewClassID(js->rt, &js->callback_class);
@@ -2996,10 +3412,93 @@ static kuijs_result kuijs__start(kuijs * const js)
 
 static void kuijs__stop(kuijs * const js)
 {
+    kvgjs_deinit(js->kvg);
+    js->kvg = NULL;
     if (js->ctx != NULL) JS_FreeContext(js->ctx);
     if (js->rt != NULL) JS_FreeRuntime(js->rt);
     js->ctx = NULL;
     js->rt = NULL;
+}
+
+// (canvases not rendered in the last frame: kui's painter for them gone)
+static void kuijs__prune_canvases(kuijs * const js, const kvg_bool all)
+{
+    size_t kept = 0;
+    for (size_t i = 0; i < js->canvases_n; i++)
+    {
+        kuijs__canvas * const c = &js->canvases[i];
+        if (!all && c->frame == js->frames)
+        {
+            js->canvases[kept++] = *c;
+            continue;
+        }
+        kui_set_painter(js->ui, c->el, NULL, NULL);
+        kui_listen(js->ui, c->el, NULL, NULL);
+        kvgjs_recording_free(&c->drawn);
+        kvgjs_recording_free(&c->next);
+        free(c->events);
+        free(c->probing);
+        free(c->hits);
+    }
+    js->canvases_n = kept;
+}
+
+static kuijs_result kuijs__call_global(kuijs * js, const char * name);
+
+// kui laid out: JS's painters paint (recorded) at their canvases' sizes
+static void kuijs__laid_out(kui * ui, void * userdata)
+{
+    kuijs * const js = (kuijs *)userdata;
+    // (the probes' hits, once koivg has them: each canvas's own, by its ids)
+    if (js->probes_n > 0 && kvg_get_api() != NULL)
+    {
+        size_t kept = 0;
+        for (size_t i = 0; i < js->probes_n; i++)
+        {
+            struct kuijs__probe * const p = &js->probes[i];
+            kvg_hit hits[KVG_MAX_HITS];
+            kvg_size n = 0;
+            kvg_u64 frame = 0;
+            if (kvg_get_hits(p->probe.id, hits, KVG_MAX_HITS, &n, &frame) != kvg_ok || frame == 0)
+            {
+                if (++p->age < 4u) js->probes[kept++] = *p;
+                continue;
+            }
+            kuijs__canvas * const c = kuijs__canvas_of(js, p->el);
+            if (c == NULL || !kuijs__grow((void **)&c->hits, &c->hits_cap, c->hits_n + 1, sizeof(*c->hits))) continue;
+            struct kuijs__hit * const h = &c->hits[c->hits_n++];
+            h->event = p->event;
+            h->n = 0;
+            for (kvg_size k = 0; k < n; k++)
+            {
+                if (hits[k].id >> 16 != c->hit_base) continue;
+                h->ids[h->n] = hits[k].id & 0xffffu;
+                h->distances[h->n++] = hits[k].distance;
+            }
+        }
+        js->probes_n = kept;
+        kvg_hit_probe probes[KVG_MAX_HIT_PROBES];
+        for (size_t i = 0; i < js->probes_n; i++) probes[i] = js->probes[i].probe;
+        kvg_set_hit_probes(probes, js->probes_n);
+    }
+    // (the pointer moved over a canvas: an event of its own)
+    layz_point at;
+    const kvg_bool known = kui_pointer(ui, &at);
+    for (size_t i = 0; i < js->canvases_n; i++)
+    {
+        kuijs__canvas * const c = &js->canvases[i];
+        const kvg_bool over = known && kui_hovered(ui, c->el);
+        if (over && (!c->hovered || at.x != c->pointer.x || at.y != c->pointer.y)
+            && kuijs__grow((void **)&c->events, &c->events_cap, c->events_n + 1, sizeof(kuijs__event)))
+        {
+            float x, y;
+            kui_paint_box(ui, c->el, &x, &y, NULL, NULL);
+            c->events[c->events_n++] = (kuijs__event){ -1, at.x - x, at.y - y, at.x - c->pointer.x, at.y - c->pointer.y, 0, 0 };
+        }
+        c->hovered = over;
+        c->pointer = at;
+    }
+    if (js->ctx != NULL && js->canvases_n > 0) kuijs__call_global(js, "__kuiPaint");
 }
 
 KUIJS_EXPORT kuijs_result kuijs_init(kuijs ** const out, kui * const ui, const kuijs_options * const options)
@@ -3009,6 +3508,7 @@ KUIJS_EXPORT kuijs_result kuijs_init(kuijs ** const out, kui * const ui, const k
     if (js == NULL) return kuijs_alloc;
     js->ui = ui;
     if (options != NULL) js->options = *options;
+    kui_on_laid_out(ui, kuijs__laid_out, js);
     const kuijs_result r = kuijs__start(js);
     if (r != kuijs_ok)
     {
@@ -3022,6 +3522,9 @@ KUIJS_EXPORT kuijs_result kuijs_init(kuijs ** const out, kui * const ui, const k
 KUIJS_EXPORT void kuijs_deinit(kuijs * const js)
 {
     if (js == NULL) return;
+    kui_on_laid_out(js->ui, NULL, NULL);
+    kuijs__prune_canvases(js, kvg_true);
+    free(js->canvases);
     kuijs__stop(js);
     for (size_t i = 0; i < js->symbols_n; i++) free(js->symbols[i].name);
     free(js->symbols);
@@ -3148,7 +3651,9 @@ KUIJS_EXPORT kuijs_result kuijs_frame(kuijs * const js)
 {
     if (js == NULL || js->ctx == NULL) return kuijs_error;
     for (size_t i = 0; i < js->bindings_n; i++) js->bindings[i].changed = 0u;
+    js->frames++;
     kuijs_result r = kuijs__call_global(js, "__kuiFrame");
+    kuijs__prune_canvases(js, kvg_false);
     if (kuijs__jobs(js) != 0) r = kuijs_error;
     // (the host's state set in it, written: after a failed render too)
     if (kuijs__call_global(js, "__kuiHostFlush") != kuijs_ok) r = kuijs_error;

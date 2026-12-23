@@ -414,8 +414,11 @@ static kvg_result kuiray__render(
     rlDrawRenderBatchActive();
     kvg_set_api(kr->api);
     kvg_result r = kvg_set_viewport(0u, 0u, (kvg_u32)w, (kvg_u32)h);
-    // (the scene under kui: its rows bottom up, sRGB)
-    if (r == kvg_ok && scene != NULL) r = kvg_load(&(kvg_texture){ .texture = kr->scene }, kvg_encoding_srgb, kvg_true);
+    // (koivg's values: linear light, decoded from raylib's sRGB and encoded
+    // back; or sRGB's own, kui's colors as written (kui_colors_srgb))
+    const kvg_encoding encoding = kui_colors(ui) == kui_colors_srgb ? kvg_encoding_linear : kvg_encoding_srgb;
+    // (the scene under kui: its rows bottom up)
+    if (r == kvg_ok && scene != NULL) r = kvg_load(&(kvg_texture){ .texture = kr->scene }, encoding, kvg_true);
     else if (r == kvg_ok) r = kvg_clear((kvg_color){ .c = { 0.0f, 0.0f, 0.0f, 0.0f } });
     if (r == kvg_ok) r = kvg_begin_frame();
     if (r == kvg_ok)
@@ -426,7 +429,7 @@ static kvg_result kuiray__render(
         kvg_pop_scope();
         r = kvg_end_frame();
     }
-    if (r == kvg_ok) r = kvg_encode(&(kvg_texture){ .texture = kr->target }, kvg_encoding_srgb);
+    if (r == kvg_ok) r = kvg_encode(&(kvg_texture){ .texture = kr->target }, encoding);
     kuiray__gl_restore();
     if (r == kvg_ok) kr->renders++;
     return r;
