@@ -1,39 +1,9 @@
 // kui-raylib's panel: JSX over a raylib scene, and a pane of glass over the
 // cube (its backdrop-filter picked with a <select> in the panel). Save this
 // file while it runs: it's loaded again. The scene's state is C's (main.c
-// binds its structs): useHost reads it, and its set changes it.
-import { useState, useHost, mount, addRules } from "kui";
-
-addRules(`
-  :root { font-family: 'Open Sans'; font-size: 15px; color: #e8ebf2; padding: 16px; }
-  .panel { width: 280px; flex-direction: column; gap: 12px; padding: 16px; border-radius: 12px;
-    background: rgba(18, 20, 28, 0.82); box-shadow: 0px 4px 16px rgba(0, 0, 0, 0.4); }
-  .glass { position: fixed; left: 50%; top: 50%; translate: 0 -50%; width: 420px; flex-direction: column; gap: 8px;
-    padding: 20px; border-radius: 16px; background: rgba(18, 20, 28, 0.2); border: 1px rgba(255, 255, 255, 0.2); }
-  select { width: grow; padding: 6px 28px 6px 12px; border-radius: 6px; background: #3a4256; color: #e8ebf2;
-    border: 1px #3a4256; transition: background 0.12s; }
-  select:hover { background: #4b5570; }
-  select:focus { border: 2px #8fb4ff; }
-  picker { padding: 4px; border-radius: 8px; background: #262b38; border: 1px #3a4256;
-    box-shadow: 0px 6px 18px rgba(0, 0, 0, 0.5); scrollbar-color: rgba(255, 255, 255, 0.3); }
-  option { padding: 6px 8px; border-radius: 5px; transition: background 0.1s; }
-  option:checked { background: rgba(143, 180, 255, 0.12); color: #8fb4ff; }
-  option:hover { background: #3a4256; }
-  .code { font-size: 12px; color: #8fb4ff; }
-  .title { font-size: 20px; }
-  .muted { color: #9aa3b5; font-size: 13px; }
-  .row { width: grow; gap: 8px; align-items: center; }
-  .swatch { width: 36px; height: 28px; border-radius: 6px; border: 2px rgba(255, 255, 255, 0.15);
-    transition: border-color 0.12s; }
-  .swatch:hover { border: 2px rgba(255, 255, 255, 0.6); }
-  .swatch.on { border: 2px #ffffff; }
-  button { padding: 6px 12px; border-radius: 6px; background: #3a4256; color: #e8ebf2; transition: background 0.12s; }
-  button:hover { background: #4b5570; }
-  input { width: grow; padding: 6px 8px; border-radius: 6px; background: #262b38; color: #e8ebf2;
-    border: 1px #3a4256; caret-color: #8fb4ff; selection-color: rgba(143, 180, 255, 0.35); }
-  input:focus { border: 2px #8fb4ff; }
-  .key { color: #8fb4ff; }
-`);
+// binds its structs): useHost reads it, and its set changes it. Its styles
+// are style.css's (main.c's).
+import { useState, useHost, mount } from "kui";
 
 // (0xrrggbb, as the scene's color)
 const COLORS = [

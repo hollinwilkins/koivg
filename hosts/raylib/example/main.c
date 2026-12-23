@@ -1,10 +1,13 @@
 // kui-raylib: a raylib scene (a spinning cube) with a kui panel over it,
-// written in JSX (app.jsx, loaded again when it's saved). The scene is drawn
-// into a render texture and kui over it (kuiray_render_over), so the
-// glass's backdrop-filter filters it. The JSX shares C's state: the scene's
-// and the stats' structs, bound (kuijs_bind) for its useHost.
-//     kui-raylib [app.jsx] [--shot file.png]   (--shot: 90 frames, then a
-//     screenshot into the working directory, and out)
+// written in JSX (app.jsx, loaded again when it's saved), or with
+// --immediate in C (kui's immediate API: build_panel, below), the same
+// panel either way (style.css's styles). The scene is drawn into a render
+// texture and kui over it (kuiray_render_over), so the glass's
+// backdrop-filter filters it. The JSX shares C's state: the scene's and the
+// stats' structs, bound (kuijs_bind) for its useHost; C's panel uses them
+// as they are.
+//     kui-raylib [--immediate] [app.jsx] [--shot file.png]   (--shot: 90
+//     frames, then a screenshot into the working directory, and out)
 
 #define KOIVG_IMPLEMENTATION
 #define KVG_CPU_POOL
@@ -35,6 +38,9 @@
 
 #ifndef KUI_RAYLIB_APP
 #   define KUI_RAYLIB_APP "hosts/raylib/example/app.jsx"
+#endif
+#ifndef KUI_RAYLIB_STYLE
+#   define KUI_RAYLIB_STYLE "hosts/raylib/example/style.css"
 #endif
 #ifndef KUI_RAYLIB_FONT
 #   define KUI_RAYLIB_FONT "tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf"
@@ -78,6 +84,101 @@ static const kuijs_field stats_fields[] = {
     KUIJS_FIELD(stats_state, render_ms, KUIJS_FLOAT),
 };
 
+/* ---- the panel in C: kui's immediate API (--immediate) ---- */
+
+// (as app.jsx's)
+static const struct { const char * name; unsigned rgb; } colors[] = {
+    { "orange", 0xe6783cu }, { "teal", 0x28b4aau }, { "violet", 0x9664e6u }, { "gold", 0xebbe3cu },
+};
+
+static const char * const filter_names[] = {
+    "None", "Frosted", "Heavy blur", "Dimmed", "Grayscale", "Sepia", "Inverted", "Hue shift", "High contrast",
+    "Dilate", "Erode", "Sharpen", "Emboss", "Edges", "Channels rotated", "Luminance to alpha", "Spotlight", "Sheen",
+};
+static const char * const filter_css[] = {
+    "none",
+    "blur(14px) saturate(1.5)",
+    "blur(32px)",
+    "blur(10px) brightness(0.55)",
+    "blur(6px) grayscale(1)",
+    "blur(4px) sepia(0.9)",
+    "invert(1)",
+    "blur(8px) hue-rotate(150deg) saturate(1.6)",
+    "contrast(1.8) saturate(1.8)",
+    "dilate(4px)",
+    "erode(3px)",
+    "blur(1px) convolve(0 -1 0 -1 5 -1 0 -1 0)",
+    "grayscale(1) convolve(-2 -1 0 -1 0 1 0 1 2 bias 0.5 preserve-alpha)",
+    "convolve(-1 -1 -1 -1 8 -1 -1 -1 -1 preserve-alpha)",
+    "blur(6px) color-matrix(0 0 1 0 0  1 0 0 0 0  0 1 0 0 0  0 0 0 1 0)",
+    "luminance-to-alpha()",
+    "blur(4px) diffuse-lighting(spot 50% -60px 220 50% 100% 0 focus 4 cone 30deg constant 1.4)",
+    "blur(8px) specular-lighting(point 75% 25% 90 shininess 20 constant 1.2)",
+};
+#define FILTERS (sizeof(filter_names) / sizeof(filter_names[0]))
+
+// the glass's filter (Frosted)
+static kvg_u32 filter = 1u;
+
+// the panel and the glass, built again each frame (before kui_update): what
+// the last update had (clicks, edits) read as they're made, and acted on
+static void build_panel(kui * const ui)
+{
+    kui_begin(ui, 0);
+    kui_open(ui, "box", "app", NULL);
+    kui_open(ui, "box", "panel", "panel");
+    kui_text(ui, NULL, "title", "Cube");
+    kui_open(ui, "text", NULL, "muted");
+    kui_span(ui, NULL, NULL, NULL, "Drawn by ");
+    kui_span(ui, "b", NULL, NULL, "raylib");
+    kui_span(ui, NULL, NULL, NULL, "; this panel by ");
+    kui_span(ui, NULL, NULL, "key", "kui");
+    kui_span(ui, NULL, NULL, NULL, ", in C.");
+    kui_close(ui);
+
+    kui_open(ui, "box", "swatches", "row");
+    for (kvg_u32 i = 0; i < sizeof(colors) / sizeof(colors[0]); i++)
+    {
+        kui_index(ui, i);
+        const kui_el swatch = kui_leaf(ui, "box", "swatch", scene.color == colors[i].rgb ? "swatch on" : "swatch");
+        kui_style(ui, kui_fmt(ui, "background: #%06x", colors[i].rgb));
+        if (kui_clicked(ui, swatch)) scene.color = colors[i].rgb;
+    }
+    kui_close(ui);
+
+    kui_open(ui, "box", "speed", "row");
+    if (kui_button(ui, "slower", NULL, "Slower")) scene.spin -= 15.0f;
+    kui_text(ui, "spin", NULL, kui_fmt(ui, "%d°/s", (int)(scene.spin + (scene.spin < 0.0f ? -0.5f : 0.5f))));
+    if (kui_button(ui, "faster", NULL, "Faster")) scene.spin += 15.0f;
+    kui_close(ui);
+
+    // (the label edited in place; Enter its text into the window's title)
+    kui_text_input(ui, "label", NULL, scene.label, sizeof(scene.label));
+    const kui_el label = kui_last(ui);
+    kui_set_placeholder(ui, label, "A label over the cube");
+    if (kui_submitted(ui, label))
+    {
+        snprintf(scene.title, sizeof(scene.title), "kui-raylib: %s", scene.label);
+        SetWindowTitle(scene.title);
+    }
+    kui_text(ui, NULL, "muted", "Enter sets the window's title.");
+
+    kui_text(ui, NULL, "muted", "The glass's backdrop filter");
+    kui_choose(ui, "filter", NULL, filter_names, (kvg_u32)FILTERS, &filter);
+    if (filter >= FILTERS) filter = 0u;
+    kui_text(ui, "css", "code", kui_fmt(ui, "backdrop-filter: %s;", filter_css[filter]));
+    kui_text(ui, "stats", "muted", kui_fmt(ui, "%d fps · kui drawn %u times, last in %.1f ms", stats.fps, stats.renders, stats.render_ms));
+    kui_close(ui);
+
+    kui_open(ui, "box", "glass", "glass");
+    kui_style(ui, kui_fmt(ui, "backdrop-filter: %s", filter_css[filter]));
+    kui_text(ui, NULL, "title", "Behind the glass");
+    kui_text(ui, NULL, "muted", "raylib's scene shows through, filtered by kui's backdrop-filter. Pick one from the panel.");
+    kui_close(ui);
+    kui_close(ui);
+    kui_end(ui);
+}
+
 static long long modified(const char * const path)
 {
     struct stat st;
@@ -88,9 +189,11 @@ int main(int argc, char ** argv)
 {
     const char * app = KUI_RAYLIB_APP;
     const char * shot = NULL;
+    kvg_bool immediate = kvg_false;
     for (int i = 1; i < argc; i++)
     {
         if (strcmp(argv[i], "--shot") == 0 && i + 1 < argc) shot = argv[++i];
+        else if (strcmp(argv[i], "--immediate") == 0) immediate = kvg_true;
         else app = argv[i];
     }
     SetConfigFlags(FLAG_WINDOW_RESIZABLE | FLAG_WINDOW_HIGHDPI | FLAG_MSAA_4X_HINT | FLAG_VSYNC_HINT);
@@ -108,12 +211,21 @@ int main(int argc, char ** argv)
     kui_options options = { 0 };
     kuiray_clipboard(kr, &options);
     kui * ui = NULL;
+    if (kui_init(&ui, &options) != kui_ok) return 1;
+    char * const css = LoadFileText(KUI_RAYLIB_STYLE);
+    if (css == NULL || kui_add_rules(ui, css) != kui_ok) fprintf(stderr, "kui-raylib: its styles (%s) failed\n", KUI_RAYLIB_STYLE);
+    UnloadFileText(css);
+    // (the JSX's panel: its script, and C's state bound for it)
     kuijs * js = NULL;
-    if (kui_init(&ui, &options) != kui_ok || kuijs_init(&js, ui, NULL) != kuijs_ok) return 1;
-    kuijs_bind(js, "scene", &scene, scene_fields, sizeof(scene_fields) / sizeof(scene_fields[0]));
-    kuijs_bind(js, "stats", &stats, stats_fields, sizeof(stats_fields) / sizeof(stats_fields[0]));
-    long long loaded_at = modified(app);
-    if (kuijs_load(js, app) != kuijs_ok) fprintf(stderr, "kui-raylib: %s\n", kuijs_last_error(js));
+    long long loaded_at = 0;
+    if (!immediate)
+    {
+        if (kuijs_init(&js, ui, NULL) != kuijs_ok) return 1;
+        kuijs_bind(js, "scene", &scene, scene_fields, sizeof(scene_fields) / sizeof(scene_fields[0]));
+        kuijs_bind(js, "stats", &stats, stats_fields, sizeof(stats_fields) / sizeof(stats_fields[0]));
+        loaded_at = modified(app);
+        if (kuijs_load(js, app) != kuijs_ok) fprintf(stderr, "kui-raylib: %s\n", kuijs_last_error(js));
+    }
 
     Camera3D camera = { .position = { 6.0f, 4.0f, 6.0f }, .target = { 0.0f, 0.5f, 0.0f }, .up = { 0.0f, 1.0f, 0.0f }, .fovy = 45.0f };
     // the scene's texture (kui's backdrop), at the window's render size
@@ -128,22 +240,26 @@ int main(int argc, char ** argv)
             printf("kui-raylib: kui drawn %lu times in %d frames, last in %.2f ms\n", kuiray_renders(kr), frame, render_ms);
             break;
         }
-        // (app.jsx saved: loaded again; what's registered is kept)
-        if (modified(app) != loaded_at)
-        {
-            loaded_at = modified(app);
-            if (kuijs_reload(js) != kuijs_ok) fprintf(stderr, "kui-raylib: %s\n", kuijs_last_error(js));
-        }
-        // (the stats into the JSX's state, once a second; then the JSX run,
-        // and what it changed applied)
+        // (the stats, once a second; then the panel built: C's, or the JSX
+        // run and what it changed applied)
         if (GetTime() - stats_at >= 1.0)
         {
             stats_at = GetTime();
             stats = (stats_state){ GetFPS(), (unsigned)kuiray_renders(kr), render_ms };
         }
         const layz_input in = kuiray_input(kr);
-        kuijs_frame(js);
-        if (kuijs_changed(js, "scene", "title")) SetWindowTitle(scene.title);
+        if (immediate) build_panel(ui);
+        else
+        {
+            // (app.jsx saved: loaded again; what's bound is kept)
+            if (modified(app) != loaded_at)
+            {
+                loaded_at = modified(app);
+                if (kuijs_reload(js) != kuijs_ok) fprintf(stderr, "kui-raylib: %s\n", kuijs_last_error(js));
+            }
+            kuijs_frame(js);
+            if (kuijs_changed(js, "scene", "title")) SetWindowTitle(scene.title);
+        }
         kui_update(ui, &in, GetFrameTime(), (float)GetScreenWidth(), (float)GetScreenHeight());
         // (the camera orbits with the mouse where kui doesn't have it)
         if (!kuiray_wants_mouse(kr, ui)) UpdateCamera(&camera, CAMERA_ORBITAL);
@@ -187,7 +303,7 @@ int main(int argc, char ** argv)
     }
 
     if (backdrop.id != 0) UnloadRenderTexture(backdrop);
-    kuijs_deinit(js);
+    if (js != NULL) kuijs_deinit(js);
     kui_deinit(ui);
     kuiray_deinit(kr);
     CloseWindow();
