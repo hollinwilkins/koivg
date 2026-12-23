@@ -1747,6 +1747,35 @@ static void test_areas_and_baseline(void)
     stop_shaping(api);
 }
 
+static void test_auto_fill(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".cards { display: grid; width: 230px; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(50px, 1fr)); grid-auto-rows: 20px; }"
+        ".fit { grid-template-columns: repeat(auto-fit, minmax(50px, 1fr)); }"
+        ".tall { height: 100px; width: auto; display: flex; flex-direction: column; flex-wrap: wrap; } .k { width: 30px; height: 40px; }"));
+    const kui_el cards = add(kui_root(ui), "box", "cards");
+    kui_el c[5];
+    for (int i = 0; i < 5; i++) c[i] = add(cards, "box", NULL);
+    update(NULL);
+    // 4 columns of 50 (and 3 gaps) in 230: 50 + 10/4 each
+    const kui__element * const e = kui__get(ui, cards);
+    TEST_ASSERT_EQUAL_UINT32(4u, e->grid->g.repeats);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 50.0f, kui_bounds(ui, c[0]).max.x - kui_bounds(ui, c[0]).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, kui_bounds(ui, c[4]).min.y);
+    // auto-fit, two cards: the empty columns collapse; two of 110
+    for (int i = 2; i < 5; i++) kui_destroy(ui, c[i]);
+    kui_set_attr(ui, cards, "class", "cards fit");
+    update(NULL);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 110.0f, kui_bounds(ui, c[1]).max.x - kui_bounds(ui, c[1]).min.x);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 120.0f, kui_bounds(ui, c[1]).min.x - kui_bounds(ui, cards).min.x);
+
+    // a wrapping column 100 tall: as wide as its lines (2 of 30, a gap 0)
+    const kui_el tall = add(kui_root(ui), "box", "tall");
+    for (int i = 0; i < 3; i++) add(tall, "box", "k");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(60.0f, kui_bounds(ui, tall).max.x - kui_bounds(ui, tall).min.x);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1797,5 +1826,6 @@ int main(void)
     RUN_TEST(test_align_stretch);
     RUN_TEST(test_layout_batch);
     RUN_TEST(test_areas_and_baseline);
+    RUN_TEST(test_auto_fill);
     return UNITY_END();
 }

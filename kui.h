@@ -91,7 +91,10 @@ STYLES
         display: flex | grid | none
         grid (display: grid): grid-template-columns, grid-template-rows (a
             track list: <px> | <percent> | <n>fr | auto | minmax(<min>,
-            <max>) | repeat(<n>, <tracks>)), grid-auto-rows (a track: rows
+            <max>) | repeat(<n>, <tracks>) | repeat(auto-fill | auto-fit,
+            <tracks>): as many as fit (by their fixed sizes, or minmax's
+            mins), auto-fit's empty ones collapsed; columns only, at most
+            64), grid-auto-rows (a track: rows
             past the template's), gap (rows', columns'), justify-items,
             align-items (stretch, the default, | start | center | end);
             in it, grid-column, grid-row (<line> [/ <line>] | span <n> |
@@ -2045,8 +2048,10 @@ static kvg_bool kui__track(const char * s, kvg_size n, layz_track * const t)
     return kvg_true;
 }
 
-// a track list (tracks and repeat(<count>, <tracks>)) into *out (grown)
-static kvg_bool kui__tracks(kui * const ui, const char * s, const char * const end, layz_track ** const out, kvg_u32 * const n, kvg_u32 * const cap)
+// a track list (tracks and repeat(<count>, <tracks>)) into *out (grown);
+// one repeat(auto-fill | auto-fit, <tracks>), into g's (NULL: none taken)
+static kvg_bool kui__tracks(kui * const ui, const char * s, const char * const end, layz_track ** const out, kvg_u32 * const n, kvg_u32 * const cap,
+    layz_grid * const g)
 {
     while (s < end)
     {
@@ -2068,10 +2073,25 @@ static kvg_bool kui__tracks(kui * const ui, const char * s, const char * const e
             const char * comma = in;
             while (comma < in_end && *comma != ',') comma++;
             const char * after = NULL;
+            const char * c0 = in;
+            while (c0 < comma && kui__space(*c0)) c0++;
+            const char * c1 = comma;
+            while (c1 > c0 && kui__space(c1[-1])) c1--;
+            const kvg_bool fill = kui__word_is(c0, (kvg_size)(c1 - c0), "auto-fill"), fit = kui__word_is(c0, (kvg_size)(c1 - c0), "auto-fit");
+            if (fill || fit)
+            {
+                // (its tracks once: layz repeats them as many times as fit)
+                if (g == NULL || g->repeat_n > 0u || comma == in_end) return kvg_false;
+                const kvg_u32 first = *n;
+                if (!kui__tracks(ui, comma + 1, in_end, out, n, cap, NULL)) return kvg_false;
+                g->repeat_at = first, g->repeat_n = *n - first, g->repeat_fit = fit;
+                s = t;
+                continue;
+            }
             const float count = kui__number(in, comma, &after);
             if (comma == in_end || after == NULL || !(count >= 1.0f) || count > 1000.0f) return kvg_false;
             const kvg_u32 first = *n;
-            if (!kui__tracks(ui, comma + 1, in_end, out, n, cap)) return kvg_false;
+            if (!kui__tracks(ui, comma + 1, in_end, out, n, cap, NULL)) return kvg_false;
             const kvg_u32 one = *n - first;
             for (kvg_u32 r = 1; r < (kvg_u32)count; r++)
             {
@@ -2249,14 +2269,21 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
         if (columns != g->columns_text || g->g.columns == NULL)
         {
             kvg_u32 cn = 0;
-            if (columns != NULL && !kui__tracks(ui, columns, columns + KVG_STRLEN(columns), &g->columns, &cn, &g->columns_cap)) cn = 0;
+            g->g.repeat_at = g->g.repeat_n = 0u, g->g.repeat_fit = kvg_false;
+            // (auto repeats: as many as 64)
+            g->g.repeat_max = 64u;
+            if (columns != NULL && !kui__tracks(ui, columns, columns + KVG_STRLEN(columns), &g->columns, &cn, &g->columns_cap, &g->g))
+            {
+                cn = 0;
+                g->g.repeat_at = g->g.repeat_n = 0u;
+            }
             g->g.columns = g->columns, g->g.columns_n = cn;
             g->columns_text = columns;
         }
         if (rows != g->rows_text)
         {
             kvg_u32 rn = 0;
-            if (rows != NULL && !kui__tracks(ui, rows, rows + KVG_STRLEN(rows), &g->rows, &rn, &g->rows_cap)) rn = 0;
+            if (rows != NULL && !kui__tracks(ui, rows, rows + KVG_STRLEN(rows), &g->rows, &rn, &g->rows_cap, NULL)) rn = 0;
             g->g.rows = g->rows, g->g.rows_n = rn;
             g->rows_text = rows;
         }
@@ -4789,7 +4816,7 @@ static kui_result kui__prepare(kui * const ui)
                 break;
             }
         }
-        kvg_u32 need = (g->columns_n > 0u ? g->columns_n : 1u) + g->rows_n + 1u;
+        kvg_u32 need = (g->columns_n > 0u ? g->columns_n : 1u) + g->rows_n + 1u + g->repeat_n * (g->repeat_max > 0u ? g->repeat_max : 1u);
         for (const layz_node * c = p->node.first_child; c != NULL; c = c->next)
         {
             need += (c->row_span > 1u ? c->row_span : 1u) + (c->column_span > 1u ? c->column_span : 1u);
