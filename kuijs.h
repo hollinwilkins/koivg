@@ -49,6 +49,12 @@ THE MODULE "kui"
     createContext, useContext: React's
     bounds(el): an element's box { x, y, width, height } at the last update
     addRules(css), animating()
+    useHost(name): the host's state bound as name (kuijs_bind): its fields
+        as properties (the struct as the frame began), and set(changes),
+        changes an object of fields or a function of what they are now
+        (sets before it in the frame in), written at the frame's end.
+        HostContext's Provider ({ name: "other" }) has what's inside it
+        use another binding for name.
 
     Elements are kui's tags (box, text, button, scroll; any other a box) with
     key, class (or className: a string, an array, or { name: on }), style (a
@@ -299,6 +305,38 @@ KUIJS_EXPORT void kuijs_callbacks_call(kuijs_callbacks * callbacks, int slot, vo
 #define KUIJS__SIG_KUIJS__CB0(R, R2) #R "()"
 #define KUIJS__SIG_KUIJS__CB_VOID0(R, unused) "void()"
 
+// The host's state: a C struct of the app's, bound by name, that
+// components read with useHost(name) (each field a property) and change
+// with its set({ field: value }) or set((now) => ({ ... })). Reads are the
+// struct as kuijs_frame found it; sets wait till the frame's end (after its
+// render, effects and promises), then are written into it. So: the host
+// writes it before kuijs_frame, and reads it (and kuijs_changed) after.
+typedef unsigned kuijs_type;
+#define KUIJS_BOOL 0u
+// integers (1, 2, 4 or 8 bytes): signed, unsigned
+#define KUIJS_INT 1u
+#define KUIJS_UINT 2u
+// float or double
+#define KUIJS_FLOAT 3u
+// a char array: UTF-8, NUL-terminated (a longer string cut to fit)
+#define KUIJS_STRING 4u
+
+typedef struct kuijs_field
+{
+    const char * name;
+    kuijs_type type;
+    size_t offset, size;
+} kuijs_field;
+
+// a field of struct T: its member, as JS's property of the same name
+#define KUIJS_FIELD(T, member, type) { #member, (type), offsetof(T, member), sizeof(((T *)0)->member) }
+
+// state (its fields: at most 64; their names kept, not copied) as name;
+// bound again: the new one (kept across kuijs_reload)
+KUIJS_EXPORT kuijs_result kuijs_bind(kuijs * js, const char * name, void * state, const kuijs_field * fields, size_t fields_n);
+// whether the last kuijs_frame changed name's field (NULL: any of them)
+KUIJS_EXPORT int kuijs_changed(const kuijs * js, const char * name, const char * field);
+
 // the last error's text (a script's exception with its stack)
 KUIJS_EXPORT const char * kuijs_last_error(const kuijs * js);
 // its JS context (more modules of the app's own)
@@ -312,6 +350,7 @@ KUIJS_EXPORT JSContext * kuijs_context(kuijs * js);
 #define KUIJS_IMPLEMENTED
 
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1157,6 +1196,67 @@ static const char kuijs__runtime_js[] =
     "  }\n"
     "};\n"
     "\n"
+    "/* ---- the host's state ---- */\n"
+    "\n"
+    "// names to use other bindings for, inside its Provider: { scene: \"scene2\" }\n"
+    "export const HostContext = createContext({});\n"
+    "\n"
+    "// each binding's view (by name), and its sets this frame (by its index)\n"
+    "const hosts = new Map();\n"
+    "const pending = new Map();\n"
+    "\n"
+    "function hostOf(name) {\n"
+    "  let view = hosts.get(name);\n"
+    "  if (view !== undefined) return view;\n"
+    "  const index = N.hostIndex(name);\n"
+    "  if (index < 0) throw new Error(`no host state named \"${name}\" (kuijs_bind)`);\n"
+    "  const fields = N.hostFields(index);\n"
+    "  view = {};\n"
+    "  fields.forEach((field, i) => {\n"
+    "    Object.defineProperty(view, field, { get: () => N.hostRead(index, i), enumerable: true });\n"
+    "  });\n"
+    "  Object.defineProperty(view, \"set\", {\n"
+    "    value(changes) {\n"
+    "      let sets = pending.get(index);\n"
+    "      if (sets === undefined) pending.set(index, (sets = new Map()));\n"
+    "      if (typeof changes === \"function\") {\n"
+    "        const now = {};\n"
+    "        fields.forEach((field, i) => {\n"
+    "          now[field] = sets.has(i) ? sets.get(i) : N.hostRead(index, i);\n"
+    "        });\n"
+    "        changes = changes(now);\n"
+    "      }\n"
+    "      for (const field in changes) {\n"
+    "        const i = fields.indexOf(field);\n"
+    "        if (i < 0) throw new Error(`host state \"${name}\" has no field \"${field}\"`);\n"
+    "        sets.set(i, changes[field]);\n"
+    "      }\n"
+    "    },\n"
+    "  });\n"
+    "  hosts.set(name, Object.freeze(view));\n"
+    "  return view;\n"
+    "}\n"
+    "\n"
+    "// the host's state bound as name (kuijs_bind): read as the frame began; set\n"
+    "// at its end\n"
+    "export function useHost(name) {\n"
+    "  const names = useContext(HostContext);\n"
+    "  return hostOf(names[name] !== undefined ? names[name] : name);\n"
+    "}\n"
+    "\n"
+    "globalThis.__kuiHostFlush = function flush() {\n"
+    "  const sets = [...pending];\n"
+    "  pending.clear();\n"
+    "  for (const [index, fields] of sets) {\n"
+    "    for (const [i, value] of fields) N.hostWrite(index, i, value);\n"
+    "  }\n"
+    "};\n"
+    "\n"
+    "// (a binding bound again: its view made again)\n"
+    "globalThis.__kuiHostForget = function forget(name) {\n"
+    "  hosts.delete(name);\n"
+    "};\n"
+    "\n"
     "/* ---- kui's own ---- */\n"
     "\n"
     "// an element's box (from the last update): { x, y, width, height }\n"
@@ -1334,7 +1434,20 @@ struct kuijs
     // components' ids (kui keeps one in each instance's state)
     unsigned ids;
     JSClassID function_class, callback_class;
+    // the host's state (kuijs_bind)
+    struct kuijs__binding * bindings;
+    size_t bindings_n, bindings_cap;
 };
+
+typedef struct kuijs__binding
+{
+    char * name;
+    unsigned char * state;
+    kuijs_field * fields;
+    size_t fields_n;
+    // its fields the last frame changed (a bit each)
+    unsigned long long changed;
+} kuijs__binding;
 
 static char * kuijs__strdup(const char * const s)
 {
@@ -1630,6 +1743,149 @@ static JSValue kuijs__n_animating(JSContext * ctx, JSValueConst self, int argc, 
     return JS_NewUint32(ctx, kui_animating(kuijs__of(ctx)->ui));
 }
 
+/* ---- the host's state ---- */
+
+static kuijs__binding * kuijs__binding_at(kuijs * const js, JSContext * const ctx, JSValueConst v)
+{
+    int32_t i = -1;
+    JS_ToInt32(ctx, &i, v);
+    return i >= 0 && (size_t)i < js->bindings_n ? &js->bindings[i] : NULL;
+}
+
+static JSValue kuijs__n_host_index(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kuijs * const js = kuijs__of(ctx);
+    const char * const name = kuijs__str(ctx, KUIJS__ARG(0));
+    int index = -1;
+    for (size_t i = 0; name != NULL && i < js->bindings_n; i++) if (strcmp(js->bindings[i].name, name) == 0) index = (int)i;
+    kuijs__unstr(ctx, name);
+    return JS_NewInt32(ctx, index);
+}
+
+static JSValue kuijs__n_host_fields(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    const kuijs__binding * const b = kuijs__binding_at(kuijs__of(ctx), ctx, KUIJS__ARG(0));
+    JSValue out = JS_NewArray(ctx);
+    for (size_t i = 0; b != NULL && i < b->fields_n; i++) JS_SetPropertyUint32(ctx, out, (uint32_t)i, JS_NewString(ctx, b->fields[i].name));
+    return out;
+}
+
+static JSValue kuijs__n_host_read(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    const kuijs__binding * const b = kuijs__binding_at(kuijs__of(ctx), ctx, KUIJS__ARG(0));
+    int32_t i = -1;
+    JS_ToInt32(ctx, &i, KUIJS__ARG(1));
+    if (b == NULL || i < 0 || (size_t)i >= b->fields_n) return JS_UNDEFINED;
+    const kuijs_field * const f = &b->fields[i];
+    const unsigned char * const p = b->state + f->offset;
+    switch (f->type)
+    {
+        case KUIJS_BOOL:
+        {
+            int on = 0;
+            for (size_t k = 0; k < f->size; k++) on = on || p[k] != 0;
+            return JS_NewBool(ctx, on);
+        }
+        case KUIJS_INT:
+        {
+            int64_t v = 0;
+            if (f->size == 1) v = *(const int8_t *)p;
+            else if (f->size == 2) { int16_t x; memcpy(&x, p, 2); v = x; }
+            else if (f->size == 4) { int32_t x; memcpy(&x, p, 4); v = x; }
+            else if (f->size == 8) memcpy(&v, p, 8);
+            return JS_NewFloat64(ctx, (double)v);
+        }
+        case KUIJS_UINT:
+        {
+            uint64_t v = 0;
+            if (f->size == 1) v = *p;
+            else if (f->size == 2) { uint16_t x; memcpy(&x, p, 2); v = x; }
+            else if (f->size == 4) { uint32_t x; memcpy(&x, p, 4); v = x; }
+            else if (f->size == 8) memcpy(&v, p, 8);
+            return JS_NewFloat64(ctx, (double)v);
+        }
+        case KUIJS_FLOAT:
+        {
+            if (f->size == 4) { float x; memcpy(&x, p, 4); return JS_NewFloat64(ctx, x); }
+            double x = 0.0;
+            if (f->size == 8) memcpy(&x, p, 8);
+            return JS_NewFloat64(ctx, x);
+        }
+        case KUIJS_STRING:
+        {
+            size_t n = 0;
+            while (n < f->size && p[n] != 0) n++;
+            return JS_NewStringLen(ctx, (const char *)p, n);
+        }
+        default: return JS_UNDEFINED;
+    }
+}
+
+static JSValue kuijs__n_host_write(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kuijs__binding * const b = kuijs__binding_at(kuijs__of(ctx), ctx, KUIJS__ARG(0));
+    int32_t i = -1;
+    JS_ToInt32(ctx, &i, KUIJS__ARG(1));
+    if (b == NULL || i < 0 || (size_t)i >= b->fields_n) return JS_ThrowRangeError(ctx, "kuijs: no such host field");
+    const kuijs_field * const f = &b->fields[i];
+    JSValueConst v = KUIJS__ARG(2);
+    unsigned char next[64];
+    unsigned char * const p = b->state + f->offset;
+    if (f->type == KUIJS_STRING)
+    {
+        if (f->size == 0) return JS_UNDEFINED;
+        size_t n = 0;
+        const char * const s = JS_ToCStringLen(ctx, &n, v);
+        if (s == NULL) return JS_EXCEPTION;
+        // (cut at a codepoint, to fit with its NUL)
+        if (n > f->size - 1u)
+        {
+            n = f->size - 1u;
+            while (n > 0 && ((unsigned char)s[n] & 0xc0u) == 0x80u) n--;
+        }
+        const int same = strncmp((const char *)p, s, f->size) == 0;
+        if (!same)
+        {
+            memcpy(p, s, n);
+            memset(p + n, 0, f->size - n);
+            b->changed |= 1ull << i;
+        }
+        JS_FreeCString(ctx, s);
+        return JS_UNDEFINED;
+    }
+    if (f->size > sizeof(next)) return JS_ThrowRangeError(ctx, "kuijs: a host field too big");
+    double d = 0.0;
+    if (f->type == KUIJS_BOOL) d = JS_ToBool(ctx, v) ? 1.0 : 0.0;
+    else if (JS_ToFloat64(ctx, &d, v) != 0) return JS_EXCEPTION;
+    memset(next, 0, sizeof(next));
+    if (f->type == KUIJS_FLOAT)
+    {
+        if (f->size == 4) { const float x = (float)d; memcpy(next, &x, 4); }
+        else if (f->size == 8) memcpy(next, &d, 8);
+    }
+    else if (f->type == KUIJS_BOOL) next[0] = d != 0.0 ? 1u : 0u;
+    else
+    {
+        // (integers: truncated; out of range wraps, as C's casts)
+        const int64_t s = d != d ? 0 : d >= 9.2e18 ? INT64_MAX : d <= -9.2e18 ? INT64_MIN : (int64_t)d;
+        const uint64_t u = f->type == KUIJS_UINT && d >= 9.2e18 ? (uint64_t)d : (uint64_t)s;
+        if (f->size == 1) { const uint8_t x = (uint8_t)u; memcpy(next, &x, 1); }
+        else if (f->size == 2) { const uint16_t x = (uint16_t)u; memcpy(next, &x, 2); }
+        else if (f->size == 4) { const uint32_t x = (uint32_t)u; memcpy(next, &x, 4); }
+        else if (f->size == 8) memcpy(next, &u, 8);
+    }
+    if (memcmp(p, next, f->size) != 0)
+    {
+        memcpy(p, next, f->size);
+        b->changed |= 1ull << i;
+    }
+    return JS_UNDEFINED;
+}
+
 static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("begin", 0, kuijs__n_begin),
     JS_CFUNC_DEF("end", 0, kuijs__n_end),
@@ -1656,6 +1912,10 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("componentEnd", 0, kuijs__n_component_end),
     JS_CFUNC_DEF("addRules", 1, kuijs__n_add_rules),
     JS_CFUNC_DEF("animating", 0, kuijs__n_animating),
+    JS_CFUNC_DEF("hostIndex", 1, kuijs__n_host_index),
+    JS_CFUNC_DEF("hostFields", 1, kuijs__n_host_fields),
+    JS_CFUNC_DEF("hostRead", 2, kuijs__n_host_read),
+    JS_CFUNC_DEF("hostWrite", 3, kuijs__n_host_write),
 };
 
 static int kuijs__native_init(JSContext * ctx, JSModuleDef * m)
@@ -2767,6 +3027,12 @@ KUIJS_EXPORT void kuijs_deinit(kuijs * const js)
     free(js->symbols);
     free(js->adapters);
     free(js->callbacks);
+    for (size_t i = 0; i < js->bindings_n; i++)
+    {
+        free(js->bindings[i].name);
+        free(js->bindings[i].fields);
+    }
+    free(js->bindings);
     free(js->entry);
     free(js->entry_source);
     free(js->error);
@@ -2857,16 +3123,16 @@ KUIJS_EXPORT kuijs_result kuijs_reload(kuijs * const js)
     return js->entry_source != NULL ? kuijs_load_source(js, js->entry, js->entry_source) : kuijs_load(js, js->entry);
 }
 
-KUIJS_EXPORT kuijs_result kuijs_frame(kuijs * const js)
+// a global function of the runtime's called (an exception: kuijs_error)
+static kuijs_result kuijs__call_global(kuijs * const js, const char * const name)
 {
-    if (js == NULL || js->ctx == NULL) return kuijs_error;
     JSValue global = JS_GetGlobalObject(js->ctx);
-    JSValue frame = JS_GetPropertyStr(js->ctx, global, "__kuiFrame");
+    JSValue fn = JS_GetPropertyStr(js->ctx, global, name);
     JS_FreeValue(js->ctx, global);
     kuijs_result r = kuijs_ok;
-    if (JS_IsFunction(js->ctx, frame))
+    if (JS_IsFunction(js->ctx, fn))
     {
-        JSValue v = JS_Call(js->ctx, frame, JS_UNDEFINED, 0, NULL);
+        JSValue v = JS_Call(js->ctx, fn, JS_UNDEFINED, 0, NULL);
         if (JS_IsException(v))
         {
             kuijs__exception(js);
@@ -2874,9 +3140,93 @@ KUIJS_EXPORT kuijs_result kuijs_frame(kuijs * const js)
         }
         JS_FreeValue(js->ctx, v);
     }
-    JS_FreeValue(js->ctx, frame);
-    if (kuijs__jobs(js) != 0) r = kuijs_error;
+    JS_FreeValue(js->ctx, fn);
     return r;
+}
+
+KUIJS_EXPORT kuijs_result kuijs_frame(kuijs * const js)
+{
+    if (js == NULL || js->ctx == NULL) return kuijs_error;
+    for (size_t i = 0; i < js->bindings_n; i++) js->bindings[i].changed = 0u;
+    kuijs_result r = kuijs__call_global(js, "__kuiFrame");
+    if (kuijs__jobs(js) != 0) r = kuijs_error;
+    // (the host's state set in it, written: after a failed render too)
+    if (kuijs__call_global(js, "__kuiHostFlush") != kuijs_ok) r = kuijs_error;
+    return r;
+}
+
+KUIJS_EXPORT kuijs_result kuijs_bind(kuijs * const js, const char * const name, void * const state, const kuijs_field * const fields, const size_t fields_n)
+{
+    if (js == NULL || name == NULL || state == NULL || (fields == NULL && fields_n > 0) || fields_n > 64) return kuijs_error;
+    for (size_t i = 0; i < fields_n; i++)
+    {
+        if (fields[i].name == NULL || fields[i].type > KUIJS_STRING) return kuijs_error;
+    }
+    kuijs_field * const copy = (kuijs_field *)malloc((fields_n > 0 ? fields_n : 1) * sizeof(kuijs_field));
+    if (copy == NULL) return kuijs_alloc;
+    if (fields_n > 0) memcpy(copy, fields, fields_n * sizeof(kuijs_field));
+    kuijs__binding * b = NULL;
+    for (size_t i = 0; i < js->bindings_n && b == NULL; i++) if (strcmp(js->bindings[i].name, name) == 0) b = &js->bindings[i];
+    if (b == NULL)
+    {
+        if (js->bindings_n == js->bindings_cap)
+        {
+            const size_t cap = js->bindings_cap > 0 ? js->bindings_cap * 2 : 8;
+            kuijs__binding * const grown = (kuijs__binding *)realloc(js->bindings, cap * sizeof(kuijs__binding));
+            if (grown == NULL)
+            {
+                free(copy);
+                return kuijs_alloc;
+            }
+            js->bindings = grown;
+            js->bindings_cap = cap;
+        }
+        char * const n = kuijs__strdup(name);
+        if (n == NULL)
+        {
+            free(copy);
+            return kuijs_alloc;
+        }
+        b = &js->bindings[js->bindings_n++];
+        *b = (kuijs__binding){ .name = n };
+    }
+    else
+    {
+        free(b->fields);
+        // (its fields may be others now: the runtime's view of it made again)
+        if (js->ctx != NULL)
+        {
+            JSValue global = JS_GetGlobalObject(js->ctx);
+            JSValue forget = JS_GetPropertyStr(js->ctx, global, "__kuiHostForget");
+            if (JS_IsFunction(js->ctx, forget))
+            {
+                JSValue arg = JS_NewString(js->ctx, name);
+                JS_FreeValue(js->ctx, JS_Call(js->ctx, forget, JS_UNDEFINED, 1, &arg));
+                JS_FreeValue(js->ctx, arg);
+            }
+            JS_FreeValue(js->ctx, forget);
+            JS_FreeValue(js->ctx, global);
+        }
+    }
+    b->state = (unsigned char *)state;
+    b->fields = copy;
+    b->fields_n = fields_n;
+    b->changed = 0u;
+    return kuijs_ok;
+}
+
+KUIJS_EXPORT int kuijs_changed(const kuijs * const js, const char * const name, const char * const field)
+{
+    if (js == NULL || name == NULL) return 0;
+    for (size_t i = 0; i < js->bindings_n; i++)
+    {
+        const kuijs__binding * const b = &js->bindings[i];
+        if (strcmp(b->name, name) != 0) continue;
+        if (field == NULL) return b->changed != 0u;
+        for (size_t k = 0; k < b->fields_n; k++) if (strcmp(b->fields[k].name, field) == 0) return (b->changed >> k & 1u) != 0u;
+        return 0;
+    }
+    return 0;
 }
 
 static kuijs_result kuijs__register(kuijs * const js, const char * const name, void * const pointer, const kuijs_adapter * const adapter)

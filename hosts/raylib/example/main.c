@@ -1,9 +1,8 @@
 // kui-raylib: a raylib scene (a spinning cube) with a kui panel over it,
 // written in JSX (app.jsx, loaded again when it's saved). The scene is drawn
 // into a render texture and kui over it (kuiray_render_over), so the
-// panel's backdrop-filter blurs it. The JSX calls C:
-// the scene's functions (typed adapters: no libffi needed) and raylib's own
-// (GetFPS, SetWindowTitle: the ffi module, by their signatures).
+// glass's backdrop-filter filters it. The JSX shares C's state: the scene's
+// and the stats' structs, bound (kuijs_bind) for its useHost.
 //     kui-raylib [app.jsx] [--shot file.png]   (--shot: 90 frames, then a
 //     screenshot into the working directory, and out)
 
@@ -41,49 +40,43 @@
 #   define KUI_RAYLIB_FONT "tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf"
 #endif
 
-/* ---- the scene, and what the JSX calls ---- */
+/* ---- the scene's state, the JSX's too ---- */
 
-static struct
+// the panel's: the cube's color (0xrrggbb), its spin (degrees a second), the
+// label over it, and the window's title (applied as the JSX changes it)
+typedef struct scene_state
 {
-    Color color;
-    float spin, angle;
+    unsigned color;
+    float spin;
     char label[128];
+    char title[128];
+} scene_state;
+
+static scene_state scene = { 0xe6783cu, 45.0f, "kui + raylib", "kui-raylib" };
+
+static const kuijs_field scene_fields[] = {
+    KUIJS_FIELD(scene_state, color, KUIJS_UINT),
+    KUIJS_FIELD(scene_state, spin, KUIJS_FLOAT),
+    KUIJS_FIELD(scene_state, label, KUIJS_STRING),
+    KUIJS_FIELD(scene_state, title, KUIJS_STRING),
+};
+
+// C's, for the panel to show (once a second): frames a second, kui's draws,
+// and the last one's time
+typedef struct stats_state
+{
+    int fps;
+    unsigned renders;
     float render_ms;
-} scene = { { 230, 120, 60, 255 }, 45.0f, 0.0f, "kui + raylib", 0.0f };
+} stats_state;
 
-static void set_color(const int r, const int g, const int b)
-{
-    scene.color = (Color){ (unsigned char)r, (unsigned char)g, (unsigned char)b, 255 };
-}
-static void set_spin(const double degrees) { scene.spin = (float)degrees; }
-static double get_spin(void) { return scene.spin; }
-static void set_label(const char * const text)
-{
-    snprintf(scene.label, sizeof(scene.label), "%s", text != NULL ? text : "");
-}
-static double render_ms(void) { return scene.render_ms; }
-static kuiray * host;
-static double renders(void) { return (double)kuiray_renders(host); }
+static stats_state stats;
 
-KUIJS_ADAPTER_VOID(set_color_adapter, int, int, int);
-KUIJS_ADAPTER_VOID(set_spin_adapter, double);
-KUIJS_ADAPTER0(get_spin_adapter, double);
-KUIJS_ADAPTER_VOID(set_label_adapter, const char *);
-KUIJS_ADAPTER0(render_ms_adapter, double);
-KUIJS_ADAPTER0(renders_adapter, double);
-
-static void register_scene(kuijs * const js)
-{
-    kuijs_register_typed(js, "set_color", (void *)set_color, &set_color_adapter);
-    kuijs_register_typed(js, "set_spin", (void *)set_spin, &set_spin_adapter);
-    kuijs_register_typed(js, "get_spin", (void *)get_spin, &get_spin_adapter);
-    kuijs_register_typed(js, "set_label", (void *)set_label, &set_label_adapter);
-    kuijs_register_typed(js, "render_ms", (void *)render_ms, &render_ms_adapter);
-    kuijs_register_typed(js, "renders", (void *)renders, &renders_adapter);
-    // (raylib's: found by name, called through libffi, as any C function)
-    kuijs_register(js, "GetFPS", (void *)GetFPS);
-    kuijs_register(js, "SetWindowTitle", (void *)SetWindowTitle);
-}
+static const kuijs_field stats_fields[] = {
+    KUIJS_FIELD(stats_state, fps, KUIJS_INT),
+    KUIJS_FIELD(stats_state, renders, KUIJS_UINT),
+    KUIJS_FIELD(stats_state, render_ms, KUIJS_FLOAT),
+};
 
 static long long modified(const char * const path)
 {
@@ -105,7 +98,7 @@ int main(int argc, char ** argv)
     SetTargetFPS(60);
 
     kuiray * kr = NULL;
-    if (kuiray_init(&host, NULL) == kvg_ok) kr = host;
+    if (kuiray_init(&kr, NULL) != kvg_ok) kr = NULL;
     if (kr == NULL || kuiray_add_font_file(kr, KUI_RAYLIB_FONT) != kvg_ok)
     {
         fprintf(stderr, "kui-raylib: koivg's start, or its font (%s), failed\n", KUI_RAYLIB_FONT);
@@ -117,19 +110,22 @@ int main(int argc, char ** argv)
     kui * ui = NULL;
     kuijs * js = NULL;
     if (kui_init(&ui, &options) != kui_ok || kuijs_init(&js, ui, NULL) != kuijs_ok) return 1;
-    register_scene(js);
+    kuijs_bind(js, "scene", &scene, scene_fields, sizeof(scene_fields) / sizeof(scene_fields[0]));
+    kuijs_bind(js, "stats", &stats, stats_fields, sizeof(stats_fields) / sizeof(stats_fields[0]));
     long long loaded_at = modified(app);
     if (kuijs_load(js, app) != kuijs_ok) fprintf(stderr, "kui-raylib: %s\n", kuijs_last_error(js));
 
     Camera3D camera = { .position = { 6.0f, 4.0f, 6.0f }, .target = { 0.0f, 0.5f, 0.0f }, .up = { 0.0f, 1.0f, 0.0f }, .fovy = 45.0f };
     // the scene's texture (kui's backdrop), at the window's render size
     RenderTexture2D backdrop = { 0 };
+    float angle = 0.0f, render_ms = 0.0f;
+    double stats_at = -1.0;
     for (int frame = 0; !WindowShouldClose(); frame++)
     {
         if (shot != NULL && frame == 90)
         {
             TakeScreenshot(shot);
-            printf("kui-raylib: kui drawn %lu times in %d frames, last in %.2f ms\n", kuiray_renders(kr), frame, scene.render_ms);
+            printf("kui-raylib: kui drawn %lu times in %d frames, last in %.2f ms\n", kuiray_renders(kr), frame, render_ms);
             break;
         }
         // (app.jsx saved: loaded again; what's registered is kept)
@@ -138,12 +134,20 @@ int main(int argc, char ** argv)
             loaded_at = modified(app);
             if (kuijs_reload(js) != kuijs_ok) fprintf(stderr, "kui-raylib: %s\n", kuijs_last_error(js));
         }
+        // (the stats into the JSX's state, once a second; then the JSX run,
+        // and what it changed applied)
+        if (GetTime() - stats_at >= 1.0)
+        {
+            stats_at = GetTime();
+            stats = (stats_state){ GetFPS(), (unsigned)kuiray_renders(kr), render_ms };
+        }
         const layz_input in = kuiray_input(kr);
         kuijs_frame(js);
+        if (kuijs_changed(js, "scene", "title")) SetWindowTitle(scene.title);
         kui_update(ui, &in, GetFrameTime(), (float)GetScreenWidth(), (float)GetScreenHeight());
         // (the camera orbits with the mouse where kui doesn't have it)
         if (!kuiray_wants_mouse(kr, ui)) UpdateCamera(&camera, CAMERA_ORBITAL);
-        scene.angle += scene.spin * GetFrameTime();
+        angle += scene.spin * GetFrameTime();
 
         if (backdrop.texture.width != GetRenderWidth() || backdrop.texture.height != GetRenderHeight())
         {
@@ -157,8 +161,9 @@ int main(int argc, char ** argv)
         const Vector3 at = { 0.0f, 1.0f, 0.0f };
         rlPushMatrix();
         rlTranslatef(at.x, at.y, at.z);
-        rlRotatef(scene.angle, 0.0f, 1.0f, 0.0f);
-        DrawCube((Vector3){ 0 }, 2.0f, 2.0f, 2.0f, scene.color);
+        rlRotatef(angle, 0.0f, 1.0f, 0.0f);
+        const Color color = { (unsigned char)(scene.color >> 16), (unsigned char)(scene.color >> 8), (unsigned char)scene.color, 255 };
+        DrawCube((Vector3){ 0 }, 2.0f, 2.0f, 2.0f, color);
         DrawCubeWires((Vector3){ 0 }, 2.0f, 2.0f, 2.0f, (Color){ 20, 20, 20, 255 });
         rlPopMatrix();
         EndMode3D();
@@ -174,7 +179,7 @@ int main(int argc, char ** argv)
         const double t0 = GetTime();
         static int render_errors = 0;
         if (kuiray_render_over(kr, ui, backdrop.texture) != kvg_ok && render_errors++ < 3) fprintf(stderr, "kui-raylib: drawing kui failed (%s)\n", koi_get_error_string());
-        scene.render_ms = (float)((GetTime() - t0) * 1000.0);
+        render_ms = (float)((GetTime() - t0) * 1000.0);
 
         BeginDrawing();
         kuiray_draw(kr);

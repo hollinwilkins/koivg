@@ -301,6 +301,85 @@ static void test_select(void)
     TEST_ASSERT_EQUAL_STRING("c", text_of("echo"));
 }
 
+typedef struct host_scene
+{
+    float spin;
+    char label[8];
+    int on;
+    unsigned char count;
+} host_scene;
+
+static const kuijs_field host_scene_fields[] = {
+    KUIJS_FIELD(host_scene, spin, KUIJS_FLOAT),
+    KUIJS_FIELD(host_scene, label, KUIJS_STRING),
+    KUIJS_FIELD(host_scene, on, KUIJS_BOOL),
+    KUIJS_FIELD(host_scene, count, KUIJS_UINT),
+};
+
+static void test_host_state(void)
+{
+    host_scene scene = { 1.5f, "ab", 1, 254 };
+    host_scene alt = { 9.0f, "alt", 0, 0 };
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_bind(js, "scene", &scene, host_scene_fields, 4));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_bind(js, "alt", &alt, host_scene_fields, 4));
+    load(
+        "import { useHost, useEffect, mount, HostContext } from 'kui';\n"
+        "function Show() {\n"
+        "  const s = useHost('scene');\n"
+        "  return <text id='show'>{s.spin}|{s.label}|{s.on ? 'on' : 'off'}|{s.count}</text>;\n"
+        "}\n"
+        "function Bump() {\n"
+        "  const s = useHost('scene');\n"
+        "  useEffect(() => {\n"
+        "    s.set({ spin: s.spin + 1 });\n"
+        "    s.set((now) => ({ label: now.label + '!', count: now.count + 1 }));\n"
+        "    s.set((now) => ({ spin: now.spin * 2 }));\n"
+        "  });\n"
+        "  return <text id='seen'>{s.spin}</text>;\n"
+        "}\n"
+        "function Other() {\n"
+        "  return <text id='other'>{useHost('scene').label}</text>;\n"
+        "}\n"
+        "mount(\n"
+        "  <box>\n"
+        "    <Show />\n"
+        "    <Bump />\n"
+        "    <HostContext.Provider value={{ scene: 'alt' }}><Other /></HostContext.Provider>\n"
+        "  </box>\n"
+        ");\n");
+    frame(NULL);
+    // read as the frame began; set at its end (sets after sets see them)
+    TEST_ASSERT_EQUAL_STRING("1.5|ab|on|254", text_of("show"));
+    TEST_ASSERT_EQUAL_STRING("alt", text_of("other"));
+    TEST_ASSERT_EQUAL_FLOAT(5.0f, scene.spin);
+    TEST_ASSERT_EQUAL_STRING("ab!", scene.label);
+    TEST_ASSERT_EQUAL_UINT8(255, scene.count);
+    TEST_ASSERT_TRUE(kuijs_changed(js, "scene", "spin"));
+    TEST_ASSERT_TRUE(kuijs_changed(js, "scene", NULL));
+    TEST_ASSERT_FALSE(kuijs_changed(js, "scene", "on"));
+    TEST_ASSERT_FALSE(kuijs_changed(js, "alt", NULL));
+    // the host's own writes, before a frame
+    scene.on = 0;
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("5|ab!|off|255", text_of("show"));
+    TEST_ASSERT_FALSE(kuijs_changed(js, "scene", "on"));
+    // strings cut to fit (with their NUL); integers wrap as C's
+    for (int i = 0; i < 6; i++) frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("ab!!!!!", scene.label);
+    TEST_ASSERT_EQUAL_UINT8(6, scene.count);
+    // kept across a reload; bound again with fewer fields
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_reload(js));
+    frame(NULL);
+    TEST_ASSERT_NOT_NULL(strstr(text_of("show"), "|ab!!!!!|off|"));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_bind(js, "alt", &alt, host_scene_fields, 2));
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("alt", text_of("other"));
+    // an unbound name: an error
+    load("import { useHost, mount } from 'kui';\nfunction A() { return <text>{useHost('nope').x}</text>; }\nmount(<A />);\n");
+    TEST_ASSERT_EQUAL_UINT32(kuijs_error, kuijs_frame(js));
+    TEST_ASSERT_NOT_NULL(strstr(kuijs_last_error(js), "nope"));
+}
+
 static void test_textarea(void)
 {
     load(
@@ -561,6 +640,7 @@ int main(void)
     RUN_TEST(test_reload);
     RUN_TEST(test_input);
     RUN_TEST(test_select);
+    RUN_TEST(test_host_state);
     RUN_TEST(test_textarea);
     RUN_TEST(test_rich_text);
     RUN_TEST(test_stack_overflow);

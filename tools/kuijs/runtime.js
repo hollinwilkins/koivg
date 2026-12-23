@@ -204,7 +204,7 @@ function element(node) {
   const classes = classText(props.class !== undefined ? props.class : props.className);
   // text (buttons and spans of text) a leaf with its text; else children
   // inside: a text's (or span's) text in spans of their own
-  const holds = type === "text" || type === "button" || SPANS.has(type);
+  const holds = type === "text" || type === "button" || type === "option" || SPANS.has(type);
   const text = holds && children.length > 0 && children.every(isText);
   const rich = !text && children.length > 0 && (type === "text" || SPANS.has(type));
   let el;
@@ -216,7 +216,8 @@ function element(node) {
   if (props.id !== undefined) N.setId(el, String(props.id));
   if (props.disabled !== undefined) N.setDisabled(el, !!props.disabled);
   if (props.draggable !== undefined || props.onDrag !== undefined) N.setDraggable(el, props.draggable !== undefined ? !!props.draggable : true);
-  if (type === "input" || type === "textarea") input(el, props);
+  if (type === "input" || type === "textarea" || type === "select") input(el, props);
+  else if (type === "option" && props.value !== undefined) N.setValue(el, String(props.value));
   else if (props.autoFocus && !started.has(el)) {
     started.add(el);
     N.focus(el);
@@ -331,6 +332,67 @@ globalThis.__kuiFrame = function frame() {
     const out = s.effect();
     s.cleanup = typeof out === "function" ? out : undefined;
   }
+};
+
+/* ---- the host's state ---- */
+
+// names to use other bindings for, inside its Provider: { scene: "scene2" }
+export const HostContext = createContext({});
+
+// each binding's view (by name), and its sets this frame (by its index)
+const hosts = new Map();
+const pending = new Map();
+
+function hostOf(name) {
+  let view = hosts.get(name);
+  if (view !== undefined) return view;
+  const index = N.hostIndex(name);
+  if (index < 0) throw new Error(`no host state named "${name}" (kuijs_bind)`);
+  const fields = N.hostFields(index);
+  view = {};
+  fields.forEach((field, i) => {
+    Object.defineProperty(view, field, { get: () => N.hostRead(index, i), enumerable: true });
+  });
+  Object.defineProperty(view, "set", {
+    value(changes) {
+      let sets = pending.get(index);
+      if (sets === undefined) pending.set(index, (sets = new Map()));
+      if (typeof changes === "function") {
+        const now = {};
+        fields.forEach((field, i) => {
+          now[field] = sets.has(i) ? sets.get(i) : N.hostRead(index, i);
+        });
+        changes = changes(now);
+      }
+      for (const field in changes) {
+        const i = fields.indexOf(field);
+        if (i < 0) throw new Error(`host state "${name}" has no field "${field}"`);
+        sets.set(i, changes[field]);
+      }
+    },
+  });
+  hosts.set(name, Object.freeze(view));
+  return view;
+}
+
+// the host's state bound as name (kuijs_bind): read as the frame began; set
+// at its end
+export function useHost(name) {
+  const names = useContext(HostContext);
+  return hostOf(names[name] !== undefined ? names[name] : name);
+}
+
+globalThis.__kuiHostFlush = function flush() {
+  const sets = [...pending];
+  pending.clear();
+  for (const [index, fields] of sets) {
+    for (const [i, value] of fields) N.hostWrite(index, i, value);
+  }
+};
+
+// (a binding bound again: its view made again)
+globalThis.__kuiHostForget = function forget(name) {
+  hosts.delete(name);
 };
 
 /* ---- kui's own ---- */
