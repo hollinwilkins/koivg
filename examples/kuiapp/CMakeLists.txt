@@ -15,10 +15,11 @@ if (EMSCRIPTEN)
   target_compile_options(kuiapp PRIVATE "--use-port=contrib.glfw3")
   target_link_options(kuiapp PRIVATE
     "--use-port=contrib.glfw3"
-    # (scriblz's: koivg's arenas made up front, and deep frames)
+    # (scriblz's: koivg's arenas made up front, and deep frames; growth to
+    # Emscripten's 2 GB: koi's device pointers on wasm32 live past the
+    # maximum, which can't be past 3 GB)
     "-sINITIAL_MEMORY=512MB"
     "-sALLOW_MEMORY_GROWTH=1"
-    "-sMAXIMUM_MEMORY=4GB"
     "-sSTACK_SIZE=16MB"
     "-sENVIRONMENT=web"
     "--shell-file=${CMAKE_CURRENT_SOURCE_DIR}/shell.html"

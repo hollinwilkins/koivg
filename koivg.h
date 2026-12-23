@@ -3099,7 +3099,11 @@ typedef struct kvg__frame_info
     kvg_u32 atlas_height;
     // where mask runs' instances start in the coverage data (vec4s)
     kvg_u32 mask_instances_base;
-    kvg_u32 pad[3];
+    // (scalars, not an array: WGSL's uniform rules want arrays' elements 16
+    // bytes apart; it's a uniform, see kvg__frame_buffers.info_buffer)
+    kvg_u32 pad0;
+    kvg_u32 pad1;
+    kvg_u32 pad2;
 } kvg__frame_info;
 
 typedef char kvg__frame_info_size_check[sizeof(kvg__frame_info) % 16 == 0 ? 1 : -1];
@@ -3110,7 +3114,9 @@ typedef struct kvg__frame_buffers
 
     // the frame's inputs, an upload per element type; the streams below up
     // to coverage_data, schedule_draws and coarse_passes are views into them
-    koi_dptr(kvg_u8) uploads[7];
+    koi_dptr(kvg_u8) uploads[5];
+    // (a uniform buffer: __uniform__ in the kernels that read it, so it's
+    // no storage buffer of theirs)
     koi_dptr(kvg__frame_info) info_buffer;
     koi_dptr(kvg_u32) path_tags;
     koi_dptr(kvg_point) points;
@@ -3140,6 +3146,19 @@ typedef struct kvg__frame_buffers
     // fast clips' rects (see kvg__layer_rect)
     koi_dptr(koi_f32_4) layer_rects;
     koi_dptr(kvg_u32) draw_clip_indices;
+    // the run's u32 buffers the strip kernels take together, one binding
+    // (kvg__device_strip_pool): draw_clip_indices, strip_sizes,
+    // location_tiles, strip_counts, strip_offsets and a copy of the coverage
+    // tags
+    koi_dptr(kvg_u8) strip_pool;
+    koi_dptr(kvg_u32) strip_coverage_tags;
+    // the locations (capacity + 1) the pool holds
+    kvg_size strip_pool_locations;
+    // strip_inputs and strip_monoids, one binding
+    koi_dptr(kvg_u8) strip_monoid_pool;
+    // segsort's keys and values, and their swaps: a binding each pair
+    koi_dptr(kvg_u8) segsort_pool;
+    koi_dptr(kvg_u8) segsort_swap_pool;
 
     koi_dptr(kvg__bump) bump;
     koi_dptr(kvg__segment) segments;
@@ -3192,6 +3211,7 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg_u32) strip_counts;
     koi_dptr(kvg_u32) strip_offsets;
     koi_dptr(kvg_u32) strip_offsets_reduced;
+    koi_dptr(kvg_u32) strip_spans_n;
     koi_dptr(kvg__strip) strips;
     // the scheduler's spans: each one's first draw, first strip, and
     // indirect draw (four u32)
@@ -9459,6 +9479,31 @@ __host__ __device__ static kvg__path_monoid kvg__path_monoid_from_word(
 #define KOI_ALGO_WORKGROUP_SIZE KVG__PATH_TAG_SCAN_WG
 #include "koi_algo.h"
 
+// kvg__path_tag_prefix_tag_monoid and _inclusive with the word monoids in
+// the scene's arena (flatten's; see kvg__flatten)
+__host__ __device__ static kvg__path_monoid kvg__path_tag_monoid_before(
+    const unsigned * const tag_words,
+    __arena__ const kvg__path_monoid * const word_monoids,
+    const unsigned tag_i
+)
+{
+    const unsigned word_i = tag_i >> 2u;
+    const unsigned below = (1u << ((tag_i & 3u) * 8u)) - 1u;
+    return kvg__path_monoid_combine(word_monoids[word_i], kvg__path_monoid_from_word(tag_words[word_i] & below, word_i));
+}
+
+__host__ __device__ static kvg__path_monoid kvg__path_tag_monoid_through(
+    const unsigned * const tag_words,
+    __arena__ const kvg__path_monoid * const word_monoids,
+    const unsigned tag_i
+)
+{
+    const unsigned word_i = tag_i >> 2u;
+    // 0xff, 0xffff, 0xffffff, 0xffffffff without shifting by 32
+    const unsigned through = 0xffffffffu >> ((3u - (tag_i & 3u)) * 8u);
+    return kvg__path_monoid_combine(word_monoids[word_i], kvg__path_monoid_from_word(tag_words[word_i] & through, word_i));
+}
+
 static kvg_u32 kvg__path_tag_scan_groups_n(const kvg_size tags_n)
 {
     return kvg__path_tag_prefix_groups_n(kvg__path_tag_prefix_tag_words_n((unsigned)tags_n));
@@ -10581,14 +10626,14 @@ __host__ __device__ static void kvg__flatten_euler(
     }
 }
 
-__host__ __device__ static koi_f32_2 kvg__point_load(const kvg_point * const points, const unsigned i)
+__host__ __device__ static koi_f32_2 kvg__point_load(__arena__ const kvg_point * const points, const unsigned i)
 {
     const kvg_point p = points[i];
     return koi_f32_2_make(p.x, p.y);
 }
 
 __host__ __device__ static kvg__cubic kvg__segment_cubic(
-    const kvg_point * const points,
+    __arena__ const kvg_point * const points,
     const unsigned offset,
     const unsigned seg
 )
@@ -10638,7 +10683,7 @@ __host__ __device__ static koi_f32_2 kvg__stroke_normal(const koi_f32_2 tangent,
 }
 
 __host__ __device__ static koi_f32_2 kvg__segment_start_tangent(
-    const kvg_point * const points,
+    __arena__ const kvg_point * const points,
     const unsigned offset,
     const unsigned seg
 )
@@ -10883,7 +10928,7 @@ __host__ __device__ static kvg__segment_entries kvg__segment_entries_of(
     return e;
 }
 
-__host__ __device__ static kvg_transform kvg__entry_transform(const kvg__coverage_monoid inclusive, const kvg_transform * const transforms)
+__host__ __device__ static kvg_transform kvg__entry_transform(const kvg__coverage_monoid inclusive, __arena__ const kvg_transform * const transforms)
 {
     return inclusive.transform_index > 0u ?
         transforms[inclusive.transform_index - 1u] :
@@ -10936,7 +10981,7 @@ void kvg__flatten_path_entries(
 }
 
 __host__ __device__ static kvg__path_entry kvg__path_entry_of(
-    const kvg__path_entry * const path_entries,
+    __arena__ const kvg__path_entry * const path_entries,
     const unsigned paths_n,
     const unsigned path_i
 )
@@ -10950,22 +10995,22 @@ __host__ __device__ static kvg__path_entry kvg__path_entry_of(
     return none;
 }
 
-__host__ __device__ static kvg_transform kvg__path_transform(const kvg__path_entry entry, const kvg_transform * const transforms)
+__host__ __device__ static kvg_transform kvg__path_transform(const kvg__path_entry entry, __arena__ const kvg_transform * const transforms)
 {
     return entry.transform_index > 0u ? transforms[entry.transform_index - 1u] : kvg__transform_identity();
 }
 
 __host__ __device__ static void kvg__flatten_segments_at(
     const unsigned * const path_tag_words,
-    const kvg__path_monoid * const path_monoids,
-    const kvg_point * const points,
+    __arena__ const kvg__path_monoid * const path_monoids,
+    __arena__ const kvg_point * const points,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
-    const kvg__path_entry * const path_entries,
-    const kvg_transform * const transforms,
-    const kvg__style * const styles,
-    kvg__segment * const segments,
-    koi_f32_2 * const fill_starts,
+    __arena__ const kvg__path_entry * const path_entries,
+    __arena__ const kvg_transform * const transforms,
+    __arena__ const kvg__style * const styles,
+    __arena__ kvg__segment * const segments,
+    __arena__ koi_f32_2 * const fill_starts,
     const unsigned path_tags_n,
     const unsigned coverage_tags_n,
     const unsigned paths_n,
@@ -10978,7 +11023,7 @@ __host__ __device__ static void kvg__flatten_segments_at(
     const unsigned seg = kvg__tag_byte(path_tag_words, tag_i) & kvg__path_tag_segment_mask;
     if (seg == 0u) return;
 
-    const kvg__path_monoid m = kvg__path_tag_prefix_tag_monoid(path_tag_words, path_monoids, tag_i);
+    const kvg__path_monoid m = kvg__path_tag_monoid_before(path_tag_words, path_monoids, tag_i);
     const kvg__path_entry entries = kvg__path_entry_of(path_entries, paths_n, m.path_index - 1u);
     const koi_f32_2 p0 = kvg__point_load(points, m.segment_offset);
     if (entries.fill != KVG__NOT_FOUND) fill_starts[tag_i] = kvg__transform_apply(kvg__path_transform(entries, transforms), p0);
@@ -11007,25 +11052,39 @@ __host__ __device__ static void kvg__flatten_segments_at(
     segments[tag_i] = out;
 }
 
+// The scene's buffers (the frame's points, transforms and styles, and the
+// path monoids, path entries, segments and fill starts made from them) are
+// one arena, a binding (see kvg__device_upload_frame): each at its offset
+// in it, in 32-bit words. Flatten's kernels take them all: past WebGPU's
+// storage buffers a stage (8) as buffers of their own.
+
 __compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
 void kvg__flatten_segments(
     const unsigned * const path_tag_words,
-    const kvg__path_monoid * const path_monoids,
-    const kvg_point * const points,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
-    const kvg__path_entry * const path_entries,
-    const kvg_transform * const transforms,
-    const kvg__style * const styles,
-    kvg__segment * const segments,
-    koi_f32_2 * const fill_starts,
+    void * const scene,
+    const unsigned path_monoids_at,
+    const unsigned points_at,
+    const unsigned transforms_at,
+    const unsigned styles_at,
+    const unsigned path_entries_at,
+    const unsigned segments_at,
+    const unsigned fill_starts_at,
     const unsigned path_tags_n,
     const unsigned coverage_tags_n,
     const unsigned paths_n,
     const unsigned stroke_base
 )
 {
-    kvg__flatten_segments_at(path_tag_words, path_monoids, points, coverage_tag_words, coverage_monoids, path_entries, transforms, styles, segments, fill_starts, path_tags_n, coverage_tags_n, paths_n, stroke_base, koi_global_id.x);
+    unsigned * const words = (unsigned *)scene;
+    kvg__flatten_segments_at(
+        path_tag_words, (const kvg__path_monoid *)(words + path_monoids_at), (const kvg_point *)(words + points_at),
+        coverage_tag_words, coverage_monoids, (const kvg__path_entry *)(words + path_entries_at),
+        (const kvg_transform *)(words + transforms_at), (const kvg__style *)(words + styles_at),
+        (kvg__segment *)(words + segments_at), (koi_f32_2 *)(words + fill_starts_at),
+        path_tags_n, coverage_tags_n, paths_n, stroke_base, koi_global_id.x
+    );
 }
 
 __host__ __device__ static void kvg__stroke_segment(
@@ -11033,8 +11092,8 @@ __host__ __device__ static void kvg__stroke_segment(
     _Atomic unsigned * const bump,
     kvg__line_sink * const sink,
     const unsigned * const path_tag_words,
-    const kvg_point * const points,
-    const kvg__segment * const segments,
+    __arena__ const kvg_point * const points,
+    __arena__ const kvg__segment * const segments,
     const unsigned tag_i,
     const unsigned seg,
     const unsigned segment_offset,
@@ -11124,15 +11183,15 @@ __host__ __device__ static void kvg__stroke_segment(
 
 __host__ __device__ static void kvg__flatten_at(
     const unsigned * const path_tag_words,
-    const kvg__path_monoid * const path_monoids,
-    const kvg_point * const points,
+    __arena__ const kvg__path_monoid * const path_monoids,
+    __arena__ const kvg_point * const points,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
-    const kvg_transform * const transforms,
-    const kvg__style * const styles,
-    const kvg__segment * const segments,
-    const kvg__path_entry * const path_entries,
-    const koi_f32_2 * const fill_starts,
+    __arena__ const kvg_transform * const transforms,
+    __arena__ const kvg__style * const styles,
+    __arena__ const kvg__segment * const segments,
+    __arena__ const kvg__path_entry * const path_entries,
+    __arena__ const koi_f32_2 * const fill_starts,
     kvg__line * const lines,
     _Atomic unsigned * const bump,
     _Atomic int * const bboxes,
@@ -11150,7 +11209,7 @@ __host__ __device__ static void kvg__flatten_at(
     const unsigned seg = tag & kvg__path_tag_segment_mask;
     if (seg == 0u) return;
 
-    const kvg__path_monoid m = kvg__path_tag_prefix_tag_monoid(path_tag_words, path_monoids, tag_i);
+    const kvg__path_monoid m = kvg__path_tag_monoid_before(path_tag_words, path_monoids, tag_i);
     const kvg__path_entry entries = kvg__path_entry_of(path_entries, paths_n, m.path_index - 1u);
     if (entries.fill == KVG__NOT_FOUND && entries.stroke == KVG__NOT_FOUND) return;
 
@@ -11164,8 +11223,8 @@ __host__ __device__ static void kvg__flatten_at(
     subpath.is_closed = kvg_false;
     if (!subpath.is_start && (subpath.is_end || entries.stroke != KVG__NOT_FOUND))
     {
-        subpath.start_tag = kvg__path_tag_prefix_tag_monoid_inclusive(path_tag_words, path_monoids, tag_i).subpath_start - 1u;
-        subpath.start_offset = kvg__path_tag_prefix_tag_monoid(path_tag_words, path_monoids, subpath.start_tag).segment_offset;
+        subpath.start_tag = kvg__path_tag_monoid_through(path_tag_words, path_monoids, tag_i).subpath_start - 1u;
+        subpath.start_offset = kvg__path_tag_monoid_before(path_tag_words, path_monoids, subpath.start_tag).segment_offset;
     }
     if (subpath.is_end || entries.stroke != KVG__NOT_FOUND)
     {
@@ -11231,15 +11290,16 @@ __host__ __device__ static void kvg__flatten_at(
 __compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
 void kvg__flatten(
     const unsigned * const path_tag_words,
-    const kvg__path_monoid * const path_monoids,
-    const kvg_point * const points,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
-    const kvg_transform * const transforms,
-    const kvg__style * const styles,
-    const kvg__segment * const segments,
-    const kvg__path_entry * const path_entries,
-    const koi_f32_2 * const fill_starts,
+    void * const scene,
+    const unsigned path_monoids_at,
+    const unsigned points_at,
+    const unsigned transforms_at,
+    const unsigned styles_at,
+    const unsigned path_entries_at,
+    const unsigned segments_at,
+    const unsigned fill_starts_at,
     kvg__line * const lines,
     _Atomic unsigned * const bump,
     _Atomic int * const bboxes,
@@ -11250,7 +11310,14 @@ void kvg__flatten(
     const unsigned lines_capacity
 )
 {
-    kvg__flatten_at(path_tag_words, path_monoids, points, coverage_tag_words, coverage_monoids, transforms, styles, segments, path_entries, fill_starts, lines, bump, bboxes, path_tags_n, coverage_tags_n, paths_n, stroke_base, lines_capacity, koi_global_id.x);
+    const unsigned * const words = (const unsigned *)scene;
+    kvg__flatten_at(
+        path_tag_words, (const kvg__path_monoid *)(words + path_monoids_at), (const kvg_point *)(words + points_at),
+        coverage_tag_words, coverage_monoids, (const kvg_transform *)(words + transforms_at),
+        (const kvg__style *)(words + styles_at), (const kvg__segment *)(words + segments_at),
+        (const kvg__path_entry *)(words + path_entries_at), (const koi_f32_2 *)(words + fill_starts_at),
+        lines, bump, bboxes, path_tags_n, coverage_tags_n, paths_n, stroke_base, lines_capacity, koi_global_id.x
+    );
 }
 
 static kvg_u32 kvg__flatten_groups_n(const kvg_size path_tags_n)
@@ -11258,7 +11325,14 @@ static kvg_u32 kvg__flatten_groups_n(const kvg_size path_tags_n)
     return (kvg_u32)((path_tags_n + KVG__FLATTEN_WG - 1u) / KVG__FLATTEN_WG);
 }
 
+// a view's place in its pool, in 32-bit words (an arena's offsets)
+static kvg_u32 kvg__gpu_view_words(koi_dptr(const void) const pool, koi_dptr(const void) const view)
+{
+    return (kvg_u32)(((koi_dptr(const kvg_u8))view - (koi_dptr(const kvg_u8))pool) / 4u);
+}
+
 static kvg_result kvg__flatten_launch(
+    koi_dptr(void) scene,
     koi_dptr(kvg_u32) path_tag_words,
     koi_dptr(kvg__path_monoid) path_monoids,
     koi_dptr(kvg_point) points,
@@ -11314,19 +11388,22 @@ static kvg_result kvg__flatten_launch(
         ) != KOI_SUCCESS) return kvg_error;
     }
 
+    // (the scene's buffers, by their places in it)
+    const unsigned path_monoids_at = kvg__gpu_view_words(scene, path_monoids);
+    const unsigned points_at = kvg__gpu_view_words(scene, points);
+    const unsigned transforms_at = kvg__gpu_view_words(scene, transforms);
+    const unsigned styles_at = kvg__gpu_view_words(scene, styles);
+    const unsigned path_entries_at = kvg__gpu_view_words(scene, path_entries);
+    const unsigned segments_at = kvg__gpu_view_words(scene, segments);
+    const unsigned fill_starts_at = kvg__gpu_view_words(scene, fill_starts);
     result = koi_launch(
         kvg__flatten_segments,
         koi_dim3_make(groups_n, 1, 1),
         path_tag_words,
-        path_monoids,
-        points,
         coverage_tag_words,
         coverage_monoids,
-        path_entries,
-        transforms,
-        styles,
-        segments,
-        fill_starts,
+        scene,
+        path_monoids_at, points_at, transforms_at, styles_at, path_entries_at, segments_at, fill_starts_at,
         (unsigned)path_tags_n,
         (unsigned)coverage_tags_n,
         (unsigned)paths_n,
@@ -11338,15 +11415,10 @@ static kvg_result kvg__flatten_launch(
         kvg__flatten,
         koi_dim3_make(groups_n, 1, 1),
         path_tag_words,
-        path_monoids,
-        points,
         coverage_tag_words,
         coverage_monoids,
-        transforms,
-        styles,
-        segments,
-        path_entries,
-        fill_starts,
+        scene,
+        path_monoids_at, points_at, transforms_at, styles_at, path_entries_at, segments_at, fill_starts_at,
         lines,
         (koi_dptr(void))bump,
         (koi_dptr(void))bboxes,
@@ -11447,7 +11519,7 @@ __host__ __device__ static void kvg__layer_clip_at(
 
 __compute__ koi_workgroup_size(KVG__CLIP_WG, 1, 1)
 void kvg__layer_clip(
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_tags,
     const unsigned * const coverage_tag_words,
     const kvg__bbox * const bboxes,
@@ -11744,7 +11816,7 @@ __host__ __device__ static void kvg__analytic_bboxes_at(
 
 __compute__ koi_workgroup_size(KVG__CLIP_WG, 1, 1)
 void kvg__analytic_bboxes(
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_tags,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
@@ -16428,7 +16500,7 @@ void kvg__tile_setup(
 __compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
 void kvg__tile_count(
     const kvg__line * const lines,
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     kvg__tile * const tiles,
@@ -16456,7 +16528,7 @@ void kvg__tile_count(
 // per segmented sort bucket (in the workgroup, then globally)
 __compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
 void kvg__tile_place(
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const offsets,
     unsigned * const draw_tiles,
     _Atomic unsigned * const bump,
@@ -16492,7 +16564,7 @@ void kvg__tile_place(
 __compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
 void kvg__tile_lines(
     const kvg__line * const lines,
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     kvg__tile * const tiles,
@@ -16559,7 +16631,7 @@ __host__ __device__ static kvg__bbox kvg__tile_analytic_pixels(
 
 __compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
 void kvg__tile_analytic_count(
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
     const koi_u32_4 * const coverage_data,
@@ -16577,7 +16649,7 @@ void kvg__tile_analytic_count(
 
 __compute__ koi_workgroup_size(KVG__TILE_WG, 1, 1)
 void kvg__tile_analytic(
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const coverage_tag_words,
     const kvg__coverage_monoid * const coverage_monoids,
     const koi_u32_4 * const coverage_data,
@@ -34107,7 +34179,7 @@ __host__ __device__ static unsigned kvg__segsort_segment_len(const unsigned * co
 // (it's rerun): its ends count tiles past the buffers
 __compute__ koi_workgroup_size(KVG__SEGSORT_WG, 1, 1)
 void kvg__segsort_group(
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const ends,
     const unsigned * const bump,
     _Atomic unsigned * const counts,
@@ -34973,7 +35045,7 @@ __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
 void kvg__strip_cells(
     const kvg__tile * const tiles,
     const kvg__line * const lines,
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     const unsigned * const sizes,
@@ -35045,7 +35117,7 @@ void kvg__strip_locations(
 __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
 void kvg__strip_alphas(
     const kvg__tile * const tiles,
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     const unsigned * const coverage_tag_words,
@@ -35125,6 +35197,7 @@ void kvg__strip_spans(
     unsigned * const sizes,
     const kvg__strip_monoid * const monoids,
     unsigned * const counts,
+    unsigned * const spans_count,
     const unsigned alphas_capacity,
     const unsigned spans_capacity
 )
@@ -35143,6 +35216,9 @@ void kvg__strip_spans(
     }
     counts[spans_n] = 0u;
     sizes[kvg__strip_size_spans] = spans_n + 1u;
+    // (and for the spans' scan, in a buffer of its own: see
+    // kvg__strip_buffers.spans_n)
+    spans_count[0] = spans_n + 1u;
     kvg__dispatch_write(dispatch, kvg__dispatch_slot_spans, spans_n);
     kvg__u32_sum_prefix_write_dispatch(spans_n + 1u < spans_capacity ? spans_n + 1u : spans_capacity, dispatch, kvg__dispatch_slot_spans_scan * 3u);
 }
@@ -35162,7 +35238,7 @@ __device__ static kvg_bool kvg__strip_column_covered(koi_utexture2d alphas, cons
 __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
 void kvg__strip_count(
     const kvg__tile * const tiles,
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     const unsigned * const sizes,
@@ -35242,7 +35318,7 @@ __device__ static kvg__strip kvg__strip_analytic_rect(
 __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
 void kvg__strip_analytic(
     const kvg__tile * const tiles,
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     const unsigned * const coverage_tag_words,
@@ -35270,7 +35346,7 @@ void kvg__strip_analytic(
 __compute__ koi_workgroup_size(KVG__STRIP_WG, 1, 1)
 void kvg__strip_emit(
     const kvg__tile * const tiles,
-    const kvg__frame_info * const info,
+    __uniform__ const kvg__frame_info * const info,
     const unsigned * const draw_clip_indices,
     const kvg__bbox * const layer_clips,
     const unsigned * const sizes,
@@ -35410,6 +35486,11 @@ typedef struct kvg__strip_buffers
     koi_dptr(kvg_u32) counts;
     koi_dptr(kvg_u32) offsets;
     koi_dptr(kvg_u32) offsets_reduced;
+    // the spans' count, written with sizes' for their scan: there, sizes
+    // shares its binding with the offsets it writes (the strip pool), which
+    // makes it read-write, and its loads not uniform (WGSL's barriers need
+    // the count to be)
+    koi_dptr(kvg_u32) spans_n;
     koi_utexture2d alphas;
     koi_dptr(kvg__strip) strips;
     koi_dptr(koi_u32_4) coverage_data;
@@ -35487,7 +35568,7 @@ static kvg_result kvg__strip_launch(
     ));
     KVG__STRIP_TRY(koi_launch(
         kvg__strip_spans, koi_dim3_make(1, 1, 1),
-        bump, (koi_dptr(void))b.dispatch, sizes, b.monoids, b.counts, alphas_capacity, locations_capacity + 1u
+        bump, (koi_dptr(void))b.dispatch, sizes, b.monoids, b.counts, b.spans_n, alphas_capacity, locations_capacity + 1u
     ));
     KVG__STRIP_TRY(koi_launch_indirect(
         kvg__strip_count, b.dispatch + kvg__dispatch_slot_spans,
@@ -35495,7 +35576,7 @@ static kvg_result kvg__strip_launch(
     ));
     KVG__STRIP_TRY(kvg__u32_sum_prefix_sum_indirect_dispatched(
         b.counts, b.offsets_reduced, b.offsets, locations_capacity + 1u,
-        sizes + kvg__strip_size_spans, b.dispatch + kvg__dispatch_slot_spans_scan
+        b.spans_n, b.dispatch + kvg__dispatch_slot_spans_scan
     ));
     KVG__STRIP_TRY(koi_launch_indirect(
         kvg__strip_emit, b.dispatch + kvg__dispatch_slot_spans,
@@ -36959,8 +37040,9 @@ void kvg__coarse(
     const unsigned dynamic_start = passes_n * tiles_n + tiles_n * KVG__PTCL_INITIAL;
 
     if (l == 0u) sh_failed = atomic_load_explicit(&bump[kvg__bump_slot_failed], memory_order_relaxed) & (KVG__COARSE_INPUT_STAGES | kvg__bump_stage_table);
-    koi_workgroup_barrier();
-    const unsigned failed = sh_failed;
+    // (a barrier, then the workgroup's one value: uniform, as WGSL wants it
+    // before the barriers below)
+    const unsigned failed = koi_workgroup_uniform_load(&sh_failed);
     if (failed != 0u)
     {
         if (valid)
@@ -39062,10 +39144,11 @@ static kvg_size kvg__gpu_buffer_capacity_for(const kvg_size size)
     return capacity;
 }
 
-static kvg_result kvg__gpu_buffer_reserve(
+static kvg_result kvg__gpu_buffer_reserve_with(
     koi_dptr(void) * const buffer,
     const kvg_size size,
-    kvg_bool * const grown
+    kvg_bool * const grown,
+    const koi_malloc_options * const options
 )
 {
     if (grown != KVG_NULL) *grown = kvg_false;
@@ -39077,14 +39160,64 @@ static kvg_result kvg__gpu_buffer_reserve(
     if (koi_free(*buffer) != KOI_SUCCESS) return kvg_error;
     *buffer = KVG_NULL;
 
-    if (koi_malloc(buffer, kvg__gpu_buffer_capacity_for(size)) != KOI_SUCCESS) return kvg_error;
+    if (koi_malloc2(buffer, kvg__gpu_buffer_capacity_for(size), options) != KOI_SUCCESS) return kvg_error;
     if (grown != KVG_NULL) *grown = kvg_true;
 
     return kvg_ok;
 }
 
+static kvg_result kvg__gpu_buffer_reserve(koi_dptr(void) * const buffer, const kvg_size size, kvg_bool * const grown)
+{
+    return kvg__gpu_buffer_reserve_with(buffer, size, grown, KVG_NULL);
+}
+
 #define KVG__GPU_BUFFER_RESERVE(buffer, size, grown) \
     kvg__gpu_buffer_reserve((koi_dptr(void) *)&(buffer), (size), (grown))
+
+// A pool: one allocation holding several buffers, each a view at an offset
+// that's a multiple of 256 (WebGPU's binding alignment) and of its
+// element's size (a view's indexed from its offset in elements). A kernel
+// binds every view of one element type into a pool as one buffer, so
+// pooling buffers a kernel takes together keeps it under WebGPU's storage
+// buffers a stage (8); views of other types are read through an arena.
+typedef struct kvg__gpu_view
+{
+    koi_dptr(void) * view;
+    kvg_size bytes;
+    kvg_size element;
+} kvg__gpu_view;
+
+#define KVG__GPU_VIEW(buffer, bytes, element) ((kvg__gpu_view){ (koi_dptr(void) *)&(buffer), (bytes), (element) })
+#define KVG__GPU_POOL_MAX 8u
+
+static kvg_size kvg__gpu_view_align(const kvg_size element)
+{
+    kvg_size align = 256u;
+    while (element > 0u && align % element != 0u) align += 256u;
+    return align;
+}
+
+// (grown, if not NULL: whether the pool was made again, its contents gone)
+static kvg_result kvg__gpu_pool_reserve(
+    koi_dptr(void) * const pool, const kvg__gpu_view * const views, const kvg_u32 views_n, kvg_bool * const grown
+)
+{
+    KVG_ASSERT(views_n <= KVG__GPU_POOL_MAX);
+    kvg_size offsets[KVG__GPU_POOL_MAX];
+    kvg_size total = 0u;
+    for (kvg_u32 i = 0; i < views_n; i++)
+    {
+        const kvg_size align = kvg__gpu_view_align(views[i].element);
+        total = (total + align - 1u) / align * align;
+        offsets[i] = total;
+        // (an empty buffer still a view of its own, inside the pool)
+        total += (KVG_MAX(views[i].bytes, (kvg_size)16u) + 15u) & ~(kvg_size)15u;
+    }
+    KVG_TRY(kvg__gpu_buffer_reserve(pool, total, grown));
+    for (kvg_u32 i = 0; i < views_n; i++) *views[i].view = (koi_dptr(void))((koi_dptr(kvg_u8))*pool + offsets[i]);
+    return kvg_ok;
+}
+
 
 static void kvg__gpu_buffer_free(koi_dptr(void) * const buffer)
 {
@@ -39354,17 +39487,18 @@ static kvg_result kvg__device_coverage_upload(
 
 // The frame's inputs packed into a few uploads: a buffer per element type
 // (koi binds one allocation as one type in a kernel), each stream a view into
-// its type's at a 256-byte offset (any backend binds a view there). They're
-// copied into frame memory, then each type's written with one copy; if the
-// frame arena can't hold the copy, each stream is written at its offset.
+// its type's at a 256-byte offset (any backend binds a view there). The
+// scene (points, transforms, styles) is one buffer of several types, with
+// the buffers flatten makes after it: flatten reads it as an arena (one
+// binding; see kvg__flatten), other kernels one view each. They're copied
+// into frame memory, then each buffer's uploads written with one copy; if
+// the frame arena can't hold the copy, each stream is written at its offset.
 #define KVG__UPLOAD_ALIGN 256u
 typedef enum kvg__upload_group_enum
 {
     kvg__upload_group_info = 0,
     kvg__upload_group_u32,
-    kvg__upload_group_point,
-    kvg__upload_group_transform,
-    kvg__upload_group_style,
+    kvg__upload_group_scene,
     kvg__upload_group_draw_tag,
     kvg__upload_group_u32_4,
     kvg__upload_group_n,
@@ -39387,6 +39521,8 @@ typedef enum kvg__upload_enum
     kvg__upload_coarse_passes,
     kvg__upload_n,
 } kvg__upload_enum;
+
+static kvg_result kvg__device_strip_pool_reserve(kvg__device * device, kvg_bool * grown);
 
 static kvg_result kvg__device_upload_frame(
     kvg__device * const device,
@@ -39414,57 +39550,89 @@ static kvg_result kvg__device_upload_frame(
     bytes[kvg__upload_coverage_data] = (encoder->coverage_data.len + encoder->mask_instances.len) * sizeof(koi_u32_4);
     bytes[kvg__upload_schedule_draws] = schedule_draws_bytes;
     bytes[kvg__upload_coarse_passes] = coarse_passes_bytes;
-    // each stream's type, in the order its type's buffer holds them
+    // each stream's buffer, in the order its buffer holds them
     static const kvg_u8 group_of[kvg__upload_n] = {
         [kvg__upload_info] = kvg__upload_group_info,
         [kvg__upload_path_tags] = kvg__upload_group_u32,
-        [kvg__upload_points] = kvg__upload_group_point,
-        [kvg__upload_transforms] = kvg__upload_group_transform,
-        [kvg__upload_styles] = kvg__upload_group_style,
+        [kvg__upload_points] = kvg__upload_group_scene,
+        [kvg__upload_transforms] = kvg__upload_group_scene,
+        [kvg__upload_styles] = kvg__upload_group_scene,
         [kvg__upload_coverage_tags] = kvg__upload_group_u32,
         [kvg__upload_draw_tags] = kvg__upload_group_draw_tag,
         [kvg__upload_draw_paints] = kvg__upload_group_u32,
-        [kvg__upload_brush_transforms] = kvg__upload_group_transform,
+        [kvg__upload_brush_transforms] = kvg__upload_group_scene,
         [kvg__upload_brush_data] = kvg__upload_group_u32_4,
         [kvg__upload_coverage_data] = kvg__upload_group_u32_4,
         [kvg__upload_schedule_draws] = kvg__upload_group_u32,
         [kvg__upload_coarse_passes] = kvg__upload_group_u32,
     };
+    static const kvg_u32 element_of[kvg__upload_n] = {
+        [kvg__upload_info] = sizeof(kvg__frame_info),
+        [kvg__upload_path_tags] = sizeof(kvg_u32),
+        [kvg__upload_points] = sizeof(kvg_point),
+        [kvg__upload_transforms] = sizeof(kvg_transform),
+        [kvg__upload_styles] = sizeof(kvg__style),
+        [kvg__upload_coverage_tags] = sizeof(kvg_u32),
+        [kvg__upload_draw_tags] = sizeof(kvg__draw_tag),
+        [kvg__upload_draw_paints] = sizeof(kvg_u32),
+        [kvg__upload_brush_transforms] = sizeof(kvg_transform),
+        [kvg__upload_brush_data] = sizeof(koi_u32_4),
+        [kvg__upload_coverage_data] = sizeof(koi_u32_4),
+        [kvg__upload_schedule_draws] = sizeof(kvg_u32),
+        [kvg__upload_coarse_passes] = sizeof(kvg_u32),
+    };
+    // the buffers flatten makes, after the scene's uploads (the GPU's: not
+    // written by the host)
+    const kvg__gpu_view made[] = {
+        KVG__GPU_VIEW(b->path_monoids, kvg__path_tag_prefix_tag_words_n(info->path_tags_n) * sizeof(kvg__path_monoid), sizeof(kvg__path_monoid)),
+        KVG__GPU_VIEW(b->path_entries, KVG_MAX(info->paths_n, 1u) * sizeof(kvg__path_entry), sizeof(kvg__path_entry)),
+        KVG__GPU_VIEW(b->fill_starts, KVG_MAX(info->path_tags_n, 1u) * sizeof(koi_f32_2), sizeof(koi_f32_2)),
+        KVG__GPU_VIEW(b->segments, (kvg_size)info->path_tags_n * sizeof(kvg__segment), sizeof(kvg__segment)),
+    };
+    const kvg_u32 made_n = (kvg_u32)(sizeof(made) / sizeof(made[0]));
+    // the host copy: each buffer's uploads one after another (a stream's
+    // offset in its buffer is its offset less its buffer's); in its buffer,
     // a view's offset is a multiple of 256 and of its element's size (WebGPU
     // indexes a view from its offset in elements)
-    static const kvg_u32 element_of[kvg__upload_group_n] = {
-        [kvg__upload_group_info] = sizeof(kvg__frame_info),
-        [kvg__upload_group_u32] = sizeof(kvg_u32),
-        [kvg__upload_group_point] = sizeof(kvg_point),
-        [kvg__upload_group_transform] = sizeof(kvg_transform),
-        [kvg__upload_group_style] = sizeof(kvg__style),
-        [kvg__upload_group_draw_tag] = sizeof(kvg__draw_tag),
-        [kvg__upload_group_u32_4] = sizeof(koi_u32_4),
-    };
-    // offsets within the host copy: the groups one after another; a stream's
-    // offset in its buffer is its offset less its group's
     kvg_size offsets[kvg__upload_n];
     kvg_size group_from[kvg__upload_group_n + 1u];
+    kvg_size group_bytes[kvg__upload_group_n];
+    kvg_size made_at[sizeof(made) / sizeof(made[0])];
     kvg_size total = 0;
     for (kvg_u32 g = 0; g < kvg__upload_group_n; g++)
     {
-        kvg_size align = KVG__UPLOAD_ALIGN;
-        while (align % element_of[g] != 0u) align += KVG__UPLOAD_ALIGN;
-        total = (total + align - 1u) / align * align;
         group_from[g] = total;
+        kvg_size at = 0;
         for (kvg_u32 i = 0; i < kvg__upload_n; i++)
         {
             if (group_of[i] != g) continue;
-            offsets[i] = total;
+            const kvg_size align = kvg__gpu_view_align(element_of[i]);
+            at = (at + align - 1u) / align * align;
+            offsets[i] = group_from[g] + at;
             // (an empty stream still a view of its own, inside the buffer)
-            total += (KVG_MAX(bytes[i], (kvg_size)16u) + align - 1u) / align * align;
+            at += (KVG_MAX(bytes[i], (kvg_size)16u) + 15u) & ~(kvg_size)15u;
         }
+        total = group_from[g] + at;
+        group_bytes[g] = at;
+        if (g != kvg__upload_group_scene) continue;
+        for (kvg_u32 i = 0; i < made_n; i++)
+        {
+            const kvg_size align = kvg__gpu_view_align(made[i].element);
+            at = (at + align - 1u) / align * align;
+            made_at[i] = at;
+            at += (KVG_MAX(made[i].bytes, (kvg_size)16u) + 15u) & ~(kvg_size)15u;
+        }
+        group_bytes[g] = at;
     }
     group_from[kvg__upload_group_n] = total;
+    // (the frame info: bound as a uniform buffer)
+    const koi_malloc_options uniform = { .uniform = 1 };
     for (kvg_u32 g = 0; g < kvg__upload_group_n; g++)
     {
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->uploads[g], group_from[g + 1u] - group_from[g], KVG_NULL));
+        KVG_TRY(kvg__gpu_buffer_reserve_with((koi_dptr(void) *)&b->uploads[g], group_bytes[g], KVG_NULL,
+            g == kvg__upload_group_info ? &uniform : KVG_NULL));
     }
+    for (kvg_u32 i = 0; i < made_n; i++) *made[i].view = (koi_dptr(void))(b->uploads[kvg__upload_group_scene] + made_at[i]);
 #define KVG__UPLOAD_VIEW(STREAM) (b->uploads[group_of[STREAM]] + (offsets[STREAM] - group_from[group_of[STREAM]]))
     b->info_buffer = (koi_dptr(kvg__frame_info))KVG__UPLOAD_VIEW(kvg__upload_info);
     b->path_tags = (koi_dptr(kvg_u32))KVG__UPLOAD_VIEW(kvg__upload_path_tags);
@@ -39501,8 +39669,13 @@ static kvg_result kvg__device_upload_frame(
         KVG_MEMCPY(host + offsets[kvg__upload_coarse_passes], coarse_passes, coarse_passes_bytes);
         for (kvg_u32 g = 0; g < kvg__upload_group_n; g++)
         {
+            // (the scene's buffer: its uploads, not what flatten makes after)
             KVG_TRY(kvg__gpu_buffer_write(b->uploads[g], 0, host + group_from[g], group_from[g + 1u] - group_from[g]));
         }
+        // the coverage tags in the strip pool too (its kernels take them
+        // with its buffers, one binding)
+        KVG_TRY(kvg__device_strip_pool_reserve(device, KVG_NULL));
+        KVG_TRY(kvg__gpu_buffer_write(b->strip_coverage_tags, 0, host + offsets[kvg__upload_coverage_tags], bytes[kvg__upload_coverage_tags]));
     }
     else
     {
@@ -39512,8 +39685,10 @@ static kvg_result kvg__device_upload_frame(
         KVG_TRY(kvg__points_write_gpu(&encoder->points, KVG__UPLOAD_AT(kvg__upload_points)));
         KVG_TRY(kvg__transforms_write_gpu(&encoder->transforms, KVG__UPLOAD_AT(kvg__upload_transforms)));
         KVG_TRY(kvg__styles_write_gpu(&encoder->fill_styles, KVG__UPLOAD_AT(kvg__upload_styles)));
-        KVG_TRY(kvg__styles_write_gpu(&encoder->stroke_styles, b->uploads[kvg__upload_group_style], offsets[kvg__upload_styles] - group_from[kvg__upload_group_style] + fill_styles_bytes));
+        KVG_TRY(kvg__styles_write_gpu(&encoder->stroke_styles, b->uploads[kvg__upload_group_scene], offsets[kvg__upload_styles] - group_from[kvg__upload_group_scene] + fill_styles_bytes));
         KVG_TRY(kvg__coverage_tags_write_gpu(&encoder->coverage_tags, KVG__UPLOAD_AT(kvg__upload_coverage_tags)));
+        KVG_TRY(kvg__device_strip_pool_reserve(device, KVG_NULL));
+        KVG_TRY(kvg__coverage_tags_write_gpu(&encoder->coverage_tags, b->strip_coverage_tags, 0));
         KVG_TRY(kvg__draw_tags_write_gpu(&encoder->draw_tags, KVG__UPLOAD_AT(kvg__upload_draw_tags)));
         KVG_TRY(kvg__draw_paints_write_gpu(&encoder->draw_paints, KVG__UPLOAD_AT(kvg__upload_draw_paints)));
         KVG_TRY(kvg__transforms_write_gpu(&encoder->brush_transforms, KVG__UPLOAD_AT(kvg__upload_brush_transforms)));
@@ -39558,7 +39733,6 @@ static kvg_result kvg__device_write_frame(
     info.atlas_height = device->atlas_height;
     info.mask_instances_base = (kvg_u32)encoder->coverage_data.len;
 
-    const kvg_size path_words_n = kvg__path_tag_prefix_tag_words_n(info.path_tags_n);
     const kvg_size coverage_words_n = kvg__coverage_tag_prefix_tag_words_n(info.draws_n);
     const kvg_size colors_bytes = gradients->colors.len;
     const kvg_u32 ramp_texels = (kvg_u32)(colors_bytes / gradients->texel_bytes);
@@ -39567,7 +39741,6 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(kvg__device_paints_reserve(device, info.draws_n));
     KVG_TRY(kvg__device_ramp_reserve(device, (ramp_texels + KVG__RAMP_WIDTH - 1u) / KVG__RAMP_WIDTH, &ramp_remade));
 
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->path_monoids, path_words_n * sizeof(kvg__path_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->path_reduced, kvg__path_tag_scan_groups_n(info.path_tags_n) * sizeof(kvg__path_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_monoids, coverage_words_n * sizeof(kvg__coverage_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_reduced, kvg__coverage_tag_scan_groups_n(info.draws_n) * sizeof(kvg__coverage_monoid), KVG_NULL));
@@ -39580,12 +39753,8 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_links, info.layers_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_clips, encoder->layer_begins_n * sizeof(kvg__bbox), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_rects, KVG_MAX(encoder->layer_begins_n, 1u) * 2u * sizeof(koi_f32_4), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_clip_indices, info.draws_n * sizeof(kvg_u32), KVG_NULL));
 
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->bump, sizeof(kvg__bump), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segments, info.path_tags_n * sizeof(kvg__segment), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->path_entries, KVG_MAX(info.paths_n, 1u) * sizeof(kvg__path_entry), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->fill_starts, KVG_MAX(info.path_tags_n, 1u) * sizeof(koi_f32_2), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->lines, (kvg_size)info.path_tags_n * KVG__LINES_PER_PATH_TAG * sizeof(kvg__line), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_bboxes, info.draws_n * sizeof(kvg__bbox), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tile_dispatch, sizeof(koi_dispatch_indirect_args), KVG_NULL));
@@ -39593,7 +39762,6 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strips, (kvg_size)info.path_tags_n * KVG__LINES_PER_PATH_TAG * KVG__TILES_PER_LINE * sizeof(kvg__strip), KVG_NULL));
     KVG_TRY(kvg__device_alphas_reserve(device, (kvg_size)info.path_tags_n * KVG__LINES_PER_PATH_TAG * KVG__TILES_PER_LINE / KVG__LOCATIONS_PER_TILE_DIVISOR));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->dispatch, kvg__dispatch_slot_n * sizeof(koi_dispatch_indirect_args), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_sizes, kvg__strip_size_n * sizeof(kvg_u32), KVG_NULL));
     // a segment each (none: one, from draw 0)
     const kvg_size schedules_n = encoder->scheduler.passes.len > 0 ? encoder->scheduler.passes.len : 1u;
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->schedule_firsts, schedules_n * sizeof(kvg_u32), KVG_NULL));
@@ -39702,6 +39870,7 @@ static kvg_result kvg__device_flatten(kvg__device * const device)
     KVG_TRY(kvg__device_lines_capacity(device, &lines_capacity));
 
     return kvg__flatten_launch(
+        (koi_dptr(void))b->uploads[kvg__upload_group_scene],
         b->path_tags,
         b->path_monoids,
         b->points,
@@ -39831,6 +40000,19 @@ static kvg_result kvg__device_clip(kvg__device * const device)
 
 // the tiles sorted per draw (see GPU: SEGMENTED TILE SORT), into
 // tiles_scratch; once per tile stage (it zeroes the buckets' cursors)
+// segsort's keys and values (or their swaps), each cap u32s, in one pool:
+// its merge kernels take both, one binding
+static kvg_result kvg__device_segsort_pool(
+    koi_dptr(kvg_u8) * const pool, koi_dptr(kvg_u32) * const keys, koi_dptr(kvg_u32) * const values, const kvg_u32 cap
+)
+{
+    const kvg__gpu_view views[] = {
+        KVG__GPU_VIEW(*keys, (kvg_size)cap * sizeof(kvg_u32), sizeof(kvg_u32)),
+        KVG__GPU_VIEW(*values, (kvg_size)cap * sizeof(kvg_u32), sizeof(kvg_u32)),
+    };
+    return kvg__gpu_pool_reserve((koi_dptr(void) *)pool, views, 2u, KVG_NULL);
+}
+
 static kvg_result kvg__device_segsort(kvg__device * const device)
 {
     kvg__frame_buffers * const b = &device->buffers;
@@ -39866,19 +40048,16 @@ static kvg_result kvg__device_segsort(kvg__device * const device)
     {
         KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_large, (kvg_size)draws_n * sizeof(kvg__segsort_large), KVG_NULL));
         KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_segs, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_keys, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_values, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
+        KVG_TRY(kvg__device_segsort_pool(&b->segsort_pool, &b->segsort_keys, &b->segsort_values, cap));
     }
     else if (passes > 0u)
     {
         KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_tiles, (kvg_size)spill_tiles * sizeof(kvg__segsort_tile_info), KVG_NULL));
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_keys, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_values, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
+        KVG_TRY(kvg__device_segsort_pool(&b->segsort_pool, &b->segsort_keys, &b->segsort_values, cap));
     }
     if (passes > 0u)
     {
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_keys_swap, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
-        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->segsort_values_swap, (kvg_size)cap * sizeof(kvg_u32), KVG_NULL));
+        KVG_TRY(kvg__device_segsort_pool(&b->segsort_swap_pool, &b->segsort_keys_swap, &b->segsort_values_swap, cap));
     }
 
     const kvg_u32 draw_groups = (draws_n + KVG__SEGSORT_WG - 1u) / KVG__SEGSORT_WG;
@@ -40009,40 +40188,96 @@ static kvg_result kvg__device_locations_capacity(const kvg__device * const devic
     return kvg_ok;
 }
 
-static kvg_result kvg__device_strips(kvg__device * const device)
+// the strips' capacities this run: tiles, locations (with an analytic
+// entry's each), alpha columns' locations and strips
+typedef struct kvg__strip_capacities
 {
-    kvg__frame_buffers * const b = &device->buffers;
-    kvg_size tiles_capacity;
-    kvg_size locations_capacity;
-    kvg_size strips_capacity;
-    KVG_TRY(kvg__device_tiles_capacity(device, &tiles_capacity));
-    KVG_TRY(kvg__device_locations_capacity(device, &locations_capacity));
-    KVG_TRY(kvg__device_strips_capacity(device, &strips_capacity));
+    kvg_size tiles;
+    kvg_size locations;
+    kvg_size alphas;
+    kvg_size strips;
+} kvg__strip_capacities;
+
+static kvg_result kvg__device_strip_capacities(const kvg__device * const device, kvg__strip_capacities * const c)
+{
+    KVG_TRY(kvg__device_tiles_capacity(device, &c->tiles));
+    KVG_TRY(kvg__device_locations_capacity(device, &c->locations));
+    KVG_TRY(kvg__device_strips_capacity(device, &c->strips));
     // analytic locations have no alpha columns: room for one per entry
-    const kvg_size alphas_capacity = locations_capacity > 0xfffffffeu ? 0xfffffffeu : locations_capacity;
-    locations_capacity += b->analytic_n;
+    c->alphas = c->locations > 0xfffffffeu ? 0xfffffffeu : c->locations;
+    c->locations += device->buffers.analytic_n;
     // no more than a dispatch reaches (KOI_ALGO_MAX_GROUPS workgroups); the
     // first frame's tiles estimate can be far past it
     const kvg_size dispatch_max = (kvg_size)KOI_ALGO_MAX_GROUPS * KVG__STRIP_WG - 1u;
-    if (tiles_capacity > dispatch_max) tiles_capacity = dispatch_max;
-    if (locations_capacity > dispatch_max) locations_capacity = dispatch_max;
-    if (strips_capacity > 0xffffffffu) strips_capacity = 0xffffffffu;
+    if (c->tiles > dispatch_max) c->tiles = dispatch_max;
+    if (c->locations > dispatch_max) c->locations = dispatch_max;
+    if (c->strips > 0xffffffffu) c->strips = 0xffffffffu;
+    return kvg_ok;
+}
+
+// The run's u32 buffers the strip kernels take together, in one pool (one
+// binding: WebGPU's storage buffers a stage are 8), with the frame's
+// coverage tags (written with the frame's uploads); reserved with them, and
+// at each run's start (the capacities can grow between runs: if the pool's
+// made again, the tags are copied in from the upload).
+static kvg_result kvg__device_strip_pool_reserve(kvg__device * const device, kvg_bool * const grown)
+{
+    kvg__frame_buffers * const b = &device->buffers;
+    kvg__strip_capacities c;
+    KVG_TRY(kvg__device_strip_capacities(device, &c));
+    const kvg_size locations_n = c.locations + 1u;
+    const kvg_size coverage_bytes = kvg__coverage_tag_prefix_tag_words_n(b->info.draws_n) * sizeof(kvg_u32);
+    const kvg__gpu_view views[] = {
+        KVG__GPU_VIEW(b->draw_clip_indices, b->info.draws_n * sizeof(kvg_u32), sizeof(kvg_u32)),
+        KVG__GPU_VIEW(b->strip_sizes, kvg__strip_size_n * sizeof(kvg_u32), sizeof(kvg_u32)),
+        KVG__GPU_VIEW(b->location_tiles, locations_n * sizeof(kvg_u32), sizeof(kvg_u32)),
+        KVG__GPU_VIEW(b->strip_counts, locations_n * sizeof(kvg_u32), sizeof(kvg_u32)),
+        KVG__GPU_VIEW(b->strip_offsets, locations_n * sizeof(kvg_u32), sizeof(kvg_u32)),
+        KVG__GPU_VIEW(b->strip_coverage_tags, coverage_bytes, sizeof(kvg_u32)),
+    };
+    KVG_TRY(kvg__gpu_pool_reserve((koi_dptr(void) *)&b->strip_pool, views, (kvg_u32)(sizeof(views) / sizeof(views[0])), grown));
+    b->strip_pool_locations = locations_n;
+    return kvg_ok;
+}
+
+static kvg_result kvg__device_strip_pool(kvg__device * const device)
+{
+    kvg__frame_buffers * const b = &device->buffers;
+    kvg_bool grown;
+    KVG_TRY(kvg__device_strip_pool_reserve(device, &grown));
+    const kvg_size coverage_bytes = kvg__coverage_tag_prefix_tag_words_n(b->info.draws_n) * sizeof(kvg_u32);
+    if (grown && coverage_bytes > 0u && koi_memcpy(b->strip_coverage_tags, b->coverage_tags, coverage_bytes) != KOI_SUCCESS) return kvg_error;
+    return kvg_ok;
+}
+
+static kvg_result kvg__device_strips(kvg__device * const device)
+{
+    kvg__frame_buffers * const b = &device->buffers;
+    kvg__strip_capacities c;
+    KVG_TRY(kvg__device_strip_capacities(device, &c));
+    // (no more locations than the run's strip pool holds: grown since,
+    // they're counted, and the next run has them)
+    if (c.locations + 1u > b->strip_pool_locations) c.locations = b->strip_pool_locations > 0u ? b->strip_pool_locations - 1u : 0u;
+    if (c.alphas > c.locations) c.alphas = c.locations;
+    const kvg_size tiles_capacity = c.tiles, locations_capacity = c.locations, alphas_capacity = c.alphas, strips_capacity = c.strips;
 
     const kvg_size tiles_n = tiles_capacity + 1u;
     const kvg_size locations_n = locations_capacity + 1u;
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->location_flags, tiles_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->location_indices, tiles_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->location_indices_reduced, kvg__u32_sum_prefix_groups_n((kvg_u32)tiles_n) * sizeof(kvg_u32), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->location_tiles, locations_n * sizeof(kvg_u32), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_inputs, locations_n * sizeof(kvg__strip_monoid), KVG_NULL));
+    // (location_tiles, strip_counts and strip_offsets: the strip pool's)
+    const kvg__gpu_view monoids[] = {
+        KVG__GPU_VIEW(b->strip_inputs, locations_n * sizeof(kvg__strip_monoid), sizeof(kvg__strip_monoid)),
+        KVG__GPU_VIEW(b->strip_monoids, locations_n * sizeof(kvg__strip_monoid), sizeof(kvg__strip_monoid)),
+    };
+    KVG_TRY(kvg__gpu_pool_reserve((koi_dptr(void) *)&b->strip_monoid_pool, monoids, 2u, KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_areas, locations_n * 4u * sizeof(koi_f32_4), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_monoids, locations_n * sizeof(kvg__strip_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_reduced, kvg__strip_scan_prefix_groups_n((kvg_u32)locations_n) * sizeof(kvg__strip_monoid), KVG_NULL));
     // a strip holds at least one location
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_spans, locations_capacity * sizeof(kvg__strip_span), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_counts, locations_n * sizeof(kvg_u32), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_offsets, locations_n * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_offsets_reduced, kvg__u32_sum_prefix_groups_n((kvg_u32)locations_n) * sizeof(kvg_u32), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->strip_spans_n, sizeof(kvg_u32), KVG_NULL));
 
     const kvg__strip_buffers sb = {
         .tiles = b->sorted_tiles,
@@ -40050,7 +40285,7 @@ static kvg_result kvg__device_strips(kvg__device * const device)
         .info = b->info_buffer,
         .draw_clip_indices = b->draw_clip_indices,
         .layer_clips = b->layer_clips,
-        .coverage_tags = b->coverage_tags,
+        .coverage_tags = b->strip_coverage_tags,
         .coverage_monoids = b->coverage_monoids,
         .styles = b->styles,
         .bump = b->bump,
@@ -40068,6 +40303,7 @@ static kvg_result kvg__device_strips(kvg__device * const device)
         .counts = b->strip_counts,
         .offsets = b->strip_offsets,
         .offsets_reduced = b->strip_offsets_reduced,
+        .spans_n = b->strip_spans_n,
         .alphas = device->alphas,
         .strips = b->strips,
         .coverage_data = b->coverage_data,
@@ -40911,9 +41147,6 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->uploads[2],
         (koi_dptr(void) *)&b->uploads[3],
         (koi_dptr(void) *)&b->uploads[4],
-        (koi_dptr(void) *)&b->uploads[5],
-        (koi_dptr(void) *)&b->uploads[6],
-        (koi_dptr(void) *)&b->path_monoids,
         (koi_dptr(void) *)&b->path_reduced,
         (koi_dptr(void) *)&b->coverage_monoids,
         (koi_dptr(void) *)&b->coverage_reduced,
@@ -40925,11 +41158,11 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->layer_block_min,
         (koi_dptr(void) *)&b->layer_links,
         (koi_dptr(void) *)&b->layer_clips,
-        (koi_dptr(void) *)&b->draw_clip_indices,
+        (koi_dptr(void) *)&b->strip_pool,
+        (koi_dptr(void) *)&b->strip_monoid_pool,
+        (koi_dptr(void) *)&b->segsort_pool,
+        (koi_dptr(void) *)&b->segsort_swap_pool,
         (koi_dptr(void) *)&b->bump,
-        (koi_dptr(void) *)&b->segments,
-        (koi_dptr(void) *)&b->path_entries,
-        (koi_dptr(void) *)&b->fill_starts,
         (koi_dptr(void) *)&b->lines,
         (koi_dptr(void) *)&b->coverage_bboxes,
         (koi_dptr(void) *)&b->tile_dispatch,
@@ -40939,10 +41172,6 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->draw_tiles,
         (koi_dptr(void) *)&b->draw_tile_offsets,
         (koi_dptr(void) *)&b->draw_tiles_reduced,
-        (koi_dptr(void) *)&b->segsort_keys,
-        (koi_dptr(void) *)&b->segsort_values,
-        (koi_dptr(void) *)&b->segsort_keys_swap,
-        (koi_dptr(void) *)&b->segsort_values_swap,
         (koi_dptr(void) *)&b->segsort_counts,
         (koi_dptr(void) *)&b->segsort_bin_offsets,
         (koi_dptr(void) *)&b->segsort_bin_indices,
@@ -40955,19 +41184,14 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->sort_offsets,
         (koi_dptr(void) *)&b->sort_reduced,
         (koi_dptr(void) *)&b->dispatch,
-        (koi_dptr(void) *)&b->strip_sizes,
         (koi_dptr(void) *)&b->location_flags,
         (koi_dptr(void) *)&b->location_indices,
         (koi_dptr(void) *)&b->location_indices_reduced,
-        (koi_dptr(void) *)&b->location_tiles,
-        (koi_dptr(void) *)&b->strip_inputs,
         (koi_dptr(void) *)&b->strip_areas,
-        (koi_dptr(void) *)&b->strip_monoids,
         (koi_dptr(void) *)&b->strip_reduced,
         (koi_dptr(void) *)&b->strip_spans,
-        (koi_dptr(void) *)&b->strip_counts,
-        (koi_dptr(void) *)&b->strip_offsets,
         (koi_dptr(void) *)&b->strip_offsets_reduced,
+        (koi_dptr(void) *)&b->strip_spans_n,
         (koi_dptr(void) *)&b->strips,
         (koi_dptr(void) *)&b->schedule_firsts,
         (koi_dptr(void) *)&b->draw_args,
@@ -41004,6 +41228,10 @@ static void kvg__device_release(kvg__device * const device)
     b->coverage_data = KVG_NULL;
     b->schedule_draws = KVG_NULL;
     b->coarse_passes = KVG_NULL;
+    b->path_monoids = KVG_NULL;
+    b->path_entries = KVG_NULL;
+    b->fill_starts = KVG_NULL;
+    b->segments = KVG_NULL;
     device->active = kvg_false;
     device->stats = (kvg_frame_stats){0};
     *b = (kvg__frame_buffers){0};
@@ -41070,6 +41298,7 @@ static kvg_result kvg__paint_decode_launch(const kvg__device * const device)
 
 static kvg_result kvg__device_run(kvg__device * const device)
 {
+    KVG_TRY(kvg__device_strip_pool(device));
     const kvg__frame_buffers * const b = &device->buffers;
     KVG_TRY(kvg__path_tag_scan_launch(b->path_tags, b->path_reduced, b->path_monoids, b->info.path_tags_n));
     KVG_TRY(kvg__coverage_tag_scan_launch(b->coverage_tags, b->coverage_reduced, b->coverage_monoids, b->info.draws_n));

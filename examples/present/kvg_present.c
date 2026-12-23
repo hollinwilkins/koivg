@@ -79,6 +79,10 @@ struct kvg_present
     WGPUSurface surface;
     WGPUTextureFormat format;
     WGPUTextureUsage usage;
+    // (the web: koivg's frames, copied into the canvas's texture; see
+    // kvg_present__webgpu_frame)
+    WGPUTexture drawn;
+    int drawn_width, drawn_height;
     kvg_bool configured;
 #endif
 };
@@ -296,6 +300,10 @@ static kvg_result kvg_present__webgpu(kvg_present * const p, koi_context ** cons
         kvg_encoding_linear : kvg_encoding_srgb;
     // (the CPU's frames written in)
     p->usage = WGPUTextureUsage_RenderAttachment | (make_context ? 0 : WGPUTextureUsage_CopyDst);
+#ifdef __EMSCRIPTEN__
+    // (the canvas's texture is copied into)
+    p->usage |= WGPUTextureUsage_CopyDst;
+#endif
     if (!make_context) return kvg_ok;
     return koiw_context_create(p->device, context) == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
@@ -385,6 +393,38 @@ static void kvg_present__webgpu_read(kvg_present * const p, const WGPUTexture te
 static kvg_result kvg_present__webgpu_frame(kvg_present * const p, const int width, const int height)
 {
     if (!p->configured || width != p->shown_width || height != p->shown_height) kvg_present__configure(p, width, height);
+#ifdef __EMSCRIPTEN__
+    // On the web, koivg's frame is drawn into a texture of ours, and the
+    // canvas's texture is taken only to copy it in: a kernel's or shader's
+    // first use waits (JSPI) for its pipeline, which ends the browser's
+    // task, and the canvas's texture goes with it (it's shown, and gone, at
+    // a task's end), so a frame drawn into it straight would be submitted
+    // with it destroyed (as scriblz's page draws into a target and blits).
+    if (p->kind != kvg_present_cpu)
+    {
+        if (p->drawn == NULL || p->drawn_width != width || p->drawn_height != height)
+        {
+            if (p->drawn != NULL) wgpuTextureRelease(p->drawn);
+            WGPUTextureDescriptor td = { 0 };
+            td.dimension = WGPUTextureDimension_2D;
+            td.format = p->format;
+            td.size = (WGPUExtent3D){ (uint32_t)width, (uint32_t)height, 1u };
+            td.mipLevelCount = 1;
+            td.sampleCount = 1;
+            td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_TextureBinding;
+            p->drawn = wgpuDeviceCreateTexture(p->device, &td);
+            p->drawn_width = width, p->drawn_height = height;
+            if (p->drawn == NULL) return kvg_error;
+        }
+        WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(p->device, NULL);
+        const kvg_result drawn = kvg_encode_webgpu(encoder, p->drawn, 0u, p->encoding);
+        WGPUCommandBuffer buffer = wgpuCommandEncoderFinish(encoder, NULL);
+        wgpuQueueSubmit(p->wqueue, 1, &buffer);
+        wgpuCommandBufferRelease(buffer);
+        wgpuCommandEncoderRelease(encoder);
+        if (drawn != kvg_ok) return drawn;
+    }
+#endif
     WGPUSurfaceTexture st = { 0 };
     wgpuSurfaceGetCurrentTexture(p->surface, &st);
     if (st.status == WGPUSurfaceGetCurrentTextureStatus_Lost || st.status == WGPUSurfaceGetCurrentTextureStatus_Outdated)
@@ -401,6 +441,21 @@ static kvg_result kvg_present__webgpu_frame(kvg_present * const p, const int wid
     }
     kvg_result r = kvg_ok;
     if (p->kind == kvg_present_cpu) kvg_present__webgpu_write(p, st.texture, width, height);
+#ifdef __EMSCRIPTEN__
+    else
+    {
+        WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(p->device, NULL);
+        WGPUTexelCopyTextureInfo from = { 0 }, to = { 0 };
+        from.texture = p->drawn;
+        to.texture = st.texture;
+        const WGPUExtent3D size = { (uint32_t)width, (uint32_t)height, 1u };
+        wgpuCommandEncoderCopyTextureToTexture(encoder, &from, &to, &size);
+        WGPUCommandBuffer buffer = wgpuCommandEncoderFinish(encoder, NULL);
+        wgpuQueueSubmit(p->wqueue, 1, &buffer);
+        wgpuCommandBufferRelease(buffer);
+        wgpuCommandEncoderRelease(encoder);
+    }
+#else
     else
     {
         WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(p->device, NULL);
@@ -410,6 +465,7 @@ static kvg_result kvg_present__webgpu_frame(kvg_present * const p, const int wid
         wgpuCommandBufferRelease(buffer);
         wgpuCommandEncoderRelease(encoder);
     }
+#endif
     if (p->capture != NULL) kvg_present__webgpu_read(p, st.texture, width, height);
 #ifndef __EMSCRIPTEN__
     // (on the web, the browser shows it at the frame's end)
@@ -690,6 +746,7 @@ void kvg_present_destroy(kvg_present * const p)
 {
     if (p == NULL) return;
 #ifdef KOI_WEBGPU
+    if (p->drawn != NULL) wgpuTextureRelease(p->drawn);
     if (p->surface != NULL)
     {
         if (p->configured) wgpuSurfaceUnconfigure(p->surface);

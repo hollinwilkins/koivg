@@ -108,6 +108,7 @@ static void scan_and_flatten(void)
 {
     kvg__device * const device = &api->device;
     const kvg__frame_buffers * const b = &device->buffers;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_strip_pool(device));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__path_tag_scan_launch(b->path_tags, b->path_reduced, b->path_monoids, b->info.path_tags_n));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__coverage_tag_scan_launch(b->coverage_tags, b->coverage_reduced, b->coverage_monoids, b->info.draws_n));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__draw_tag_scan_launch(b->draw_tags, b->draw_reduced, b->draw_monoids, b->info.draws_n));
@@ -872,7 +873,7 @@ void test_failed_flatten_tiles_nothing(void)
 
     const kvg__frame_buffers * const b = &api->device.buffers;
     TEST_ASSERT_EQUAL(kvg_ok, kvg__flatten_launch(
-        b->path_tags, b->path_monoids, b->points,
+        (koi_dptr(void))b->uploads[kvg__upload_group_scene], b->path_tags, b->path_monoids, b->points,
         b->coverage_tags, b->coverage_monoids,
         b->transforms, b->styles, b->segments, b->path_entries, b->fill_starts, b->lines, b->bump, b->coverage_bboxes,
         b->info.path_tags_n, b->info.draws_n, b->info.paths_n, b->info.stroke_base, f.lines_n / 2

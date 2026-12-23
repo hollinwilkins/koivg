@@ -219,6 +219,7 @@ static void koi_strips(const kvg_u32 seed, const kvg_u32 paths_n, kvg__strip ** 
     kvg__bump bump;
     for (kvg_u32 run = 0; run < 6u; run++)
     {
+        ok(kvg__device_strip_pool(device));
         ok(kvg__path_tag_scan_launch(b->path_tags, b->path_reduced, b->path_monoids, b->info.path_tags_n));
         ok(kvg__coverage_tag_scan_launch(b->coverage_tags, b->coverage_reduced, b->coverage_monoids, b->info.draws_n));
         ok(kvg__draw_tag_scan_launch(b->draw_tags, b->draw_reduced, b->draw_monoids, b->info.draws_n));

@@ -300,9 +300,11 @@ void test_empty_frame(void)
         // (a stream at least 256 bytes: the u32 upload holds five)
         TEST_ASSERT_TRUE(capacity_of(b->uploads[g]) >= KVG__GPU_BUFFER_MIN_CAPACITY);
     }
-    // and the other buffers
+    // and the other buffers (the path monoids: a view into the scene's
+    // upload, after its streams)
+    TEST_ASSERT_NOT_NULL(b->path_monoids);
     koi_dptr(const void) const buffers[] = {
-        b->path_monoids, b->path_reduced, b->coverage_monoids, b->coverage_reduced,
+        b->path_reduced, b->coverage_monoids, b->coverage_reduced,
         b->draw_monoids, b->draw_reduced, b->layer_events, b->layer_monoids,
         b->layer_reduced,
     };
@@ -356,15 +358,15 @@ void test_buffers_grow_and_are_reused(void)
 {
     encode_scene(10, 0);
     write_frame();
-    // (the points: a view into the points' upload)
-    const kvg_size small_capacity = capacity_of(api->device.buffers.uploads[kvg__upload_group_point]);
+    // (the points: a view into the scene's upload)
+    const kvg_size small_capacity = capacity_of(api->device.buffers.uploads[kvg__upload_group_scene]);
     next_frame();
 
     encode_scene(2000, 1);
     write_frame();
     assert_frame_written();
-    const kvg_size big_capacity = capacity_of(api->device.buffers.uploads[kvg__upload_group_point]);
-    koi_dptr(kvg_u8) const big_ptr = api->device.buffers.uploads[kvg__upload_group_point];
+    const kvg_size big_capacity = capacity_of(api->device.buffers.uploads[kvg__upload_group_scene]);
+    koi_dptr(kvg_u8) const big_ptr = api->device.buffers.uploads[kvg__upload_group_scene];
     TEST_ASSERT_TRUE(big_capacity > small_capacity);
     TEST_ASSERT_TRUE(big_capacity >= api->encoder.points.len * sizeof(kvg_point));
     next_frame();
@@ -372,8 +374,8 @@ void test_buffers_grow_and_are_reused(void)
     encode_scene(10, 2);
     write_frame();
     assert_frame_written();
-    TEST_ASSERT_EQUAL_UINT32(big_capacity, capacity_of(api->device.buffers.uploads[kvg__upload_group_point]));
-    TEST_ASSERT_TRUE(big_ptr == api->device.buffers.uploads[kvg__upload_group_point]);
+    TEST_ASSERT_EQUAL_UINT32(big_capacity, capacity_of(api->device.buffers.uploads[kvg__upload_group_scene]));
+    TEST_ASSERT_TRUE(big_ptr == api->device.buffers.uploads[kvg__upload_group_scene]);
 }
 
 void test_release_frees_the_buffers(void)
@@ -382,8 +384,8 @@ void test_release_frees_the_buffers(void)
     write_frame();
     kvg_api_release_device(api);
     TEST_ASSERT_NULL(api->device.buffers.points);
-    TEST_ASSERT_NULL(api->device.buffers.uploads[kvg__upload_group_point]);
-    TEST_ASSERT_EQUAL_UINT32(0, capacity_of(api->device.buffers.uploads[kvg__upload_group_point]));
+    TEST_ASSERT_NULL(api->device.buffers.uploads[kvg__upload_group_scene]);
+    TEST_ASSERT_EQUAL_UINT32(0, capacity_of(api->device.buffers.uploads[kvg__upload_group_scene]));
 
     // and the next write starts over
     write_frame();

@@ -345,6 +345,7 @@ static entry_ref * reference_entries(void)
 static void scan_frame(void)
 {
     const kvg__frame_buffers * const b = &api->device.buffers;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_strip_pool(&api->device));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__path_tag_scan_launch(b->path_tags, b->path_reduced, b->path_monoids, b->info.path_tags_n));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__coverage_tag_scan_launch(b->coverage_tags, b->coverage_reduced, b->coverage_monoids, b->info.draws_n));
 }
@@ -787,7 +788,7 @@ void test_overflow_counts_without_writing(void)
 
     const kvg_u32 capacity = lines_n / 3;
     TEST_ASSERT_EQUAL(kvg_ok, kvg__flatten_launch(
-        b->path_tags, b->path_monoids, b->points,
+        (koi_dptr(void))b->uploads[kvg__upload_group_scene], b->path_tags, b->path_monoids, b->points,
         b->coverage_tags, b->coverage_monoids,
         b->transforms, b->styles, b->segments, b->path_entries, b->fill_starts, b->lines, b->bump, b->coverage_bboxes,
         b->info.path_tags_n, b->info.draws_n, b->info.paths_n, b->info.stroke_base, capacity
@@ -808,7 +809,7 @@ void test_overflow_counts_without_writing(void)
 
     // exactly enough room is not a failure
     TEST_ASSERT_EQUAL(kvg_ok, kvg__flatten_launch(
-        b->path_tags, b->path_monoids, b->points,
+        (koi_dptr(void))b->uploads[kvg__upload_group_scene], b->path_tags, b->path_monoids, b->points,
         b->coverage_tags, b->coverage_monoids,
         b->transforms, b->styles, b->segments, b->path_entries, b->fill_starts, b->lines, b->bump, b->coverage_bboxes,
         b->info.path_tags_n, b->info.draws_n, b->info.paths_n, b->info.stroke_base, lines_n
@@ -819,7 +820,7 @@ void test_overflow_counts_without_writing(void)
 
     // one short is
     TEST_ASSERT_EQUAL(kvg_ok, kvg__flatten_launch(
-        b->path_tags, b->path_monoids, b->points,
+        (koi_dptr(void))b->uploads[kvg__upload_group_scene], b->path_tags, b->path_monoids, b->points,
         b->coverage_tags, b->coverage_monoids,
         b->transforms, b->styles, b->segments, b->path_entries, b->fill_starts, b->lines, b->bump, b->coverage_bboxes,
         b->info.path_tags_n, b->info.draws_n, b->info.paths_n, b->info.stroke_base, lines_n - 1

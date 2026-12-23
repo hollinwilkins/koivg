@@ -157,7 +157,7 @@ static kvg__bbox * check_clips(const stream * const s, const kvg__frame_info inf
     koi_dptr(kvg_u32) d_links;
     koi_dptr(kvg__bbox) d_layer_clips;
     koi_dptr(kvg_u32) d_indices;
-    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_info, sizeof(kvg__frame_info)));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc2(&d_info, sizeof(kvg__frame_info), &(koi_malloc_options){ .uniform = 1 }));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_tags, alloc_n * sizeof(kvg_u32)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_coverage, (coverage_words_n > 0 ? coverage_words_n : 1) * sizeof(kvg_u32)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_bboxes, alloc_n * sizeof(kvg__bbox)));

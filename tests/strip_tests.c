@@ -147,6 +147,7 @@ static void scan_flatten_and_clip(void)
 {
     kvg__device * const device = &api->device;
     const kvg__frame_buffers * const b = &device->buffers;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_strip_pool(device));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__path_tag_scan_launch(b->path_tags, b->path_reduced, b->path_monoids, b->info.path_tags_n));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__coverage_tag_scan_launch(b->coverage_tags, b->coverage_reduced, b->coverage_monoids, b->info.draws_n));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__draw_tag_scan_launch(b->draw_tags, b->draw_reduced, b->draw_monoids, b->info.draws_n));
