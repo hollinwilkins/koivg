@@ -1,6 +1,6 @@
 // kui's JSX scenes, run by kuijs.h: QuickJS, with the JSX turned to JS as
 // it loads. kui-js: kui's demo (kui_demo.jsx); kui-form: text inputs
-// (kui_form.jsx); kui-layout: its layout's gallery (kui_layout.jsx). In a window their files are watched: saved, they're
+// (kui_form.jsx); kui-layout: its layout's gallery (examples/apps/gallery.jsx). In a window their files are watched: saved, they're
 // loaded again (their state starts again; kui's elements are kept).
 
 #include "scenes.h"
@@ -18,7 +18,7 @@
 #   define KUI_JS_FORM "examples/glfw3-harness/kui_form.jsx"
 #endif
 #ifndef KUI_JS_LAYOUT
-#   define KUI_JS_LAYOUT "examples/glfw3-harness/kui_layout.jsx"
+#   define KUI_JS_LAYOUT "examples/apps/gallery.jsx"
 #endif
 
 typedef struct js_scene

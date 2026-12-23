@@ -24,10 +24,7 @@ if (EMSCRIPTEN)
     "-sENVIRONMENT=web"
     "--shell-file=${CMAKE_CURRENT_SOURCE_DIR}/shell.html"
     "--preload-file=${PROJECT_SOURCE_DIR}/tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf@/fonts/OpenSans.ttf"
-    "--preload-file=${PROJECT_SOURCE_DIR}/examples/glfw3-harness/kui_layout.jsx@/apps/gallery.jsx"
-    "--preload-file=${PROJECT_SOURCE_DIR}/hosts/raylib/run/scenes@/apps"
-    "--preload-file=${PROJECT_SOURCE_DIR}/hosts/raylib/run/sample.jsx@/apps/sample.jsx"
-    "--preload-file=${PROJECT_SOURCE_DIR}/hosts/raylib/run/sample.json@/apps/sample.json")
+    "--preload-file=${PROJECT_SOURCE_DIR}/examples/apps@/apps")
   set_property(TARGET kuiapp APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shell.html")
   target_compile_definitions(kuiapp PRIVATE KUIAPP_FONT="/fonts/OpenSans.ttf")
   return()

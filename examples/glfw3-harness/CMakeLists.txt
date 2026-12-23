@@ -46,4 +46,4 @@ if (APPLE)
 endif()
 target_compile_definitions(glfw3-harness PRIVATE KUI_JS_DEMO="${CMAKE_CURRENT_SOURCE_DIR}/kui_demo.jsx"
   KUI_JS_FORM="${CMAKE_CURRENT_SOURCE_DIR}/kui_form.jsx"
-  KUI_JS_LAYOUT="${CMAKE_CURRENT_SOURCE_DIR}/kui_layout.jsx")
+  KUI_JS_LAYOUT="${PROJECT_SOURCE_DIR}/examples/apps/gallery.jsx")

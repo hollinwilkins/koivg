@@ -1,6 +1,6 @@
 // A bar chart drawn by a JS painter (koivg's calls), from chart.json: its
 // series, colors and title. Hover a bar: it's hit tested, and its value
-// shown. Try: kui-run chart.jsx --data chart.json
+// shown. Try: kuiapp chart.jsx --data chart.json (or kui-run)
 import { mount, useData, useState, defineTag, color } from "kui";
 
 // the bars: each a hit id (its index + 1), the hovered one lighter
