@@ -1611,6 +1611,59 @@ static void test_flex_wrap(void)
     TEST_ASSERT_EQUAL_FLOAT(0.0f, kui_bounds(ui, t[2]).min.y);
 }
 
+static void test_grid(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".g { display: grid; width: 170px; grid-template-columns: 50px repeat(2, 1fr); grid-auto-rows: 20px; gap: 4px 10px; }"
+        ".wide { grid-column: span 2; } .placed { grid-column: 1; grid-row: 2 / span 2; }"
+        ".lone { width: 10px; height: 10px; } .mm { grid-template-columns: minmax(30px, 1fr) 40px; }"));
+    const kui_el g = add(kui_root(ui), "box", "g");
+    kui_el c[5];
+    c[0] = add(g, "box", NULL);
+    c[1] = add(g, "box", "wide");
+    c[2] = add(g, "box", "placed");
+    c[3] = add(g, "box", "lone");
+    c[4] = add(g, "box", NULL);
+    update(NULL);
+    // columns 50, 50, 50 (170 - 20 gaps: fr 50 each); rows 20
+    const layz_bounds b0 = kui_bounds(ui, c[0]), b1 = kui_bounds(ui, c[1]), b2 = kui_bounds(ui, c[2]);
+    TEST_ASSERT_EQUAL_FLOAT(50.0f, b0.max.x - b0.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(20.0f, b0.max.y - b0.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(60.0f, b1.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(110.0f, b1.max.x - b1.min.x);
+    // placed: column 1, rows 2 and 3
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, b2.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(24.0f, b2.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(44.0f, b2.max.y - b2.min.y);
+    // lone: its own size (not stretched), then the next cell
+    const layz_bounds b3 = kui_bounds(ui, c[3]), b4 = kui_bounds(ui, c[4]);
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, b3.max.x - b3.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(60.0f, b3.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(24.0f, b3.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(120.0f, b4.min.x);
+    // three rows: 68 tall
+    TEST_ASSERT_EQUAL_FLOAT(68.0f, kui_bounds(ui, g).max.y - kui_bounds(ui, g).min.y);
+    // centered in their cells
+    kui_set_style(ui, g, "justify-items: center; align-items: center");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(80.0f, kui_bounds(ui, c[3]).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(29.0f, kui_bounds(ui, c[3]).min.y);
+    // minmax: 1fr no narrower than 30
+    kui_set_style(ui, g, "width: 60px");
+    kui_set_attr(ui, g, "class", "g mm");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, kui_bounds(ui, c[0]).max.x - kui_bounds(ui, c[0]).min.x);
+}
+
+static void test_align_stretch(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui, ".row { width: 100px; height: 40px; align-items: stretch; } .k { width: 10px; }"));
+    const kui_el row = add(kui_root(ui), "box", "row");
+    const kui_el a = add(row, "box", "k");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(40.0f, kui_bounds(ui, a).max.y - kui_bounds(ui, a).min.y);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1657,5 +1710,7 @@ int main(void)
     RUN_TEST(test_color_spaces);
     RUN_TEST(test_flex);
     RUN_TEST(test_flex_wrap);
+    RUN_TEST(test_grid);
+    RUN_TEST(test_align_stretch);
     return UNITY_END();
 }

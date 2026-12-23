@@ -77,13 +77,22 @@ STYLES
         justify-content: flex-start | center | flex-end | space-between |
             space-around | space-evenly (start, end as flex-'s)
         align-items, align-self (auto, its parent's): flex-start | center |
-            flex-end
+            flex-end | stretch (align-items: fit children as tall as their
+            row, or line)
         flex-grow: <number> (a weight: it grows along its parent's flow,
             growing children the same size per unit; width: grow's is 1),
         flex-shrink: <number> (0: never smaller than its content asks),
         flex: none | <grow> [<shrink>]
         overflow, overflow-x, overflow-y: visible | hidden | scroll
-        display: flex | none
+        display: flex | grid | none
+        grid (display: grid): grid-template-columns, grid-template-rows (a
+            track list: <px> | <percent> | <n>fr | auto | minmax(<min>,
+            <max>) | repeat(<n>, <tracks>)), grid-auto-rows (a track: rows
+            past the template's), gap (rows', columns'), justify-items,
+            align-items (stretch, the default, | start | center | end);
+            in it, grid-column, grid-row (<line> [/ <line>] | span <n> |
+            <line> / span <n>, lines from 1), align-self; the rest placed
+            in order, a row at a time
         position: static | absolute | fixed: top, left, right, bottom from
             its parent's (fixed: the area's) edges, in pixels or a percent
             of it (0, 50 or 100%: anchored at its start, middle or end;
@@ -246,6 +255,8 @@ typedef enum kui_prop_enum
     kui_prop_backdrop_filter,
     kui_prop_flex_grow, kui_prop_flex_shrink, kui_prop_align_self,
     kui_prop_flex_wrap, kui_prop_align_content, kui_prop_row_gap, kui_prop_column_gap,
+    kui_prop_grid_template_columns, kui_prop_grid_template_rows, kui_prop_grid_auto_rows, kui_prop_grid_column, kui_prop_grid_row,
+    kui_prop_justify_items,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -274,7 +285,7 @@ typedef enum kui_keyword_enum
     kui_keyword_left, kui_keyword_right, kui_keyword_fixed,
     kui_keyword_normal, kui_keyword_italic, kui_keyword_underline, kui_keyword_line_through,
     kui_keyword_space_between, kui_keyword_space_around, kui_keyword_space_evenly,
-    kui_keyword_wrap, kui_keyword_nowrap,
+    kui_keyword_wrap, kui_keyword_nowrap, kui_keyword_grid, kui_keyword_stretch,
 } kui_keyword_enum;
 typedef kvg_u32 kui_keyword;
 
@@ -704,6 +715,15 @@ typedef struct kui__element
     // children)
     char * value;
     struct kui__element * picker;
+    // a grid's (display: grid): layz's, its tracks (parsed from their
+    // texts) and its tracks' sizes
+    struct kui__grid
+    {
+        layz_grid g;
+        layz_track * columns, * rows;
+        kvg_u32 columns_cap, rows_cap, sizes_cap;
+        const char * columns_text, * rows_text, * auto_text;
+    } * grid;
     // its painter (its own, else its paint attribute's by name), its data,
     // and its paints asked for (kui_draw_hash's)
     kui_painter * painter;
@@ -1108,7 +1128,7 @@ static kvg_bool kui__keyword(const char * const s, const kvg_size n, kui_keyword
         "flex", "none", "static", "absolute", "left", "right", "fixed",
         "normal", "italic", "underline", "line-through",
         "space-between", "space-around", "space-evenly",
-        "wrap", "nowrap",
+        "wrap", "nowrap", "grid", "stretch",
     };
     // (CSS's start and end: flex-start's and flex-end's)
     if (kui__word_is(s, n, "start")) { *out = kui_keyword_start; return kvg_true; }
@@ -1244,7 +1264,7 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
     { "font-style", kui_prop_font_style }, { "text-decoration", kui_prop_text_decoration },
     { "flex-grow", kui_prop_flex_grow }, { "flex-shrink", kui_prop_flex_shrink }, { "align-self", kui_prop_align_self },
     { "flex-wrap", kui_prop_flex_wrap }, { "align-content", kui_prop_align_content },
-    { "row-gap", kui_prop_row_gap }, { "column-gap", kui_prop_column_gap },
+    { "row-gap", kui_prop_row_gap }, { "column-gap", kui_prop_column_gap }, { "justify-items", kui_prop_justify_items },
     // (parsed as a shorthand's are; here for var())
     { "transition", kui_prop_transition },
 };
@@ -1363,6 +1383,22 @@ static kvg_bool kui__parse_decl(kui * const ui, const char * name, kvg_size name
             if (v.unit == kui_unit_px || v.unit == kui_unit_number) add[add_n++] = (kui_decl){ kui_prop_border_width, v };
             else if (v.unit == kui_unit_color || v.unit == kui_unit_var) add[add_n++] = (kui_decl){ kui_prop_border_color, v };
         }
+    }
+    else if (kui__word_is(name, name_n, "grid-template-columns") || kui__word_is(name, name_n, "grid-template-rows") ||
+        kui__word_is(name, name_n, "grid-auto-rows") || kui__word_is(name, name_n, "grid-column") || kui__word_is(name, name_n, "grid-row"))
+    {
+        // (as written: read as the element's styled)
+        const kui_prop prop = kui__word_is(name, name_n, "grid-template-columns") ? kui_prop_grid_template_columns :
+            kui__word_is(name, name_n, "grid-template-rows") ? kui_prop_grid_template_rows :
+            kui__word_is(name, name_n, "grid-auto-rows") ? kui_prop_grid_auto_rows :
+            kui__word_is(name, name_n, "grid-column") ? kui_prop_grid_column : kui_prop_grid_row;
+        const char * v = value;
+        kvg_size vn = value_n;
+        while (vn > 0u && kui__space(*v)) v++, vn--;
+        while (vn > 0u && kui__space(v[vn - 1u])) vn--;
+        kui_value var;
+        if (vn > 6u && kui__strncmp(v, "var(--", 6) == 0 && kui__value(ui, v, vn, &var)) add[add_n++] = (kui_decl){ prop, var };
+        else if (vn > 0u) add[add_n++] = (kui_decl){ prop, KUI_STRING(kui__atom_string(ui, kui__atom_n(ui, v, vn, kvg_true))) };
     }
     else if (kui__word_is(name, name_n, "backdrop-filter"))
     {
@@ -1713,6 +1749,7 @@ static layz_align kui__align(const kui_value * const v)
         case kui_keyword_space_between: return layz_align_space_between;
         case kui_keyword_space_around: return layz_align_space_around;
         case kui_keyword_space_evenly: return layz_align_space_evenly;
+        case kui_keyword_stretch: return layz_align_stretch;
         default: return layz_align_start;
     }
 }
@@ -1934,6 +1971,125 @@ static void kui__animate(kui * const ui)
 
 // an element's style: its rules' declarations (specificity, then order),
 // its inline ones, inherited where unset, into its layz node and style
+// a grid's track: <px> | <number> | <percent> | <n>fr | auto | min-content |
+// max-content | minmax(<min>, <max>) (min: px or auto; max: px, fr,
+// percent or auto)
+static kvg_bool kui__track(const char * s, kvg_size n, layz_track * const t)
+{
+    while (n > 0u && kui__space(*s)) s++, n--;
+    while (n > 0u && kui__space(s[n - 1u])) n--;
+    KVG_MEMSET(t, 0, sizeof(*t));
+    if (n == 0u) return kvg_false;
+    if (n > 8u && kui__strncmp(s, "minmax(", 7) == 0 && s[n - 1u] == ')')
+    {
+        const char * const in = s + 7;
+        const kvg_size in_n = n - 8u;
+        kvg_size comma = 0;
+        while (comma < in_n && in[comma] != ',') comma++;
+        if (comma == in_n) return kvg_false;
+        layz_track lo, hi;
+        if (!kui__track(in, comma, &lo) || !kui__track(in + comma + 1u, in_n - comma - 1u, &hi)) return kvg_false;
+        *t = hi;
+        if (hi.kind == layz_track_fixed) t->kind = layz_track_auto, t->max = hi.value;
+        t->min = lo.kind == layz_track_fixed ? lo.value : 0.0f;
+        return kvg_true;
+    }
+    if (kui__word_is(s, n, "auto") || kui__word_is(s, n, "min-content") || kui__word_is(s, n, "max-content"))
+    {
+        t->kind = layz_track_auto;
+        return kvg_true;
+    }
+    const char * after = NULL;
+    const float v = kui__number(s, s + n, &after);
+    if (after == NULL || !(v >= 0.0f)) return kvg_false;
+    const kvg_size unit = (kvg_size)(s + n - after);
+    if (unit == 0u || kui__word_is(after, unit, "px")) t->kind = layz_track_fixed, t->value = v;
+    else if (kui__word_is(after, unit, "%")) t->kind = layz_track_percent, t->value = v / 100.0f;
+    else if (kui__word_is(after, unit, "fr")) t->kind = layz_track_fr, t->value = v;
+    else return kvg_false;
+    return kvg_true;
+}
+
+// a track list (tracks and repeat(<count>, <tracks>)) into *out (grown)
+static kvg_bool kui__tracks(kui * const ui, const char * s, const char * const end, layz_track ** const out, kvg_u32 * const n, kvg_u32 * const cap)
+{
+    while (s < end)
+    {
+        while (s < end && kui__space(*s)) s++;
+        if (s >= end) break;
+        // a token: to a space outside parentheses
+        const char * t = s;
+        int depth = 0;
+        while (t < end && (depth > 0 || !kui__space(*t)))
+        {
+            if (*t == '(') depth++;
+            else if (*t == ')') depth--;
+            t++;
+        }
+        const kvg_size tn = (kvg_size)(t - s);
+        if (tn > 8u && kui__strncmp(s, "repeat(", 7) == 0 && s[tn - 1u] == ')')
+        {
+            const char * const in = s + 7, * const in_end = s + tn - 1u;
+            const char * comma = in;
+            while (comma < in_end && *comma != ',') comma++;
+            const char * after = NULL;
+            const float count = kui__number(in, comma, &after);
+            if (comma == in_end || after == NULL || !(count >= 1.0f) || count > 1000.0f) return kvg_false;
+            const kvg_u32 first = *n;
+            if (!kui__tracks(ui, comma + 1, in_end, out, n, cap)) return kvg_false;
+            const kvg_u32 one = *n - first;
+            for (kvg_u32 r = 1; r < (kvg_u32)count; r++)
+            {
+                if (!kui__grow(ui, (void **)out, cap, *n + one, sizeof(layz_track))) return kvg_false;
+                for (kvg_u32 i = 0; i < one; i++) (*out)[(*n)++] = (*out)[first + i];
+            }
+        }
+        else
+        {
+            layz_track track;
+            if (!kui__track(s, tn, &track)) return kvg_false;
+            if (!kui__grow(ui, (void **)out, cap, *n + 1u, sizeof(layz_track))) return kvg_false;
+            (*out)[(*n)++] = track;
+        }
+        s = t;
+    }
+    return kvg_true;
+}
+
+// grid-column's or grid-row's: <line> | <line> / <line> | span <n> |
+// <line> / span <n> | span <n> / <line> (lines from 1): its first (0:
+// auto) and span (0: 1)
+static void kui__grid_lines(const char * const text, layz_u32 * const first, layz_u32 * const span)
+{
+    *first = *span = 0u;
+    if (text == NULL) return;
+    const char * const end = text + KVG_STRLEN(text);
+    const char * slash = text;
+    while (slash < end && *slash != '/') slash++;
+    float part[2] = { 0, 0 };
+    kvg_bool spans[2] = { kvg_false, kvg_false };
+    for (int i = 0; i < 2; i++)
+    {
+        const char * p = i == 0 ? text : slash + 1;
+        const char * const e = i == 0 ? slash : end;
+        if (p >= e) continue;
+        while (p < e && kui__space(*p)) p++;
+        if (e - p > 4 && kui__strncmp(p, "span", 4) == 0) spans[i] = kvg_true, p += 4;
+        while (p < e && kui__space(*p)) p++;
+        const char * after = NULL;
+        const float v = kui__number(p, e, &after);
+        if (after != NULL && v >= 1.0f) part[i] = v;
+    }
+    const layz_u32 a = (layz_u32)part[0], b = (layz_u32)part[1];
+    if (spans[0]) { *span = a; if (b > a) *first = b - a; }
+    else
+    {
+        *first = a;
+        if (spans[1]) *span = b;
+        else if (b > a && a > 0u) *span = b - a;
+    }
+}
+
 static kui_result kui__restyle(kui * const ui, kui__element * const e)
 {
     kui_value v[kui_prop_count];
@@ -1994,15 +2150,60 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
         const float rows = v[kui_prop_row_gap].unit != kui_unit_none ? kui__px(&v[kui_prop_row_gap], 0) : both;
         const float columns = v[kui_prop_column_gap].unit != kui_unit_none ? kui__px(&v[kui_prop_column_gap], 0) : both;
         const kvg_bool row = node->direction == layz_direction_row;
-        node->gap = row ? columns : rows;
-        node->line_gap = row ? rows : columns;
+        const kvg_bool is_grid = v[kui_prop_display].unit == kui_unit_keyword && v[kui_prop_display].keyword == kui_keyword_grid;
+        node->gap = row || is_grid ? columns : rows;
+        node->line_gap = row || is_grid ? rows : columns;
     }
     node->wrap = v[kui_prop_flex_wrap].unit == kui_unit_keyword && v[kui_prop_flex_wrap].keyword == kui_keyword_wrap;
     node->align_lines = kui__align(&v[kui_prop_align_content]);
+    // a grid: its tracks (parsed when their texts change); in it, its
+    // children's places (grid-column, grid-row)
+    const kvg_bool grid = v[kui_prop_display].unit == kui_unit_keyword && v[kui_prop_display].keyword == kui_keyword_grid;
+    node->grid = NULL;
+    if (grid)
+    {
+        if (e->grid == NULL)
+        {
+            e->grid = (struct kui__grid *)kui__alloc(ui, sizeof(*e->grid));
+            if (e->grid == NULL) return kui_alloc;
+            KVG_MEMSET(e->grid, 0, sizeof(*e->grid));
+        }
+        struct kui__grid * const g = e->grid;
+        const char * const columns = v[kui_prop_grid_template_columns].unit == kui_unit_string ? v[kui_prop_grid_template_columns].string : NULL;
+        const char * const rows = v[kui_prop_grid_template_rows].unit == kui_unit_string ? v[kui_prop_grid_template_rows].string : NULL;
+        const char * const auto_rows = v[kui_prop_grid_auto_rows].unit == kui_unit_string ? v[kui_prop_grid_auto_rows].string : NULL;
+        if (columns != g->columns_text || g->g.columns == NULL)
+        {
+            kvg_u32 cn = 0;
+            if (columns != NULL && !kui__tracks(ui, columns, columns + KVG_STRLEN(columns), &g->columns, &cn, &g->columns_cap)) cn = 0;
+            g->g.columns = g->columns, g->g.columns_n = cn;
+            g->columns_text = columns;
+        }
+        if (rows != g->rows_text)
+        {
+            kvg_u32 rn = 0;
+            if (rows != NULL && !kui__tracks(ui, rows, rows + KVG_STRLEN(rows), &g->rows, &rn, &g->rows_cap)) rn = 0;
+            g->g.rows = g->rows, g->g.rows_n = rn;
+            g->rows_text = rows;
+        }
+        g->g.auto_row.kind = layz_track_auto, g->g.auto_row.value = g->g.auto_row.min = g->g.auto_row.max = 0.0f;
+        if (auto_rows != NULL && !kui__track(auto_rows, KVG_STRLEN(auto_rows), &g->g.auto_row)) g->g.auto_row.kind = layz_track_auto;
+        g->auto_text = auto_rows;
+        node->grid = &g->g;
+    }
+    kui__grid_lines(v[kui_prop_grid_column].unit == kui_unit_string ? v[kui_prop_grid_column].string : NULL, &node->column, &node->column_span);
+    kui__grid_lines(v[kui_prop_grid_row].unit == kui_unit_string ? v[kui_prop_grid_row].string : NULL, &node->row, &node->row_span);
     // justify-content along the flow, align-items across it
     const layz_align justify = kui__align(&v[kui_prop_justify_content]), align = kui__align(&v[kui_prop_align_items]);
     node->align_x = node->direction == layz_direction_row ? justify : align;
     node->align_y = node->direction == layz_direction_row ? align : justify;
+    // (a grid's: its cells' children, justify-items and align-items,
+    // stretched unless they say)
+    if (v[kui_prop_display].unit == kui_unit_keyword && v[kui_prop_display].keyword == kui_keyword_grid)
+    {
+        node->align_x = v[kui_prop_justify_items].unit == kui_unit_keyword ? kui__align(&v[kui_prop_justify_items]) : (layz_align)layz_align_stretch;
+        node->align_y = v[kui_prop_align_items].unit == kui_unit_keyword ? align : (layz_align)layz_align_stretch;
+    }
     const kvg_bool sx = v[kui_prop_overflow_x].unit == kui_unit_keyword && v[kui_prop_overflow_x].keyword == kui_keyword_scroll;
     const kvg_bool sy = v[kui_prop_overflow_y].unit == kui_unit_keyword && v[kui_prop_overflow_y].keyword == kui_keyword_scroll;
     const kvg_bool hx = sx || (v[kui_prop_overflow_x].unit == kui_unit_keyword && v[kui_prop_overflow_x].keyword == kui_keyword_hidden);
@@ -2206,6 +2407,13 @@ static void kui__release(kui * const ui, kui__element * const e)
     kui__free(ui, e->placeholder);
     kui__free(ui, e->value);
     kui__free(ui, e->data);
+    if (e->grid != NULL)
+    {
+        kui__free(ui, e->grid->columns);
+        kui__free(ui, e->grid->rows);
+        kui__free(ui, e->grid->g.sizes);
+        kui__free(ui, e->grid);
+    }
     kui__free(ui, e->carets);
     kui__free(ui, e->lines);
     kui__free(ui, e->breaks);
@@ -4392,6 +4600,21 @@ static kui_result kui__prepare(kui * const ui)
         if (p->first != NULL) { p = p->first; continue; }
         while (p != NULL && p != root && p->next == NULL) p = p->parent;
         p = p != NULL && p != root ? p->next : NULL;
+    }
+    // grids' sizes: room for their columns and as many rows as their
+    // children could take
+    for (kui__element * p = root; p != NULL; p = kui__next(root, p, kvg_true))
+    {
+        if (p->grid == NULL || p->node.grid == NULL) continue;
+        layz_grid * const g = &p->grid->g;
+        kvg_u32 need = (g->columns_n > 0u ? g->columns_n : 1u) + g->rows_n + 1u;
+        for (const layz_node * c = p->node.first_child; c != NULL; c = c->next)
+        {
+            need += c->row_span > 1u ? c->row_span : 1u;
+            if (c->row > 0u) need += c->row;
+        }
+        if (!kui__grow(ui, (void **)&g->sizes, &p->grid->sizes_cap, need, sizeof(layz_track_size))) return kui_alloc;
+        g->sizes_cap = p->grid->sizes_cap;
     }
     return kui_ok;
 }
