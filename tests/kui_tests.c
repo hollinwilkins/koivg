@@ -1795,6 +1795,188 @@ static void test_layout_finish(void)
     TEST_ASSERT_EQUAL_FLOAT(30.0f, kui_bounds(ui, half).max.x - kui_bounds(ui, half).min.x);
 }
 
+/* ---- text selection ---- */
+
+static void mouse(const float x, const float y, const layz_button buttons)
+{
+    const layz_input in = { .mouse = { x, y }, .buttons = buttons };
+    update(&in);
+}
+
+// a press, a drag to another, a release
+static void drag_mouse(const float x0, const float y0, const float x1, const float y1)
+{
+    mouse(x0, y0, 0);
+    mouse(x0, y0, layz_button_left);
+    mouse(0.5f * (x0 + x1), 0.5f * (y0 + y1), layz_button_left);
+    mouse(x1, y1, layz_button_left);
+    mouse(x1, y1, 0);
+}
+
+static void click_mouse(const float x, const float y, const int times)
+{
+    for (int i = 0; i < times; i++)
+    {
+        mouse(x, y, layz_button_left);
+        mouse(x, y, 0);
+    }
+}
+
+static const char * selected(void)
+{
+    static char text[256];
+    const kvg_size n = kui_selected_text(ui, text, sizeof(text));
+    TEST_ASSERT_TRUE(n < sizeof(text));
+    return text;
+}
+
+// a codepoint's left in a text (monospace: as wide as each other)
+static float x_at(const kui_el el, const kvg_u32 i)
+{
+    const kui__element * const e = kui__get(ui, el);
+    return kui_bounds(ui, el).min.x + e->natural * (float)i / (float)kui__utf8_count(e->text);
+}
+
+static float mid_y(const kui_el el)
+{
+    const layz_bounds b = kui_bounds(ui, el);
+    return 0.5f * (b.min.y + b.max.y);
+}
+
+// texts selected by the mouse, from one to another in the tree's order,
+// copied; a press ends it; two clicks a word, three a line
+static void test_text_selection(void)
+{
+    kvg_api * const api = start_shaping();
+    kui_set_style(ui, kui_root(ui), "flex-direction: column; align-items: start");
+    const kui_el a = add(kui_root(ui), "text", NULL), b = add(kui_root(ui), "text", NULL);
+    kui_set_text(ui, a, "hello world");
+    kui_set_text(ui, b, "second line");
+    update(NULL);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_selected_text(ui, NULL, 0));
+    drag_mouse(x_at(a, 0) + 1.0f, mid_y(a), x_at(b, 6) + 1.0f, mid_y(b));
+    TEST_ASSERT_EQUAL_STRING("hello world\nsecond", selected());
+    kvg_u32 lo, hi;
+    kui_selection(ui, a, &lo, &hi);
+    TEST_ASSERT_EQUAL_UINT32(0u, lo);
+    TEST_ASSERT_EQUAL_UINT32(11u, hi);
+    kui_selection(ui, b, &lo, &hi);
+    TEST_ASSERT_EQUAL_UINT32(0u, lo);
+    TEST_ASSERT_EQUAL_UINT32(6u, hi);
+    const layz_key copy[] = { key_of(KUI_KEY_C, KUI_MOD_SUPER) };
+    type_keys(copy, 1);
+    TEST_ASSERT_EQUAL_STRING("hello world\nsecond", ui->clipboard);
+    // backwards: the same, in the tree's order
+    drag_mouse(x_at(b, 6) + 1.0f, mid_y(b), x_at(a, 6) + 1.0f, mid_y(a));
+    TEST_ASSERT_EQUAL_STRING("world\nsecond", selected());
+    // past the texts' ends: to b's end
+    drag_mouse(x_at(a, 6) + 1.0f, mid_y(a), 390.0f, 290.0f);
+    TEST_ASSERT_EQUAL_STRING("world\nsecond line", selected());
+    // a press: none
+    click_mouse(x_at(a, 2), mid_y(a), 1);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_selected_text(ui, NULL, 0));
+    // a word, a line
+    update(NULL);
+    for (int i = 0; i < 30; i++) step(1.0f / 60.0f);
+    click_mouse(x_at(a, 8), mid_y(a), 2);
+    TEST_ASSERT_EQUAL_STRING("world", selected());
+    for (int i = 0; i < 30; i++) step(1.0f / 60.0f);
+    click_mouse(x_at(b, 2), mid_y(b), 3);
+    TEST_ASSERT_EQUAL_STRING("second line", selected());
+    // all of them (the focus in no input)
+    const layz_key all[] = { key_of(KUI_KEY_A, KUI_MOD_CONTROL) };
+    type_keys(all, 1);
+    TEST_ASSERT_EQUAL_STRING("hello world\nsecond line", selected());
+    // drawn: its rects (the hash changed by it)
+    const kvg_u64 with = kui_draw_hash(ui);
+    draw_frame(api);
+    kui_select(ui, a, 0, 0);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_selected_text(ui, NULL, 0));
+    TEST_ASSERT_TRUE(with != kui_draw_hash(ui));
+    draw_frame(api);
+    // set by the app: a text's part
+    kui_select(ui, b, 7, 2);
+    TEST_ASSERT_EQUAL_STRING("cond ", selected());
+    kui_selection(ui, b, &lo, &hi);
+    TEST_ASSERT_EQUAL_UINT32(2u, lo);
+    TEST_ASSERT_EQUAL_UINT32(7u, hi);
+    stop_shaping(api);
+}
+
+// not selectable: a button's text (user-select: none in kui's sheet), a
+// text of user-select: none (left out between others), a draggable's; a
+// rich text's spans as one
+static void test_text_selection_where(void)
+{
+    kvg_api * const api = start_shaping();
+    kui_add_rules(ui, ".off { user-select: none; } .knob { width: 200px; height: 30px; }");
+    kui_set_style(ui, kui_root(ui), "flex-direction: column; align-items: start");
+    kui_el button = 0, a = 0, rich = 0, knob = 0;
+    for (int frame = 0; frame < 2; frame++)
+    {
+        kui_begin(ui, 0);
+        button = kui_open(ui, "button", "button", NULL);
+        kui_text(ui, "label", NULL, "Press");
+        kui_close(ui);
+        a = kui_text(ui, "a", NULL, "first");
+        kui_text(ui, "off", "off", "skipped");
+        rich = kui_open(ui, "text", "rich", NULL);
+        kui_span(ui, NULL, NULL, NULL, "Hello ");
+        kui_span(ui, "b", NULL, NULL, "world");
+        kui_close(ui);
+        knob = kui_open(ui, "box", "knob", "knob");
+        kui_draggable(ui, kvg_true);
+        kui_text(ui, "grip", NULL, "drag me");
+        kui_close(ui);
+        kui_end(ui);
+        update(NULL);
+    }
+    const layz_bounds bb = kui_bounds(ui, button);
+    drag_mouse(bb.min.x + 4.0f, mid_y(button), x_at(a, 3), mid_y(a));
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_selected_text(ui, NULL, 0));
+    const layz_bounds kb = kui_bounds(ui, knob);
+    drag_mouse(kb.min.x + 4.0f, 0.5f * (kb.min.y + kb.max.y), x_at(a, 3), mid_y(a));
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_selected_text(ui, NULL, 0));
+    TEST_ASSERT_TRUE((kui__get(ui, knob)->happened & 1u << layz_event_drag) != 0u);
+    // a painter's element: the app's drag
+    kui_el canvas = add(kui_root(ui), "canvas", NULL);
+    kui_set_style(ui, canvas, "width: 100px; height: 40px");
+    kui_set_attr(ui, canvas, "paint", "chart");
+    update(NULL);
+    const layz_bounds cb = kui_bounds(ui, canvas);
+    drag_mouse(cb.min.x + 4.0f, cb.min.y + 4.0f, x_at(a, 3), mid_y(a));
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_selected_text(ui, NULL, 0));
+    // from a, over the one of none, into the rich text
+    const layz_bounds rb = kui_bounds(ui, rich);
+    drag_mouse(x_at(a, 0) + 1.0f, mid_y(a), rb.max.x - 1.0f, mid_y(rich));
+    TEST_ASSERT_EQUAL_STRING("first\nHello world", selected());
+    const layz_key all[] = { key_of(KUI_KEY_A, KUI_MOD_SUPER) };
+    type_keys(all, 1);
+    TEST_ASSERT_EQUAL_STRING("first\nHello world", selected());
+    draw_frame(api);
+    stop_shaping(api);
+}
+
+// a centered text's carets where its glyphs are: from its line's start
+static void test_text_selection_aligned(void)
+{
+    kvg_api * const api = start_shaping();
+    kui_set_style(ui, kui_root(ui), "flex-direction: column; align-items: start");
+    const kui_el el = add(kui_root(ui), "text", NULL);
+    kui_set_style(ui, el, "width: 300px; text-align: center");
+    kui_set_text(ui, el, "abcd");
+    update(NULL);
+    kui__element * const e = kui__get(ui, el);
+    TEST_ASSERT_NOT_NULL(kui__carets(ui, e));
+    const float start = 0.5f * (300.0f - e->natural);
+    TEST_ASSERT_FLOAT_WITHIN(1.0f, start, e->carets[0].x);
+    TEST_ASSERT_FLOAT_WITHIN(1.0f, start + 0.5f * e->natural, e->carets[2].x);
+    // a press beside it: its start; after its middle, there
+    drag_mouse(5.0f, mid_y(el), start + 0.5f * e->natural + 1.0f, mid_y(el));
+    TEST_ASSERT_EQUAL_STRING("ab", selected());
+    stop_shaping(api);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1847,5 +2029,8 @@ int main(void)
     RUN_TEST(test_areas_and_baseline);
     RUN_TEST(test_auto_fill);
     RUN_TEST(test_layout_finish);
+    RUN_TEST(test_text_selection);
+    RUN_TEST(test_text_selection_where);
+    RUN_TEST(test_text_selection_aligned);
     return UNITY_END();
 }
