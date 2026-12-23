@@ -1702,6 +1702,51 @@ static void test_layout_batch(void)
     TEST_ASSERT_TRUE(kui__get(ui, g)->grid->g.dense);
 }
 
+static void test_areas_and_baseline(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".page { display: grid; width: 100px; grid-template-columns: 30px 1fr; grid-auto-rows: 10px;"
+        "  grid-template-areas: \"head head\" \"side main\" \"side foot\"; }"
+        ".head { grid-area: head; } .side { grid-area: side; } .main { grid-area: main; } .foot { grid-area: foot; }"
+        ".at { grid-area: 1 / 2 / 2 / 3; }"));
+    const kui_el page = add(kui_root(ui), "box", "page");
+    // (in reverse: the areas place them)
+    const kui_el foot = add(page, "box", "foot");
+    const kui_el main = add(page, "box", "main");
+    const kui_el side = add(page, "box", "side");
+    const kui_el head = add(page, "box", "head");
+    update(NULL);
+    const layz_bounds h = kui_bounds(ui, head), sd = kui_bounds(ui, side), m = kui_bounds(ui, main), f = kui_bounds(ui, foot);
+    TEST_ASSERT_EQUAL_FLOAT(100.0f, h.max.x - h.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, h.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, sd.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(20.0f, sd.max.y - sd.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, m.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, m.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(20.0f, f.min.y);
+    kui_set_attr(ui, head, "class", "at");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, kui_bounds(ui, head).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui_bounds(ui, head).min.y);
+
+    // baseline: texts of two sizes, their first baselines lined up
+    kvg_api * const api = start_shaping();
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".line { align-items: baseline; } .small { font-size: 10px; } .big { font-size: 30px; padding-top: 4px; }"));
+    const kui_el line = add(kui_root(ui), "box", "line");
+    const kui_el small = add(line, "text", "small");
+    const kui_el big = add(line, "text", "big");
+    kui_set_text(ui, small, "small");
+    kui_set_text(ui, big, "Big");
+    update(NULL);
+    const kui__element * const se = kui__get(ui, small), * const be = kui__get(ui, big);
+    const float sb = kui_bounds(ui, small).min.y + scripz_text_get_line(se->shaped, 0)->y;
+    const float bb = kui_bounds(ui, big).min.y + 4.0f + scripz_text_get_line(be->shaped, 0)->y;
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, bb, sb);
+    TEST_ASSERT_TRUE(kui_bounds(ui, small).min.y > 10.0f);
+    stop_shaping(api);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1751,5 +1796,6 @@ int main(void)
     RUN_TEST(test_grid);
     RUN_TEST(test_align_stretch);
     RUN_TEST(test_layout_batch);
+    RUN_TEST(test_areas_and_baseline);
     return UNITY_END();
 }
