@@ -343,6 +343,13 @@ KUIJS_EXPORT int kuijs_changed(const kuijs * js, const char * name, const char *
 // it was), its text kuijs_last_error's.
 KUIJS_EXPORT kuijs_result kuijs_set_data(kuijs * js, const char * json, size_t len);
 
+// an app by its name (a runner's argument, as kuiapp's: chart, chart.jsx or chart.json):
+// *app name, or name.jsx when name's neither a .jsx nor a file (name.json:
+// its data, too); *data, unless given (not NULL), its name's .json beside
+// it when there's one. What's made goes in app_buf and data_buf (cap bytes
+// each); names too long are left as given.
+KUIJS_EXPORT void kuijs_find_app(const char * name, const char ** app, const char ** data, char * app_buf, char * data_buf, size_t cap);
+
 // the last error's text (a script's exception with its stack)
 KUIJS_EXPORT const char * kuijs_last_error(const kuijs * js);
 // its JS context (more modules of the app's own)
@@ -3705,6 +3712,36 @@ static kuijs_result kuijs__apply_data(kuijs * const js, const char * const json,
     JS_SetPropertyStr(js->ctx, global, "__kuiData", v);
     JS_FreeValue(js->ctx, global);
     return kuijs_ok;
+}
+
+static int kuijs__exists(const char * const path)
+{
+    FILE * const f = fopen(path, "rb");
+    if (f != NULL) fclose(f);
+    return f != NULL;
+}
+
+KUIJS_EXPORT void kuijs_find_app(const char * const name, const char ** const app, const char ** const data, char * const app_buf,
+    char * const data_buf, const size_t cap)
+{
+    *app = name;
+    const size_t n = strlen(name);
+    const int jsx = n >= 4 && strcmp(name + n - 4, ".jsx") == 0;
+    const int json = n >= 5 && strcmp(name + n - 5, ".json") == 0;
+    // (its name: less .jsx or .json)
+    const size_t stem = jsx ? n - 4 : json ? n - 5 : n;
+    if (stem + 6 > cap) return;
+    if (json && *data == NULL) *data = name;
+    if (!jsx && (json || !kuijs__exists(name)))
+    {
+        memcpy(app_buf, name, stem);
+        memcpy(app_buf + stem, ".jsx", 5);
+        *app = app_buf;
+    }
+    if (*data != NULL) return;
+    memcpy(data_buf, name, stem);
+    memcpy(data_buf + stem, ".json", 6);
+    if (kuijs__exists(data_buf)) *data = data_buf;
 }
 
 KUIJS_EXPORT kuijs_result kuijs_set_data(kuijs * const js, const char * const json, const size_t len)

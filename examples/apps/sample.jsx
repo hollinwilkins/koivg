@@ -1,5 +1,5 @@
 // A sample: a dashboard drawn from its data (sample.json, or any JSON of
-// the same shape: kuiapp sample.jsx --data yours.json, or kui-run). Edit the
+// the same shape: kuiapp sample --data yours.json). Edit the
 // JSON while it runs: its colors, title and cards change.
 import { mount, useData } from "kui";
 

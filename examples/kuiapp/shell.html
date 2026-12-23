@@ -18,11 +18,12 @@
 <div id="canvas-container"><canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas></div>
 <div id="status"></div>
 <script>
-  // kuiapp's arguments from the URL: ?app=chart&backend=webgpu&data=chart
-  // (an app or data by name: /apps/<name>.jsx, /apps/<name>.json)
+  // kuiapp's arguments from the URL: ?app=chart&backend=webgpu (an app by
+  // name: /apps/<name>.jsx, its data /apps/<name>.json when there's one;
+  // &data=other for another's)
   var q = new URLSearchParams(location.search), args = [];
   var app = q.get('app') || 'gallery';
-  args.push(app.indexOf('/') >= 0 ? app : '/apps/' + app + (app.endsWith('.jsx') ? '' : '.jsx'));
+  args.push(app.indexOf('/') >= 0 ? app : '/apps/' + app);
   if (q.get('backend')) args.push('--backend', q.get('backend'));
   if (q.get('data')) { var d = q.get('data'); args.push('--data', d.indexOf('/') >= 0 ? d : '/apps/' + d + (d.endsWith('.json') ? '' : '.json')); }
   var status = document.getElementById('status');

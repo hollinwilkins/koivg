@@ -3,10 +3,12 @@
 // render thread: the main thread only waits for the window's events, so it
 // keeps drawing while the window's live resized.
 //
-//     kuiapp app.jsx [--data state.json] [--css style.css]... [--font file.ttf]...
+//     kuiapp app[.jsx] [--data state.json] [--css style.css]... [--font file.ttf]...
 //         [--backend metal|webgpu|vulkan|gl|cpu] [--size WxH] [--title text] [--shot file.png [--frames N]]
 //
-// Saved, the app's loaded again; its data (a JSON file: useData() in the
+// The app by its name: app.jsx (app, app.jsx or app.json given), its data
+// app.json beside it, if there's one (--data: another). Saved, the app's
+// loaded again; its data (a JSON file: useData() in the
 // app) read again. --css: rules added before the app runs (read once).
 // --font: fonts added (Open Sans is there, the default family). --shot: N
 // frames (90), then the window's frame written as a PNG, and out. The
@@ -392,7 +394,7 @@ static void * render(void * const arg)
 
 static int usage(void)
 {
-    fprintf(stderr, "usage: kuiapp app.jsx [--data state.json] [--css style.css]... [--font file.ttf]... "
+    fprintf(stderr, "usage: kuiapp app[.jsx] [--data state.json] [--css style.css]... [--font file.ttf]... "
         "[--backend metal|webgpu|vulkan|gl|cpu] [--size WxH] [--title text] [--shot file.png [--frames N]]\n");
     return 2;
 }
@@ -426,6 +428,8 @@ int main(int argc, char ** argv)
         else a.path = argv[i];
     }
     if (a.path == NULL) return usage();
+    static char app_buf[1024], data_buf[1024];
+    kuijs_find_app(a.path, &a.path, &a.data, app_buf, data_buf, sizeof(app_buf));
 
     if (!glfwInit())
     {

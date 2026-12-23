@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "unity.h"
 #include "unity_internals.h"
@@ -479,6 +480,48 @@ static void test_js_hover_stands(void)
     kvg_api_deinit_alloc(api, &mems_system_allocator);
 }
 
+// an app by its name: name.jsx, and name.json beside it when there's one
+static void test_find_app(void)
+{
+    char dir[] = "/tmp/kuijs-find-XXXXXX";
+    TEST_ASSERT_NOT_NULL(mkdtemp(dir));
+    char chart[256], chart_jsx[256], chart_json[256], bare[256], bare_jsx[256], other[256];
+    snprintf(chart, sizeof(chart), "%s/chart", dir);
+    snprintf(chart_jsx, sizeof(chart_jsx), "%s/chart.jsx", dir);
+    snprintf(chart_json, sizeof(chart_json), "%s/chart.json", dir);
+    snprintf(bare, sizeof(bare), "%s/bare", dir);
+    snprintf(bare_jsx, sizeof(bare_jsx), "%s/bare.jsx", dir);
+    snprintf(other, sizeof(other), "%s/other.json", dir);
+    const char * const made[] = { chart_jsx, chart_json, bare_jsx };
+    for (int i = 0; i < 3; i++) { FILE * const f = fopen(made[i], "wb"); TEST_ASSERT_NOT_NULL(f); fclose(f); }
+    char app_buf[256], data_buf[256];
+    const char * app, * data;
+    // its name, its .jsx or its .json: the .jsx, the .json its data
+    const char * const names[] = { chart, chart_jsx, chart_json };
+    for (int i = 0; i < 3; i++)
+    {
+        data = NULL;
+        kuijs_find_app(names[i], &app, &data, app_buf, data_buf, sizeof(app_buf));
+        TEST_ASSERT_EQUAL_STRING(chart_jsx, app);
+        TEST_ASSERT_EQUAL_STRING(chart_json, data);
+    }
+    // no .json beside it: no data; data given: kept
+    data = NULL;
+    kuijs_find_app(bare, &app, &data, app_buf, data_buf, sizeof(app_buf));
+    TEST_ASSERT_EQUAL_STRING(bare_jsx, app);
+    TEST_ASSERT_NULL(data);
+    data = other;
+    kuijs_find_app(chart, &app, &data, app_buf, data_buf, sizeof(app_buf));
+    TEST_ASSERT_EQUAL_STRING(chart_jsx, app);
+    TEST_ASSERT_EQUAL_STRING(other, data);
+    // too long for the buffers: as given
+    data = NULL;
+    kuijs_find_app(chart_json, &app, &data, app_buf, data_buf, 4);
+    TEST_ASSERT_EQUAL_STRING(chart_json, app);
+    for (int i = 0; i < 3; i++) remove(made[i]);
+    rmdir(dir);
+}
+
 static void test_data(void)
 {
     const char * const json = "{\"title\": \"one\", \"n\": 2}";
@@ -867,6 +910,7 @@ int main(void)
     RUN_TEST(test_js_painters);
     RUN_TEST(test_js_hits);
     RUN_TEST(test_js_hover_stands);
+    RUN_TEST(test_find_app);
     RUN_TEST(test_stack_overflow);
 #ifndef KUIJS_NO_FFI
 #   ifndef KUIJS_FFI_ADAPTERS_ONLY
