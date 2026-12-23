@@ -492,6 +492,12 @@ globalThis.__kuiPaint = function paint() {
   if (error !== null) throw error;
 };
 
+// the host's data (kuijs_set_data's JSON, parsed; null: none): read as it
+// renders, so new data shows at the next frame
+export function useData() {
+  return globalThis.__kuiData === undefined ? null : globalThis.__kuiData;
+}
+
 export const bounds = N.bounds;
 // style rules (kui's CSS-like text)
 export const addRules = N.addRules;

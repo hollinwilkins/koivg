@@ -1,5 +1,6 @@
 # kui in raylib (kui_raylib.h), and its example: kui-raylib, a raylib scene
-# with a kui panel over it (JSX, or C's immediate API: --immediate). Uses an
+# with a kui panel over it (JSX, or C's immediate API: --immediate); and
+# kui-run, any JSX app with JSON data. Uses an
 # installed raylib (find_package), else fetches raylib 5.5.
 
 find_package(raylib 5.5 CONFIG QUIET)
@@ -26,3 +27,10 @@ target_compile_definitions(kui-raylib PRIVATE
   KUI_RAYLIB_APP="${CMAKE_CURRENT_SOURCE_DIR}/example/app.jsx"
   KUI_RAYLIB_STYLE="${CMAKE_CURRENT_SOURCE_DIR}/example/style.css"
   KUI_RAYLIB_FONT="${PROJECT_SOURCE_DIR}/tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf")
+
+# kui-run: any kui JSX app in a window, with a JSON file of data for it
+# (hosts/raylib/run/main.c's header says how)
+add_executable(kui-run run/main.c)
+target_link_libraries(kui-run PRIVATE koivg_headers kui_raylib kuijs_deps)
+target_compile_definitions(kui-run PRIVATE
+  KUI_RUN_FONT="${PROJECT_SOURCE_DIR}/tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf")

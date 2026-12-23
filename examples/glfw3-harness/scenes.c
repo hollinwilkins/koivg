@@ -1275,6 +1275,7 @@ const harness_scene harness_scenes[] = {
     { "kui-immediate", "the kui demo made each frame with kui's immediate API (the same picture; interactive in a window)", scene_kui_immediate },
     { "kui-js", "the kui demo as JSX components run by kuijs.h (QuickJS); in a window, kui_demo.jsx reloads when saved", scene_kui_js },
     { "kui-form", "kui's text inputs in a JSX form (kui_form.jsx): typing, selection, the clipboard, Enter; reloads when saved", scene_kui_form },
+    { "kui-layout", "kui's layout, a gallery (kui_layout.jsx): flex weights, spreads, order, wrap, baseline, grid tracks, spans, areas, auto-fill and auto-fit, dense; reloads when saved", scene_kui_layout },
 };
 
 const int harness_scenes_n = (int)(sizeof(harness_scenes) / sizeof(harness_scenes[0]));

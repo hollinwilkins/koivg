@@ -62,6 +62,7 @@ extern const char kui_demo_sheet[];
 void scene_kui_js(float t);
 // text inputs in a JSX form (kui_form.jsx)
 void scene_kui_form(float t);
+void scene_kui_layout(float t);
 
 const harness_scene * harness_find_scene(const char * name);
 

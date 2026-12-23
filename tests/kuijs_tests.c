@@ -439,6 +439,32 @@ static void test_js_hits(void)
     kvg_api_deinit_alloc(api, &mems_system_allocator);
 }
 
+static void test_data(void)
+{
+    const char * const json = "{\"title\": \"one\", \"n\": 2}";
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_set_data(js, json, strlen(json)));
+    load(
+        "import { mount, useData } from 'kui';\n"
+        "function App() { const d = useData(); return <text id='t'>{d === null ? 'none' : `${d.title} ${d.n}`}</text>; }\n"
+        "mount(<App />);\n");
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("one 2", text_of("t"));
+    const char * const two = "{\"title\": \"two\", \"n\": 3}";
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_set_data(js, two, strlen(two)));
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("two 3", text_of("t"));
+    // kept across a reload; bad JSON: an error, the data as it was
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_reload(js));
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("two 3", text_of("t"));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_error, kuijs_set_data(js, "{nope", 5));
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("two 3", text_of("t"));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_set_data(js, NULL, 0));
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("none", text_of("t"));
+}
+
 typedef struct host_scene
 {
     float spin;
@@ -782,6 +808,7 @@ int main(void)
     RUN_TEST(test_textarea);
     RUN_TEST(test_rich_text);
     RUN_TEST(test_canvas);
+    RUN_TEST(test_data);
     RUN_TEST(test_js_painters);
     RUN_TEST(test_js_hits);
     RUN_TEST(test_stack_overflow);

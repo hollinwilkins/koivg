@@ -338,6 +338,11 @@ KUIJS_EXPORT kuijs_result kuijs_bind(kuijs * js, const char * name, void * state
 // whether the last kuijs_frame changed name's field (NULL: any of them)
 KUIJS_EXPORT int kuijs_changed(const kuijs * js, const char * name, const char * field);
 
+// data for the app (JSON's text, len bytes): its useData()'s, parsed (kept
+// across kuijs_reload; NULL: none). A JSON error: kuijs_error (the data as
+// it was), its text kuijs_last_error's.
+KUIJS_EXPORT kuijs_result kuijs_set_data(kuijs * js, const char * json, size_t len);
+
 // the last error's text (a script's exception with its stack)
 KUIJS_EXPORT const char * kuijs_last_error(const kuijs * js);
 // its JS context (more modules of the app's own)
@@ -1361,6 +1366,12 @@ static const char kuijs__runtime_js[] =
     "  if (error !== null) throw error;\n"
     "};\n"
     "\n"
+    "// the host's data (kuijs_set_data's JSON, parsed; null: none): read as it\n"
+    "// renders, so new data shows at the next frame\n"
+    "export function useData() {\n"
+    "  return globalThis.__kuiData === undefined ? null : globalThis.__kuiData;\n"
+    "}\n"
+    "\n"
     "export const bounds = N.bounds;\n"
     "// style rules (kui's CSS-like text)\n"
     "export const addRules = N.addRules;\n"
@@ -1540,6 +1551,9 @@ struct kuijs
     size_t bindings_n, bindings_cap;
     // koivg's module, and canvases JS paints: their recordings (drawn,
     // and the next), and the frame each was last rendered in
+    // the app's data (kuijs_set_data's JSON)
+    char * data;
+    size_t data_len;
     kvgjs * kvg;
     struct kuijs__canvas * canvases;
     size_t canvases_n, canvases_cap;
@@ -3538,6 +3552,7 @@ KUIJS_EXPORT void kuijs_deinit(kuijs * const js)
     free(js->bindings);
     free(js->entry);
     free(js->entry_source);
+    free(js->data);
     free(js->error);
     free(js);
 }
@@ -3617,12 +3632,52 @@ KUIJS_EXPORT kuijs_result kuijs_load_source(kuijs * const js, const char * const
     return kuijs__run(js, name, source, strlen(source));
 }
 
+// the app's data into its context (globalThis.__kuiData: useData's)
+static kuijs_result kuijs__apply_data(kuijs * const js, const char * const json, const size_t len)
+{
+    JSValue v = JS_NULL;
+    if (json != NULL)
+    {
+        // (JS_ParseJSON wants its text 0-ended)
+        char * const text = (char *)malloc(len + 1);
+        if (text == NULL) return kuijs_alloc;
+        memcpy(text, json, len);
+        text[len] = '\0';
+        v = JS_ParseJSON(js->ctx, text, len, "<data>");
+        free(text);
+        if (JS_IsException(v))
+        {
+            kuijs__exception(js);
+            return kuijs_error;
+        }
+    }
+    JSValue global = JS_GetGlobalObject(js->ctx);
+    JS_SetPropertyStr(js->ctx, global, "__kuiData", v);
+    JS_FreeValue(js->ctx, global);
+    return kuijs_ok;
+}
+
+KUIJS_EXPORT kuijs_result kuijs_set_data(kuijs * const js, const char * const json, const size_t len)
+{
+    if (js == NULL || js->ctx == NULL) return kuijs_error;
+    const kuijs_result r = kuijs__apply_data(js, json, len);
+    if (r != kuijs_ok) return r;
+    char * const copy = json != NULL ? (char *)malloc(len + 1) : NULL;
+    if (json != NULL && copy == NULL) return kuijs_alloc;
+    if (copy != NULL) memcpy(copy, json, len), copy[len] = '\0';
+    free(js->data);
+    js->data = copy;
+    js->data_len = len;
+    return kuijs_ok;
+}
+
 KUIJS_EXPORT kuijs_result kuijs_reload(kuijs * const js)
 {
     if (js == NULL || js->entry == NULL) return kuijs_error;
     kuijs__stop(js);
     const kuijs_result r = kuijs__start(js);
     if (r != kuijs_ok) return r;
+    if (js->data != NULL && kuijs__apply_data(js, js->data, js->data_len) != kuijs_ok) return kuijs_error;
     return js->entry_source != NULL ? kuijs_load_source(js, js->entry, js->entry_source) : kuijs_load(js, js->entry);
 }
 

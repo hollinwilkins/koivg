@@ -1,0 +1,11 @@
+{
+  "title": "Render farm",
+  "theme": { "background": "#14171f", "card": "#1f2430", "ink": "#e8ebf2", "muted": "#9aa3b5", "accent": "#8fb4ff" },
+  "cards": [
+    { "label": "Frames rendered", "value": 1824 },
+    { "label": "Queue", "value": 37, "color": "#e0773c" },
+    { "label": "Nodes up", "value": "12 / 14", "color": "#2aa39a" },
+    { "label": "Average frame", "value": "4.2 s" },
+    { "label": "Errors", "value": 2, "color": "#e05a4f" }
+  ]
+}
