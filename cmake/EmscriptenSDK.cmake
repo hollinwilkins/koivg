@@ -2,7 +2,8 @@
 # KOIVG_EMSDK_VERSION installed and activated, then Emscripten's toolchain.
 # (Also read in try_compile's projects: the first configure's dir kept.)
 if (NOT DEFINED KOIVG_EMSDK_VERSION)
-  set(KOIVG_EMSDK_VERSION "6.0.3" CACHE STRING "EMSDK version")
+  # (koicc's: the emdawnwebgpu its koi.h is written for)
+  set(KOIVG_EMSDK_VERSION "7.0.4" CACHE STRING "EMSDK version")
 endif()
 if (NOT DEFINED KOIVG_EMSDK_DIR)
   set(KOIVG_EMSDK_DIR "${CMAKE_BINARY_DIR}/.emsdk" CACHE PATH "Where emsdk is installed")

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no">
+<title>kuiapp</title>
+<style>
+  /* (as scriblz's page: the canvas sized by GLFW to follow its container,
+     which fills the page; nothing else to scroll or outline) */
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #ffffff; }
+  #canvas-container { width: 100vw; height: 100vh; margin: 0; padding: 0; }
+  #canvas { display: block; margin: 0; padding: 0; }
+  #canvas:focus { outline: none; }
+  #status { position: fixed; left: 12px; bottom: 8px; font: 12px system-ui, sans-serif; color: #5b6270; }
+</style>
+</head>
+<body>
+<div id="canvas-container"><canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas></div>
+<div id="status"></div>
+<script>
+  // kuiapp's arguments from the URL: ?app=chart&backend=webgpu&data=chart
+  // (an app or data by name: /apps/<name>.jsx, /apps/<name>.json)
+  var q = new URLSearchParams(location.search), args = [];
+  var app = q.get('app') || 'gallery';
+  args.push(app.indexOf('/') >= 0 ? app : '/apps/' + app + (app.endsWith('.jsx') ? '' : '.jsx'));
+  if (q.get('backend')) args.push('--backend', q.get('backend'));
+  if (q.get('data')) { var d = q.get('data'); args.push('--data', d.indexOf('/') >= 0 ? d : '/apps/' + d + (d.endsWith('.json') ? '' : '.json')); }
+  var status = document.getElementById('status');
+  var Module = {
+    arguments: args,
+    canvas: document.getElementById('canvas'),
+    print: function (t) { console.log(t); },
+    printErr: function (t) { console.error(t); status.textContent = t; },
+    setStatus: function (t) { status.textContent = t; },
+  };
+  window.onerror = function (message) { status.textContent = message; };
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>

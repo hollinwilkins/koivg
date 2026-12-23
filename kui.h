@@ -5129,6 +5129,13 @@ static void kui__fill_rounded(const layz_bounds b, const float * const r, const 
 {
     if (!(c.c[3] > 0.0f) || !(b.max.x > b.min.x) || !(b.max.y > b.min.y)) return;
     kvg_set_fill_color(c);
+    // (square: an exact rect; a blur's edge, half covered, would let what's
+    // behind show through its last pixels)
+    if (!(r[0] > 0.0f) && !(r[1] > 0.0f) && !(r[2] > 0.0f) && !(r[3] > 0.0f))
+    {
+        kvg_draw_rect(b.min.x, b.min.y, b.max.x - b.min.x, b.max.y - b.min.y);
+        return;
+    }
     kvg_draw_blur(&(kvg_blur){ .rect = kui__kvg_bounds(b, 0.0f), .radii = { r[0], r[1], r[2], r[3] }, .stddev = KUI__EDGE });
 }
 

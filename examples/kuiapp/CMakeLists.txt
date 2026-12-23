@@ -1,0 +1,62 @@
+# kuiapp: any kui JSX app in a window (Metal, WebGPU, Vulkan, GL, the CPU;
+# examples/present), or, built for the web (the wasm presets), in a page: kuiapp.html, the app, backend and data from its URL
+# (?app=chart&backend=webgpu|gl|cpu&data=chart).
+
+set(KVG_PRESENT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../present")
+set(KVG_PRESENT_SOURCES "${KVG_PRESENT_DIR}/kvg_present.c")
+
+if (EMSCRIPTEN)
+  add_executable(kuiapp main.c ${KVG_PRESENT_SOURCES})
+  set_target_properties(kuiapp PROPERTIES SUFFIX ".html")
+  target_include_directories(kuiapp PRIVATE "${KVG_PRESENT_DIR}")
+  target_link_libraries(kuiapp PRIVATE koivg_web kuijs_deps)
+  # GLFW (Emscripten's port: a canvas that fills the page), the fonts and
+  # apps in its files
+  target_compile_options(kuiapp PRIVATE "--use-port=contrib.glfw3")
+  target_link_options(kuiapp PRIVATE
+    "--use-port=contrib.glfw3"
+    # (scriblz's: koivg's arenas made up front, and deep frames)
+    "-sINITIAL_MEMORY=512MB"
+    "-sALLOW_MEMORY_GROWTH=1"
+    "-sMAXIMUM_MEMORY=4GB"
+    "-sSTACK_SIZE=16MB"
+    "-sENVIRONMENT=web"
+    "--shell-file=${CMAKE_CURRENT_SOURCE_DIR}/shell.html"
+    "--preload-file=${PROJECT_SOURCE_DIR}/tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf@/fonts/OpenSans.ttf"
+    "--preload-file=${PROJECT_SOURCE_DIR}/examples/glfw3-harness/kui_layout.jsx@/apps/gallery.jsx"
+    "--preload-file=${PROJECT_SOURCE_DIR}/hosts/raylib/run/scenes@/apps"
+    "--preload-file=${PROJECT_SOURCE_DIR}/hosts/raylib/run/sample.jsx@/apps/sample.jsx"
+    "--preload-file=${PROJECT_SOURCE_DIR}/hosts/raylib/run/sample.json@/apps/sample.json")
+  set_property(TARGET kuiapp APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shell.html")
+  target_compile_definitions(kuiapp PRIVATE KUIAPP_FONT="/fonts/OpenSans.ttf")
+  return()
+endif()
+
+if (NOT TARGET glfw)
+  find_package(glfw3 3.3 CONFIG QUIET)
+  if (NOT glfw3_FOUND)
+    include(FetchContent)
+    set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+    set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(glfw GIT_REPOSITORY https://github.com/glfw/glfw.git GIT_TAG 3.4 GIT_SHALLOW TRUE)
+    FetchContent_MakeAvailable(glfw)
+  endif()
+endif()
+if (NOT TARGET libpng)
+  include(LibPNG)
+endif()
+
+if (APPLE)
+  list(APPEND KVG_PRESENT_SOURCES "${KVG_PRESENT_DIR}/kvg_present_metal.m")
+endif()
+
+add_executable(kuiapp main.c ${KVG_PRESENT_SOURCES})
+target_include_directories(kuiapp PRIVATE "${KVG_PRESENT_DIR}")
+target_link_libraries(kuiapp PRIVATE koivg_headers glfw libpng kuijs_deps)
+if (APPLE)
+  target_link_libraries(kuiapp PRIVATE "-framework Cocoa" "-framework Metal" "-framework QuartzCore")
+endif()
+target_compile_definitions(kuiapp PRIVATE
+  KUIAPP_FONT="${PROJECT_SOURCE_DIR}/tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf")

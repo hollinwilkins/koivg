@@ -53,10 +53,15 @@
 // Scenes animate with t, the time in seconds: the clock when windowed,
 // frame / 60 when headless, so headless images are the same every run.
 //
-// The koi backend is koi's choice (KOI_BACKEND=metal, vulkan or webgpu
-// picks one). The window has a desktop OpenGL context; each frame the
-// texture is read back, uploaded and blitted to the window (scaled to its
-// framebuffer, 1024x1024 on a 2x display).
+// Headless, the koi backend is koi's choice (KOI_BACKEND=metal, vulkan or
+// webgpu picks one). Windowed, frames are drawn straight into the window
+// (examples/present: --backend metal|webgpu|vulkan|gl|cpu, else
+// KOI_BACKEND's, else Metal on macOS, WebGPU elsewhere; --cpu: cpu), on a
+// render thread while the main thread waits for the window's events, so it
+// keeps drawing while it's live resized (scriblz's way). The window's
+// resizable: the scene's square (HARNESS_SIZE) is the largest that fits its
+// framebuffer, centered. --out then writes the window's last frame, as
+// it's shown (8-bit sRGB).
 
 #define KOIVG_IMPLEMENTATION
 #define KVG_CPU_POOL
@@ -70,6 +75,9 @@
 #include "koivg.h"
 
 #include "scenes.h"
+#include "kvg_present.h"
+
+#include <pthread.h>
 
 #include <time.h>
 
@@ -87,60 +95,6 @@
 
 #define WINDOW_SIZE 512
 #define MAX_SCENES 64
-
-/************** desktop OpenGL (Metal, Vulkan, WebGPU) ****************/
-
-// the few OpenGL 3.2 functions the blit needs, from glfwGetProcAddress
-typedef unsigned int GLuint;
-typedef unsigned int GLenum;
-typedef int GLint;
-typedef int GLsizei;
-typedef unsigned int GLbitfield;
-
-enum
-{
-    GL_TEXTURE_2D = 0x0DE1,
-    GL_TEXTURE_MIN_FILTER = 0x2801,
-    GL_TEXTURE_MAG_FILTER = 0x2800,
-    GL_LINEAR = 0x2601,
-    GL_RGBA = 0x1908,
-    GL_RGBA8 = 0x8058,
-    GL_RGBA16F = 0x881A,
-    GL_UNSIGNED_BYTE = 0x1401,
-    GL_HALF_FLOAT = 0x140B,
-    GL_READ_FRAMEBUFFER = 0x8CA8,
-    GL_DRAW_FRAMEBUFFER = 0x8CA9,
-    GL_COLOR_ATTACHMENT0 = 0x8CE0,
-    GL_COLOR_BUFFER_BIT = 0x4000,
-    GL_UNPACK_ALIGNMENT = 0x0CF5,
-};
-
-static struct
-{
-    void (*GenTextures)(GLsizei, GLuint *);
-    void (*BindTexture)(GLenum, GLuint);
-    void (*TexParameteri)(GLenum, GLenum, GLint);
-    void (*TexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
-    void (*TexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *);
-    void (*PixelStorei)(GLenum, GLint);
-    void (*GenFramebuffers)(GLsizei, GLuint *);
-    void (*BindFramebuffer)(GLenum, GLuint);
-    void (*FramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
-    void (*BlitFramebuffer)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
-    void (*ClearColor)(float, float, float, float);
-    void (*Clear)(GLbitfield);
-} gl;
-
-static void gl_load(void ** const fn, const char * const name)
-{
-    *fn = (void *)glfwGetProcAddress(name);
-    if (*fn == NULL)
-    {
-        fprintf(stderr, "glfw3-harness: OpenGL has no %s\n", name);
-        exit(1);
-    }
-}
-#define GL_LOAD(name) gl_load((void **)&gl.name, "gl" #name)
 
 // the frame rendered on the CPU (--cpu)
 static kvg_bool harness_cpu;
@@ -188,58 +142,6 @@ static int read_target(void * const pixels, const kvg_bool half, const kvg_bool 
             else ((uint8_t *)pixels)[i] = (uint8_t)(v <= 0.0f ? 0.0f : v >= 1.0f ? 255.0f : v * 255.0f + 0.5f);
         }
     }
-    return 1;
-}
-
-typedef struct blitter
-{
-    GLuint texture;
-    GLuint framebuffer;
-    kvg_bool half;
-    void * pixels;
-} blitter;
-
-static void blitter_init(blitter * const b, const kvg_bool half)
-{
-    GL_LOAD(GenTextures), GL_LOAD(BindTexture), GL_LOAD(TexParameteri), GL_LOAD(TexImage2D);
-    GL_LOAD(TexSubImage2D), GL_LOAD(PixelStorei), GL_LOAD(GenFramebuffers), GL_LOAD(BindFramebuffer);
-    GL_LOAD(FramebufferTexture2D), GL_LOAD(BlitFramebuffer), GL_LOAD(ClearColor), GL_LOAD(Clear);
-
-    b->half = half;
-    b->pixels = malloc((size_t)HARNESS_SIZE * HARNESS_SIZE * (half ? 8u : 4u));
-    gl.GenTextures(1, &b->texture);
-    gl.BindTexture(GL_TEXTURE_2D, b->texture);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    gl.TexImage2D(
-        GL_TEXTURE_2D, 0, half ? GL_RGBA16F : GL_RGBA8, HARNESS_SIZE, HARNESS_SIZE, 0,
-        GL_RGBA, half ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE, NULL
-    );
-    gl.GenFramebuffers(1, &b->framebuffer);
-    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, b->framebuffer);
-    gl.FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, b->texture, 0);
-}
-
-// the target's row 0 is the image's top: uploaded as GL's row 0 (its
-// bottom), so the blit flips it
-static int blitter_present(blitter * const b, const int width, const int height)
-{
-    if (!read_target(b->pixels, b->half, kvg_false))
-    {
-        fprintf(stderr, "glfw3-harness: reading the target: %s\n", koi_get_error_string());
-        return 0;
-    }
-    gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    gl.BindTexture(GL_TEXTURE_2D, b->texture);
-    gl.TexSubImage2D(
-        GL_TEXTURE_2D, 0, 0, 0, HARNESS_SIZE, HARNESS_SIZE,
-        GL_RGBA, b->half ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE, b->pixels
-    );
-    gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-    gl.ClearColor(0, 0, 0, 1);
-    gl.Clear(GL_COLOR_BUFFER_BIT);
-    gl.BindFramebuffer(GL_READ_FRAMEBUFFER, b->framebuffer);
-    gl.BlitFramebuffer(0, 0, HARNESS_SIZE, HARNESS_SIZE, 0, height, width, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     return 1;
 }
 
@@ -361,7 +263,8 @@ static void usage(void)
         "usage: glfw3-harness [options] <scene>\n"
         "       glfw3-harness --headless [options] <scene>... | all\n"
         "       glfw3-harness --list\n"
-        "options: --frames N  --out DIR  --policy next-frame|rerun|none  --format rgba16f|rgba8|rgba8_srgb\n");
+        "options: --frames N  --out DIR  --policy next-frame|rerun|none  --format rgba16f|rgba8|rgba8_srgb\n"
+        "         --backend metal|webgpu|vulkan|gl|cpu (windowed)\n");
 }
 
 static void list_scenes(void)
@@ -381,58 +284,152 @@ static void glfw_error(const int code, const char * const description)
     fprintf(stderr, "glfw3-harness: GLFW error %d: %s\n", code, description);
 }
 
-// input for interactive scenes (harness_now): the wheel and keys since the
-// last frame (the cursor and buttons read each frame)
+/************** the window ****************/
+
+// The window's input, gathered by GLFW's callbacks on the main thread and
+// taken by the render thread each frame (harness_now). The clipboard is the
+// system's, read on the main thread when a key's pressed with Control or
+// Super (a paste's), and set there (GLFW's clipboard is the main thread's).
+static struct
+{
+    pthread_mutex_t lock;
+    double mouse_x, mouse_y;
+    unsigned buttons;
+    float wheel_x, wheel_y;
+    harness_key keys[32];
+    int keys_n;
+    // the window's size in points
+    int width, height;
+    char * clipboard;
+    char * clipboard_set;
+} window_input = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static kvg_present * window_present;
+
+static char * copy_text(const char * const text)
+{
+    if (text == NULL) return NULL;
+    const size_t n = strlen(text) + 1u;
+    char * const out = malloc(n);
+    if (out != NULL) memcpy(out, text, n);
+    return out;
+}
+
+static void glfw_framebuffer(GLFWwindow * const window, const int width, const int height)
+{
+    (void)window;
+    kvg_present_resize(window_present, width, height);
+}
+
+static void glfw_size(GLFWwindow * const window, const int width, const int height)
+{
+    (void)window;
+    pthread_mutex_lock(&window_input.lock);
+    window_input.width = width, window_input.height = height;
+    pthread_mutex_unlock(&window_input.lock);
+}
+
+static void glfw_cursor(GLFWwindow * const window, const double x, const double y)
+{
+    (void)window;
+    pthread_mutex_lock(&window_input.lock);
+    window_input.mouse_x = x, window_input.mouse_y = y;
+    pthread_mutex_unlock(&window_input.lock);
+}
+
+static void glfw_button(GLFWwindow * const window, const int button, const int action, const int mods)
+{
+    (void)window, (void)mods;
+    if (button < 0 || button > 2) return;
+    pthread_mutex_lock(&window_input.lock);
+    if (action == GLFW_PRESS) window_input.buttons |= 1u << button;
+    else window_input.buttons &= ~(1u << button);
+    pthread_mutex_unlock(&window_input.lock);
+}
+
 static void glfw_scroll(GLFWwindow * const window, const double x, const double y)
 {
     (void)window;
-    harness_now.wheel_x += (float)x * 60.0f;
-    harness_now.wheel_y += (float)y * 60.0f;
+    pthread_mutex_lock(&window_input.lock);
+    window_input.wheel_x += (float)x * 60.0f;
+    window_input.wheel_y += (float)y * 60.0f;
+    pthread_mutex_unlock(&window_input.lock);
+}
+
+static void push_key(const harness_key key)
+{
+    pthread_mutex_lock(&window_input.lock);
+    if (window_input.keys_n < (int)(sizeof(window_input.keys) / sizeof(window_input.keys[0])))
+    {
+        window_input.keys[window_input.keys_n++] = key;
+    }
+    pthread_mutex_unlock(&window_input.lock);
 }
 
 static void glfw_key(GLFWwindow * const window, const int key, const int scancode, const int action, const int mods)
 {
-    (void)window, (void)scancode;
-    if (harness_now.keys_n >= (int)(sizeof(harness_now.keys) / sizeof(harness_now.keys[0]))) return;
-    harness_now.keys[harness_now.keys_n++] = (harness_key){
+    (void)scancode;
+    if (action == GLFW_PRESS && (mods & (GLFW_MOD_CONTROL | GLFW_MOD_SUPER)) != 0)
+    {
+        char * const text = copy_text(glfwGetClipboardString(window));
+        pthread_mutex_lock(&window_input.lock);
+        free(window_input.clipboard);
+        window_input.clipboard = text;
+        pthread_mutex_unlock(&window_input.lock);
+    }
+    push_key((harness_key){
         .key = key == GLFW_KEY_TAB ? 9u : (unsigned)key,
         .mods = (unsigned)mods & 15u,
         .action = action == GLFW_PRESS ? 0u : action == GLFW_REPEAT ? 1u : 2u,
-    };
+    });
 }
 
 // text typed: a key of its codepoint
 static void glfw_char(GLFWwindow * const window, const unsigned codepoint)
 {
     (void)window;
-    if (harness_now.keys_n >= (int)(sizeof(harness_now.keys) / sizeof(harness_now.keys[0]))) return;
-    harness_now.keys[harness_now.keys_n++] = (harness_key){ .codepoint = codepoint };
+    push_key((harness_key){ .codepoint = codepoint });
 }
 
-static GLFWwindow * clipboard_window;
-
-static const char * glfw_get_clipboard(void)
+// (the render thread's: a copy of the clipboard, kept until the next read)
+static const char * window_get_clipboard(void)
 {
-    return clipboard_window != NULL ? glfwGetClipboardString(clipboard_window) : NULL;
+    static char * copy;
+    free(copy);
+    pthread_mutex_lock(&window_input.lock);
+    copy = copy_text(window_input.clipboard);
+    pthread_mutex_unlock(&window_input.lock);
+    return copy;
 }
 
-static void glfw_set_clipboard(const char * const text)
+static void window_set_clipboard(const char * const text)
 {
-    if (clipboard_window != NULL) glfwSetClipboardString(clipboard_window, text);
+    char * const a = copy_text(text), * const b = copy_text(text);
+    pthread_mutex_lock(&window_input.lock);
+    free(window_input.clipboard);
+    free(window_input.clipboard_set);
+    window_input.clipboard = a;
+    window_input.clipboard_set = b;
+    pthread_mutex_unlock(&window_input.lock);
+    glfwPostEmptyEvent();
 }
 
-static void read_input(GLFWwindow * const window)
+// the input since the last frame, as harness_now: the cursor in the scene's
+// pixels (the framebuffer's, less the scene's offset in it)
+static void window_input_take(const int fb_width, const int fb_height, const float x0, const float y0)
 {
-    double x, y;
-    int width, height;
-    glfwGetCursorPos(window, &x, &y);
-    glfwGetWindowSize(window, &width, &height);
-    harness_now.mouse_x = width > 0 ? (float)(x * HARNESS_SIZE / width) : 0.0f;
-    harness_now.mouse_y = height > 0 ? (float)(y * HARNESS_SIZE / height) : 0.0f;
-    harness_now.buttons =
-        (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS ? 1u : 0u) |
-        (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS ? 2u : 0u) |
-        (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS ? 4u : 0u);
+    pthread_mutex_lock(&window_input.lock);
+    const float sx = window_input.width > 0 ? (float)fb_width / (float)window_input.width : 1.0f;
+    const float sy = window_input.height > 0 ? (float)fb_height / (float)window_input.height : 1.0f;
+    harness_now.mouse_x = (float)window_input.mouse_x * sx - x0;
+    harness_now.mouse_y = (float)window_input.mouse_y * sy - y0;
+    harness_now.buttons = window_input.buttons;
+    harness_now.wheel_x = window_input.wheel_x, harness_now.wheel_y = window_input.wheel_y;
+    memcpy(harness_now.keys, window_input.keys, sizeof(harness_key) * (size_t)window_input.keys_n);
+    harness_now.keys_n = window_input.keys_n;
+    window_input.wheel_x = window_input.wheel_y = 0.0f;
+    window_input.keys_n = 0;
+    pthread_mutex_unlock(&window_input.lock);
 }
 
 typedef struct harness
@@ -451,22 +448,13 @@ typedef struct harness
     // --capture: the first timed frame's GPU work captured there
     const char * capture;
     long profile;
+    // windowed: the window and its presenter, the backend asked for, and
+    // koivg's largest frame (the largest monitor's pixels)
     GLFWwindow * window;
-    blitter blit;
+    kvg_present * present;
+    kvg_present_kind kind;
+    int max_width, max_height;
 } harness;
-
-// shows the frame in the window
-static int present(harness * const h)
-{
-    int width, height;
-    glfwGetFramebufferSize(h->window, &width, &height);
-    if (!blitter_present(&h->blit, width, height))
-    {
-        return 0;
-    }
-    glfwSwapBuffers(h->window);
-    return 1;
-}
 
 // draws a scene for the frames asked for (windowed: or until the window
 // closes), then writes its PNG
@@ -774,18 +762,12 @@ static int run_scene(harness * const h, const harness_scene * const scene)
     kvg_size overflowed = stats.overflowed_frames;
     for (long frame = 0; h->frames == 0 || frame < h->frames; frame++)
     {
-        if (!h->headless)
-        {
-            glfwPollEvents();
-            if (glfwWindowShouldClose(h->window)) break;
-            read_input(h->window);
-        }
         if (kvg_begin_frame() != kvg_ok || kvg_clear_viewport(background) != kvg_ok)
         {
             fprintf(stderr, "glfw3-harness: %s: starting frame %ld failed\n", scene->name, frame);
             return 0;
         }
-        scene->draw(h->headless ? (float)frame / 60.0f : (float)glfwGetTime());
+        scene->draw((float)frame / 60.0f);
         harness_now.wheel_x = harness_now.wheel_y = 0.0f;
         harness_now.keys_n = 0;
         if (kvg_end_frame() != kvg_ok)
@@ -801,7 +783,6 @@ static int run_scene(harness * const h, const harness_scene * const scene)
             overflowed = stats.overflowed_frames;
         }
         if (stats.runs > 1) printf("glfw3-harness: %s: frame %ld ran %u times to fit\n", scene->name, frame, stats.runs);
-        if (!h->headless && !present(h)) return 0;
     }
 
     if (h->out != NULL)
@@ -815,10 +796,294 @@ static int run_scene(harness * const h, const harness_scene * const scene)
     return 1;
 }
 
+// what main's options ask of koivg
+typedef struct harness_setup
+{
+    kvg_u32 threads;
+    kvg_overflow_policy policy;
+    kvg_bool coarse, kernel_fine, radix, no_subgroups;
+    int hybrid_bin;
+} harness_setup;
+
+// koivg's api on backend, its frames up to width by height (with --threads
+// on the CPU: a pool's), made current; NULL if it couldn't be
+static kvg_api * harness_start(
+    const harness * const h, const harness_setup * const setup, const kvg_backend backend,
+    const int width, const int height, kvg_cpu_pool ** const pool, const char * const backend_name
+)
+{
+    *pool = NULL;
+    if (backend != kvg_backend_koi && setup->threads > 1u && kvg_cpu_pool_create(setup->threads, pool) != kvg_ok)
+    {
+        fprintf(stderr, "glfw3-harness: making %u threads failed\n", (unsigned)setup->threads);
+        return NULL;
+    }
+    kvg_options options = {
+        .start_jobs = *pool != NULL ? kvg_cpu_pool_start : NULL,
+        .finish_jobs = *pool != NULL ? kvg_cpu_pool_finish : NULL,
+        .jobs_user = *pool,
+        .max_dimensions = { .x = (kvg_u16)width, .y = (kvg_u16)height },
+        .target_format = h->headless ? h->format : kvg_target_format_default,
+        .overflow_policy = setup->policy,
+        // the filters scene's blurred and shadowed layers
+        .max_filter_layers = 16,
+        .backend = backend,
+        // the CPU's frame work: Paris 30k's batches and strips
+        .cpu_frame_capacity = backend == kvg_backend_cpu ? (kvg_size)1024 * 1024 * 1024 : 0,
+        // the noto scenes: Noto Color Emoji (24 MB), its glyphs' scenes and
+        // their gradients
+        .fonts_options = { .capacity = (scripz_size)64 << 20 },
+        .gradients_capacity = 8192,
+        .gradient_color_stops_capacity = 1u << 17,
+        .gradient_colors_capacity = (kvg_size)16 << 20,
+        .max_color_glyphs = 4096,
+        .max_color_scenes = 4096,
+        .color_scenes_capacity = (kvg_size)64 << 20,
+    };
+    kvg_api * api = NULL;
+    if (kvg_api_init_alloc(&api, &options, &mems_system_allocator) != kvg_ok)
+    {
+        fprintf(stderr, "glfw3-harness: kvg_api_init failed (%s)\n", koi_get_error_string());
+        kvg_cpu_pool_destroy(*pool);
+        *pool = NULL;
+        return NULL;
+    }
+    kvg_set_api(api);
+    api->device.force_coarse = setup->coarse;
+    if (setup->kernel_fine) api->device.pls = kvg_false;
+    api->device.radix_sort = setup->radix;
+    if (setup->no_subgroups) api->device.segsort_subgroups = kvg_false;
+    if (setup->hybrid_bin >= 0) api->device.segsort_hybrid_bin = (kvg_u32)setup->hybrid_bin;
+    const kvg_bool on_koi = backend == kvg_backend_koi;
+    printf("glfw3-harness: %s, %s", backend_name, h->headless ?
+        (h->format == kvg_target_format_rgba8 ? "rgba8 target, headless" : h->format == kvg_target_format_rgba8_srgb ? "rgba8_srgb target, headless" : "rgba16f target, headless") :
+        "windowed");
+    if (on_koi)
+    {
+        printf("%s%s, tiles sorted %s", setup->coarse ? ", all coarse" : "", api->device.pls ? ", fine in the render pass" : "",
+            api->device.radix_sort ? "by radix" : api->device.segsort_subgroups ? "per draw (subgroups" : "per draw (workgroups");
+        if (!api->device.radix_sort && api->device.segsort_hybrid_bin != 0u) printf(", hybrid from bucket %u", (unsigned)api->device.segsort_hybrid_bin);
+        if (!api->device.radix_sort) printf(")");
+    }
+    else printf("; on the CPU, %u thread%s", (unsigned)setup->threads, setup->threads == 1u ? "" : "s");
+    printf("\n");
+    return api;
+}
+
+static void harness_stop(kvg_api * const api, kvg_cpu_pool * const pool)
+{
+    kvg_set_api(NULL);
+    kvg_api_deinit_alloc(api, &mems_system_allocator);
+    kvg_cpu_pool_destroy(pool);
+}
+
+// a window's frame (RGBA8, sRGB, opaque) as an 8-bit PNG
+static int write_window_png(const char * const path, const unsigned char * const rgba, const int width, const int height)
+{
+    FILE * const file = fopen(path, "wb");
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    png_infop info = png != NULL ? png_create_info_struct(png) : NULL;
+    int ok = file != NULL && info != NULL;
+    if (ok && !setjmp(png_jmpbuf(png)))
+    {
+        png_init_io(png, file);
+        png_set_IHDR(png, info, (png_uint_32)width, (png_uint_32)height, 8, PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE,
+            PNG_COMPRESSION_TYPE_BASE, PNG_FILTER_TYPE_BASE);
+        png_write_info(png, info);
+        for (int y = 0; y < height; y++) png_write_row(png, (png_bytep)(rgba + (size_t)y * (size_t)width * 4u));
+        png_write_end(png, NULL);
+    }
+    else ok = 0;
+    png_destroy_write_struct(&png, &info);
+    if (file != NULL && fclose(file) != 0) ok = 0;
+    if (!ok) fprintf(stderr, "glfw3-harness: writing %s failed\n", path);
+    return ok;
+}
+
+// the render thread's frames: the scene, the window's largest square,
+// centered in its framebuffer, until the window closes (or --frames)
+static int window_frames(harness * const h, const harness_scene * const scene)
+{
+    const kvg_color background = { .c = { 1.0f, 1.0f, 1.0f, 1.0f } };
+    kvg_frame_stats stats;
+    kvg_get_frame_stats(&stats);
+    kvg_size overflowed = stats.overflowed_frames;
+    unsigned char * shot = NULL;
+    int shot_done = 0, shot_w = 0, shot_h = 0;
+    for (long frame = 0; !glfwWindowShouldClose(h->window) && (h->frames == 0 || frame < h->frames); frame++)
+    {
+        int width, height;
+        kvg_present_size(h->present, &width, &height);
+        if (width > h->max_width) width = h->max_width;
+        if (height > h->max_height) height = h->max_height;
+        if (width < 16 || height < 16)
+        {
+            // (minimized: nothing to draw)
+            const struct timespec wait = { 0, 16 * 1000 * 1000 };
+            nanosleep(&wait, NULL);
+            frame--;
+            continue;
+        }
+        harness_size = width < height ? width : height;
+        const float x0 = (float)((width - harness_size) / 2), y0 = (float)((height - harness_size) / 2);
+        window_input_take(width, height, x0, y0);
+        kvg_set_viewport(0u, 0u, (kvg_u32)width, (kvg_u32)height);
+        if (kvg_begin_frame() != kvg_ok || kvg_clear_viewport(background) != kvg_ok)
+        {
+            fprintf(stderr, "glfw3-harness: %s: starting frame %ld failed\n", scene->name, frame);
+            free(shot);
+            return 0;
+        }
+        kvg_push_scope();
+        kvg_translate(x0, y0);
+        scene->draw((float)glfwGetTime());
+        kvg_pop_scope();
+        if (kvg_end_frame() != kvg_ok)
+        {
+            fprintf(stderr, "glfw3-harness: %s: kvg_end_frame failed (%s)\n", scene->name, koi_get_error_string());
+            free(shot);
+            return 0;
+        }
+        kvg_get_frame_stats(&stats);
+        if (stats.overflowed_frames != overflowed)
+        {
+            printf("glfw3-harness: %s: frame %ld: an earlier frame overflowed and drew nothing; buffers grown\n", scene->name, frame);
+            overflowed = stats.overflowed_frames;
+        }
+        // (--out: the last frame, read back as it's shown)
+        if (h->out != NULL && h->frames > 0 && frame + 1 == h->frames)
+        {
+            shot = malloc((size_t)width * (size_t)height * 4u);
+            shot_w = width, shot_h = height;
+            if (shot != NULL) kvg_present_capture(h->present, shot, width, height, &shot_done);
+        }
+        if (kvg_present_frame(h->present) != kvg_ok && frame < 3)
+        {
+            fprintf(stderr, "glfw3-harness: showing a frame failed (%s)\n", koi_get_error_string());
+        }
+    }
+    int ok = 1;
+    if (shot_done)
+    {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/%s.png", h->out, scene->name);
+        ok = write_window_png(path, shot, shot_w, shot_h);
+        if (ok) printf("glfw3-harness: wrote %s\n", path);
+    }
+    free(shot);
+    return ok;
+}
+
+typedef struct window_run
+{
+    harness * h;
+    const harness_setup * setup;
+    const harness_scene * scene;
+    int status;
+} window_run;
+
+static void * window_render(void * const arg)
+{
+    window_run * const run = (window_run *)arg;
+    harness * const h = run->h;
+    run->status = 1;
+    if (kvg_present_attach(h->present) == kvg_ok)
+    {
+        kvg_cpu_pool * pool = NULL;
+        kvg_api * const api = harness_start(h, run->setup, kvg_present_kvg_backend(h->present), h->max_width, h->max_height,
+            &pool, kvg_present_name(kvg_present_kind_of(h->present)));
+        if (api != NULL)
+        {
+            run->status = window_frames(h, run->scene) ? 0 : 1;
+            if (kvg_present_kvg_backend(h->present) != kvg_backend_cpu) koi_device_synchronize();
+            harness_stop(api, pool);
+        }
+        kvg_present_detach(h->present);
+    }
+    else
+    {
+        fprintf(stderr, "glfw3-harness: starting %s failed (%s)\n", kvg_present_name(kvg_present_kind_of(h->present)), koi_get_error_string());
+    }
+    glfwSetWindowShouldClose(h->window, GLFW_TRUE);
+    glfwPostEmptyEvent();
+    return NULL;
+}
+
+// a scene in a window: the main thread waits for its events (and sets the
+// clipboard); a render thread draws
+static int run_window(harness * const h, const harness_setup * const setup, const harness_scene * const scene)
+{
+    glfwSetErrorCallback(glfw_error);
+    if (!glfwInit())
+    {
+        fprintf(stderr, "glfw3-harness: no window system (try --headless)\n");
+        return 1;
+    }
+    kvg_present_hints(h->kind);
+    char title[128];
+    snprintf(title, sizeof(title), "koivg: %s", scene->name);
+    h->window = glfwCreateWindow(WINDOW_SIZE, WINDOW_SIZE, title, NULL, NULL);
+    if (h->window == NULL || kvg_present_create(&h->present, h->window, h->kind) != kvg_ok)
+    {
+        fprintf(stderr, "glfw3-harness: showing koivg in a window failed (%s)\n", koi_get_error_string());
+        glfwTerminate();
+        return 1;
+    }
+    window_present = h->present;
+    glfwGetWindowSize(h->window, &window_input.width, &window_input.height);
+    glfwSetFramebufferSizeCallback(h->window, glfw_framebuffer);
+    glfwSetWindowSizeCallback(h->window, glfw_size);
+    glfwSetCursorPosCallback(h->window, glfw_cursor);
+    glfwSetMouseButtonCallback(h->window, glfw_button);
+    glfwSetScrollCallback(h->window, glfw_scroll);
+    glfwSetKeyCallback(h->window, glfw_key);
+    glfwSetCharCallback(h->window, glfw_char);
+    window_input.clipboard = copy_text(glfwGetClipboardString(h->window));
+    harness_get_clipboard = window_get_clipboard;
+    harness_set_clipboard = window_set_clipboard;
+
+    // (koivg's frames up to the largest monitor's pixels)
+    int monitors_n = 0;
+    GLFWmonitor ** const monitors = glfwGetMonitors(&monitors_n);
+    for (int i = 0; i < monitors_n; i++)
+    {
+        const GLFWvidmode * const mode = glfwGetVideoMode(monitors[i]);
+        float sx = 1.0f, sy = 1.0f;
+        glfwGetMonitorContentScale(monitors[i], &sx, &sy);
+        if (mode != NULL && (int)(mode->width * sx) > h->max_width) h->max_width = (int)(mode->width * sx);
+        if (mode != NULL && (int)(mode->height * sy) > h->max_height) h->max_height = (int)(mode->height * sy);
+    }
+    if (h->max_width < 2048) h->max_width = 2048;
+    if (h->max_height < 2048) h->max_height = 2048;
+
+    window_run run = { .h = h, .setup = setup, .scene = scene, .status = 1 };
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, window_render, &run) != 0) return 1;
+    while (!glfwWindowShouldClose(h->window))
+    {
+        glfwWaitEvents();
+        pthread_mutex_lock(&window_input.lock);
+        char * const set = window_input.clipboard_set;
+        window_input.clipboard_set = NULL;
+        pthread_mutex_unlock(&window_input.lock);
+        if (set != NULL) glfwSetClipboardString(h->window, set);
+        free(set);
+    }
+    pthread_join(thread, NULL);
+
+    harness_get_clipboard = NULL;
+    harness_set_clipboard = NULL;
+    kvg_present_destroy(h->present);
+    glfwDestroyWindow(h->window);
+    glfwTerminate();
+    free(window_input.clipboard);
+    free(window_input.clipboard_set);
+    return run.status;
+}
+
 int main(int argc, char ** argv)
 {
     kvg_u32 cpu_threads = 1u;
-    kvg_cpu_pool * pool = NULL;
     harness h = { .frames = -1 };
     const harness_scene * scenes[MAX_SCENES];
     int scenes_n = 0;
@@ -914,6 +1179,11 @@ int main(int argc, char ** argv)
         {
             harness_cpu = kvg_true;
         }
+        else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc)
+        {
+            h.kind = kvg_present_parse(argv[++i]);
+            if (h.kind == ~0u) return usage(), 2;
+        }
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc)
         {
             cpu_threads = (kvg_u32)atoi(argv[++i]);
@@ -956,40 +1226,17 @@ int main(int argc, char ** argv)
     if (h.bench > 0 && policy == kvg_overflow_policy_default) policy = kvg_overflow_policy_next_frame;
     if (h.headless && policy == kvg_overflow_policy_default) policy = kvg_overflow_policy_rerun;
 
-    const char * const backend_env = getenv("KOI_BACKEND");
-
+    harness_setup setup = {
+        .threads = cpu_threads, .policy = policy, .coarse = coarse, .kernel_fine = kernel_fine,
+        .radix = radix, .no_subgroups = no_subgroups, .hybrid_bin = hybrid_bin,
+    };
     if (!h.headless)
     {
-        glfwSetErrorCallback(glfw_error);
-        if (!glfwInit())
-        {
-            fprintf(stderr, "glfw3-harness: no window system (try --headless)\n");
-            return 1;
-        }
-        glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
-        glfwWindowHint(GLFW_CLIENT_API, GLFW_OPENGL_API);
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 2);
-        glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-        glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
-        char title[128];
-        snprintf(title, sizeof(title), "koivg: %s", scenes[0]->name);
-        h.window = glfwCreateWindow(WINDOW_SIZE, WINDOW_SIZE, title, NULL, NULL);
-        if (h.window == NULL)
-        {
-            glfwTerminate();
-            return 1;
-        }
-        glfwMakeContextCurrent(h.window);
-        glfwSwapInterval(1);
-        glfwSetScrollCallback(h.window, glfw_scroll);
-        glfwSetKeyCallback(h.window, glfw_key);
-        glfwSetCharCallback(h.window, glfw_char);
-        clipboard_window = h.window;
-        harness_get_clipboard = glfw_get_clipboard;
-        harness_set_clipboard = glfw_set_clipboard;
+        if (harness_cpu && h.kind == kvg_present_auto) h.kind = kvg_present_cpu;
+        return run_window(&h, &setup, scenes[0]);
     }
 
+    const char * const backend_env = getenv("KOI_BACKEND");
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
     koi_context * context = NULL;
     if (koi_init(backend_env != NULL ? NULL : gpu_order, &context) != KOI_SUCCESS)
@@ -1006,66 +1253,18 @@ int main(int argc, char ** argv)
     }
     if (h.format == kvg_target_format_default) h.format = kvg_target_format_rgba16f;
 
-    if (harness_cpu && cpu_threads > 1u && kvg_cpu_pool_create(cpu_threads, &pool) != kvg_ok)
-    {
-        fprintf(stderr, "glfw3-harness: making %u threads failed\n", (unsigned)cpu_threads);
-        return 1;
-    }
-    kvg_options options = {
-        .start_jobs = pool != NULL ? kvg_cpu_pool_start : NULL,
-        .finish_jobs = pool != NULL ? kvg_cpu_pool_finish : NULL,
-        .jobs_user = pool,
-        .max_dimensions = { .x = HARNESS_SIZE, .y = HARNESS_SIZE },
-        .target_format = h.format,
-        .overflow_policy = policy,
-        // the filters scene's blurred and shadowed layers
-        .max_filter_layers = 16,
-        .backend = harness_cpu ? kvg_backend_cpu : kvg_backend_koi,
-        // the CPU's frame work: Paris 30k's batches and strips
-        .cpu_frame_capacity = harness_cpu ? (kvg_size)1024 * 1024 * 1024 : 0,
-        // the noto scenes: Noto Color Emoji (24 MB), its glyphs' scenes and
-        // their gradients
-        .fonts_options = { .capacity = (scripz_size)64 << 20 },
-        .gradients_capacity = 8192,
-        .gradient_color_stops_capacity = 1u << 17,
-        .gradient_colors_capacity = (kvg_size)16 << 20,
-        .max_color_glyphs = 4096,
-        .max_color_scenes = 4096,
-        .color_scenes_capacity = (kvg_size)64 << 20,
-    };
-    kvg_api * api = NULL;
-    if (kvg_api_init_alloc(&api, &options, &mems_system_allocator) != kvg_ok)
-    {
-        fprintf(stderr, "glfw3-harness: kvg_api_init failed (%s)\n", koi_get_error_string());
-        return 1;
-    }
-    kvg_set_api(api);
-    api->device.force_coarse = coarse;
-    if (kernel_fine) api->device.pls = kvg_false;
-    api->device.radix_sort = radix;
-    if (no_subgroups) api->device.segsort_subgroups = kvg_false;
-    if (hybrid_bin >= 0) api->device.segsort_hybrid_bin = (kvg_u32)hybrid_bin;
-    printf("glfw3-harness: %s, %s target, %s%s%s, tiles sorted %s", koi_backend_name(backend),
-        h.format == kvg_target_format_rgba8 ? "rgba8" : h.format == kvg_target_format_rgba8_srgb ? "rgba8_srgb" : "rgba16f", h.headless ? "headless" : "windowed",
-        coarse ? ", all coarse" : "", api->device.pls ? ", fine in the render pass" : "",
-        api->device.radix_sort ? "by radix" : api->device.segsort_subgroups ? "per draw (subgroups" : "per draw (workgroups");
-    if (!api->device.radix_sort && api->device.segsort_hybrid_bin != 0u) printf(", hybrid from bucket %u", (unsigned)api->device.segsort_hybrid_bin);
-    printf("%s%s\n", api->device.radix_sort ? "" : ")", harness_cpu ? "; rendered on the CPU" : "");
-    if (harness_cpu) printf("glfw3-harness: %u CPU thread%s\n", (unsigned)cpu_threads, cpu_threads == 1u ? "" : "s");
+    kvg_cpu_pool * pool = NULL;
+    kvg_api * const api = harness_start(&h, &setup, harness_cpu ? kvg_backend_cpu : kvg_backend_koi,
+        HARNESS_SIZE, HARNESS_SIZE, &pool, koi_backend_name(backend));
+    if (api == NULL) return 1;
 
     int status = 0;
-    if (!h.headless) blitter_init(&h.blit, h.format == kvg_target_format_rgba16f);
-
     for (int s = 0; s < scenes_n && status == 0; s++)
     {
         if (!run_scene(&h, scenes[s])) status = 1;
     }
 
-    free(h.blit.pixels);
-    kvg_api_deinit_alloc(api, &mems_system_allocator);
-    kvg_cpu_pool_destroy(pool);
+    harness_stop(api, pool);
     koi_context_destroy(context);
-    if (h.window != NULL) glfwDestroyWindow(h.window);
-    if (!h.headless) glfwTerminate();
     return status;
 }
