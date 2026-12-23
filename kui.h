@@ -71,15 +71,18 @@ STYLES
         padding (1-4 values), padding-top/right/bottom/left
         gap (<both> | <row> <column>), row-gap, column-gap
         flex-wrap: nowrap | wrap (lines: a row's sized as it's laid out,
-            each as tall as its tallest; a column's by its height)
+            each as tall as its tallest; a column's by its height, as wide
+            as its lines when its height's known: px, a percent of one
+            known, stretched across a row of one, or a max-height)
         align-content: its lines across it, as justify-content's
         flex-direction: row | column
         justify-content: flex-start | center | flex-end | space-between |
             space-around | space-evenly (start, end as flex-'s)
         align-items, align-self (auto, its parent's): flex-start | center |
             flex-end | stretch (align-items: fit children as tall as their
-            row, or line) | baseline (in a row: first baselines lined up,
-            a text's its first line's, a box's its first child's)
+            row, or line) | baseline (in a row, or a grid's rows: first
+            baselines lined up, a text's its first line's, a box's its first
+            child's)
         flex-grow: <number> (a weight: it grows along its parent's flow,
             growing children the same size per unit; width: grow's is 1),
         flex-shrink: <number> (0: never smaller than its content asks),
@@ -93,8 +96,8 @@ STYLES
             track list: <px> | <percent> | <n>fr | auto | minmax(<min>,
             <max>) | repeat(<n>, <tracks>) | repeat(auto-fill | auto-fit,
             <tracks>): as many as fit (by their fixed sizes, or minmax's
-            mins), auto-fit's empty ones collapsed; columns only, at most
-            64), grid-auto-rows (a track: rows
+            mins: columns by its width, rows by its height), auto-fit's empty
+            ones collapsed, at most 64), grid-auto-rows (a track: rows
             past the template's), gap (rows', columns'), justify-items,
             align-items (stretch, the default, | start | center | end);
             in it, grid-column, grid-row (<line> [/ <line>] | span <n> |
@@ -2049,9 +2052,10 @@ static kvg_bool kui__track(const char * s, kvg_size n, layz_track * const t)
 }
 
 // a track list (tracks and repeat(<count>, <tracks>)) into *out (grown);
-// one repeat(auto-fill | auto-fit, <tracks>), into g's (NULL: none taken)
+// one repeat(auto-fill | auto-fit, <tracks>), into g's (its columns', or
+// rows' with rows; NULL: none taken)
 static kvg_bool kui__tracks(kui * const ui, const char * s, const char * const end, layz_track ** const out, kvg_u32 * const n, kvg_u32 * const cap,
-    layz_grid * const g)
+    layz_grid * const g, const kvg_bool rows)
 {
     while (s < end)
     {
@@ -2081,17 +2085,18 @@ static kvg_bool kui__tracks(kui * const ui, const char * s, const char * const e
             if (fill || fit)
             {
                 // (its tracks once: layz repeats them as many times as fit)
-                if (g == NULL || g->repeat_n > 0u || comma == in_end) return kvg_false;
+                if (g == NULL || (rows ? g->row_repeat_n : g->repeat_n) > 0u || comma == in_end) return kvg_false;
                 const kvg_u32 first = *n;
-                if (!kui__tracks(ui, comma + 1, in_end, out, n, cap, NULL)) return kvg_false;
-                g->repeat_at = first, g->repeat_n = *n - first, g->repeat_fit = fit;
+                if (!kui__tracks(ui, comma + 1, in_end, out, n, cap, NULL, kvg_false)) return kvg_false;
+                if (rows) g->row_repeat_at = first, g->row_repeat_n = *n - first, g->row_repeat_fit = fit;
+                else g->repeat_at = first, g->repeat_n = *n - first, g->repeat_fit = fit;
                 s = t;
                 continue;
             }
             const float count = kui__number(in, comma, &after);
             if (comma == in_end || after == NULL || !(count >= 1.0f) || count > 1000.0f) return kvg_false;
             const kvg_u32 first = *n;
-            if (!kui__tracks(ui, comma + 1, in_end, out, n, cap, NULL)) return kvg_false;
+            if (!kui__tracks(ui, comma + 1, in_end, out, n, cap, NULL, kvg_false)) return kvg_false;
             const kvg_u32 one = *n - first;
             for (kvg_u32 r = 1; r < (kvg_u32)count; r++)
             {
@@ -2272,7 +2277,7 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
             g->g.repeat_at = g->g.repeat_n = 0u, g->g.repeat_fit = kvg_false;
             // (auto repeats: as many as 64)
             g->g.repeat_max = 64u;
-            if (columns != NULL && !kui__tracks(ui, columns, columns + KVG_STRLEN(columns), &g->columns, &cn, &g->columns_cap, &g->g))
+            if (columns != NULL && !kui__tracks(ui, columns, columns + KVG_STRLEN(columns), &g->columns, &cn, &g->columns_cap, &g->g, kvg_false))
             {
                 cn = 0;
                 g->g.repeat_at = g->g.repeat_n = 0u;
@@ -2283,7 +2288,13 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
         if (rows != g->rows_text)
         {
             kvg_u32 rn = 0;
-            if (rows != NULL && !kui__tracks(ui, rows, rows + KVG_STRLEN(rows), &g->rows, &rn, &g->rows_cap, NULL)) rn = 0;
+            g->g.row_repeat_at = g->g.row_repeat_n = 0u, g->g.row_repeat_fit = kvg_false;
+            g->g.row_repeat_max = 64u;
+            if (rows != NULL && !kui__tracks(ui, rows, rows + KVG_STRLEN(rows), &g->rows, &rn, &g->rows_cap, &g->g, kvg_true))
+            {
+                rn = 0;
+                g->g.row_repeat_at = g->g.row_repeat_n = 0u;
+            }
             g->g.rows = g->rows, g->g.rows_n = rn;
             g->rows_text = rows;
         }
@@ -4816,7 +4827,8 @@ static kui_result kui__prepare(kui * const ui)
                 break;
             }
         }
-        kvg_u32 need = (g->columns_n > 0u ? g->columns_n : 1u) + g->rows_n + 1u + g->repeat_n * (g->repeat_max > 0u ? g->repeat_max : 1u);
+        kvg_u32 need = (g->columns_n > 0u ? g->columns_n : 1u) + g->rows_n + 1u + g->repeat_n * (g->repeat_max > 0u ? g->repeat_max : 1u) +
+            g->row_repeat_n * (g->row_repeat_max > 0u ? g->row_repeat_max : 1u);
         for (const layz_node * c = p->node.first_child; c != NULL; c = c->next)
         {
             need += (c->row_span > 1u ? c->row_span : 1u) + (c->column_span > 1u ? c->column_span : 1u);

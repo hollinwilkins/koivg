@@ -1776,6 +1776,25 @@ static void test_auto_fill(void)
     TEST_ASSERT_EQUAL_FLOAT(60.0f, kui_bounds(ui, tall).max.x - kui_bounds(ui, tall).min.x);
 }
 
+static void test_layout_finish(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".rows { display: grid; width: 40px; height: 100px; row-gap: 5px; grid-template-rows: repeat(auto-fill, 20px); }"
+        ".last { grid-row: -2 / -1; } .outer { height: 60px; } .half { height: 50%; flex-direction: column; flex-wrap: wrap; }"
+        ".k { width: 10px; height: 20px; }"));
+    const kui_el rows = add(kui_root(ui), "box", "rows");
+    const kui_el last = add(rows, "box", "last");
+    update(NULL);
+    TEST_ASSERT_EQUAL_UINT32(4u, kui__get(ui, rows)->grid->g.row_repeats);
+    TEST_ASSERT_EQUAL_FLOAT(75.0f, kui_bounds(ui, last).min.y - kui_bounds(ui, rows).min.y);
+    // a wrapping column half a 60 tall box: 30, a line each; 3 wide
+    const kui_el outer = add(kui_root(ui), "box", "outer");
+    const kui_el half = add(outer, "box", "half");
+    for (int i = 0; i < 3; i++) add(half, "box", "k");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, kui_bounds(ui, half).max.x - kui_bounds(ui, half).min.x);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1827,5 +1846,6 @@ int main(void)
     RUN_TEST(test_layout_batch);
     RUN_TEST(test_areas_and_baseline);
     RUN_TEST(test_auto_fill);
+    RUN_TEST(test_layout_finish);
     return UNITY_END();
 }
