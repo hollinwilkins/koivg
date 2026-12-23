@@ -121,13 +121,17 @@ function kebab(name) {
   return name.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase());
 }
 
+// (numbers that aren't lengths: as they are, not px)
+const UNITLESS = new Set(["flex", "flexGrow", "flexShrink", "order", "opacity", "fontWeight", "zIndex", "aspectRatio",
+  "gridColumn", "gridRow", "gridArea"]);
+
 function styleText(style) {
   if (typeof style === "string") return style;
   let text = "";
   for (const name in style) {
     const value = style[name];
     if (value === undefined || value === null || value === false) continue;
-    text += kebab(name) + ": " + (typeof value === "number" ? value + "px" : value) + "; ";
+    text += kebab(name) + ": " + (typeof value === "number" && !UNITLESS.has(name) ? value + "px" : value) + "; ";
   }
   return text;
 }

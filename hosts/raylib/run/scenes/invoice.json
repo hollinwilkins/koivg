@@ -1,0 +1,14 @@
+{
+  "number": "INV-0042",
+  "date": "2026-12-22",
+  "to": "Analytical Engines Ltd.",
+  "address": "12 Babbage Row, London",
+  "currency": "£",
+  "tax": 0.2,
+  "accent": "#2aa39a",
+  "lines": [
+    { "item": "GPU hours (hybrid backend)", "qty": 120, "price": 1.8 },
+    { "item": "Font atlas setup", "qty": 1, "price": 250 },
+    { "item": "Layout consulting", "qty": 6, "price": 95 }
+  ]
+}

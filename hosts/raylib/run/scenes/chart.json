@@ -1,0 +1,7 @@
+{
+  "title": "Frames rendered per day",
+  "unit": " frames",
+  "labels": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+  "values": [1240, 1890, 1610, 2210, 2480, 980, 760],
+  "theme": { "fill": "#5b8cff" }
+}

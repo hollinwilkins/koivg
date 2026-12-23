@@ -465,6 +465,20 @@ static void test_data(void)
     TEST_ASSERT_EQUAL_STRING("none", text_of("t"));
 }
 
+static void test_unitless_styles(void)
+{
+    load(
+        "import { mount } from 'kui';\n"
+        "mount(<box id='row' style={{ width: 90, flexDirection: 'row' }}><box id='a' style={{ flex: 1 }} /><box id='b' style={{ flex: 2, opacity: 0.5, order: -1 }} /></box>);\n");
+    frame(NULL);
+    frame(NULL);
+    const kui_el a = kui_find(ui, "a"), b = kui_find(ui, "b");
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, kui_bounds(ui, a).max.x - kui_bounds(ui, a).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(60.0f, kui_bounds(ui, b).max.x - kui_bounds(ui, b).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui_bounds(ui, b).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, kui__get(ui, b)->style.opacity);
+}
+
 typedef struct host_scene
 {
     float spin;
@@ -809,6 +823,7 @@ int main(void)
     RUN_TEST(test_rich_text);
     RUN_TEST(test_canvas);
     RUN_TEST(test_data);
+    RUN_TEST(test_unitless_styles);
     RUN_TEST(test_js_painters);
     RUN_TEST(test_js_hits);
     RUN_TEST(test_stack_overflow);

@@ -1,0 +1,21 @@
+{
+  "title": "koivg: next up",
+  "columns": [
+    { "name": "To do", "cards": [
+      { "title": "Depth buffer for the hybrid path", "tags": ["feature"] },
+      { "title": "Text in koivg_js", "tags": ["feature"] },
+      { "title": "Grid baseline across spans", "tags": ["chore"] }
+    ] },
+    { "name": "Doing", "cards": [
+      { "title": "Layout gallery", "tags": ["design", "feature"] }
+    ] },
+    { "name": "Review", "cards": [
+      { "title": "Colors decoded to linear", "tags": ["bug"] },
+      { "title": "auto-fill rows", "tags": ["feature"] }
+    ] },
+    { "name": "Done", "cards": [
+      { "title": "Select menus", "tags": ["feature"] },
+      { "title": "Painters and hit testing", "tags": ["feature", "design"] }
+    ] }
+  ]
+}

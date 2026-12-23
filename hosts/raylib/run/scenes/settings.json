@@ -1,0 +1,6 @@
+{
+  "title": "Renderer settings",
+  "name": "kui gallery",
+  "accent": "#8f63d9",
+  "themes": ["Light", "Dark", "Solarized", "High contrast"]
+}

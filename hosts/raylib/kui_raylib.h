@@ -159,9 +159,14 @@ struct kuiray
     // koi's context (raylib's GL context) and the texture as koi's
     koi_context * koi;
     koi_texture * target;
-    // kuiray_render_over's scene, as koi's (its GL name's)
+    // kuiray_render_over's scene: copied into a texture of kr's own (its
+    // GL name, its framebuffer, its size), that as koi's. (koi keeps
+    // framebuffers by GL name: the app's texture, freed and its name given
+    // to another, would be read through a stale one; kr's is freed through
+    // koi, which forgets them)
     koi_texture * scene;
-    unsigned scene_id;
+    unsigned scene_copy, scene_fbo;
+    int scene_width, scene_height;
     int max_width, max_height;
     // the texture (its size in pixels; sRGB, premultiplied)
     Texture2D texture;
@@ -232,12 +237,31 @@ KUI_RAYLIB_EXPORT kvg_result kuiray_init(kuiray ** const out, const kuiray_optio
     return kvg_ok;
 }
 
+// a GL texture of kr's freed through koi (its framebuffers forgotten too)
+static void kuiray__free_texture(unsigned * const name)
+{
+    if (*name == 0u) return;
+    koigles20_texture t = { .texture = *name };
+    koigles20_texture_destroy(&t);
+    *name = 0u;
+}
+
+static void kuiray__free_scene(kuiray * const kr)
+{
+    if (kr->scene != NULL) koi_texture_destroy(kr->scene);
+    kr->scene = NULL;
+    if (kr->scene_fbo != 0u) rlUnloadFramebuffer(kr->scene_fbo);
+    kr->scene_fbo = 0u;
+    kuiray__free_texture(&kr->scene_copy);
+    kr->scene_width = kr->scene_height = 0;
+}
+
 KUI_RAYLIB_EXPORT void kuiray_deinit(kuiray * const kr)
 {
     if (kr == NULL) return;
     if (kr->target != NULL) koi_texture_destroy(kr->target);
-    if (kr->scene != NULL) koi_texture_destroy(kr->scene);
-    if (kr->texture.id != 0) UnloadTexture(kr->texture);
+    kuiray__free_scene(kr);
+    kuiray__free_texture(&kr->texture.id);
     if (kr->api != NULL)
     {
         if (kvg_get_api() == kr->api) kvg_set_api(NULL);
@@ -382,7 +406,10 @@ static kvg_result kuiray__render(
     {
         if (kr->target != NULL) koi_texture_destroy(kr->target);
         kr->target = NULL;
-        if (kr->texture.id != 0) UnloadTexture(kr->texture);
+        // (deleted through koi, which forgets the framebuffers it made for
+        // it: a wrapped texture's aren't, and a new texture given its name
+        // would be drawn into through a stale one, an orphan's)
+        kuiray__free_texture(&kr->texture.id);
         kr->texture = (Texture2D){
             .id = rlLoadTexture(NULL, w, h, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1),
             .width = w, .height = h, .mipmaps = 1, .format = PIXELFORMAT_UNCOMPRESSED_R8G8B8A8,
@@ -401,17 +428,34 @@ static kvg_result kuiray__render(
     const kvg_u64 hash = kui_draw_hash(ui) ^ (kvg_u64)w * 0x9e3779b97f4a7c15ull ^ (kvg_u64)h;
     if (scene == NULL && !fresh && hash == kr->hash) return kvg_ok;
     kr->hash = scene == NULL ? hash : 0u;
-    if (scene != NULL && (kr->scene == NULL || kr->scene_id != scene->id))
-    {
-        if (kr->scene != NULL) koi_texture_destroy(kr->scene);
-        kr->scene = NULL;
-        const koigles20_texture t = {
-            .texture = scene->id, .format = 0x8058u, .type = 0x1401u, .width = (uint32_t)scene->width, .height = (uint32_t)scene->height, .mip_levels = 1,
-        };
-        if (koi_texture_from_koigles20(&t, &kr->scene) != KOI_SUCCESS) return kvg_error;
-        kr->scene_id = scene->id;
-    }
     rlDrawRenderBatchActive();
+    if (scene != NULL)
+    {
+        // (its copy: made again at its size, then the scene blitted into it)
+        if (kr->scene == NULL || kr->scene_width != scene->width || kr->scene_height != scene->height)
+        {
+            kuiray__free_scene(kr);
+            kr->scene_copy = rlLoadTexture(NULL, scene->width, scene->height, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
+            kr->scene_fbo = rlLoadFramebuffer();
+            if (kr->scene_copy == 0u || kr->scene_fbo == 0u) return kvg_error;
+            rlFramebufferAttach(kr->scene_fbo, kr->scene_copy, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
+            const koigles20_texture t = {
+                .texture = kr->scene_copy, .format = 0x8058u, .type = 0x1401u, .width = (uint32_t)scene->width, .height = (uint32_t)scene->height,
+                .mip_levels = 1,
+            };
+            if (koi_texture_from_koigles20(&t, &kr->scene) != KOI_SUCCESS) return kvg_error;
+            kr->scene_width = scene->width, kr->scene_height = scene->height;
+        }
+        const unsigned read = rlLoadFramebuffer();
+        if (read == 0u) return kvg_error;
+        rlFramebufferAttach(read, scene->id, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
+        rlBindFramebuffer(RL_READ_FRAMEBUFFER, read);
+        rlBindFramebuffer(RL_DRAW_FRAMEBUFFER, kr->scene_fbo);
+        rlBlitFramebuffer(0, 0, scene->width, scene->height, 0, 0, scene->width, scene->height, 0x00004000 /* GL_COLOR_BUFFER_BIT */);
+        rlBindFramebuffer(RL_READ_FRAMEBUFFER, 0u);
+        rlBindFramebuffer(RL_DRAW_FRAMEBUFFER, 0u);
+        rlUnloadFramebuffer(read);
+    }
     kvg_set_api(kr->api);
     kvg_result r = kvg_set_viewport(0u, 0u, (kvg_u32)w, (kvg_u32)h);
     // (koivg's values: linear light, decoded from raylib's sRGB and encoded
