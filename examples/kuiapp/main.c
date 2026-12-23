@@ -70,6 +70,8 @@ typedef struct app_input
     float wheel_x, wheel_y;
     layz_key keys[KUIAPP_KEYS];
     int keys_n;
+    // the modifiers held (GLFW's bits: layz's)
+    unsigned mods;
     // the window's pixels a point (its content scale)
     float scale_x, scale_y;
 } app_input;
@@ -115,10 +117,10 @@ static void on_cursor(GLFWwindow * const window, const double x, const double y)
 
 static void on_button(GLFWwindow * const window, const int button, const int action, const int mods)
 {
-    (void)mods;
     if (button < 0 || button > 2) return;
     app_input * const in = &app_of(window)->input;
     pthread_mutex_lock(&in->lock);
+    in->mods = (unsigned)mods & 15u;
     if (action == GLFW_PRESS) in->buttons |= 1u << button;
     else in->buttons &= ~(1u << button);
     pthread_mutex_unlock(&in->lock);
@@ -140,9 +142,29 @@ static void push_key(GLFWwindow * const window, const layz_key key)
     pthread_mutex_unlock(&in->lock);
 }
 
+// a modifier key's bit (GLFW's), else 0
+static unsigned mod_of(const int key)
+{
+    switch (key)
+    {
+        case GLFW_KEY_LEFT_SHIFT: case GLFW_KEY_RIGHT_SHIFT: return GLFW_MOD_SHIFT;
+        case GLFW_KEY_LEFT_CONTROL: case GLFW_KEY_RIGHT_CONTROL: return GLFW_MOD_CONTROL;
+        case GLFW_KEY_LEFT_ALT: case GLFW_KEY_RIGHT_ALT: return GLFW_MOD_ALT;
+        case GLFW_KEY_LEFT_SUPER: case GLFW_KEY_RIGHT_SUPER: return GLFW_MOD_SUPER;
+        default: return 0u;
+    }
+}
+
 static void on_key(GLFWwindow * const window, const int key, const int scancode, const int action, const int mods)
 {
     (void)scancode;
+    // (the modifiers held: a modifier's own press or release as it says,
+    // whatever its platform reports in mods for it)
+    app_input * const in = &app_of(window)->input;
+    pthread_mutex_lock(&in->lock);
+    const unsigned mod = mod_of(key);
+    in->mods = mod == 0u ? (unsigned)mods & 15u : action == GLFW_RELEASE ? in->mods & ~mod : in->mods | mod;
+    pthread_mutex_unlock(&in->lock);
     push_key(window, (layz_key){
         .key = key == GLFW_KEY_TAB ? 9u : (layz_u32)key,
         .mods = (layz_u32)mods & 15u,
@@ -330,6 +352,7 @@ static void * render(void * const arg)
         memcpy(keys, a->input.keys, sizeof(layz_key) * (size_t)a->input.keys_n);
         in.keys = keys;
         in.keys_n = (layz_u32)a->input.keys_n;
+        in.mods = a->input.mods;
         a->input.wheel_x = a->input.wheel_y = 0.0f;
         a->input.keys_n = 0;
         scale_x = a->input.scale_x, scale_y = a->input.scale_y;
@@ -347,6 +370,7 @@ static void * render(void * const arg)
         if (fw <= 0 || fh <= 0 || !(scale_x > 0.0f) || !(scale_y > 0.0f)) continue;
         if (kuijs_frame(js) != kuijs_ok && frame < 3) fprintf(stderr, "kuiapp: %s\n", kuijs_last_error(js));
         kui_update(ui, &in, dt, (float)fw / scale_x, (float)fh / scale_y);
+        kvg_present_cursor(a->present, kui_cursor_name(kui_get_cursor(ui)));
         const float sx = scale_x, sy = scale_y;
         if (fw > max_w) fw = max_w;
         if (fh > max_h) fh = max_h;
@@ -494,7 +518,11 @@ int main(int argc, char ** argv)
     // (the main thread waits for events; the render thread draws)
     pthread_t thread;
     if (pthread_create(&thread, NULL, render, &a) != 0) return 1;
-    while (!glfwWindowShouldClose(a.window)) glfwWaitEvents();
+    while (!glfwWindowShouldClose(a.window))
+    {
+        glfwWaitEvents();
+        kvg_present_update_cursor(a.present);
+    }
     pthread_join(thread, NULL);
 #endif
 

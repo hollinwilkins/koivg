@@ -84,5 +84,11 @@ kvg_result kvg_present_frame(kvg_present * present);
 // (sRGB, top row first) into rgba, if it's that size; *done set when it is
 // (tests, screenshots)
 void kvg_present_capture(kvg_present * present, unsigned char * rgba, int width, int height, int * done);
+// the mouse cursor shown over the window: a CSS cursor's name (text,
+// pointer, crosshair, ew-resize...; NULL or another: the arrow), as GLFW's
+// standard cursors have it. From any thread: on another, the main thread's
+// woken, and shows it in kvg_present_update_cursor (after each wait).
+void kvg_present_cursor(kvg_present * present, const char * css);
+void kvg_present_update_cursor(kvg_present * present);
 
 #endif

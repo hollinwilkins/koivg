@@ -238,6 +238,7 @@ static layz_input input_of(layz_key * const keys)
         .wheel = { harness_now.wheel_x, harness_now.wheel_y },
         .keys = keys,
         .keys_n = (layz_u32)keys_n,
+        .mods = harness_now.mods,
     };
 }
 
@@ -260,6 +261,7 @@ void scene_kui_demo(const float t)
     // (the knob placed by its track's width: laid out again if it moved)
     if (place_knob(ui, track, knob, slider)) kui_update(ui, NULL, 0.0f, size, size);
     kui_draw(ui);
+    harness_cursor = kui_cursor_name(kui_get_cursor(ui));
 }
 
 /* ---- the immediate demo: the app's state, and the UI made from it each frame ---- */
@@ -372,4 +374,5 @@ void scene_kui_immediate(const float t)
     kui_update(im, &in, dt > 0.0f ? dt : 0.0f, size, size);
     if (place_knob(im, im_track, im_knob, im_slider)) kui_update(im, NULL, 0.0f, size, size);
     kui_draw(im);
+    harness_cursor = kui_cursor_name(kui_get_cursor(im));
 }

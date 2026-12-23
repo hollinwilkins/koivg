@@ -42,7 +42,8 @@ USING IT
     kuiray_deinit(kr);
 
     kuiray_wants_mouse says whether the mouse is over kui (or dragging in
-    it), for the program to leave it to kui.
+    it), for the program to leave it to kui; then kuiray_cursor shows kui's
+    cursor there.
 
     For kui's backdrop-filter to blur raylib's scene, draw the scene into a
     RenderTexture2D (the window's render size) and kui over it:
@@ -106,6 +107,9 @@ KUI_RAYLIB_EXPORT layz_input kuiray_input(kuiray * kr);
 // its buttons pressed there and still down (after kui_update; ask each
 // frame: what's under it is kept for the next press)
 KUI_RAYLIB_EXPORT kvg_bool kuiray_wants_mouse(kuiray * kr, const kui * ui);
+// raylib's mouse cursor kui's (kui_get_cursor's) while the mouse is kui's
+// (kuiray_wants_mouse's, asked first), the default again as it leaves
+KUI_RAYLIB_EXPORT void kuiray_cursor(kuiray * kr, const kui * ui);
 
 // kui drawn (after kui_update, before BeginDrawing) into kr's texture: only
 // when what it draws changed
@@ -177,6 +181,8 @@ struct kuiray
     // the mouse's buttons down; whether they went down over kui
     layz_button buttons;
     kvg_bool captured, over;
+    // the cursor set (raylib's MOUSE_CURSOR_*)
+    int cursor;
     // what was drawn last (kui_draw_hash); renders made
     kvg_u64 hash;
     unsigned long renders;
@@ -349,6 +355,7 @@ KUI_RAYLIB_EXPORT layz_input kuiray_input(kuiray * const kr)
         .wheel = { wheel.x * 40.0f, wheel.y * 40.0f },
         .keys = kr->keys,
         .keys_n = n,
+        .mods = mods,
     };
 }
 
@@ -358,6 +365,21 @@ KUI_RAYLIB_EXPORT kvg_bool kuiray_wants_mouse(kuiray * const kr, const kui * con
     const kui_el el = kui_hit(ui, mouse.x, mouse.y);
     kr->over = el != 0u && el != kui_root(ui);
     return kr->over || kr->captured;
+}
+
+KUI_RAYLIB_EXPORT void kuiray_cursor(kuiray * const kr, const kui * const ui)
+{
+    static const int shapes[] = {
+        MOUSE_CURSOR_DEFAULT, MOUSE_CURSOR_IBEAM, MOUSE_CURSOR_POINTING_HAND, MOUSE_CURSOR_RESIZE_ALL, MOUSE_CURSOR_POINTING_HAND,
+        MOUSE_CURSOR_POINTING_HAND, MOUSE_CURSOR_NOT_ALLOWED, MOUSE_CURSOR_CROSSHAIR, MOUSE_CURSOR_RESIZE_EW, MOUSE_CURSOR_RESIZE_NS,
+        MOUSE_CURSOR_RESIZE_NWSE, MOUSE_CURSOR_RESIZE_NESW,
+    };
+    const kui_cursor c = kui_get_cursor(ui);
+    const int shape = !kr->over && !kr->captured ? MOUSE_CURSOR_DEFAULT :
+        c < sizeof(shapes) / sizeof(shapes[0]) ? shapes[c] : MOUSE_CURSOR_DEFAULT;
+    if (shape == kr->cursor) return;
+    kr->cursor = shape;
+    SetMouseCursor(shape);
 }
 
 // raylib's GL state (rlgl's, cached) as it keeps it, after koi's draws

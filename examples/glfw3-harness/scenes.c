@@ -917,6 +917,7 @@ static kvg_bool fast_text(scripz_text ** const text, const float size, const cha
 }
 
 harness_input harness_now;
+const char * harness_cursor;
 const char * (*harness_get_clipboard)(void);
 void (*harness_set_clipboard)(const char * text);
 

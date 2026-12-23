@@ -141,7 +141,10 @@ STYLES
         text-align (left | center | right), scrollbar-color, caret-color, selection-color
         (inputs' and texts' selections; inherited), placeholder-color (an
         input's), user-select (text | none | auto: its parent's; inherited;
-        none in kui's sheet for buttons, selects and options)
+        none in kui's sheet for buttons, selects and options), cursor (auto
+        | default | text | pointer | move | grab | grabbing | not-allowed |
+        crosshair | ew-resize | ns-resize | nwse-resize | nesw-resize;
+        inherited: kui_get_cursor's)
         transition: <what> <duration> [<ease>], ...: what (background,
             color, border, border-color, border-width, border-radius,
             box-shadow, opacity, width, height, all) eases from what's
@@ -277,7 +280,7 @@ typedef enum kui_prop_enum
     kui_prop_justify_items,
     kui_prop_order, kui_prop_flex_basis, kui_prop_justify_self, kui_prop_grid_auto_flow, kui_prop_grid_auto_columns,
     kui_prop_grid_template_areas, kui_prop_grid_area,
-    kui_prop_user_select,
+    kui_prop_user_select, kui_prop_cursor,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -308,6 +311,8 @@ typedef enum kui_keyword_enum
     kui_keyword_space_between, kui_keyword_space_around, kui_keyword_space_evenly,
     kui_keyword_wrap, kui_keyword_nowrap, kui_keyword_grid, kui_keyword_stretch, kui_keyword_dense, kui_keyword_baseline,
     kui_keyword_text,
+    kui_keyword_default, kui_keyword_pointer, kui_keyword_move, kui_keyword_grab, kui_keyword_grabbing, kui_keyword_not_allowed,
+    kui_keyword_crosshair, kui_keyword_ew_resize, kui_keyword_ns_resize, kui_keyword_nwse_resize, kui_keyword_nesw_resize,
 } kui_keyword_enum;
 typedef kvg_u32 kui_keyword;
 
@@ -370,8 +375,11 @@ KUI_EXPORT void kui_deinit(kui * ui);
 // in an input nor a draggable): a press on what can be selected (not in a
 // painter's element) at the text nearest it, dragged to the text nearest the pointer (across texts,
 // in the tree's order), two clicks a word, three a line, any press ending
-// it; with Control or Super, C copies it and A selects all the texts (the
-// focus not in an input). A finger's drag still scrolls.
+// it (with Shift, a press moves its focus there); with Control or Super, C
+// copies it and A selects all the texts (the focus not in an input). A
+// finger held (a long press) selects the word under it, and its drag then
+// selects on (a finger's drag otherwise scrolls). Dragged past the edge of
+// the scroller it began in, the selection scrolls it.
 KUI_EXPORT kui_el kui_root(const kui * ui);
 KUI_EXPORT kui_el kui_create(kui * ui, const char * tag);
 // el and its children destroyed (out of the tree first)
@@ -479,6 +487,20 @@ KUI_EXPORT kvg_u64 kui_draw_hash(const kui * ui);
 KUI_EXPORT layz_bounds kui_draw_bounds(const kui * ui);
 // how many elements are mid-transition (frames still to draw if some are)
 KUI_EXPORT kvg_u32 kui_animating(const kui * ui);
+// the mouse pointer's shape over what's under it (after kui_update), for
+// the host to show: its cursor style's (inherited), auto's text over an
+// input or text that can be selected (and while a selection's dragged),
+// else default
+typedef enum kui_cursor_enum
+{
+    kui_cursor_default = 0, kui_cursor_text, kui_cursor_pointer, kui_cursor_move, kui_cursor_grab, kui_cursor_grabbing,
+    kui_cursor_not_allowed, kui_cursor_crosshair, kui_cursor_ew_resize, kui_cursor_ns_resize, kui_cursor_nwse_resize,
+    kui_cursor_nesw_resize,
+} kui_cursor_enum;
+typedef kvg_u32 kui_cursor;
+KUI_EXPORT kui_cursor kui_get_cursor(const kui * ui);
+// its CSS name (default, text, pointer, ...)
+KUI_EXPORT const char * kui_cursor_name(kui_cursor cursor);
 // kui's animations' api (animz.h): the app's own tweens and graphs, on
 // kui's clock (kui_update ticks it)
 KUI_EXPORT animz_api * kui_animz(kui * ui);
@@ -651,8 +673,10 @@ typedef struct kui__style
     kvg_bool italic;
     kvg_u32 decoration;
     kvg_u32 text_align;
-    // user-select (inherited): its text selectable (0), or not (1: none)
+    // user-select (inherited): its text selectable (0), or not (1: none);
+    // cursor (inherited): a kui_cursor's + 1 (0: auto)
     kvg_u32 user_select;
+    kvg_u32 cursor;
     kvg_bool hidden;
     kvg_bool scrolls;
     int order;
@@ -916,6 +940,8 @@ struct kui
     kui_el sel_anchor_el, sel_focus_el;
     kvg_u32 sel_anchor, sel_focus;
     kvg_bool sel_pressed, selecting;
+    // (where its drag is: past its scroller's edge, scrolling it)
+    layz_point sel_point;
     // (texts' sel_lo and sel_hi set by the last kui_draw)
     kvg_bool sel_marked;
 };
@@ -1186,6 +1212,8 @@ static kvg_bool kui__keyword(const char * const s, const kvg_size n, kui_keyword
         "space-between", "space-around", "space-evenly",
         "wrap", "nowrap", "grid", "stretch", "dense", "baseline",
         "text",
+        "default", "pointer", "move", "grab", "grabbing", "not-allowed",
+        "crosshair", "ew-resize", "ns-resize", "nwse-resize", "nesw-resize",
     };
     // (CSS's start and end: flex-start's and flex-end's)
     if (kui__word_is(s, n, "start")) { *out = kui_keyword_start; return kvg_true; }
@@ -1318,7 +1346,7 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
     { "font-family", kui_prop_font_family }, { "font-weight", kui_prop_font_weight }, { "text-align", kui_prop_text_align },
     { "scrollbar-color", kui_prop_scrollbar_color }, { "caret-color", kui_prop_caret_color },
     { "selection-color", kui_prop_selection_color }, { "placeholder-color", kui_prop_placeholder_color },
-    { "user-select", kui_prop_user_select },
+    { "user-select", kui_prop_user_select }, { "cursor", kui_prop_cursor },
     { "font-style", kui_prop_font_style }, { "text-decoration", kui_prop_text_decoration },
     { "flex-grow", kui_prop_flex_grow }, { "flex-shrink", kui_prop_flex_shrink }, { "align-self", kui_prop_align_self },
     { "flex-wrap", kui_prop_flex_wrap }, { "align-content", kui_prop_align_content },
@@ -2448,6 +2476,12 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     const kui_value * const us = &v[kui_prop_user_select];
     s->user_select = us->unit == kui_unit_keyword && (us->keyword == kui_keyword_none || us->keyword == kui_keyword_text) ?
         (us->keyword == kui_keyword_none ? 1u : 0u) : up != NULL ? up->user_select : 0u;
+    const kui_value * const cu = &v[kui_prop_cursor];
+    s->cursor = cu->unit != kui_unit_keyword ? (up != NULL ? up->cursor : 0u) : cu->keyword == kui_keyword_auto ? 0u :
+        cu->keyword == kui_keyword_text ? 1u + kui_cursor_text :
+        cu->keyword >= kui_keyword_default && cu->keyword <= kui_keyword_nesw_resize ?
+            1u + (cu->keyword == kui_keyword_default ? kui_cursor_default : kui_cursor_pointer + (cu->keyword - kui_keyword_pointer)) :
+        up != NULL ? up->cursor : 0u;
     s->placeholder_color = v[kui_prop_placeholder_color].unit == kui_unit_color ? v[kui_prop_placeholder_color].color :
         (kvg_color){ .c = { s->color.c[0], s->color.c[1], s->color.c[2], s->color.c[3] * 0.45f } };
     s->hidden = v[kui_prop_display].unit == kui_unit_keyword && v[kui_prop_display].keyword == kui_keyword_none;
@@ -4796,39 +4830,89 @@ static void kui__select_around(kui * const ui, kui__element * const t, const kvg
     ui->sel_focus = c;
 }
 
-// the root's events (the mouse's presses and drags under all else): any
-// press ending the selection, the mouse's on what can be selected (not in
-// a painter's element) starting
-// one at the text nearest, its drag moving its focus to the text nearest
-// the pointer, two clicks a word, three a line
+// the selection's focus at the text nearest a point
+static void kui__select_to(kui * const ui, const layz_point p)
+{
+    kui__element * const t = kui__text_near(ui, p.x, p.y);
+    if (t == NULL) return;
+    ui->sel_focus_el = kui__handle(ui, t);
+    ui->sel_focus = kui__text_hit(ui, t, p.x, p.y);
+}
+
+// a selection dragged past the edge of the scroller its anchor's in: it
+// scrolled toward the pointer (faster the further past), as long as it
+// can; whether it did
+static kvg_bool kui__autoscroll(kui * const ui, const float dt)
+{
+    const kui__element * const a = kui__get(ui, ui->sel_anchor_el);
+    if (a == NULL || !(dt > 0.0f)) return kvg_false;
+    for (kui__element * s = a->parent; s != NULL; s = s->parent)
+    {
+        if (!s->style.scrolls || !kui__laid_out(ui, s)) continue;
+        const layz_bounds v = s->node.visible;
+        const layz_point p = ui->sel_point;
+        const float dx = p.x < v.min.x ? p.x - v.min.x : p.x > v.max.x ? p.x - v.max.x : 0.0f;
+        const float dy = p.y < v.min.y ? p.y - v.min.y : p.y > v.max.y ? p.y - v.max.y : 0.0f;
+        if (dx == 0.0f && dy == 0.0f) return kvg_false;
+        // (content moved up as the pointer's below: scroll negative)
+        const layz_point before = s->node.scroll;
+        s->node.scroll.x -= 12.0f * dx * dt;
+        s->node.scroll.y -= 12.0f * dy * dt;
+        layz_clamp_scroll(&s->node);
+        return s->node.scroll.x != before.x || s->node.scroll.y != before.y;
+    }
+    return kvg_false;
+}
+
+// the root's events (the mouse's presses and drags under all else, and a
+// finger's held): any press ending the selection, the mouse's on what can
+// be selected (not in a painter's element) starting one at the text
+// nearest (with Shift, moving its focus there), a finger held there
+// selecting the word under it; their drags moving its focus to the text
+// nearest the pointer; two clicks a word, three a line
 static void kui__selection_event(kui * const ui, const layz_event * const event)
 {
     switch (event->kind)
     {
         case layz_event_press:
+        case layz_event_long_press:
         {
-            ui->sel_anchor_el = ui->sel_focus_el = 0u;
-            ui->sel_pressed = ui->selecting = kvg_false;
+            const kvg_bool mouse = event->finger == LAYZ_MOUSE, held = event->kind == layz_event_long_press;
+            const kvg_bool extend = mouse && (event->mods & KUI_MOD_SHIFT) != 0u && kui__get(ui, ui->sel_anchor_el) != NULL;
+            if (!held && !extend)
+            {
+                ui->sel_anchor_el = ui->sel_focus_el = 0u;
+                ui->sel_pressed = ui->selecting = kvg_false;
+            }
             kui__element * const target = event->target != NULL ? kui__element_of(event->target) : NULL;
-            if (event->finger != LAYZ_MOUSE || target == NULL || !kui__selectable(ui, target)) return;
+            if ((!mouse && !held) || target == NULL || !kui__selectable(ui, target)) return;
             // (a painter's element its app's: a chart's drag not a selection)
             for (const kui__element * a = target; a != NULL; a = a->parent) if (a->painter != NULL || a->paint_name != 0u) return;
             kui__element * const t = kui__text_near(ui, event->position.x, event->position.y);
             if (t == NULL) return;
-            ui->sel_anchor_el = ui->sel_focus_el = kui__handle(ui, t);
-            ui->sel_anchor = ui->sel_focus = kui__text_hit(ui, t, event->position.x, event->position.y);
-            ui->sel_pressed = ui->selecting = kvg_true;
+            const kvg_u32 at = kui__text_hit(ui, t, event->position.x, event->position.y);
+            ui->sel_point = event->position;
+            ui->selecting = kvg_true;
+            // (a finger held: the word under it, its drag from there)
+            if (held) kui__select_around(ui, t, at, kvg_false);
+            else
+            {
+                if (!extend)
+                {
+                    ui->sel_anchor_el = kui__handle(ui, t);
+                    ui->sel_anchor = at;
+                }
+                ui->sel_focus_el = kui__handle(ui, t);
+                ui->sel_focus = at;
+                ui->sel_pressed = kvg_true;
+            }
             return;
         }
         case layz_event_drag:
         {
             if (!ui->selecting) return;
-            kui__element * const t = kui__text_near(ui, event->position.x, event->position.y);
-            if (t != NULL)
-            {
-                ui->sel_focus_el = kui__handle(ui, t);
-                ui->sel_focus = kui__text_hit(ui, t, event->position.x, event->position.y);
-            }
+            ui->sel_point = event->position;
+            kui__select_to(ui, event->position);
             if (event->phase == layz_phase_end) ui->selecting = kvg_false;
             return;
         }
@@ -5077,6 +5161,9 @@ static kui_result kui__prepare(kui * const ui)
         if (kui__multiline(ui, e)) node->events |= layz_events_scroll;
         if (e->style.scrolls) node->events |= layz_events_scroll;
         if (e->draggable) node->events |= layz_events_drag;
+        // (the root: the mouse's drags under all else, and a finger's held
+        // first, select text)
+        if (e == root) node->events |= layz_events_drag_held;
         node->first_child = node->last_child = NULL;
         // (a select's children in its picker, its option checked)
         layz_node * into = node;
@@ -5434,9 +5521,6 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
             kui__animate(ui);
             if (layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
             ui->updating = kvg_true;
-            // (the mouse's drags under all else select text; a finger's
-            // scroll as they did)
-            if (input->touches_n == 0u) ui->root->node.events |= layz_events_drag;
             kui__select_keys(ui, input);
             const layz_result lr = layz_update(ui->input, &ui->root->node, input, dt, ui);
             ui->updating = kvg_false;
@@ -5468,6 +5552,8 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
         e->blink += step;
         ui->animating++;
     }
+    const kvg_bool autoscrolled = ui->selecting && kui__autoscroll(ui, step);
+    if (autoscrolled) ui->animating++;
     if (layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
     if (kui__animate_layout(ui, tick, resized) && layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
     if (kui__reveal_options(ui) && layz_layout(&ui->root->node, width, height, ui) != layz_ok) return kui_error;
@@ -5488,8 +5574,34 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
         }
         kui__input_scroll(ui, e);
     }
+    // (scrolled under the pointer: the selection to it as it's laid out)
+    if (autoscrolled) kui__select_to(ui, ui->sel_point);
     if (ui->laid_out != NULL) ui->laid_out(ui, ui->laid_out_userdata);
     return kui_ok;
+}
+
+KUI_EXPORT const char * kui_cursor_name(const kui_cursor cursor)
+{
+    static const char * const names[] = {
+        "default", "text", "pointer", "move", "grab", "grabbing", "not-allowed", "crosshair",
+        "ew-resize", "ns-resize", "nwse-resize", "nesw-resize",
+    };
+    return cursor < sizeof(names) / sizeof(names[0]) ? names[cursor] : "default";
+}
+
+KUI_EXPORT kui_cursor kui_get_cursor(const kui * const ui)
+{
+    if (ui == NULL) return kui_cursor_default;
+    if (ui->selecting) return kui_cursor_text;
+    if (!ui->pointer_known) return kui_cursor_default;
+    layz_node * const n = layz_hit(&ui->root->node, ui->pointer);
+    if (n == NULL || n->vtable == &kui__bar_kind) return kui_cursor_default;
+    const kui__element * const e = kui__element_of(n);
+    if (e->style.cursor != 0u) return e->style.cursor - 1u;
+    if (kui__editable(ui, e)) return (e->state & KUI__DISABLED) != 0u ? kui_cursor_default : kui_cursor_text;
+    if (n->vtable != &kui__text_kind || !kui__selectable(ui, e)) return kui_cursor_default;
+    for (const kui__element * a = e; a != NULL; a = a->parent) if (a->painter != NULL || a->paint_name != 0u) return kui_cursor_default;
+    return kui_cursor_text;
 }
 
 KUI_EXPORT kvg_u32 kui_animating(const kui * const ui)

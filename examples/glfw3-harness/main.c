@@ -298,6 +298,7 @@ static struct
     float wheel_x, wheel_y;
     harness_key keys[32];
     int keys_n;
+    unsigned mods;
     // the window's size in points
     int width, height;
     char * clipboard;
@@ -339,9 +340,10 @@ static void glfw_cursor(GLFWwindow * const window, const double x, const double 
 
 static void glfw_button(GLFWwindow * const window, const int button, const int action, const int mods)
 {
-    (void)window, (void)mods;
+    (void)window;
     if (button < 0 || button > 2) return;
     pthread_mutex_lock(&window_input.lock);
+    window_input.mods = (unsigned)mods & 15u;
     if (action == GLFW_PRESS) window_input.buttons |= 1u << button;
     else window_input.buttons &= ~(1u << button);
     pthread_mutex_unlock(&window_input.lock);
@@ -369,6 +371,14 @@ static void push_key(const harness_key key)
 static void glfw_key(GLFWwindow * const window, const int key, const int scancode, const int action, const int mods)
 {
     (void)scancode;
+    // (the modifiers held: a modifier's own press or release as it says)
+    const unsigned mod = key == GLFW_KEY_LEFT_SHIFT || key == GLFW_KEY_RIGHT_SHIFT ? GLFW_MOD_SHIFT :
+        key == GLFW_KEY_LEFT_CONTROL || key == GLFW_KEY_RIGHT_CONTROL ? GLFW_MOD_CONTROL :
+        key == GLFW_KEY_LEFT_ALT || key == GLFW_KEY_RIGHT_ALT ? GLFW_MOD_ALT :
+        key == GLFW_KEY_LEFT_SUPER || key == GLFW_KEY_RIGHT_SUPER ? GLFW_MOD_SUPER : 0u;
+    pthread_mutex_lock(&window_input.lock);
+    window_input.mods = mod == 0u ? (unsigned)mods & 15u : action == GLFW_RELEASE ? window_input.mods & ~mod : window_input.mods | mod;
+    pthread_mutex_unlock(&window_input.lock);
     if (action == GLFW_PRESS && (mods & (GLFW_MOD_CONTROL | GLFW_MOD_SUPER)) != 0)
     {
         char * const text = copy_text(glfwGetClipboardString(window));
@@ -427,6 +437,7 @@ static void window_input_take(const int fb_width, const int fb_height, const flo
     harness_now.wheel_x = window_input.wheel_x, harness_now.wheel_y = window_input.wheel_y;
     memcpy(harness_now.keys, window_input.keys, sizeof(harness_key) * (size_t)window_input.keys_n);
     harness_now.keys_n = window_input.keys_n;
+    harness_now.mods = window_input.mods;
     window_input.wheel_x = window_input.wheel_y = 0.0f;
     window_input.keys_n = 0;
     pthread_mutex_unlock(&window_input.lock);
@@ -936,8 +947,10 @@ static int window_frames(harness * const h, const harness_scene * const scene)
         }
         kvg_push_scope();
         kvg_translate(x0, y0);
+        harness_cursor = NULL;
         scene->draw((float)glfwGetTime());
         kvg_pop_scope();
+        kvg_present_cursor(h->present, harness_cursor);
         if (kvg_end_frame() != kvg_ok)
         {
             fprintf(stderr, "glfw3-harness: %s: kvg_end_frame failed (%s)\n", scene->name, koi_get_error_string());
@@ -1062,6 +1075,7 @@ static int run_window(harness * const h, const harness_setup * const setup, cons
     while (!glfwWindowShouldClose(h->window))
     {
         glfwWaitEvents();
+        kvg_present_update_cursor(h->present);
         pthread_mutex_lock(&window_input.lock);
         char * const set = window_input.clipboard_set;
         window_input.clipboard_set = NULL;

@@ -123,6 +123,11 @@ struct kvg_present
     // the framebuffer's size (from its callback), and as it was shown
     pthread_mutex_t lock;
     int width, height;
+    // the cursor's shape asked for (a GLFW standard cursor's: 0 the
+    // arrow) and shown, the standard cursors made, and the main thread's
+    int cursor, cursor_shown;
+    GLFWcursor * cursors[16];
+    pthread_t main;
     double scale;
     int shown_width, shown_height;
     // the encoding the window's images take (sRGB for UNORM ones)
@@ -1166,6 +1171,7 @@ kvg_result kvg_present_create(kvg_present ** const out, GLFWwindow * const windo
     p->window = window;
     p->kind = kvg_present__choose(kind);
     p->encoding = kvg_encoding_srgb;
+    p->main = pthread_self();
     pthread_mutex_init(&p->lock, NULL);
     int fw = 0, fh = 0;
     glfwGetFramebufferSize(window, &fw, &fh);
@@ -1271,9 +1277,63 @@ void kvg_present_destroy(kvg_present * const p)
     if (p->adapter != NULL) wgpuAdapterRelease(p->adapter);
     if (p->instance != NULL) wgpuInstanceRelease(p->instance);
 #endif
+    for (int i = 0; i < 16; i++) if (p->cursors[i] != NULL) glfwDestroyCursor(p->cursors[i]);
     free(p->pixels);
     pthread_mutex_destroy(&p->lock);
     free(p);
+}
+
+// a CSS cursor's GLFW standard shape (0: the arrow); GLFW 3.3's where 3.4's
+// aren't
+static int kvg_present__cursor_shape(const char * const css)
+{
+    static const struct { const char * name; int shape; } shapes[] = {
+        { "text", GLFW_IBEAM_CURSOR }, { "crosshair", GLFW_CROSSHAIR_CURSOR },
+#ifdef GLFW_POINTING_HAND_CURSOR
+        { "pointer", GLFW_POINTING_HAND_CURSOR }, { "grab", GLFW_POINTING_HAND_CURSOR }, { "grabbing", GLFW_POINTING_HAND_CURSOR },
+        { "move", GLFW_RESIZE_ALL_CURSOR }, { "not-allowed", GLFW_NOT_ALLOWED_CURSOR },
+        { "ew-resize", GLFW_RESIZE_EW_CURSOR }, { "ns-resize", GLFW_RESIZE_NS_CURSOR },
+        { "nwse-resize", GLFW_RESIZE_NWSE_CURSOR }, { "nesw-resize", GLFW_RESIZE_NESW_CURSOR },
+#else
+        { "pointer", GLFW_HAND_CURSOR }, { "grab", GLFW_HAND_CURSOR }, { "grabbing", GLFW_HAND_CURSOR },
+        { "ew-resize", GLFW_HRESIZE_CURSOR }, { "ns-resize", GLFW_VRESIZE_CURSOR },
+#endif
+    };
+    for (size_t i = 0; css != NULL && i < sizeof(shapes) / sizeof(shapes[0]); i++) if (strcmp(css, shapes[i].name) == 0) return shapes[i].shape;
+    return 0;
+}
+
+void kvg_present_update_cursor(kvg_present * const p)
+{
+    if (p == NULL) return;
+    pthread_mutex_lock(&p->lock);
+    const int shape = p->cursor;
+    pthread_mutex_unlock(&p->lock);
+    if (shape == p->cursor_shown) return;
+    p->cursor_shown = shape;
+    GLFWcursor * cursor = NULL;
+    if (shape != 0)
+    {
+        // (made once: GLFW's shapes are 0x36001 on)
+        const int at = (shape - GLFW_ARROW_CURSOR) & 15;
+        if (p->cursors[at] == NULL) p->cursors[at] = glfwCreateStandardCursor(shape);
+        cursor = p->cursors[at];
+    }
+    glfwSetCursor(p->window, cursor);
+}
+
+void kvg_present_cursor(kvg_present * const p, const char * const css)
+{
+    if (p == NULL) return;
+    const int shape = kvg_present__cursor_shape(css);
+    pthread_mutex_lock(&p->lock);
+    const int was = p->cursor;
+    p->cursor = shape;
+    pthread_mutex_unlock(&p->lock);
+    if (shape == was) return;
+    // (GLFW's cursors are the main thread's: woken to show it)
+    if (pthread_equal(pthread_self(), p->main)) kvg_present_update_cursor(p);
+    else glfwPostEmptyEvent();
 }
 
 kvg_present_kind kvg_present_kind_of(const kvg_present * const p)

@@ -308,6 +308,7 @@ int main(int argc, char ** argv)
         kui_update(ui, &in, GetFrameTime(), (float)GetScreenWidth(), (float)GetScreenHeight());
         // (the camera orbits with the mouse where kui doesn't have it)
         if (!kuiray_wants_mouse(kr, ui)) UpdateCamera(&camera, CAMERA_ORBITAL);
+        kuiray_cursor(kr, ui);
         angle += scene.spin * GetFrameTime();
 
         if (backdrop.texture.width != GetRenderWidth() || backdrop.texture.height != GetRenderHeight())

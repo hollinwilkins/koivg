@@ -103,11 +103,13 @@ static void run(js_scene * const sc, const float t)
         .wheel = { harness_now.wheel_x, harness_now.wheel_y },
         .keys = keys,
         .keys_n = (layz_u32)keys_n,
+        .mods = harness_now.mods,
     };
     kuijs_frame(sc->js);
     const float size = (float)HARNESS_SIZE;
     kui_update(sc->ui, &in, dt > 0.0f ? dt : 0.0f, size, size);
     kui_draw(sc->ui);
+    harness_cursor = kui_cursor_name(kui_get_cursor(sc->ui));
 }
 
 void scene_kui_js(const float t)

@@ -39,9 +39,14 @@ typedef struct harness_input
     float wheel_x, wheel_y;
     harness_key keys[32];
     int keys_n;
+    // the modifiers held (GLFW's bits)
+    unsigned mods;
 } harness_input;
 
 extern harness_input harness_now;
+// the cursor a scene asks for over the window, a CSS cursor's name (NULL:
+// the arrow; kui's kui_cursor_name), set as it draws
+extern const char * harness_cursor;
 
 // the system clipboard, in a window (NULL headless: kui keeps its own)
 extern const char * (*harness_get_clipboard)(void);

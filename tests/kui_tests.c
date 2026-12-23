@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "unity.h"
 #include "unity_internals.h"
@@ -1977,6 +1978,138 @@ static void test_text_selection_aligned(void)
     stop_shaping(api);
 }
 
+static void mouse_mods(const float x, const float y, const layz_button buttons, const kvg_u32 mods)
+{
+    const layz_input in = { .mouse = { x, y }, .buttons = buttons, .mods = mods };
+    update(&in);
+}
+
+// a finger down at a point (none: lifted), dt on
+static void finger(const float x, const float y, const kvg_bool down, const float dt)
+{
+    const layz_touch t = { .finger = 1u, .position = { x, y }, .down = kvg_true };
+    const layz_input in = { .mouse = { -10.0f, -10.0f }, .touches = down ? &t : NULL, .touches_n = down ? 1u : 0u };
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in, dt, 400.0f, 300.0f));
+}
+
+// Shift: a press moving the selection's focus; a finger held: the word
+// under it, its drag selecting on; a finger's drag otherwise scrolling,
+// nothing selected
+static void test_text_selection_extend_and_touch(void)
+{
+    kvg_api * const api = start_shaping();
+    kui_set_style(ui, kui_root(ui), "flex-direction: column; align-items: start");
+    const kui_el a = add(kui_root(ui), "text", NULL), b = add(kui_root(ui), "text", NULL);
+    kui_set_text(ui, a, "hello world");
+    kui_set_text(ui, b, "second line");
+    update(NULL);
+    click_mouse(x_at(a, 6) + 1.0f, mid_y(a), 1);
+    for (int i = 0; i < 30; i++) step(1.0f / 60.0f);
+    mouse_mods(x_at(b, 6) + 1.0f, mid_y(b), layz_button_left, KUI_MOD_SHIFT);
+    mouse_mods(x_at(b, 6) + 1.0f, mid_y(b), 0, KUI_MOD_SHIFT);
+    TEST_ASSERT_EQUAL_STRING("world\nsecond", selected());
+    // (without Shift: a new one)
+    for (int i = 0; i < 30; i++) step(1.0f / 60.0f);
+    click_mouse(x_at(b, 2), mid_y(b), 1);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_selected_text(ui, NULL, 0));
+
+    // held: "world"; dragged into b
+    finger(x_at(a, 8), mid_y(a), kvg_true, 1.0f / 60.0f);
+    for (int i = 0; i < 40; i++) finger(x_at(a, 8), mid_y(a), kvg_true, 1.0f / 60.0f);
+    TEST_ASSERT_EQUAL_STRING("world", selected());
+    finger(x_at(a, 8), 0.5f * (mid_y(a) + mid_y(b)), kvg_true, 1.0f / 60.0f);
+    finger(x_at(b, 6) + 1.0f, mid_y(b), kvg_true, 1.0f / 60.0f);
+    finger(x_at(b, 6) + 1.0f, mid_y(b), kvg_false, 1.0f / 60.0f);
+    TEST_ASSERT_EQUAL_STRING("world\nsecond", selected());
+    // a tap ends it; a finger's quick drag selects nothing
+    finger(x_at(a, 2), mid_y(a), kvg_true, 1.0f / 60.0f);
+    finger(x_at(a, 2), mid_y(a), kvg_false, 1.0f / 60.0f);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_selected_text(ui, NULL, 0));
+    finger(x_at(a, 0) + 1.0f, mid_y(a), kvg_true, 1.0f / 60.0f);
+    finger(x_at(a, 5), mid_y(b), kvg_true, 1.0f / 60.0f);
+    finger(x_at(a, 5), mid_y(b), kvg_false, 1.0f / 60.0f);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_selected_text(ui, NULL, 0));
+    stop_shaping(api);
+}
+
+// dragged below its scroller: it scrolls on (the mouse held still), the
+// selection with it, to its last line
+static void test_text_selection_autoscroll(void)
+{
+    kvg_api * const api = start_shaping();
+    kui_set_style(ui, kui_root(ui), "flex-direction: column; align-items: start");
+    const kui_el box = add(kui_root(ui), "scroll", NULL);
+    kui_set_style(ui, box, "height: 60px; width: 200px; flex-direction: column");
+    kui_el lines[12];
+    char name[16];
+    for (int i = 0; i < 12; i++)
+    {
+        lines[i] = add(box, "text", NULL);
+        snprintf(name, sizeof(name), "line %02d", i);
+        kui_set_text(ui, lines[i], name);
+    }
+    update(NULL);
+    const layz_bounds v = kui_bounds(ui, box);
+    TEST_ASSERT_TRUE(kui_bounds(ui, lines[11]).min.y > v.max.y);
+    mouse(x_at(lines[0], 0) + 1.0f, mid_y(lines[0]), 0);
+    mouse(x_at(lines[0], 0) + 1.0f, mid_y(lines[0]), layz_button_left);
+    mouse(x_at(lines[0], 0) + 1.0f, v.max.y + 20.0f, layz_button_left);
+    for (int i = 0; i < 120; i++) mouse(x_at(lines[0], 0) + 1.0f, v.max.y + 20.0f, layz_button_left);
+    TEST_ASSERT_TRUE(kui__get(ui, box)->node.scroll.y < -100.0f);
+    mouse(x_at(lines[0], 0) + 1.0f, v.max.y + 20.0f, 0);
+    char text[256];
+    kui_selected_text(ui, text, sizeof(text));
+    TEST_ASSERT_EQUAL_STRING_LEN("line 00\nline 01", text, 15);
+    TEST_ASSERT_NOT_NULL(strstr(text, "line 11"));
+    // let go: no more
+    const float at = kui__get(ui, box)->node.scroll.y;
+    step(0.5f);
+    TEST_ASSERT_EQUAL_FLOAT(at, kui__get(ui, box)->node.scroll.y);
+    stop_shaping(api);
+}
+
+// the pointer's cursor: text over text and inputs, default over buttons,
+// its cursor style's (inherited), text while selecting
+static void test_cursor(void)
+{
+    kvg_api * const api = start_shaping();
+    kui_set_style(ui, kui_root(ui), "flex-direction: column; align-items: start");
+    const kui_el t = add(kui_root(ui), "text", NULL);
+    kui_set_text(ui, t, "words");
+    const kui_el button = add(kui_root(ui), "button", NULL);
+    const kui_el label = add(button, "text", NULL);
+    kui_set_text(ui, label, "Go");
+    const kui_el input = add(kui_root(ui), "input", NULL);
+    const kui_el link = add(kui_root(ui), "box", NULL);
+    kui_set_style(ui, link, "cursor: pointer; padding: 4px");
+    const kui_el inside = add(link, "text", NULL);
+    kui_set_text(ui, inside, "link");
+    update(NULL);
+    TEST_ASSERT_EQUAL_UINT32(kui_cursor_default, kui_get_cursor(ui));
+    const struct { kui_el el; kui_cursor cursor; } cases[] = {
+        { t, kui_cursor_text }, { label, kui_cursor_default }, { input, kui_cursor_text }, { inside, kui_cursor_pointer }, { link, kui_cursor_pointer },
+    };
+    for (int i = 0; i < 5; i++)
+    {
+        const layz_bounds b = kui_bounds(ui, cases[i].el);
+        mouse(b.min.x + 1.0f, mid_y(cases[i].el), 0);
+        TEST_ASSERT_EQUAL_UINT32(cases[i].cursor, kui_get_cursor(ui));
+    }
+    mouse(390.0f, 290.0f, 0);
+    TEST_ASSERT_EQUAL_UINT32(kui_cursor_default, kui_get_cursor(ui));
+    // (dragging a selection out over nothing)
+    mouse(x_at(t, 0) + 1.0f, mid_y(t), 0);
+    mouse(x_at(t, 0) + 1.0f, mid_y(t), layz_button_left);
+    mouse(390.0f, 290.0f, layz_button_left);
+    TEST_ASSERT_EQUAL_UINT32(kui_cursor_text, kui_get_cursor(ui));
+    mouse(390.0f, 290.0f, 0);
+    TEST_ASSERT_EQUAL_UINT32(kui_cursor_default, kui_get_cursor(ui));
+    kui_set_style(ui, t, "cursor: nesw-resize");
+    mouse(x_at(t, 1), mid_y(t), 0);
+    TEST_ASSERT_EQUAL_UINT32(kui_cursor_nesw_resize, kui_get_cursor(ui));
+    stop_shaping(api);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -2032,5 +2165,8 @@ int main(void)
     RUN_TEST(test_text_selection);
     RUN_TEST(test_text_selection_where);
     RUN_TEST(test_text_selection_aligned);
+    RUN_TEST(test_text_selection_extend_and_touch);
+    RUN_TEST(test_text_selection_autoscroll);
+    RUN_TEST(test_cursor);
     return UNITY_END();
 }
