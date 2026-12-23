@@ -70,7 +70,14 @@ STYLES
             auto (fit) | grow | <px> | <percent>
         padding (1-4 values), padding-top/right/bottom/left, gap
         flex-direction: row | column
-        justify-content, align-items: flex-start | center | flex-end
+        justify-content: flex-start | center | flex-end | space-between |
+            space-around | space-evenly (start, end as flex-'s)
+        align-items, align-self (auto, its parent's): flex-start | center |
+            flex-end
+        flex-grow: <number> (a weight: it grows along its parent's flow,
+            growing children the same size per unit; width: grow's is 1),
+        flex-shrink: <number> (0: never smaller than its content asks),
+        flex: none | <grow> [<shrink>]
         overflow, overflow-x, overflow-y: visible | hidden | scroll
         display: flex | none
         position: static | absolute | fixed: top, left, right, bottom from
@@ -233,6 +240,7 @@ typedef enum kui_prop_enum
     kui_prop_caret_color, kui_prop_selection_color, kui_prop_placeholder_color,
     kui_prop_font_style, kui_prop_text_decoration,
     kui_prop_backdrop_filter,
+    kui_prop_flex_grow, kui_prop_flex_shrink, kui_prop_align_self,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -260,6 +268,7 @@ typedef enum kui_keyword_enum
     kui_keyword_flex, kui_keyword_none, kui_keyword_static, kui_keyword_absolute,
     kui_keyword_left, kui_keyword_right, kui_keyword_fixed,
     kui_keyword_normal, kui_keyword_italic, kui_keyword_underline, kui_keyword_line_through,
+    kui_keyword_space_between, kui_keyword_space_around, kui_keyword_space_evenly,
 } kui_keyword_enum;
 typedef kvg_u32 kui_keyword;
 
@@ -1092,7 +1101,11 @@ static kvg_bool kui__keyword(const char * const s, const kvg_size n, kui_keyword
         "auto", "grow", "row", "column", "flex-start", "center", "flex-end", "visible", "hidden", "scroll",
         "flex", "none", "static", "absolute", "left", "right", "fixed",
         "normal", "italic", "underline", "line-through",
+        "space-between", "space-around", "space-evenly",
     };
+    // (CSS's start and end: flex-start's and flex-end's)
+    if (kui__word_is(s, n, "start")) { *out = kui_keyword_start; return kvg_true; }
+    if (kui__word_is(s, n, "end")) { *out = kui_keyword_end; return kvg_true; }
     for (kui_keyword k = 0; k < sizeof(words) / sizeof(words[0]); k++)
     {
         if (kui__word_is(s, n, words[k]))
@@ -1222,6 +1235,7 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
     { "scrollbar-color", kui_prop_scrollbar_color }, { "caret-color", kui_prop_caret_color },
     { "selection-color", kui_prop_selection_color }, { "placeholder-color", kui_prop_placeholder_color },
     { "font-style", kui_prop_font_style }, { "text-decoration", kui_prop_text_decoration },
+    { "flex-grow", kui_prop_flex_grow }, { "flex-shrink", kui_prop_flex_shrink }, { "align-self", kui_prop_align_self },
     // (parsed as a shorthand's are; here for var())
     { "transition", kui_prop_transition },
 };
@@ -1279,6 +1293,27 @@ static kvg_bool kui__parse_decl(kui * const ui, const char * name, kvg_size name
         add[0] = (kui_decl){ kui_prop_translate_x, v[0] };
         add[1] = (kui_decl){ kui_prop_translate_y, vn > 1u ? v[1] : KUI_PX(0) };
         add_n = 2;
+    }
+    else if (kui__word_is(name, name_n, "flex"))
+    {
+        // flex: none | <grow> [<shrink>] (a basis after them ignored)
+        kui_value v[2];
+        kvg_u32 vn = 0;
+        const char * p = value, * t;
+        kvg_size tn;
+        while (vn < 2u && kui__token(&p, end, &t, &tn)) if (kui__value(ui, t, tn, &v[vn])) vn++;
+        if (vn == 0u) return kvg_true;
+        if (v[0].unit == kui_unit_keyword && v[0].keyword == kui_keyword_none)
+        {
+            add[0] = (kui_decl){ kui_prop_flex_grow, KUI_NUMBER(0) };
+            add[1] = (kui_decl){ kui_prop_flex_shrink, KUI_NUMBER(0) };
+            add_n = 2;
+        }
+        else if (v[0].unit == kui_unit_number)
+        {
+            add[add_n++] = (kui_decl){ kui_prop_flex_grow, v[0] };
+            if (vn > 1u && v[1].unit == kui_unit_number) add[add_n++] = (kui_decl){ kui_prop_flex_shrink, v[1] };
+        }
     }
     else if (kui__word_is(name, name_n, "overflow"))
     {
@@ -1646,7 +1681,15 @@ static layz_sizing kui__sizing(const kui_value * const size, const kui_value * c
 static layz_align kui__align(const kui_value * const v)
 {
     if (v->unit != kui_unit_keyword) return layz_align_start;
-    return v->keyword == kui_keyword_center ? (layz_align)layz_align_center : v->keyword == kui_keyword_end ? (layz_align)layz_align_end : (layz_align)layz_align_start;
+    switch (v->keyword)
+    {
+        case kui_keyword_center: return layz_align_center;
+        case kui_keyword_end: return layz_align_end;
+        case kui_keyword_space_between: return layz_align_space_between;
+        case kui_keyword_space_around: return layz_align_space_around;
+        case kui_keyword_space_evenly: return layz_align_space_evenly;
+        default: return layz_align_start;
+    }
 }
 
 // along an axis, an absolute element's place: its start or end (start
@@ -1932,6 +1975,16 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     // (hidden only cuts off, its children fitting it, as CSS's; a scroller's
     // children keep their size, to scroll)
     node->clip_fits = !sx && !sy;
+    // flex-grow (a weight: grows along its parent's flow), flex-shrink (0:
+    // never below what it asks for), align-self (its own, across it)
+    node->grow = v[kui_prop_flex_grow].unit == kui_unit_number && v[kui_prop_flex_grow].number > 0.0f ? v[kui_prop_flex_grow].number : 0.0f;
+    node->no_shrink = v[kui_prop_flex_shrink].unit == kui_unit_number && v[kui_prop_flex_shrink].number == 0.0f;
+    {
+        const kui_value * const self = &v[kui_prop_align_self];
+        const layz_align a = kui__align(self);
+        node->align_self = self->unit != kui_unit_keyword || self->keyword == kui_keyword_auto || a > layz_align_end ?
+            (layz_self)layz_self_auto : (layz_self)(a + 1u);
+    }
     node->aspect = v[kui_prop_aspect_ratio].unit == kui_unit_number && v[kui_prop_aspect_ratio].number > 0.0f ? v[kui_prop_aspect_ratio].number : 0.0f;
     node->order = (int)kui__px(&v[kui_prop_z_index], 0);
     node->floating = layz_floating_none;

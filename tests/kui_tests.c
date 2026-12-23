@@ -1554,6 +1554,42 @@ static void test_color_spaces(void)
     TEST_ASSERT_FLOAT_WITHIN(1e-6f, 128.0f / 255.0f, c.c[0]);
 }
 
+static void test_flex(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".row { width: 200px; height: 40px; }"
+        ".a { flex-grow: 1; height: 10px; } .b { flex: 2; height: 10px; } .c { width: 20px; height: 10px; flex-shrink: 0; }"
+        ".spread { justify-content: space-between; align-items: center; } .low { align-self: end; }"));
+    const kui_el row = add(kui_root(ui), "box", "row");
+    const kui_el a = add(row, "box", "a");
+    const kui_el b = add(row, "box", "b");
+    const kui_el c = add(row, "box", "c");
+    update(NULL);
+    // 180 left: a 60, b 120 (the same per unit)
+    TEST_ASSERT_EQUAL_FLOAT(60.0f, width_of(a));
+    TEST_ASSERT_EQUAL_FLOAT(120.0f, width_of(b));
+    TEST_ASSERT_EQUAL_FLOAT(20.0f, width_of(c));
+    TEST_ASSERT_TRUE(kui__get(ui, c)->node.no_shrink);
+    // spread (none growing), centered across, but one at the end
+    kui_set_attr(ui, a, "class", "c");
+    kui_set_attr(ui, b, "class", "c low");
+    kui_set_attr(ui, row, "class", "row spread");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui_bounds(ui, a).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(90.0f, kui_bounds(ui, b).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(180.0f, kui_bounds(ui, c).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(15.0f, kui_bounds(ui, a).min.y);
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, kui_bounds(ui, b).min.y);
+    kui_set_style(ui, row, "justify-content: space-evenly; align-items: start");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(35.0f, kui_bounds(ui, a).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui_bounds(ui, a).min.y);
+    kui_set_style(ui, b, "flex: none; align-self: auto");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui_bounds(ui, b).min.y);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui__get(ui, b)->node.grow);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1598,5 +1634,6 @@ int main(void)
     RUN_TEST(test_select_scrolls);
     RUN_TEST(test_painter);
     RUN_TEST(test_color_spaces);
+    RUN_TEST(test_flex);
     return UNITY_END();
 }
