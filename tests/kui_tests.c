@@ -1664,6 +1664,44 @@ static void test_align_stretch(void)
     TEST_ASSERT_EQUAL_FLOAT(40.0f, kui_bounds(ui, a).max.y - kui_bounds(ui, a).min.y);
 }
 
+static void test_layout_batch(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".row { width: 100px; height: 10px; } .a { flex: 1; } .b { flex: 3; } .first { order: -1; }"
+        ".pct { flex-basis: 30%; } .g { display: grid; width: 100px; grid-template-columns: 10px 20px; grid-auto-columns: 5px; justify-content: center; }"
+        ".all { grid-column: 1 / -1; height: 5px; } .far { grid-column: 4; } .end { justify-self: end; width: 4px; }"
+        ".d { grid-auto-flow: row dense; }"));
+    // flex: n has a basis of 0: the room by weight, whatever their content
+    const kui_el row = add(kui_root(ui), "box", "row");
+    const kui_el a = add(row, "box", "a");
+    const kui_el b = add(row, "box", "b");
+    const kui_el c = add(row, "box", "first pct");
+    update(NULL);
+    // c first (order -1), 30 wide; a and b share 70
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui_bounds(ui, c).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, kui_bounds(ui, c).max.x);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 17.5f, kui_bounds(ui, a).max.x - kui_bounds(ui, a).min.x);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 52.5f, kui_bounds(ui, b).max.x - kui_bounds(ui, b).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, kui_bounds(ui, a).min.x);
+
+    // a grid: 10 + 20, centered in 100 (with implicit column 3 (5) and 4 (5): 40 in all)
+    const kui_el g = add(kui_root(ui), "box", "g");
+    const kui_el all = add(g, "box", "all");
+    const kui_el far = add(g, "box", "far");
+    const kui_el end = add(g, "box", "end");
+    update(NULL);
+    const float x0 = kui_bounds(ui, g).min.x;
+    TEST_ASSERT_EQUAL_FLOAT(x0 + 30.0f, kui_bounds(ui, all).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, kui_bounds(ui, all).max.x - kui_bounds(ui, all).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(x0 + 65.0f, kui_bounds(ui, far).min.x);
+    // end: auto-placed after far (row 2? far's in row 1's column 4): its cell's end
+    TEST_ASSERT_EQUAL_FLOAT(4.0f, kui_bounds(ui, end).max.x - kui_bounds(ui, end).min.x);
+    (void)end;
+    kui_set_attr(ui, g, "class", "g d");
+    update(NULL);
+    TEST_ASSERT_TRUE(kui__get(ui, g)->grid->g.dense);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1712,5 +1750,6 @@ int main(void)
     RUN_TEST(test_flex_wrap);
     RUN_TEST(test_grid);
     RUN_TEST(test_align_stretch);
+    RUN_TEST(test_layout_batch);
     return UNITY_END();
 }
