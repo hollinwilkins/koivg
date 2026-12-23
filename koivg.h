@@ -1116,6 +1116,8 @@ typedef struct kvg_frame_stats
     kvg_size overflowed_frames;
     // with the next frame policy: a frame's counts are still being read
     kvg_bool pending;
+    // frames hit tested but dropped unread (more than KVG_HIT_QUEUE waiting)
+    kvg_size dropped_hit_frames;
 } kvg_frame_stats;
 
 typedef struct kvg_options
@@ -1336,10 +1338,18 @@ KVG_EXPORT kvg_result kvg_set_luma_preset(kvg_luma_preset preset);
 // each frame, every probe finds the tagged draws covering a pixel (at least
 // the hit threshold, inside the clips around them) within its slop of its
 // point. A probe's hits, by id: those under its point first (topmost
-// first), then the nearest. The GPU's come a frame late (kvg_get_hits' frame
-// says which); the CPU's at the end of the frame.
+// first), then the nearest. Every frame with probes is hit tested, and the
+// frames come in order through kvg_next_hits: the GPU's a frame or more
+// late, the CPU's at the end of the frame. (An input event's probe, set
+// for frame N, is answered when frame N comes: a double click's two presses
+// by the frames each was seen in.)
 #ifndef KVG_MAX_HIT_PROBES
 #   define KVG_MAX_HIT_PROBES 16
+#endif
+// the frames hit tested and not yet read that are kept (past it, the
+// oldest are dropped: kvg_frame_stats' dropped_hit_frames)
+#ifndef KVG_HIT_QUEUE
+#   define KVG_HIT_QUEUE 8
 #endif
 #ifndef KVG_MAX_HITS
 #   define KVG_MAX_HITS 16
@@ -1371,8 +1381,12 @@ KVG_EXPORT kvg_result kvg_set_hit_only(kvg_bool hit_only);
 KVG_EXPORT kvg_result kvg_set_hit_threshold(float threshold);
 // the probes, from the next frame encoded on (at most KVG_MAX_HIT_PROBES)
 KVG_EXPORT kvg_result kvg_set_hit_probes(const kvg_hit_probe * probes, kvg_size probes_n);
-// probe probe_id's hits in the latest frame hit tested (at most max; frame
-// 0: none yet, or not a probe there)
+// the next frame hit tested, oldest first, for kvg_get_hits to read: its
+// number in *frame (frames count from 1); 0: none left (the one read stays).
+// Each frame, drain them: while (kvg_next_hits(&f) == kvg_ok && f != 0) ...
+KVG_EXPORT kvg_result kvg_next_hits(kvg_u64 * frame);
+// probe probe_id's hits in the frame kvg_next_hits stepped to (at most max;
+// frame: that frame, or 0 when it had no such probe)
 KVG_EXPORT kvg_result kvg_get_hits(kvg_u32 probe_id, kvg_hit * hits, kvg_size max, kvg_size * hits_n, kvg_u64 * frame);
 KVG_EXPORT kvg_result kvg_get_frame_stats(kvg_frame_stats * stats);
 KVG_EXPORT kvg_result kvg_set_viewport(
@@ -2872,6 +2886,27 @@ typedef struct kvg__hit_result
     kvg_hit hits[KVG_MAX_HITS];
 } kvg__hit_result;
 
+// a frame's hits: each of its probes'
+typedef struct kvg__hit_frame
+{
+    kvg_u64 frame;
+    kvg_u32 results_n;
+    kvg__hit_result results[KVG_MAX_HIT_PROBES];
+} kvg__hit_frame;
+
+// the GPU's hit tests in flight, a frame's each: its probes' ids, its hits'
+// buffer (device->buffers.hit_out[slot]) read back into staging
+// (kvg__frame_buffers' free list names each hit_out)
+#define KVG__HIT_SLOTS 4u
+typedef struct kvg__hit_slot
+{
+    koi_event * event;
+    kvg_u64 frame;
+    kvg_u32 probes_n;
+    kvg_u32 probes[KVG_MAX_HIT_PROBES];
+    kvg__hit_staging staging;
+} kvg__hit_slot;
+
 typedef struct kvg__filter_layer
 {
     // which filter texture (depth & 1: a depth draws its deeper layers back
@@ -3161,6 +3196,10 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg_u8) segsort_swap_pool;
 
     koi_dptr(kvg__bump) bump;
+    // the next frame policy's copy of a frame's counts, read back from: no
+    // later frame writes it while it's read (koi_memcpy_async reads its
+    // source as it completes, not as it's queued)
+    koi_dptr(kvg__bump) bump_staged;
     koi_dptr(kvg__segment) segments;
     // each path's coverage entries and transform
     koi_dptr(kvg__path_entry) path_entries;
@@ -3252,7 +3291,7 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg_u32) hit_draws;
     koi_dptr(kvg_u32) hit_chain;
     koi_dptr(koi_f32_4) hit_probes;
-    koi_dptr(kvg_u32) hit_out;
+    koi_dptr(kvg_u32) hit_out[KVG__HIT_SLOTS];
     const kvg__filter_layer * filter_layers;
     kvg_bool pls;
     // the frame's luma weights
@@ -3651,23 +3690,21 @@ struct kvg_api
     kvg_encoder scene_saved;
     // the frame's filtered layers, and the open ones (innermost last)
     kvg__filter_layer filter_layers[KVG__MAX_FILTER_LAYERS];
-    // hit testing: the probes, the threshold, and each probe's hits from the
-    // frame hit tested last (hit_frame; frames count from 1)
+    // hit testing: the probes and the threshold
     kvg_hit_probe hit_probes[KVG_MAX_HIT_PROBES];
     kvg_u32 hit_probes_n;
     float hit_threshold;
     // the luma weights (x, y, z; w unused)
     koi_f32_4 luma;
     kvg_u64 frames;
-    kvg_u64 hit_frame;
-    kvg_u32 hit_results_n;
-    kvg__hit_result hit_results[KVG_MAX_HIT_PROBES];
-    // the GPU's in flight: the frame, its probes' ids, its read back
-    koi_event * hit_event;
-    kvg_u64 hit_pending_frame;
-    kvg_u32 hit_pending_probes[KVG_MAX_HIT_PROBES];
-    kvg_u32 hit_pending_n;
-    kvg__hit_staging hit_staging;
+    // the GPU's hit tests in flight (a ring, oldest first); the frames hit
+    // tested, unread (a ring, oldest first), the dropped, and the one read
+    kvg__hit_slot hit_slots[KVG__HIT_SLOTS];
+    kvg_u32 hit_slots_first, hit_slots_n;
+    kvg__hit_frame hit_queue[KVG_HIT_QUEUE];
+    kvg_u32 hit_queue_first, hit_queue_n;
+    kvg_size hit_dropped;
+    kvg__hit_frame hit_read;
     kvg_u32 filter_layers_n;
     // the words of the frame's backdrops' captures
     kvg_u32 capture_words;
@@ -4460,6 +4497,14 @@ KVG_EXPORT kvg_result kvg_api_init_alloc(
 KVG_EXPORT void kvg_api_release_device(kvg_api * const api)
 {
     if (api->backend == kvg_backend_cpu) return;
+    // (hit tests in flight read their buffers: waited for first)
+    for (kvg_u32 i = 0; i < api->hit_slots_n; i++)
+    {
+        kvg__hit_slot * const slot = &api->hit_slots[(api->hit_slots_first + i) % KVG__HIT_SLOTS];
+        if (slot->event != KVG_NULL) koi_event_destroy(slot->event);
+        slot->event = KVG_NULL;
+    }
+    api->hit_slots_n = 0;
     if (api->backend == kvg_backend_hybrid)
     {
         kvg__hybrid * const h = &api->hybrid;
@@ -5288,13 +5333,13 @@ KVG_EXPORT kvg_result kvg_get_frame_stats(kvg_frame_stats * const stats)
 {
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
-    if (kvg__cpu_front(api))
+    if (kvg__cpu_front(api)) *stats = api->cpu.stats;
+    else
     {
-        *stats = api->cpu.stats;
-        return kvg_ok;
+        *stats = api->device.stats;
+        stats->pending = api->device.bump_event != KVG_NULL;
     }
-    *stats = api->device.stats;
-    stats->pending = api->device.bump_event != KVG_NULL;
+    stats->dropped_hit_frames = api->hit_dropped;
     return kvg_ok;
 }
 
@@ -13293,7 +13338,7 @@ KVG_EXPORT kvg_result kvg_push_layer()
 }
 
 static kvg_result kvg__api_end_filter(kvg_api * api, kvg__filter_layer * filter);
-static void kvg__device_hits_collect(kvg_api * api);
+static void kvg__device_hits_collect(kvg_api * api, kvg_bool wait_oldest);
 static kvg__filter_layer * kvg__api_current_filter(kvg_api * api);
 static void kvg__api_swap_encoder_at(kvg_api * api, kvg_u32 index);
 static kvg_result kvg__api_target_run(kvg_api * api);
@@ -14079,18 +14124,51 @@ KVG_EXPORT kvg_result kvg_get_hits(
     KVG_ENSURE_GUARD(api, kvg_error, hits_n != KVG_NULL && (hits != KVG_NULL || max == 0));
     *hits_n = 0;
     if (frame != KVG_NULL) *frame = 0;
-    if (!kvg__cpu_front(api)) kvg__device_hits_collect(api);
-    for (kvg_u32 p = 0; p < api->hit_results_n; p++)
+    const kvg__hit_frame * const f = &api->hit_read;
+    for (kvg_u32 p = 0; p < f->results_n; p++)
     {
-        const kvg__hit_result * const r = &api->hit_results[p];
+        const kvg__hit_result * const r = &f->results[p];
         if (r->probe != probe_id) continue;
         const kvg_size n = r->hits_n < max ? r->hits_n : max;
         KVG_MEMCPY(hits, r->hits, n * sizeof(kvg_hit));
         *hits_n = n;
-        if (frame != KVG_NULL) *frame = api->hit_frame;
+        if (frame != KVG_NULL) *frame = f->frame;
         break;
     }
     return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_next_hits(kvg_u64 * const frame)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, frame != KVG_NULL);
+    *frame = 0;
+    if (!kvg__cpu_front(api)) kvg__device_hits_collect(api, kvg_false);
+    if (api->hit_queue_n == 0u) return kvg_ok;
+    api->hit_read = api->hit_queue[api->hit_queue_first];
+    api->hit_queue_first = (api->hit_queue_first + 1u) % KVG_HIT_QUEUE;
+    api->hit_queue_n--;
+    *frame = api->hit_read.frame;
+    return kvg_ok;
+}
+
+// a frame hit tested, queued with its probes (no hits yet); the oldest
+// unread dropped for it when the queue's full
+static kvg__hit_frame * kvg__hit_frame_queue(kvg_api * const api, const kvg_u64 frame, const kvg_u32 * const probes, const kvg_u32 probes_n)
+{
+    if (api->hit_queue_n == KVG_HIT_QUEUE)
+    {
+        api->hit_queue_first = (api->hit_queue_first + 1u) % KVG_HIT_QUEUE;
+        api->hit_queue_n--;
+        api->hit_dropped++;
+    }
+    kvg__hit_frame * const f = &api->hit_queue[(api->hit_queue_first + api->hit_queue_n) % KVG_HIT_QUEUE];
+    api->hit_queue_n++;
+    f->frame = frame;
+    f->results_n = probes_n;
+    for (kvg_u32 p = 0; p < probes_n; p++) f->results[p] = (kvg__hit_result){ .probe = probes[p] };
+    return f;
 }
 
 // a draw's distance to a probe into its result: by id, the nearest (then
@@ -39082,8 +39160,8 @@ void kvg__hits(
     const unsigned * const hit_draws,
     const unsigned * const hit_chain,
     const koi_f32_4 * const probes,
-    _Atomic unsigned * const out_count,
-    unsigned * const out,
+    // (one binding, all atomic: its count and its entries)
+    _Atomic unsigned * const out,
     const unsigned draws_n,
     const unsigned probes_n,
     const unsigned width,
@@ -39121,13 +39199,13 @@ void kvg__hits(
         }
     }
     if (best > slop) return;
-    const unsigned slot = atomic_fetch_add_explicit(&out_count[0], 1u, memory_order_relaxed);
+    const unsigned slot = atomic_fetch_add_explicit(&out[0], 1u, memory_order_relaxed);
     if (slot >= KVG__HIT_ENTRIES) return;
-    unsigned * const entry = out + 4u + slot * 4u;
-    entry[0] = koi_f32_as_u32(probe.w);
-    entry[1] = hit_draws[h + 1u];
-    entry[2] = draw;
-    entry[3] = koi_f32_as_u32(best);
+    _Atomic unsigned * const entry = out + 4u + slot * 4u;
+    atomic_store_explicit(&entry[0], koi_f32_as_u32(probe.w), memory_order_relaxed);
+    atomic_store_explicit(&entry[1], hit_draws[h + 1u], memory_order_relaxed);
+    atomic_store_explicit(&entry[2], draw, memory_order_relaxed);
+    atomic_store_explicit(&entry[3], koi_f32_as_u32(best), memory_order_relaxed);
 }
 
 /************** GPU: FRAME BUFFERS ****************/
@@ -39755,6 +39833,7 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->layer_rects, KVG_MAX(encoder->layer_begins_n, 1u) * 2u * sizeof(koi_f32_4), KVG_NULL));
 
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->bump, sizeof(kvg__bump), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->bump_staged, sizeof(kvg__bump), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->lines, (kvg_size)info.path_tags_n * KVG__LINES_PER_PATH_TAG * sizeof(kvg__line), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_bboxes, info.draws_n * sizeof(kvg__bbox), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tile_dispatch, sizeof(koi_dispatch_indirect_args), KVG_NULL));
@@ -41163,6 +41242,7 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->segsort_pool,
         (koi_dptr(void) *)&b->segsort_swap_pool,
         (koi_dptr(void) *)&b->bump,
+        (koi_dptr(void) *)&b->bump_staged,
         (koi_dptr(void) *)&b->lines,
         (koi_dptr(void) *)&b->coverage_bboxes,
         (koi_dptr(void) *)&b->tile_dispatch,
@@ -41208,7 +41288,10 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->hit_draws,
         (koi_dptr(void) *)&b->hit_chain,
         (koi_dptr(void) *)&b->hit_probes,
-        (koi_dptr(void) *)&b->hit_out,
+        (koi_dptr(void) *)&b->hit_out[0],
+        (koi_dptr(void) *)&b->hit_out[1],
+        (koi_dptr(void) *)&b->hit_out[2],
+        (koi_dptr(void) *)&b->hit_out[3],
     };
     for (kvg_size i = 0; i < sizeof(buffers) / sizeof(buffers[0]); i++)
     {
@@ -44035,10 +44118,12 @@ static void kvg__cpu_hits(kvg_api * const api)
 {
     const kvg__cpu_frame * const f = &api->cpu.frame;
     const kvg_encoder * const e = &api->encoder;
-    api->hit_frame = api->frames;
-    api->hit_results_n = api->hit_probes_n;
-    for (kvg_u32 p = 0; p < api->hit_probes_n; p++) api->hit_results[p] = (kvg__hit_result){ .probe = api->hit_probes[p].id };
-    if (api->hit_probes_n == 0u || e->hit_draws.len == 0 || e->draw_tags.len == 0 || f->draw_strips == KVG_NULL) return;
+    // (frames without probes aren't queued)
+    if (api->hit_probes_n == 0u) return;
+    kvg_u32 ids[KVG_MAX_HIT_PROBES];
+    for (kvg_u32 p = 0; p < api->hit_probes_n; p++) ids[p] = api->hit_probes[p].id;
+    kvg__hit_frame * const q = kvg__hit_frame_queue(api, api->frames, ids, api->hit_probes_n);
+    if (e->hit_draws.len == 0 || e->draw_tags.len == 0 || f->draw_strips == KVG_NULL) return;
     const float threshold = api->hit_threshold;
     for (hwds_size i = 0; i < e->hit_draws.len; i++)
     {
@@ -44064,45 +44149,53 @@ static void kvg__cpu_hits(kvg_api * const api)
                     if (k > 0.0f && k >= threshold) best = distance;
                 }
             }
-            if (best <= probe->slop) kvg__hit_result_add(&api->hit_results[p], h.id, best, h.draw);
+            if (best <= probe->slop) kvg__hit_result_add(&q->results[p], h.id, best, h.draw);
         }
     }
 }
 
-// the GPU's hits, once read back: merged into each probe's result
-static void kvg__device_hits_collect(kvg_api * const api)
+// the GPU's hit tests read back, oldest first, queued with their hits
+// (wait_oldest: the oldest waited for, its slot needed)
+static void kvg__device_hits_collect(kvg_api * const api, const kvg_bool wait_oldest)
 {
-    if (api->hit_event == KVG_NULL) return;
-    const koi_result ready = koi_event_query(api->hit_event);
-    if (ready == KOI_NOT_READY) return;
-    koi_event_destroy(api->hit_event);
-    api->hit_event = KVG_NULL;
-    if (ready != KOI_SUCCESS) return;
-    api->hit_frame = api->hit_pending_frame;
-    api->hit_results_n = api->hit_pending_n;
-    for (kvg_u32 p = 0; p < api->hit_pending_n; p++) api->hit_results[p] = (kvg__hit_result){ .probe = api->hit_pending_probes[p] };
-    const kvg_u32 n = KVG_MIN(api->hit_staging.count[0], KVG__HIT_ENTRIES);
-    for (kvg_u32 i = 0; i < n; i++)
+    for (kvg_bool wait = wait_oldest; api->hit_slots_n > 0u; wait = kvg_false)
     {
-        const kvg_u32 * const e = &api->hit_staging.entries[i * 4u];
-        for (kvg_u32 p = 0; p < api->hit_results_n; p++)
+        kvg__hit_slot * const slot = &api->hit_slots[api->hit_slots_first];
+        const koi_result ready = wait ? koi_event_wait(slot->event) : koi_event_query(slot->event);
+        if (ready == KOI_NOT_READY) return;
+        koi_event_destroy(slot->event);
+        slot->event = KVG_NULL;
+        api->hit_slots_first = (api->hit_slots_first + 1u) % KVG__HIT_SLOTS;
+        api->hit_slots_n--;
+        if (ready != KOI_SUCCESS) continue;
+        kvg__hit_frame * const f = kvg__hit_frame_queue(api, slot->frame, slot->probes, slot->probes_n);
+        const kvg_u32 n = KVG_MIN(slot->staging.count[0], KVG__HIT_ENTRIES);
+        for (kvg_u32 i = 0; i < n; i++)
         {
-            if (api->hit_results[p].probe != e[0]) continue;
-            kvg__hit_result_add(&api->hit_results[p], e[1], koi_u32_as_f32(e[3]), e[2]);
-            break;
+            const kvg_u32 * const e = &slot->staging.entries[i * 4u];
+            for (kvg_u32 p = 0; p < f->results_n; p++)
+            {
+                if (f->results[p].probe != e[0]) continue;
+                kvg__hit_result_add(&f->results[p], e[1], koi_u32_as_f32(e[3]), e[2]);
+                break;
+            }
         }
     }
 }
 
 // The frame's hit testing, after its main stream: the tagged draws and the
-// probes up, the kernel, and its hits read back (one frame in flight).
+// probes up, the kernel into a slot of the ring, its hits read back (every
+// frame with probes; the ring full, the oldest waited for).
 static kvg_result kvg__device_hits(kvg_api * const api)
 {
     kvg__device * const device = &api->device;
     kvg__frame_buffers * const b = &device->buffers;
     const kvg_encoder * const e = &api->encoder;
-    kvg__device_hits_collect(api);
-    if (api->hit_event != KVG_NULL || api->hit_probes_n == 0u) return kvg_ok;
+    kvg__device_hits_collect(api, kvg_false);
+    if (api->hit_probes_n == 0u) return kvg_ok;
+    if (api->hit_slots_n == KVG__HIT_SLOTS) kvg__device_hits_collect(api, kvg_true);
+    const kvg_u32 at = (api->hit_slots_first + api->hit_slots_n) % KVG__HIT_SLOTS;
+    kvg__hit_slot * const slot = &api->hit_slots[at];
     const kvg_u32 draws_n = (kvg_u32)e->hit_draws.len;
     const kvg_u32 probes_n = api->hit_probes_n;
     kvg_u32 * const draws = (kvg_u32 *)mems_allocator_alloc(&api->frame_allocator, KVG_ALIGNOF(kvg_u32), KVG_MAX(draws_n, 1u) * 4u * sizeof(kvg_u32));
@@ -44122,16 +44215,16 @@ static kvg_result kvg__device_hits(kvg_api * const api)
     {
         const kvg_hit_probe * const q = &api->hit_probes[p];
         probes[p] = koi_f32_4_make(q->point.x, q->point.y, q->slop, koi_u32_as_f32(q->id));
-        api->hit_pending_probes[p] = q->id;
+        slot->probes[p] = q->id;
     }
-    api->hit_pending_n = probes_n;
-    api->hit_pending_frame = api->frames;
+    slot->probes_n = probes_n;
+    slot->frame = api->frames;
     const kvg_size out_bytes = sizeof(kvg__hit_staging);
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_draws, KVG_MAX(draws_n, 1u) * 4u * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_chain, KVG_MAX(e->hit_chain.len, 1u) * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_probes, probes_n * sizeof(koi_f32_4), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_out, out_bytes, KVG_NULL));
-    KVG_TRY(kvg__fill_words_launch((koi_dptr(void))b->hit_out, 0u, sizeof(kvg_u32) * 4u));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_out[at], out_bytes, KVG_NULL));
+    KVG_TRY(kvg__fill_words_launch((koi_dptr(void))b->hit_out[at], 0u, sizeof(kvg_u32) * 4u));
     if (draws_n > 0u && e->draw_tags.len > 0)
     {
         KVG_TRY(kvg__gpu_buffer_write(b->hit_draws, 0, draws, draws_n * 4u * sizeof(kvg_u32)));
@@ -44143,10 +44236,13 @@ static kvg_result kvg__device_hits(kvg_api * const api)
             (koi_dptr(void))b->bump, b->strips, device->alphas, device->coverage,
             device->masks != KVG_NULL ? device->masks : device->masks_empty, device->wind_curves, device->wind_rows,
             (koi_dptr(const unsigned))b->hit_draws, (koi_dptr(const unsigned))b->hit_chain, (koi_dptr(const koi_f32_4))b->hit_probes,
-            (koi_dptr(void))b->hit_out, b->hit_out, draws_n, probes_n, device->width, device->height, api->hit_threshold
+            (koi_dptr(void))b->hit_out[at], draws_n, probes_n, device->width, device->height, api->hit_threshold
         ) != KOI_SUCCESS) return kvg_error;
     }
-    return koi_memcpy_async(&api->hit_staging, b->hit_out, out_bytes, &api->hit_event) == KOI_SUCCESS ? kvg_ok : kvg_error;
+    // (hit_out[at] untouched till it's collected: read back as it is then)
+    if (koi_memcpy_async(&slot->staging, b->hit_out[at], out_bytes, &slot->event) != KOI_SUCCESS) return kvg_error;
+    api->hit_slots_n++;
+    return kvg_ok;
 }
 
 // the encoder's frame written, run (rerun: until it fits) and drawn
@@ -44253,7 +44349,9 @@ static kvg_result kvg__api_render(kvg_api * const api)
 
     if (device->overflow_policy == kvg_overflow_policy_next_frame && device->bump_event == KVG_NULL)
     {
-        if (koi_memcpy_async(&device->bump_read, b->bump, sizeof(device->bump_read), &device->bump_event) != KOI_SUCCESS)
+        // (copied, in order, where the next frames don't reset it)
+        if (koi_memcpy(b->bump_staged, b->bump, sizeof(kvg__bump)) != KOI_SUCCESS ||
+            koi_memcpy_async(&device->bump_read, b->bump_staged, sizeof(device->bump_read), &device->bump_event) != KOI_SUCCESS)
         {
             return kvg_error;
         }

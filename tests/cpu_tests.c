@@ -918,9 +918,19 @@ void test_cpu_clips_trim(void)
     TEST_ASSERT_TRUE(path < 40u);
 }
 
+// the newest frame hit tested stepped to (the queue drained; the one read
+// stays when there's none)
+static kvg_u64 newest_hits(void)
+{
+    kvg_u64 newest = 0, f = 0;
+    while (kvg_next_hits(&f) == kvg_ok && f != 0) newest = f;
+    return newest;
+}
+
 static kvg_size hits_of(const kvg_u32 probe, kvg_hit * const hits, kvg_u64 * const frame)
 {
     kvg_size n = 0;
+    newest_hits();
     ok(kvg_get_hits(probe, hits, KVG_MAX_HITS, &n, frame));
     return n;
 }
@@ -1043,6 +1053,68 @@ void test_cpu_hits_in_clips(void)
     TEST_ASSERT_EQUAL_UINT32(2, hits[0].id);
     // in the rect, outside the circle
     TEST_ASSERT_EQUAL_UINT64(0, hits_of(4, hits, &frame));
+}
+
+// every frame with probes, in order: a probe answered by its own frame (a
+// press, then the next frame's), frames without probes not queued, and past
+// KVG_HIT_QUEUE unread, the oldest dropped
+void test_cpu_hits_every_frame_in_order(void)
+{
+    kvg_set_api(cpu_api.api);
+    newest_hits();
+    kvg_frame_stats stats;
+    ok(kvg_get_frame_stats(&stats));
+    const kvg_size dropped = stats.dropped_hit_frames;
+    kvg_u64 frames[3];
+    for (kvg_u32 i = 0; i < 3u; i++)
+    {
+        fast_clip_begin();
+        // frame 0: a press over rect 1; frame 1: none; frame 2: over rect 2
+        const kvg_hit_probe probe = { .id = 100u + i, .point = { i == 0 ? 20.5f : 220.5f, 20.5f } };
+        ok(kvg_set_hit_probes(&probe, i == 1u ? 0u : 1u));
+        fill_color(1, 0, 0, 1);
+        hit_rect(1, 10, 10, 100, 100);
+        hit_rect(2, 210, 10, 100, 100);
+        ok(kvg_end_frame());
+        frames[i] = cpu_api.api->frames;
+    }
+    kvg_hit hits[KVG_MAX_HITS];
+    kvg_size n = 0;
+    kvg_u64 f = 0, at = 0;
+    ok(kvg_next_hits(&f));
+    TEST_ASSERT_EQUAL_UINT64(frames[0], f);
+    ok(kvg_get_hits(100, hits, KVG_MAX_HITS, &n, &at));
+    TEST_ASSERT_EQUAL_UINT64(frames[0], at);
+    TEST_ASSERT_EQUAL_UINT64(1, n);
+    TEST_ASSERT_EQUAL_UINT32(1, hits[0].id);
+    // (frame 2's probe isn't frame 0's)
+    ok(kvg_get_hits(102, hits, KVG_MAX_HITS, &n, &at));
+    TEST_ASSERT_EQUAL_UINT64(0, at);
+    ok(kvg_next_hits(&f));
+    TEST_ASSERT_EQUAL_UINT64(frames[2], f);
+    ok(kvg_get_hits(102, hits, KVG_MAX_HITS, &n, &at));
+    TEST_ASSERT_EQUAL_UINT64(1, n);
+    TEST_ASSERT_EQUAL_UINT32(2, hits[0].id);
+    ok(kvg_next_hits(&f));
+    TEST_ASSERT_EQUAL_UINT64(0, f);
+    // (none left: frame 2 still read)
+    ok(kvg_get_hits(102, hits, KVG_MAX_HITS, &n, &at));
+    TEST_ASSERT_EQUAL_UINT64(frames[2], at);
+
+    // unread past the queue: the oldest dropped, the newest kept
+    const kvg_hit_probe probe = { .id = 200, .point = { 20.5f, 20.5f } };
+    for (kvg_u32 i = 0; i < KVG_HIT_QUEUE + 2u; i++)
+    {
+        fast_clip_begin();
+        ok(kvg_set_hit_probes(&probe, 1));
+        ok(kvg_end_frame());
+    }
+    ok(kvg_set_hit_probes(KVG_NULL, 0));
+    ok(kvg_get_frame_stats(&stats));
+    TEST_ASSERT_EQUAL_UINT64(dropped + 2u, stats.dropped_hit_frames);
+    ok(kvg_next_hits(&f));
+    TEST_ASSERT_EQUAL_UINT64(cpu_api.api->frames - KVG_HIT_QUEUE + 1u, f);
+    TEST_ASSERT_EQUAL_UINT64(cpu_api.api->frames, newest_hits());
 }
 
 // a hit-only draw: hit, not drawn; a scope's id goes with it
@@ -1939,6 +2011,7 @@ void test_gpu_hits_match_cpu(void)
         ok(kvg_end_frame());
     }
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_device_synchronize());
+    newest_hits();
     for (kvg_size p = 0; p < probes_n; p++)
     {
         ok(kvg_get_hits(hits_probes[p].id, gh[p], KVG_MAX_HITS, &gn[p], &frame));
@@ -1949,6 +2022,7 @@ void test_gpu_hits_match_cpu(void)
     ok(kvg_begin_frame());
     hits_scene(0);
     ok(kvg_end_frame());
+    newest_hits();
     for (kvg_size p = 0; p < probes_n; p++) ok(kvg_get_hits(hits_probes[p].id, ch[p], KVG_MAX_HITS, &cn[p], &frame));
 
     kvg_size total = 0;
@@ -1967,6 +2041,58 @@ void test_gpu_hits_match_cpu(void)
     TEST_ASSERT_TRUE_MESSAGE(total >= 6u, "the scene's hits");
     kvg_set_api(KVG_NULL);
     free_api(&c);
+    free_api(&g);
+    koi_set_context(host);
+}
+
+// the GPU's: every frame with probes tested and read back in order, past
+// its ring of tests in flight
+void test_gpu_hits_every_frame_in_order(void)
+{
+    if (gpu == KVG_NULL) TEST_IGNORE_MESSAGE("no GPU");
+    koi_set_context(gpu);
+    test_api g = make_api(kvg_backend_koi);
+    kvg_set_api(g.api);
+    ok(kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    enum { FRAMES = 7 };
+    for (kvg_u32 i = 0; i < FRAMES; i++)
+    {
+        ok(kvg_begin_frame());
+        // each frame's probe its own, over rect 1 on even frames, 2 on odd
+        const kvg_hit_probe probe = { .id = 300u + i, .point = { i % 2u == 0u ? 20.5f : 220.5f, 20.5f } };
+        ok(kvg_set_hit_probes(&probe, 1));
+        fill_color(1, 0, 0, 1);
+        hit_rect(1, 10, 10, 100, 100);
+        hit_rect(2, 210, 10, 100, 100);
+        ok(kvg_end_frame());
+    }
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_device_synchronize());
+    kvg_u64 f = 0, last = 0;
+    kvg_u32 seen = 0;
+    while (kvg_next_hits(&f) == kvg_ok && f != 0)
+    {
+        TEST_ASSERT_TRUE(f > last);
+        last = f;
+        kvg_bool found = kvg_false;
+        for (kvg_u32 i = 0; i < FRAMES; i++)
+        {
+            kvg_hit hits[KVG_MAX_HITS];
+            kvg_size n = 0;
+            kvg_u64 at = 0;
+            ok(kvg_get_hits(300u + i, hits, KVG_MAX_HITS, &n, &at));
+            if (at == 0) continue;
+            found = kvg_true;
+            TEST_ASSERT_EQUAL_UINT64(1, n);
+            TEST_ASSERT_EQUAL_UINT32(i % 2u == 0u ? 1u : 2u, hits[0].id);
+        }
+        TEST_ASSERT_TRUE(found);
+        seen++;
+    }
+    kvg_frame_stats stats;
+    ok(kvg_get_frame_stats(&stats));
+    TEST_ASSERT_EQUAL_UINT64(0, stats.dropped_hit_frames);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(FRAMES, seen, "a frame with probes not read back");
+    kvg_set_api(KVG_NULL);
     free_api(&g);
     koi_set_context(host);
 }
@@ -2932,6 +3058,7 @@ int main(void)
     RUN_TEST(test_cpu_hit_threshold);
     RUN_TEST(test_cpu_hits_in_clips);
     RUN_TEST(test_cpu_hit_only);
+    RUN_TEST(test_cpu_hits_every_frame_in_order);
     RUN_TEST(test_cpu_luma_blend_modes);
     RUN_TEST(test_cpu_luma_filters);
     RUN_TEST(test_luma_errors);
@@ -2970,6 +3097,7 @@ int main(void)
     RUN_TEST(test_cpu_fast_clips);
     RUN_TEST(test_cpu_mask_clips);
     RUN_TEST(test_gpu_hits_match_cpu);
+    RUN_TEST(test_gpu_hits_every_frame_in_order);
     RUN_TEST(test_cpu_gradients_half16);
     RUN_TEST(test_cpu_gradients_unorm_srgb);
     RUN_TEST(test_gpu_encode_matches_cpu);

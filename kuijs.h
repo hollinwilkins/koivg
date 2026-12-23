@@ -3467,32 +3467,44 @@ static kuijs_result kuijs__call_global(kuijs * js, const char * name);
 static void kuijs__laid_out(kui * ui, void * userdata)
 {
     kuijs * const js = (kuijs *)userdata;
-    // (the probes' hits, once koivg has them: each canvas's own, by its ids)
+    // (the probes' hits, frame by frame as koivg has them, in order: each
+    // probe answered by the first frame that tested it, into its canvas)
     if (js->probes_n > 0 && kvg_get_api() != NULL)
     {
+        kvg_u64 tested = 0;
+        while (js->probes_n > 0 && kvg_next_hits(&tested) == kvg_ok && tested != 0)
+        {
+            size_t kept = 0;
+            for (size_t i = 0; i < js->probes_n; i++)
+            {
+                struct kuijs__probe * const p = &js->probes[i];
+                kvg_hit hits[KVG_MAX_HITS];
+                kvg_size n = 0;
+                kvg_u64 frame = 0;
+                if (kvg_get_hits(p->probe.id, hits, KVG_MAX_HITS, &n, &frame) != kvg_ok || frame == 0)
+                {
+                    js->probes[kept++] = *p;
+                    continue;
+                }
+                kuijs__canvas * const c = kuijs__canvas_of(js, p->el);
+                if (c == NULL || !kuijs__grow((void **)&c->hits, &c->hits_cap, c->hits_n + 1, sizeof(*c->hits))) continue;
+                struct kuijs__hit * const h = &c->hits[c->hits_n++];
+                h->event = p->event;
+                h->n = 0;
+                for (kvg_size k = 0; k < n; k++)
+                {
+                    if (hits[k].id >> 16 != c->hit_base) continue;
+                    h->ids[h->n] = hits[k].id & 0xffffu;
+                    h->distances[h->n++] = hits[k].distance;
+                }
+            }
+            js->probes_n = kept;
+        }
+        // (one koivg never answers, say its frames dropped: given up on)
         size_t kept = 0;
         for (size_t i = 0; i < js->probes_n; i++)
         {
-            struct kuijs__probe * const p = &js->probes[i];
-            kvg_hit hits[KVG_MAX_HITS];
-            kvg_size n = 0;
-            kvg_u64 frame = 0;
-            if (kvg_get_hits(p->probe.id, hits, KVG_MAX_HITS, &n, &frame) != kvg_ok || frame == 0)
-            {
-                if (++p->age < 4u) js->probes[kept++] = *p;
-                continue;
-            }
-            kuijs__canvas * const c = kuijs__canvas_of(js, p->el);
-            if (c == NULL || !kuijs__grow((void **)&c->hits, &c->hits_cap, c->hits_n + 1, sizeof(*c->hits))) continue;
-            struct kuijs__hit * const h = &c->hits[c->hits_n++];
-            h->event = p->event;
-            h->n = 0;
-            for (kvg_size k = 0; k < n; k++)
-            {
-                if (hits[k].id >> 16 != c->hit_base) continue;
-                h->ids[h->n] = hits[k].id & 0xffffu;
-                h->distances[h->n++] = hits[k].distance;
-            }
+            if (++js->probes[i].age < 16u) js->probes[kept++] = js->probes[i];
         }
         js->probes_n = kept;
         kvg_hit_probe probes[KVG_MAX_HIT_PROBES];
