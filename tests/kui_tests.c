@@ -1590,6 +1590,27 @@ static void test_flex(void)
     TEST_ASSERT_EQUAL_FLOAT(0.0f, kui__get(ui, b)->node.grow);
 }
 
+static void test_flex_wrap(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".tags { width: 100px; flex-wrap: wrap; gap: 6px 10px; } .tag { width: 40px; height: 10px; }"));
+    const kui_el tags = add(kui_root(ui), "box", "tags");
+    kui_el t[3];
+    for (int i = 0; i < 3; i++) t[i] = add(tags, "box", "tag");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(50.0f, kui_bounds(ui, t[1]).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui_bounds(ui, t[2]).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(16.0f, kui_bounds(ui, t[2]).min.y);
+    TEST_ASSERT_EQUAL_FLOAT(26.0f, kui_bounds(ui, tags).max.y - kui_bounds(ui, tags).min.y);
+    kui_set_style(ui, tags, "height: 60px; align-content: flex-end; row-gap: 0");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(40.0f, kui_bounds(ui, t[0]).min.y);
+    TEST_ASSERT_EQUAL_FLOAT(50.0f, kui_bounds(ui, t[2]).min.y);
+    kui_set_style(ui, tags, "flex-wrap: nowrap");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, kui_bounds(ui, t[2]).min.y);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1635,5 +1656,6 @@ int main(void)
     RUN_TEST(test_painter);
     RUN_TEST(test_color_spaces);
     RUN_TEST(test_flex);
+    RUN_TEST(test_flex_wrap);
     return UNITY_END();
 }

@@ -68,7 +68,11 @@ STYLES
     Layout (layz.h's, flexbox-like):
         width, height, min-width, max-width, min-height, max-height:
             auto (fit) | grow | <px> | <percent>
-        padding (1-4 values), padding-top/right/bottom/left, gap
+        padding (1-4 values), padding-top/right/bottom/left
+        gap (<both> | <row> <column>), row-gap, column-gap
+        flex-wrap: nowrap | wrap (lines: a row's sized as it's laid out,
+            each as tall as its tallest; a column's by its height)
+        align-content: its lines across it, as justify-content's
         flex-direction: row | column
         justify-content: flex-start | center | flex-end | space-between |
             space-around | space-evenly (start, end as flex-'s)
@@ -241,6 +245,7 @@ typedef enum kui_prop_enum
     kui_prop_font_style, kui_prop_text_decoration,
     kui_prop_backdrop_filter,
     kui_prop_flex_grow, kui_prop_flex_shrink, kui_prop_align_self,
+    kui_prop_flex_wrap, kui_prop_align_content, kui_prop_row_gap, kui_prop_column_gap,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -269,6 +274,7 @@ typedef enum kui_keyword_enum
     kui_keyword_left, kui_keyword_right, kui_keyword_fixed,
     kui_keyword_normal, kui_keyword_italic, kui_keyword_underline, kui_keyword_line_through,
     kui_keyword_space_between, kui_keyword_space_around, kui_keyword_space_evenly,
+    kui_keyword_wrap, kui_keyword_nowrap,
 } kui_keyword_enum;
 typedef kvg_u32 kui_keyword;
 
@@ -1102,6 +1108,7 @@ static kvg_bool kui__keyword(const char * const s, const kvg_size n, kui_keyword
         "flex", "none", "static", "absolute", "left", "right", "fixed",
         "normal", "italic", "underline", "line-through",
         "space-between", "space-around", "space-evenly",
+        "wrap", "nowrap",
     };
     // (CSS's start and end: flex-start's and flex-end's)
     if (kui__word_is(s, n, "start")) { *out = kui_keyword_start; return kvg_true; }
@@ -1236,6 +1243,8 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
     { "selection-color", kui_prop_selection_color }, { "placeholder-color", kui_prop_placeholder_color },
     { "font-style", kui_prop_font_style }, { "text-decoration", kui_prop_text_decoration },
     { "flex-grow", kui_prop_flex_grow }, { "flex-shrink", kui_prop_flex_shrink }, { "align-self", kui_prop_align_self },
+    { "flex-wrap", kui_prop_flex_wrap }, { "align-content", kui_prop_align_content },
+    { "row-gap", kui_prop_row_gap }, { "column-gap", kui_prop_column_gap },
     // (parsed as a shorthand's are; here for var())
     { "transition", kui_prop_transition },
 };
@@ -1293,6 +1302,22 @@ static kvg_bool kui__parse_decl(kui * const ui, const char * name, kvg_size name
         add[0] = (kui_decl){ kui_prop_translate_x, v[0] };
         add[1] = (kui_decl){ kui_prop_translate_y, vn > 1u ? v[1] : KUI_PX(0) };
         add_n = 2;
+    }
+    else if (kui__word_is(name, name_n, "gap"))
+    {
+        // gap: <both> | <row> <column>
+        kui_value v[2];
+        kvg_u32 vn = 0;
+        const char * p = value, * t;
+        kvg_size tn;
+        while (vn < 2u && kui__token(&p, end, &t, &tn)) if (kui__value(ui, t, tn, &v[vn])) vn++;
+        if (vn == 0u) return kvg_true;
+        if (vn == 1u) add[add_n++] = (kui_decl){ kui_prop_gap, v[0] };
+        else
+        {
+            add[add_n++] = (kui_decl){ kui_prop_row_gap, v[0] };
+            add[add_n++] = (kui_decl){ kui_prop_column_gap, v[1] };
+        }
     }
     else if (kui__word_is(name, name_n, "flex"))
     {
@@ -1960,9 +1985,20 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     node->height = sizes[1];
     node->padding = (layz_padding){ kui__px(&v[kui_prop_padding_left], 0), kui__px(&v[kui_prop_padding_top], 0),
         kui__px(&v[kui_prop_padding_right], 0), kui__px(&v[kui_prop_padding_bottom], 0) };
-    node->gap = kui__px(&v[kui_prop_gap], 0);
     node->direction = v[kui_prop_flex_direction].unit == kui_unit_keyword && v[kui_prop_flex_direction].keyword == kui_keyword_column ?
         (layz_direction)layz_direction_column : (layz_direction)layz_direction_row;
+    // gaps: row-gap between rows (a column's children, a row's lines),
+    // column-gap between columns; gap both
+    {
+        const float both = kui__px(&v[kui_prop_gap], 0);
+        const float rows = v[kui_prop_row_gap].unit != kui_unit_none ? kui__px(&v[kui_prop_row_gap], 0) : both;
+        const float columns = v[kui_prop_column_gap].unit != kui_unit_none ? kui__px(&v[kui_prop_column_gap], 0) : both;
+        const kvg_bool row = node->direction == layz_direction_row;
+        node->gap = row ? columns : rows;
+        node->line_gap = row ? rows : columns;
+    }
+    node->wrap = v[kui_prop_flex_wrap].unit == kui_unit_keyword && v[kui_prop_flex_wrap].keyword == kui_keyword_wrap;
+    node->align_lines = kui__align(&v[kui_prop_align_content]);
     // justify-content along the flow, align-items across it
     const layz_align justify = kui__align(&v[kui_prop_justify_content]), align = kui__align(&v[kui_prop_align_items]);
     node->align_x = node->direction == layz_direction_row ? justify : align;
