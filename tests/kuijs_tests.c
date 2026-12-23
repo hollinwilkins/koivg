@@ -439,6 +439,46 @@ static void test_js_hits(void)
     kvg_api_deinit_alloc(api, &mems_system_allocator);
 }
 
+// the pointer still over a canvas whose draws change under it: hit again
+// as it's drawn, given (as a move's) only when what's under it changed
+static void test_js_hover_stands(void)
+{
+    const kvg_options options = { .max_dimensions = { .x = 128, .y = 64 }, .backend = kvg_backend_cpu };
+    kvg_api * api = NULL;
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_api_init_alloc(&api, &options, &mems_system_allocator));
+    kvg_set_api(api);
+    paint_state state = { 0.0f };
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_bind(js, "paint", &state, paint_fields, 1));
+    load(
+        "import { mount, defineTag, useHost } from 'kui';\n"
+        "defineTag('pads', ({ kvg, width, height, props }) => {\n"
+        "  const [a, b] = props.swapped ? [2, 1] : [1, 2];\n"
+        "  kvg.setHitId(a); kvg.drawRect(0, 0, width / 2, height);\n"
+        "  kvg.setHitId(b); kvg.drawRect(width / 2, 0, width / 2, height);\n"
+        "}, { onHit: (hit) => console.log(`hit ${hit.id} ${hit.event.type}`) });\n"
+        "function App() {\n"
+        "  const s = useHost('paint');\n"
+        "  return <pads swapped={s.value > 0} style={{ width: 100, height: 20 }} />;\n"
+        "}\n"
+        "mount(<App />);\n");
+    const layz_input over = { .mouse = { 75.0f, 10.0f } };
+    for (int i = 0; i < 8; i++)
+    {
+        // (swapped, the pointer still, after its first hit)
+        if (i == 4) state.value = 1.0f;
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(kuijs_ok, kuijs_frame(js), kuijs_last_error(js));
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &over, 1.0f / 60.0f, 400.0f, 300.0f));
+        TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_begin_frame());
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_draw(ui));
+        TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
+    }
+    // (the move's hit; the same under a still pointer, not given again; the
+    // swap's, once)
+    TEST_ASSERT_EQUAL_STRING("hit 2 move\nhit 1 move\n", printed);
+    kvg_set_api(NULL);
+    kvg_api_deinit_alloc(api, &mems_system_allocator);
+}
+
 static void test_data(void)
 {
     const char * const json = "{\"title\": \"one\", \"n\": 2}";
@@ -826,6 +866,7 @@ int main(void)
     RUN_TEST(test_unitless_styles);
     RUN_TEST(test_js_painters);
     RUN_TEST(test_js_hits);
+    RUN_TEST(test_js_hover_stands);
     RUN_TEST(test_stack_overflow);
 #ifndef KUIJS_NO_FFI
 #   ifndef KUIJS_FFI_ADAPTERS_ONLY

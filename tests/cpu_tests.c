@@ -1070,7 +1070,9 @@ void test_cpu_hits_every_frame_in_order(void)
     {
         fast_clip_begin();
         // frame 0: a press over rect 1; frame 1: none; frame 2: over rect 2
-        const kvg_hit_probe probe = { .id = 100u + i, .point = { i == 0 ? 20.5f : 220.5f, 20.5f } };
+        const kvg_hit_probe probe = {
+            .id = 100u + i, .point = { i == 0 ? 20.5f : 220.5f, 20.5f }, .userdata = (void *)(uintptr_t)(7u + i),
+        };
         ok(kvg_set_hit_probes(&probe, i == 1u ? 0u : 1u));
         fill_color(1, 0, 0, 1);
         hit_rect(1, 10, 10, 100, 100);
@@ -1083,6 +1085,13 @@ void test_cpu_hits_every_frame_in_order(void)
     kvg_u64 f = 0, at = 0;
     ok(kvg_next_hits(&f));
     TEST_ASSERT_EQUAL_UINT64(frames[0], f);
+    // (its probes as set: the app's userdata with them)
+    kvg_hit_probe probes[KVG_MAX_HIT_PROBES];
+    kvg_size probes_n = 0;
+    ok(kvg_get_hit_probes(probes, KVG_MAX_HIT_PROBES, &probes_n));
+    TEST_ASSERT_EQUAL_UINT64(1, probes_n);
+    TEST_ASSERT_EQUAL_UINT32(100, probes[0].id);
+    TEST_ASSERT_EQUAL_UINT64(7u, (uintptr_t)probes[0].userdata);
     ok(kvg_get_hits(100, hits, KVG_MAX_HITS, &n, &at));
     TEST_ASSERT_EQUAL_UINT64(frames[0], at);
     TEST_ASSERT_EQUAL_UINT64(1, n);
@@ -2059,7 +2068,9 @@ void test_gpu_hits_every_frame_in_order(void)
     {
         ok(kvg_begin_frame());
         // each frame's probe its own, over rect 1 on even frames, 2 on odd
-        const kvg_hit_probe probe = { .id = 300u + i, .point = { i % 2u == 0u ? 20.5f : 220.5f, 20.5f } };
+        const kvg_hit_probe probe = {
+            .id = 300u + i, .point = { i % 2u == 0u ? 20.5f : 220.5f, 20.5f }, .userdata = (void *)(uintptr_t)(1000u + i),
+        };
         ok(kvg_set_hit_probes(&probe, 1));
         fill_color(1, 0, 0, 1);
         hit_rect(1, 10, 10, 100, 100);
@@ -2073,6 +2084,11 @@ void test_gpu_hits_every_frame_in_order(void)
     {
         TEST_ASSERT_TRUE(f > last);
         last = f;
+        kvg_hit_probe probes[KVG_MAX_HIT_PROBES];
+        kvg_size probes_n = 0;
+        ok(kvg_get_hit_probes(probes, KVG_MAX_HIT_PROBES, &probes_n));
+        TEST_ASSERT_EQUAL_UINT64(1, probes_n);
+        TEST_ASSERT_EQUAL_UINT64(1000u + (probes[0].id - 300u), (uintptr_t)probes[0].userdata);
         kvg_bool found = kvg_false;
         for (kvg_u32 i = 0; i < FRAMES; i++)
         {

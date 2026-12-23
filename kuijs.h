@@ -1314,7 +1314,9 @@ static const char kuijs__runtime_js[] =
     "//   focus, disabled\n"
     "// It runs each frame after layout; it's drawn again only when its calls\n"
     "// change. Draws given hit ids (kvg.setHitId(1 to 65535); setHitOnly for\n"
-    "// unseen ones) are hit tested at events' points as it's drawn: a hit\n"
+    "// unseen ones) are hit tested at events' points as it's drawn, and at the\n"
+    "// pointer's each time it's drawn while it's over it (a hit then, as a\n"
+    "// move's, only when what's under it changed): a hit\n"
     "// ({ id: the top one's, null none; hits: [{ id, distance }]; event }) goes\n"
     "// to onHit(hit, props) (options'), then its onHit prop, once, and is its\n"
     "// hit prop until the next (or the pointer leaving). Hits come an update\n"
@@ -1571,10 +1573,15 @@ struct kuijs
 
 typedef struct kuijs__event kuijs__event;
 
+// a standing probe's event: the pointer over a canvas, probed each time
+// it's drawn (its hit given as a move's, only when it changes)
+#define KUIJS__HOVER (-2)
+
 // a canvas JS paints: its recordings; its draws' hit ids' base; the
 // pointer's events on it since it was painted, those it was painted with
 // (to be probed as it's drawn), and their hits (for onHit); the pointer
-// over it, last pass
+// over it, last pass (and where, in its content box); the ids of its last
+// hit given (hover_known: one was, since the pointer came over it)
 typedef struct kuijs__canvas
 {
     kui_el el;
@@ -1586,7 +1593,10 @@ typedef struct kuijs__canvas
     struct kuijs__hit { kuijs__event event; kvg_u32 id; kvg_u32 ids[KVG_MAX_HITS]; float distances[KVG_MAX_HITS]; kvg_u32 n; } * hits;
     size_t hits_n, hits_cap;
     kvg_bool hovered;
-    layz_point pointer;
+    layz_point pointer, hover_at;
+    kvg_bool hover_known;
+    kvg_u32 hover_n;
+    kvg_u32 hover_ids[KVG_MAX_HITS];
 } kuijs__canvas;
 
 static int kuijs__grow(void ** const items, size_t * const cap, const size_t n, const size_t size)
@@ -1803,8 +1813,15 @@ static void kuijs__js_paint(kui * ui, kui_el el, float width, float height, void
     kuijs__canvas * const c = kuijs__canvas_of(js, el);
     if (c == NULL) return;
     kvgjs_replay_hits(&c->drawn, c->hit_base);
+    // (the pointer over it, and nothing probed where it is: probed there
+    // too, as what's under it may have changed)
+    const kvg_bool hover = c->hovered && c->probing_n == 0 && kvgjs_recording_hits(&c->drawn);
     kvg_transform t;
-    if (c->probing_n == 0 || kvg_get_transform(&t) != kvg_ok) return;
+    if ((c->probing_n == 0 && !hover) || kvg_get_transform(&t) != kvg_ok) return;
+    if (hover && kuijs__grow((void **)&c->probing, &c->probing_cap, 1, sizeof(kuijs__event)))
+    {
+        c->probing[c->probing_n++] = (kuijs__event){ KUIJS__HOVER, c->hover_at.x, c->hover_at.y, 0.0f, 0.0f, 0, 0 };
+    }
     // (the latest, as many as fit)
     const size_t room = KVG_MAX_HIT_PROBES - js->probes_n;
     for (size_t i = c->probing_n > room ? c->probing_n - room : 0; i < c->probing_n; i++)
@@ -3487,16 +3504,26 @@ static void kuijs__laid_out(kui * ui, void * userdata)
                     continue;
                 }
                 kuijs__canvas * const c = kuijs__canvas_of(js, p->el);
-                if (c == NULL || !kuijs__grow((void **)&c->hits, &c->hits_cap, c->hits_n + 1, sizeof(*c->hits))) continue;
-                struct kuijs__hit * const h = &c->hits[c->hits_n++];
-                h->event = p->event;
-                h->n = 0;
+                if (c == NULL) continue;
+                struct kuijs__hit h = { .event = p->event };
                 for (kvg_size k = 0; k < n; k++)
                 {
                     if (hits[k].id >> 16 != c->hit_base) continue;
-                    h->ids[h->n] = hits[k].id & 0xffffu;
-                    h->distances[h->n++] = hits[k].distance;
+                    h.ids[h.n] = hits[k].id & 0xffffu;
+                    h.distances[h.n++] = hits[k].distance;
                 }
+                // (a standing probe's: given, as a move's, only when what's
+                // under the pointer changed)
+                if (p->event.kind == KUIJS__HOVER)
+                {
+                    if (!c->hovered || (c->hover_known && c->hover_n == h.n && memcmp(c->hover_ids, h.ids, h.n * sizeof(kvg_u32)) == 0)) continue;
+                    h.event.kind = -1;
+                }
+                if (!kuijs__grow((void **)&c->hits, &c->hits_cap, c->hits_n + 1, sizeof(*c->hits))) continue;
+                c->hits[c->hits_n++] = h;
+                c->hover_known = kvg_true;
+                c->hover_n = h.n;
+                memcpy(c->hover_ids, h.ids, h.n * sizeof(kvg_u32));
             }
             js->probes_n = kept;
         }
@@ -3525,6 +3552,13 @@ static void kuijs__laid_out(kui * ui, void * userdata)
             kui_paint_box(ui, c->el, &x, &y, NULL, NULL);
             c->events[c->events_n++] = (kuijs__event){ -1, at.x - x, at.y - y, at.x - c->pointer.x, at.y - c->pointer.y, 0, 0 };
         }
+        if (over)
+        {
+            float x, y;
+            kui_paint_box(ui, c->el, &x, &y, NULL, NULL);
+            c->hover_at = (layz_point){ at.x - x, at.y - y };
+        }
+        else c->hover_known = kvg_false;
         c->hovered = over;
         c->pointer = at;
     }
