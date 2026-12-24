@@ -10,7 +10,10 @@ old=
 new=
 while read -r from to ref; do
     [ "$ref" = refs/heads/main ] || continue
-    [ "$from" = "$zero" ] || [ "$to" = "$zero" ] || [ "$from" = "$to" ] && continue
+    # (an update that doesn't say what it replaces, git branch -f's: main as
+    # it is, still unmoved while prepared; none, main's made)
+    [ "$from" = "$zero" ] && from=$(git rev-parse --verify --quiet "$ref") || true
+    [ -z "$from" ] || [ "$to" = "$zero" ] || [ "$from" = "$to" ] && continue
     old=$from
     new=$to
 done
