@@ -85,6 +85,11 @@ if (KOIVG_INCLUDE_ALL_EXAMPLES)
   add_subdirectory("examples/kuiapp")
 endif()
 
+# Lumen Swarm, a twin-stick shooter (examples/neon), in a window or a page
+if (KOIVG_INCLUDE_ALL_EXAMPLES)
+  add_subdirectory("examples/neon")
+endif()
+
 # kui hosted in raylib (integrations/raylib: kui_raylib.h, and kui-raylib)
 option(KOIVG_RAYLIB "Build kui's raylib host and its example (fetches raylib)" ON)
 if (KOIVG_RAYLIB AND KOIVG_INCLUDE_ALL_EXAMPLES AND NOT EMSCRIPTEN)

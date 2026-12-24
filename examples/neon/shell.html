@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no">
+<title>Lumen Swarm</title>
+<style>
+  /* (the canvas sized by GLFW to follow its container, which fills the
+     page; nothing else to scroll or outline) */
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #01010a; }
+  #canvas-container { width: 100vw; height: 100vh; margin: 0; padding: 0; }
+  #canvas { display: block; margin: 0; padding: 0; cursor: crosshair; }
+  #canvas:focus { outline: none; }
+  #status { position: fixed; left: 12px; bottom: 8px; font: 12px system-ui, sans-serif; color: #6b7390; }
+</style>
+</head>
+<body>
+<div id="canvas-container"><canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas></div>
+<div id="status"></div>
+<script>
+  // neon's arguments from the URL: ?backend=webgpu|gl, &demo (plays
+  // itself), &mute, &seed=N
+  var q = new URLSearchParams(location.search), args = [];
+  if (q.get('backend')) args.push('--backend', q.get('backend'));
+  if (q.has('demo')) args.push('--demo');
+  if (q.has('mute')) args.push('--mute');
+  if (q.get('seed')) args.push('--seed', q.get('seed'));
+  var status = document.getElementById('status');
+  var Module = {
+    arguments: args,
+    canvas: document.getElementById('canvas'),
+    print: function (t) { console.log(t); },
+    printErr: function (t) { console.error(t); status.textContent = t; },
+    setStatus: function (t) { status.textContent = t; },
+  };
+  window.onerror = function (message) { status.textContent = message; };
+  // (keys and clicks to the game from the start)
+  document.getElementById('canvas').focus();
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>
