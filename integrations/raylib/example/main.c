@@ -38,10 +38,10 @@
 #include <sys/stat.h>
 
 #ifndef KUI_RAYLIB_APP
-#   define KUI_RAYLIB_APP "hosts/raylib/example/app.jsx"
+#   define KUI_RAYLIB_APP "integrations/raylib/example/app.jsx"
 #endif
 #ifndef KUI_RAYLIB_STYLE
-#   define KUI_RAYLIB_STYLE "hosts/raylib/example/style.css"
+#   define KUI_RAYLIB_STYLE "integrations/raylib/example/style.css"
 #endif
 #ifndef KUI_RAYLIB_FONT
 #   define KUI_RAYLIB_FONT "tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf"
