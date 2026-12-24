@@ -222,24 +222,14 @@ static kvg_color tint(const color3 c, const float a)
 /* ---- the grid ---- */
 
 // The warp: the grid's layer, each pixel read from where the ripples and
-// sinks have moved it from. A ripple (w: x, y, radius, strength, target
-// pixels) pushes a band around its radius out; a sink (s: x, y, reach,
-// pull) draws what's near it in. Where it's moved, the colors part a
-// little and brighten. (Koi C's hook language: koicc's README.)
+// sinks have moved it from. Its parameters (the layer's use of it, from
+// word at): the ripples' and sinks' counts and the band's width, then up to
+// 8 ripples (x, y, radius, strength, target pixels), each pushing a band
+// around its radius out, then up to 2 sinks (x, y, reach, pull), each
+// drawing what's near it in. Where it's moved, the colors part a little and
+// brighten. (Koi C's hook language: koicc's README.)
 static const char warp_source[] =
-    "koi_hook_uniform koi_f32_4 w0;\n"
-    "koi_hook_uniform koi_f32_4 w1;\n"
-    "koi_hook_uniform koi_f32_4 w2;\n"
-    "koi_hook_uniform koi_f32_4 w3;\n"
-    "koi_hook_uniform koi_f32_4 w4;\n"
-    "koi_hook_uniform koi_f32_4 w5;\n"
-    "koi_hook_uniform koi_f32_4 w6;\n"
-    "koi_hook_uniform koi_f32_4 w7;\n"
-    "koi_hook_uniform koi_f32_4 s0;\n"
-    "koi_hook_uniform koi_f32_4 s1;\n"
-    "koi_hook_uniform float band;\n"
-    "\n"
-    "koi_f32_2 ripple(koi_f32_2 p, koi_f32_4 w)\n"
+    "koi_f32_2 ripple(koi_f32_2 p, koi_f32_4 w, float band)\n"
     "{\n"
     "    float dx = p.x - w.x;\n"
     "    float dy = p.y - w.y;\n"
@@ -257,25 +247,28 @@ static const char warp_source[] =
     "    return koi_f32_2_make(dx * pull, dy * pull);\n"
     "}\n"
     "\n"
-    "koi_f32_4 kvg_effect_color(koi_f32_2 pixel, koi_f32_2 to_uv, koi_f32_4 color)\n"
+    "koi_f32_4 kvg_effect_color(koi_f32_2 pixel, koi_f32_2 to_uv, koi_f32_4 color, int at)\n"
     "{\n"
-    "    koi_f32_2 o = ripple(pixel, w0);\n"
-    "    o = koi_add(o, ripple(pixel, w1));\n"
-    "    o = koi_add(o, ripple(pixel, w2));\n"
-    "    o = koi_add(o, ripple(pixel, w3));\n"
-    "    o = koi_add(o, ripple(pixel, w4));\n"
-    "    o = koi_add(o, ripple(pixel, w5));\n"
-    "    o = koi_add(o, ripple(pixel, w6));\n"
-    "    o = koi_add(o, ripple(pixel, w7));\n"
-    "    o = koi_add(o, lens(pixel, s0));\n"
-    "    o = koi_add(o, lens(pixel, s1));\n"
+    "    int v = at / 4;\n"
+    "    koi_f32_4 head = koi_hook_load_f32_4(params, v);\n"
+    "    koi_f32_2 o = koi_f32_2_make(0.0f, 0.0f);\n"
+    "    for (int i = 0; i < 8; i++)\n"
+    "    {\n"
+    "        if (i >= (int)head.x) break;\n"
+    "        o = koi_add(o, ripple(pixel, koi_hook_load_f32_4(params, v + 1 + i), head.z));\n"
+    "    }\n"
+    "    for (int i = 0; i < 2; i++)\n"
+    "    {\n"
+    "        if (i >= (int)head.y) break;\n"
+    "        o = koi_add(o, lens(pixel, koi_hook_load_f32_4(params, v + 9 + i)));\n"
+    "    }\n"
     "    float m = sqrtf(o.x * o.x + o.y * o.y);\n"
     "    if (m < 0.01f) return color;\n"
-    "    koi_f32_2 at = koi_f32_2_make(pixel.x - o.x, pixel.y - o.y);\n"
+    "    koi_f32_2 from = koi_f32_2_make(pixel.x - o.x, pixel.y - o.y);\n"
     "    koi_f32_2 part = koi_f32_2_make(o.x * 0.12f, o.y * 0.12f);\n"
-    "    koi_f32_4 r = koi_hook_sample_level(source, koi_mul(koi_add(at, part), to_uv), 0.0f);\n"
-    "    koi_f32_4 g = koi_hook_sample_level(source, koi_mul(at, to_uv), 0.0f);\n"
-    "    koi_f32_4 b = koi_hook_sample_level(source, koi_mul(koi_sub(at, part), to_uv), 0.0f);\n"
+    "    koi_f32_4 r = koi_hook_sample_level(source, koi_mul(koi_add(from, part), to_uv), 0.0f);\n"
+    "    koi_f32_4 g = koi_hook_sample_level(source, koi_mul(from, to_uv), 0.0f);\n"
+    "    koi_f32_4 b = koi_hook_sample_level(source, koi_mul(koi_sub(from, part), to_uv), 0.0f);\n"
     "    float lift = 1.0f + fminf(m * 0.04f, 1.5f);\n"
     "    float a = fminf(fmaxf(fmaxf(r.w, g.w), b.w) * lift, 1.0f);\n"
     "    return koi_f32_4_make(fminf(r.x * lift, a), fminf(g.y * lift, a), fminf(b.z * lift, a), a);\n"
@@ -1079,35 +1072,30 @@ static void draw_grid(game * const g, const view v, const float px)
     }
     if (g->warp != NULL)
     {
-        static const char * const wn[MAX_WAVES] = { "w0", "w1", "w2", "w3", "w4", "w5", "w6", "w7" };
-        for (int i = 0; i < MAX_WAVES; i++)
+        // the counts and the band, the ripples, then the first two sinks
+        float p[4 + 4 * (MAX_WAVES + MAX_LENSES)] = { 0.0f };
+        for (int i = 0; i < g->waves_n; i++)
         {
-            float u[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-            if (i < g->waves_n)
-            {
-                const wave * const w = &g->waves[i];
-                const float k = 1.0f - w->t / w->span;
-                u[0] = v.x + w->x * v.scale, u[1] = v.y + w->y * v.scale;
-                u[2] = w->speed * w->t * v.scale, u[3] = w->amp * k * k * v.scale;
-            }
-            kvg_set_effect_uniform(g->warp, wn[i], u, 4);
+            const wave * const w = &g->waves[i];
+            const float k = 1.0f - w->t / w->span;
+            float * const u = &p[4 + 4 * i];
+            u[0] = v.x + w->x * v.scale, u[1] = v.y + w->y * v.scale;
+            u[2] = w->speed * w->t * v.scale, u[3] = w->amp * k * k * v.scale;
         }
-        // the first two sinks (none: no pull)
-        static const char * const sn[MAX_LENSES] = { "s0", "s1" };
         int lens_n = 0;
         for (int i = 0; i < g->enemies_n && lens_n < MAX_LENSES; i++)
         {
             const enemy * const e = &g->enemies[i];
             if (e->kind != kind_sink || e->warmup > 0.0f) continue;
             const float pulse = 1.0f + 0.15f * sinf(g->clock * 5.0f + (float)i);
-            const float u[4] = { v.x + e->x * v.scale, v.y + e->y * v.scale, 150.0f * v.scale * pulse, 0.32f };
-            kvg_set_effect_uniform(g->warp, sn[lens_n++], u, 4);
+            float * const u = &p[4 + 4 * (MAX_WAVES + lens_n++)];
+            u[0] = v.x + e->x * v.scale, u[1] = v.y + e->y * v.scale, u[2] = 150.0f * v.scale * pulse, u[3] = 0.32f;
         }
-        for (; lens_n < MAX_LENSES; lens_n++) kvg_set_effect_uniform(g->warp, sn[lens_n], (const float[4]){ 0.0f, 0.0f, 1.0f, 0.0f }, 4);
-        const float band = 26.0f * v.scale;
-        kvg_set_effect_uniform(g->warp, "band", &band, 1);
+        p[0] = (float)g->waves_n, p[1] = (float)lens_n, p[2] = 26.0f * v.scale;
         kvg_push_layer();
-        kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_effect, .amount = 64.0f * v.scale, .effect = g->warp });
+        kvg_set_layer_filter(&(kvg_filter){
+            .kind = kvg_filter_effect, .amount = 64.0f * v.scale, .effect = g->warp, .params = p, .params_n = (kvg_u32)(sizeof(p) / sizeof(*p))
+        });
     }
     kvg_push_scope();
     kvg_translate(v.x, v.y);
