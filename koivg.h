@@ -4234,6 +4234,7 @@ static kvg_result kvg__hybrid_filter(kvg_api * api, const struct kvg__filter_lay
 static void kvg__cpu_hits(kvg_api * api);
 static void kvg__mask_cache_maintain(kvg_api * api, kvg_size keep_epochs);
 static void kvg__color_cache_maintain(kvg_api * api, kvg_size keep_epochs);
+static kvg_result kvg__mask_atlas_allocate(kvg_api * api, kvg_u32 width, kvg_u32 height, kvg_u32 * id);
 static void kvg__color_scenes_maintain(kvg_api * api, kvg_size keep_epochs);
 static kvg_result kvg__device_colors_reserve(kvg__device * device, const kvg_options * options);
 
@@ -9634,7 +9635,7 @@ KVG_EXPORT kvg_result kvg_create_mask(
     kvg_api * const api = kvg_get_api();
     KVG_GUARD(api);
 
-    KVG_TRY_GUARD(api, kvg__atlas_allocate(&api->masks, width, height, out_id));
+    KVG_TRY_GUARD(api, kvg__mask_atlas_allocate(api, width, height, out_id));
 
     return kvg_ok;
 }
@@ -11314,6 +11315,35 @@ __host__ __device__ static koi_f32_2 kvg__projected_point(const kvg__line_sink *
     );
 }
 
+// A point of the plane and where it lands on the target (under a
+// projection; else the point itself). A point the lines of a shape share
+// is mapped once, where it's made, and its landing handed to each of them:
+// mapped again elsewhere, a device's arithmetic can land it an ulp away,
+// and the shape leaks there (a streak along a tile row). In 2D, the same
+// goes for transformed points.
+typedef struct kvg__mapped
+{
+    koi_f32_2 p;
+    koi_f32_2 m;
+} kvg__mapped;
+
+__host__ __device__ static kvg__mapped kvg__map(const kvg__line_sink * const s, const koi_f32_2 p)
+{
+    kvg__mapped out;
+    out.p = p;
+    out.m = s->w_min > 0.0f ? kvg__projected_point(s, kvg__projected_near(s, p)) : p;
+    return out;
+}
+
+// a point and its landing, mapped where it was made (stored)
+__host__ __device__ static kvg__mapped kvg__mapped_make(const koi_f32_2 p, const koi_f32_2 m)
+{
+    kvg__mapped out;
+    out.p = p;
+    out.m = m;
+    return out;
+}
+
 __host__ __device__ static void kvg__projected_put(
     kvg__line * const lines,
     _Atomic unsigned * const bump,
@@ -11370,22 +11400,25 @@ __host__ __device__ static void kvg__projected_segment(
 }
 
 // a line of the plane onto the target: what's past w_min moved onto it,
-// then kept in the box (a point maps the same in every line it ends, so
-// neighbors still meet)
+// then kept in the box. Its ends land where they were mapped (kvg__map),
+// so neighbors meet exactly; a point it makes (where it crosses w_min) is
+// mapped once for both its pieces.
 __host__ __device__ static void kvg__projected_line(
     kvg__line * const lines,
     _Atomic unsigned * const bump,
     kvg__line_sink * const sink,
-    const koi_f32_2 a,
-    const koi_f32_2 b
+    const kvg__mapped ma,
+    const kvg__mapped mb
 )
 {
+    const koi_f32_2 a = ma.p;
+    const koi_f32_2 b = mb.p;
     const float wa = kvg__projected_w(sink, a) - sink->w_min;
     const float wb = kvg__projected_w(sink, b) - sink->w_min;
     const koi_f32_2 na = kvg__projected_near(sink, a);
     const koi_f32_2 nb = kvg__projected_near(sink, b);
-    const koi_f32_2 da = kvg__projected_point(sink, na);
-    const koi_f32_2 db = kvg__projected_point(sink, nb);
+    const koi_f32_2 da = ma.m;
+    const koi_f32_2 db = mb.m;
     if ((wa < 0.0f) != (wb < 0.0f))
     {
         const float u = wa / (wa - wb);
@@ -11405,12 +11438,12 @@ __host__ __device__ static void kvg__line_write(
     _Atomic unsigned * const bump,
     kvg__line_sink * const sink,
     const unsigned line_i,
-    const koi_f32_2 p0,
-    const koi_f32_2 p1
+    const kvg__mapped p0,
+    const kvg__mapped p1
 )
 {
     if (sink->w_min > 0.0f) kvg__projected_line(lines, bump, sink, p0, p1);
-    else kvg__line_put(lines, sink, line_i, p0, p1);
+    else kvg__line_put(lines, sink, line_i, p0.p, p1.p);
 }
 
 // under a projection, the most target pixels a unit of the plane spans at
@@ -11510,8 +11543,8 @@ __host__ __device__ static void kvg__flatten_euler(
     const kvg__cubic cubic,
     const kvg_transform local_to_device,
     const float offset,
-    const koi_f32_2 device_start,
-    const koi_f32_2 device_end
+    const kvg__mapped device_start,
+    const kvg__mapped device_end
 )
 {
     kvg__cubic c;
@@ -11558,7 +11591,7 @@ __host__ __device__ static void kvg__flatten_euler(
         last_q = kvg__eval_cubic_and_deriv(c, KVG__DERIV_EPS).deriv;
     }
     float last_t = 0.0f;
-    koi_f32_2 dp0 = device_start;
+    kvg__mapped dp0 = device_start;
 
     for (;;)
     {
@@ -11640,7 +11673,7 @@ __host__ __device__ static void kvg__flatten_euler(
             const unsigned line_i = kvg__lines_alloc(bump, sink, n_u);
             for (unsigned i = 0u; i < n_u; i++)
             {
-                koi_f32_2 dp1;
+                kvg__mapped dp1;
                 if (i + 1u == n_u && t1 == 1.0f)
                 {
                     dp1 = device_end;
@@ -11658,7 +11691,7 @@ __host__ __device__ static void kvg__flatten_euler(
                         s = (inv - b) / a;
                     }
                     const koi_f32_2 lp1 = kvg__es_seg_eval_with_offset(es, s, normalized_offset);
-                    dp1 = transform_lines ? kvg__transform_apply(local_to_device, lp1) : lp1;
+                    dp1 = kvg__map(sink, transform_lines ? kvg__transform_apply(local_to_device, lp1) : lp1);
                 }
 
                 kvg__line_write(
@@ -11782,18 +11815,18 @@ __host__ __device__ static void kvg__flatten_arc(
     kvg__line_sink * const sink,
     const koi_f32_2 begin,
     const koi_f32_2 center,
-    const koi_f32_2 device_begin,
-    const koi_f32_2 device_end,
+    const kvg__mapped device_begin,
+    const kvg__mapped device_end,
     const float angle,
     const kvg_transform transform
 )
 {
     const float min_theta = 0.0001f;
     const float tol = KVG__FLATTEN_TOLERANCE;
-    koi_f32_2 p0 = device_begin;
+    kvg__mapped p0 = device_begin;
     koi_f32_2 r = koi_f32_2_sub(begin, center);
     const koi_f32_2 device_center = kvg__transform_apply(transform, center);
-    const float radius = fmaxf(tol, koi_f32_2_length(koi_f32_2_sub(p0, device_center)) * kvg__projected_scale_at(sink, device_center));
+    const float radius = fmaxf(tol, koi_f32_2_length(koi_f32_2_sub(p0.p, device_center)) * kvg__projected_scale_at(sink, device_center));
     const float theta = fmaxf(min_theta, 2.0f * acosf(1.0f - tol / radius));
 
     // at least one line, so the chord is always drawn
@@ -11806,7 +11839,7 @@ __host__ __device__ static void kvg__flatten_arc(
     for (unsigned i = 0u; i + 1u < n; i++)
     {
         r = koi_f32_2_make(c * r.x + s * r.y, -s * r.x + c * r.y);
-        const koi_f32_2 p1 = kvg__transform_apply(transform, koi_f32_2_add(center, r));
+        const kvg__mapped p1 = kvg__map(sink, kvg__transform_apply(transform, koi_f32_2_add(center, r)));
         kvg__line_write(lines, bump, sink, line_i + i, p0, p1);
         p0 = p1;
     }
@@ -11821,8 +11854,8 @@ __host__ __device__ static void kvg__draw_cap(
     const koi_f32_2 point,
     const koi_f32_2 cap0,
     const koi_f32_2 cap1,
-    const koi_f32_2 device_cap0,
-    const koi_f32_2 device_cap1,
+    const kvg__mapped device_cap0,
+    const kvg__mapped device_cap1,
     const koi_f32_2 offset_tangent,
     const kvg_transform transform
 )
@@ -11835,8 +11868,8 @@ __host__ __device__ static void kvg__draw_cap(
 
     if (cap == kvg__style_cap_square)
     {
-        const koi_f32_2 p0 = kvg__transform_apply(transform, koi_f32_2_add(cap0, offset_tangent));
-        const koi_f32_2 p1 = kvg__transform_apply(transform, koi_f32_2_add(cap1, offset_tangent));
+        const kvg__mapped p0 = kvg__map(sink, kvg__transform_apply(transform, koi_f32_2_add(cap0, offset_tangent)));
+        const kvg__mapped p1 = kvg__map(sink, kvg__transform_apply(transform, koi_f32_2_add(cap1, offset_tangent)));
         const unsigned line_i = kvg__lines_alloc(bump, sink, 3u);
         kvg__line_write(lines, bump, sink, line_i, device_cap0, p0);
         kvg__line_write(lines, bump, sink, line_i + 1u, p0, p1);
@@ -11856,8 +11889,8 @@ __host__ __device__ static float kvg__half_to_float(const unsigned h)
 
 typedef struct kvg__stroke_ends
 {
-    koi_f32_2 front;
-    koi_f32_2 back;
+    kvg__mapped front;
+    kvg__mapped back;
 } kvg__stroke_ends;
 
 __host__ __device__ static void kvg__draw_join(
@@ -11875,10 +11908,10 @@ __host__ __device__ static void kvg__draw_join(
     const kvg_transform transform
 )
 {
-    const koi_f32_2 front0 = prev.front;
-    const koi_f32_2 front1 = next.front;
-    const koi_f32_2 back0 = next.back;
-    const koi_f32_2 back1 = prev.back;
+    const kvg__mapped front0 = prev.front;
+    const kvg__mapped front1 = next.front;
+    const kvg__mapped back0 = next.back;
+    const kvg__mapped back1 = prev.back;
 
     const float cr = tan_prev.x * tan_next.y - tan_prev.y * tan_next.x;
     const float d = koi_f32_2_dot(tan_prev, tan_next);
@@ -11925,10 +11958,10 @@ __host__ __device__ static void kvg__draw_join(
 
             const koi_f32_2 v = koi_f32_2_sub(fp_this, fp_last);
             const float h = (tan_prev.x * v.y - tan_prev.y * v.x) / cr;
-            const koi_f32_2 miter = kvg__transform_apply(
+            const kvg__mapped miter = kvg__map(sink, kvg__transform_apply(
                 transform,
                 koi_f32_2_sub(fp_this, koi_f32_2_scale(tan_next, h))
-            );
+            ));
 
             const unsigned line_i = kvg__lines_alloc(bump, sink, 3u);
             if (is_backside)
@@ -12094,10 +12127,12 @@ __host__ __device__ static void kvg__flatten_segments_at(
     __arena__ const kvg__style * const styles,
     __arena__ kvg__segment * const segments,
     __arena__ koi_f32_2 * const fill_starts,
+    __arena__ const kvg__projection * const projections,
     const unsigned path_tags_n,
     const unsigned coverage_tags_n,
     const unsigned paths_n,
     const unsigned stroke_base,
+    const unsigned projections_n,
     const unsigned tag_i
 )
 {
@@ -12109,18 +12144,33 @@ __host__ __device__ static void kvg__flatten_segments_at(
     const kvg__path_monoid m = kvg__path_tag_monoid_before(path_tag_words, path_monoids, tag_i);
     const kvg__path_entry entries = kvg__path_entry_of(path_entries, paths_n, m.path_index - 1u);
     const koi_f32_2 p0 = kvg__point_load(points, m.segment_offset);
-    if (entries.fill != KVG__NOT_FOUND) fill_starts[tag_i] = kvg__transform_apply(kvg__path_transform(entries, transforms), p0);
-    // the stroke's ends (its joins read the next segment's)
-    if (entries.stroke == KVG__NOT_FOUND) return;
-
-    kvg__segment out;
-    out.fill_start = koi_f32_2_make(0.0f, 0.0f);
-    out.stroke_front = out.fill_start;
-    out.stroke_back = out.fill_start;
-    out.coverage_index = entries.fill != KVG__NOT_FOUND ? entries.fill : entries.stroke;
-    out._reserved = 0u;
-
+    // under a projection, the points' landings too, in the buffer's second
+    // half: mapped here once, for every line that starts or ends there
+    kvg__segment landed;
+    landed.fill_start = koi_f32_2_make(0.0f, 0.0f);
+    landed.stroke_front = landed.fill_start;
+    landed.stroke_back = landed.fill_start;
+    landed.coverage_index = 0u;
+    landed._reserved = 0u;
+    if (entries.fill != KVG__NOT_FOUND)
     {
+        const koi_f32_2 start = kvg__transform_apply(kvg__path_transform(entries, transforms), p0);
+        fill_starts[tag_i] = start;
+        if (projections_n > 0u)
+        {
+            kvg__line_sink sink = kvg__line_sink_make(0u, entries.fill);
+            kvg__line_sink_project(&sink, kvg__transform_projection(projections, projections_n, entries.transform_index));
+            landed.fill_start = kvg__map(&sink, start).m;
+        }
+    }
+    // the stroke's ends (its joins read the next segment's)
+    if (entries.stroke != KVG__NOT_FOUND)
+    {
+        kvg__segment out;
+        out.fill_start = koi_f32_2_make(0.0f, 0.0f);
+        out.coverage_index = entries.fill != KVG__NOT_FOUND ? entries.fill : entries.stroke;
+        out._reserved = 0u;
+
         const kvg__coverage_monoid cm = kvg__entry_monoid(coverage_tag_words, coverage_monoids, entries.stroke);
         const kvg_transform transform = kvg__entry_transform(cm, transforms);
         const float offset = 0.5f * styles[stroke_base + cm.stroke_style_index - 1u].line_width;
@@ -12130,9 +12180,16 @@ __host__ __device__ static void kvg__flatten_segments_at(
         );
         out.stroke_front = kvg__transform_apply(transform, koi_f32_2_add(p0, n));
         out.stroke_back = kvg__transform_apply(transform, koi_f32_2_sub(p0, n));
+        segments[tag_i] = out;
+        if (projections_n > 0u)
+        {
+            kvg__line_sink sink = kvg__line_sink_make(0u, entries.stroke);
+            kvg__line_sink_project(&sink, kvg__transform_projection(projections, projections_n, cm.transform_index));
+            landed.stroke_front = kvg__map(&sink, out.stroke_front).m;
+            landed.stroke_back = kvg__map(&sink, out.stroke_back).m;
+        }
     }
-
-    segments[tag_i] = out;
+    if (projections_n > 0u) segments[path_tags_n + tag_i] = landed;
 }
 
 // The scene's buffers (the frame's points, transforms and styles, and the
@@ -12166,8 +12223,64 @@ void kvg__flatten_segments(
         coverage_tag_words, coverage_monoids, (const kvg__path_entry *)(words + path_entries_at),
         (const kvg_transform *)(words + transforms_at), (const kvg__style *)(words + styles_at),
         (kvg__segment *)(words + segments_at), (koi_f32_2 *)(words + fill_starts_at),
-        path_tags_n, coverage_tags_n, paths_n, stroke_base, koi_global_id.x
+        (const kvg__projection *)(words + fill_starts_at),
+        path_tags_n, coverage_tags_n, paths_n, stroke_base, 0u, koi_global_id.x
     );
+}
+
+// a frame with projections: its segments' landings too (kvg__flatten_projected)
+__compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
+void kvg__flatten_segments_projected(
+    const unsigned * const path_tag_words,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    void * const scene,
+    const unsigned path_monoids_at,
+    const unsigned points_at,
+    const unsigned transforms_at,
+    const unsigned styles_at,
+    const unsigned path_entries_at,
+    const unsigned segments_at,
+    const unsigned fill_starts_at,
+    const unsigned projections_at,
+    const unsigned path_tags_n,
+    const unsigned coverage_tags_n,
+    const unsigned paths_n,
+    const unsigned stroke_base,
+    const unsigned projections_n
+)
+{
+    unsigned * const words = (unsigned *)scene;
+    kvg__flatten_segments_at(
+        path_tag_words, (const kvg__path_monoid *)(words + path_monoids_at), (const kvg_point *)(words + points_at),
+        coverage_tag_words, coverage_monoids, (const kvg__path_entry *)(words + path_entries_at),
+        (const kvg_transform *)(words + transforms_at), (const kvg__style *)(words + styles_at),
+        (kvg__segment *)(words + segments_at), (koi_f32_2 *)(words + fill_starts_at),
+        (const kvg__projection *)(words + projections_at),
+        path_tags_n, coverage_tags_n, paths_n, stroke_base, projections_n, koi_global_id.x
+    );
+}
+
+// a segment's stroke ends at its start, and (under a projection) their
+// landings, mapped when they were made (kvg__flatten_segments_at)
+__host__ __device__ static kvg__stroke_ends kvg__segment_stroke_ends(
+    const kvg__line_sink * const sink,
+    __arena__ const kvg__segment * const segments,
+    __arena__ const kvg__segment * const mapped,
+    const unsigned tag_i
+)
+{
+    const kvg__segment segment = segments[tag_i];
+    kvg__stroke_ends ends;
+    ends.front = kvg__mapped_make(segment.stroke_front, segment.stroke_front);
+    ends.back = kvg__mapped_make(segment.stroke_back, segment.stroke_back);
+    if (sink->w_min > 0.0f)
+    {
+        const kvg__segment landed = mapped[tag_i];
+        ends.front.m = landed.stroke_front;
+        ends.back.m = landed.stroke_back;
+    }
+    return ends;
 }
 
 __host__ __device__ static void kvg__stroke_segment(
@@ -12177,6 +12290,7 @@ __host__ __device__ static void kvg__stroke_segment(
     const unsigned * const path_tag_words,
     __arena__ const kvg_point * const points,
     __arena__ const kvg__segment * const segments,
+    __arena__ const kvg__segment * const mapped,
     const unsigned tag_i,
     const unsigned seg,
     const unsigned segment_offset,
@@ -12190,15 +12304,14 @@ __host__ __device__ static void kvg__stroke_segment(
     const kvg_u32 start_cap = (style.flags & kvg__style_start_cap_mask) >> 2u;
     const kvg_u32 end_cap = style.flags & kvg__style_end_cap_mask;
 
-    const kvg__segment this_segment = segments[tag_i];
-    const kvg__stroke_ends start = { this_segment.stroke_front, this_segment.stroke_back };
+    const kvg__stroke_ends start = kvg__segment_stroke_ends(sink, segments, mapped, tag_i);
 
+    // (mapped once here: its sides end there, its join or cap starts there)
     const koi_f32_2 tan_prev = kvg__tangent_or_x(kvg__cubic_end_tangent(cubic));
     const koi_f32_2 n_prev = kvg__stroke_normal(tan_prev, offset);
-    const kvg__stroke_ends end = {
-        kvg__transform_apply(transform, koi_f32_2_add(cubic.p3, n_prev)),
-        kvg__transform_apply(transform, koi_f32_2_sub(cubic.p3, n_prev)),
-    };
+    kvg__stroke_ends end;
+    end.front = kvg__map(sink, kvg__transform_apply(transform, koi_f32_2_add(cubic.p3, n_prev)));
+    end.back = kvg__map(sink, kvg__transform_apply(transform, koi_f32_2_sub(cubic.p3, n_prev)));
 
     if (subpath.is_start && !subpath.is_closed)
     {
@@ -12229,8 +12342,7 @@ __host__ __device__ static void kvg__stroke_segment(
         const unsigned next_offset = subpath.is_end ? subpath.start_offset : segment_offset + seg;
         const unsigned next_seg = kvg__tag_byte(path_tag_words, next_tag) & kvg__path_tag_segment_mask;
         const koi_f32_2 tan_next = kvg__tangent_or_x(kvg__segment_start_tangent(points, next_offset, next_seg));
-        const kvg__segment next_segment = segments[next_tag];
-        const kvg__stroke_ends next = { next_segment.stroke_front, next_segment.stroke_back };
+        const kvg__stroke_ends next = kvg__segment_stroke_ends(sink, segments, mapped, next_tag);
         kvg__draw_join(
             lines,
             bump,
@@ -12262,6 +12374,19 @@ __host__ __device__ static void kvg__stroke_segment(
             transform
         );
     }
+}
+
+// a fill's segment start, and (under a projection) its landing, mapped when
+// it was made (kvg__flatten_segments_at)
+__host__ __device__ static kvg__mapped kvg__fill_start(
+    const kvg__line_sink * const sink,
+    __arena__ const koi_f32_2 * const fill_starts,
+    __arena__ const kvg__segment * const mapped,
+    const unsigned tag_i
+)
+{
+    const koi_f32_2 p = fill_starts[tag_i];
+    return kvg__mapped_make(p, sink->w_min > 0.0f ? mapped[tag_i].fill_start : p);
 }
 
 __host__ __device__ static void kvg__flatten_at(
@@ -12325,11 +12450,11 @@ __host__ __device__ static void kvg__flatten_at(
         kvg__line_sink_project(&sink, kvg__transform_projection(projections, projections_n, entries.transform_index));
 
         // its ends are the transformed starts (of this, the next segment or
-        // the subpath's first), so neighbors meet exactly
-        const koi_f32_2 start = fill_starts[tag_i];
-        const koi_f32_2 subpath_start = fill_starts[subpath.start_tag];
-        const koi_f32_2 end = !subpath.is_end ? fill_starts[tag_i + 1u] :
-            subpath.is_closed ? subpath_start : kvg__transform_apply(transform, cubic.p3);
+        // the subpath's first) and their landings, so neighbors meet exactly
+        const kvg__mapped start = kvg__fill_start(&sink, fill_starts, segments + path_tags_n, tag_i);
+        const kvg__mapped subpath_start = kvg__fill_start(&sink, fill_starts, segments + path_tags_n, subpath.start_tag);
+        const kvg__mapped end = !subpath.is_end ? kvg__fill_start(&sink, fill_starts, segments + path_tags_n, tag_i + 1u) :
+            subpath.is_closed ? subpath_start : kvg__map(&sink, kvg__transform_apply(transform, cubic.p3));
 
         if (seg == kvg__path_tag_line_to)
         {
@@ -12362,6 +12487,8 @@ __host__ __device__ static void kvg__flatten_at(
             path_tag_words,
             points,
             segments,
+            // (under a projection, their landings: the buffer's second half)
+            segments + path_tags_n,
             tag_i,
             seg,
             m.segment_offset,
@@ -12526,19 +12653,39 @@ static kvg_result kvg__flatten_launch(
     const unsigned segments_at = kvg__gpu_view_words(scene, segments);
     const unsigned fill_starts_at = kvg__gpu_view_words(scene, fill_starts);
     const unsigned projections_at = kvg__gpu_view_words(scene, projections);
-    result = koi_launch(
-        kvg__flatten_segments,
-        koi_dim3_make(groups_n, 1, 1),
-        path_tag_words,
-        coverage_tag_words,
-        coverage_monoids,
-        scene,
-        path_monoids_at, points_at, transforms_at, styles_at, path_entries_at, segments_at, fill_starts_at,
-        (unsigned)path_tags_n,
-        (unsigned)coverage_tags_n,
-        (unsigned)paths_n,
-        (unsigned)stroke_base
-    );
+    if (projections_n > 0u)
+    {
+        result = koi_launch(
+            kvg__flatten_segments_projected,
+            koi_dim3_make(groups_n, 1, 1),
+            path_tag_words,
+            coverage_tag_words,
+            coverage_monoids,
+            scene,
+            path_monoids_at, points_at, transforms_at, styles_at, path_entries_at, segments_at, fill_starts_at, projections_at,
+            (unsigned)path_tags_n,
+            (unsigned)coverage_tags_n,
+            (unsigned)paths_n,
+            (unsigned)stroke_base,
+            (unsigned)projections_n
+        );
+    }
+    else
+    {
+        result = koi_launch(
+            kvg__flatten_segments,
+            koi_dim3_make(groups_n, 1, 1),
+            path_tag_words,
+            coverage_tag_words,
+            coverage_monoids,
+            scene,
+            path_monoids_at, points_at, transforms_at, styles_at, path_entries_at, segments_at, fill_starts_at,
+            (unsigned)path_tags_n,
+            (unsigned)coverage_tags_n,
+            (unsigned)paths_n,
+            (unsigned)stroke_base
+        );
+    }
     if (result != KOI_SUCCESS) return kvg_error;
 
     const unsigned capacity = (unsigned)(lines_capacity < 0xffffffffu ? lines_capacity : 0xffffffffu);
@@ -16571,6 +16718,30 @@ static void kvg__color_cache_maintain(kvg_api * const api, const kvg_size keep_e
     }
 }
 
+// cached masks and color glyphs a full atlas (or cache) frees first, to try
+// again: those no frame has used for this many frames (a resize, say, makes
+// glyphs at a new size each frame, and the old ones wait 60 frames otherwise)
+#define KVG__CACHE_EVICT_EPOCHS 2u
+
+// a place in the mask atlas, cached masks unused lately freed for it when
+// it's full
+static kvg_result kvg__mask_atlas_allocate(kvg_api * const api, const kvg_u32 width, const kvg_u32 height, kvg_u32 * const id)
+{
+    const kvg_result allocated = kvg__atlas_allocate(&api->masks, width, height, id);
+    if (allocated != kvg_alloc) return allocated;
+    kvg__mask_cache_maintain(api, KVG__CACHE_EVICT_EPOCHS);
+    return kvg__atlas_allocate(&api->masks, width, height, id);
+}
+
+// the same in the color atlas
+static kvg_result kvg__color_atlas_allocate(kvg_api * const api, const kvg_u32 width, const kvg_u32 height, kvg_u32 * const id)
+{
+    const kvg_result allocated = kvg__atlas_allocate(&api->colors, width, height, id);
+    if (allocated != kvg_alloc) return allocated;
+    kvg__color_cache_maintain(api, KVG__CACHE_EVICT_EPOCHS);
+    return kvg__atlas_allocate(&api->colors, width, height, id);
+}
+
 static int kvg__color_scene_compare(const void * const a, const void * const b)
 {
     const kvg__color_scene * const x = *(kvg__color_scene * const *)a;
@@ -16750,11 +16921,16 @@ static kvg_result kvg__api_end_cache(kvg_api * const api)
     const float px1 = ceilf((x1 + pad) * strike) + 1.0f;
     const float py1 = ceilf((y1 + pad) * strike) + 1.0f;
     kvg_u32 id;
-    KVG_TRY_GUARD(api, kvg__atlas_allocate(&api->masks, (kvg_u32)(px1 - px0), (kvg_u32)(py1 - py0), &id));
+    KVG_TRY_GUARD(api, kvg__mask_atlas_allocate(api, (kvg_u32)(px1 - px0), (kvg_u32)(py1 - py0), &id));
     const kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->masks, id);
     const float rx = (float)allocation->rect.x;
     const float ry = (float)allocation->rect.y;
     state->id = kvg__mask_cache_add(api, id);
+    if (state->id == KVG__CACHE_EMPTY)
+    {
+        kvg__mask_cache_maintain(api, KVG__CACHE_EVICT_EPOCHS);
+        state->id = kvg__mask_cache_add(api, id);
+    }
     if (state->id == KVG__CACHE_EMPTY)
     {
         kvg__atlas_free(&api->masks, id);
@@ -17351,10 +17527,15 @@ static kvg_result kvg__text_color_bitmap(
         if (w > (float)api->options.atlas_dimensions.x || h > (float)api->options.atlas_dimensions.y) return kvg_alloc;
         if (api->backend != kvg_backend_cpu) KVG_TRY(kvg__device_colors_reserve(&api->device, &api->options));
         kvg_u32 bitmap;
-        if (kvg__atlas_allocate(&api->colors, (kvg_u32)w, (kvg_u32)h, &bitmap) != kvg_ok) return kvg_alloc;
+        if (kvg__color_atlas_allocate(api, (kvg_u32)w, (kvg_u32)h, &bitmap) != kvg_ok) return kvg_alloc;
         const kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->colors, bitmap);
         const float rx = (float)allocation->rect.x, ry = (float)allocation->rect.y;
-        const kvg_u64 slot = kvg__color_cache_add(api, bitmap);
+        kvg_u64 slot = kvg__color_cache_add(api, bitmap);
+        if (slot == KVG__CACHE_EMPTY)
+        {
+            kvg__color_cache_maintain(api, KVG__CACHE_EVICT_EPOCHS);
+            slot = kvg__color_cache_add(api, bitmap);
+        }
         if (slot == KVG__CACHE_EMPTY)
         {
             kvg__atlas_free(&api->colors, bitmap);
@@ -41339,7 +41520,8 @@ static kvg_result kvg__device_upload_frame(
         KVG__GPU_VIEW(b->path_monoids, kvg__path_tag_prefix_tag_words_n(info->path_tags_n) * sizeof(kvg__path_monoid), sizeof(kvg__path_monoid)),
         KVG__GPU_VIEW(b->path_entries, KVG_MAX(info->paths_n, 1u) * sizeof(kvg__path_entry), sizeof(kvg__path_entry)),
         KVG__GPU_VIEW(b->fill_starts, KVG_MAX(info->path_tags_n, 1u) * sizeof(koi_f32_2), sizeof(koi_f32_2)),
-        KVG__GPU_VIEW(b->segments, (kvg_size)info->path_tags_n * sizeof(kvg__segment), sizeof(kvg__segment)),
+        // (under projections, their landings after them)
+        KVG__GPU_VIEW(b->segments, (kvg_size)info->path_tags_n * (info->projections_n > 0u ? 2u : 1u) * sizeof(kvg__segment), sizeof(kvg__segment)),
     };
     const kvg_u32 made_n = (kvg_u32)(sizeof(made) / sizeof(made[0]));
     // the host copy: each buffer's uploads one after another (a stream's
@@ -44104,9 +44286,13 @@ static kvg_u32 kvg__cpu_flatten_path(
     }
     const kvg_u32 first_offset = kvg__path_tag_prefix_tag_monoid(words, pm, tag_first).segment_offset;
 
-    // the stroke's ends at each segment's start
+    // the stroke's ends at each segment's start (and under a projection
+    // their landings, mapped once, in the scratch's second half)
+    kvg__segment * const mapped = segments + b->tags_n;
     if (stroke)
     {
+        kvg__line_sink sink = kvg__line_sink_make(0u, entry.stroke);
+        kvg__line_sink_project(&sink, stroke_projection);
         const float half = 0.5f * style.line_width;
         kvg_u32 offset = first_offset;
         for (kvg_u32 t = tag_first; t < tag_end; t++)
@@ -44118,13 +44304,22 @@ static kvg_u32 kvg__cpu_flatten_path(
             const koi_f32_2 n = kvg__stroke_normal(kvg__tangent_or_x(kvg__segment_start_tangent(points, offset, seg)), half);
             segments[t].stroke_front = kvg__transform_apply(stroke_transform, koi_f32_2_add(p0, n));
             segments[t].stroke_back = kvg__transform_apply(stroke_transform, koi_f32_2_sub(p0, n));
+            if (sink.w_min > 0.0f)
+            {
+                mapped[t].stroke_front = kvg__map(&sink, segments[t].stroke_front).m;
+                mapped[t].stroke_back = kvg__map(&sink, segments[t].stroke_back).m;
+            }
             offset += seg + ((tag & kvg__path_tag_subpath_end) != 0u ? 1u : 0u);
         }
     }
 
     kvg__bump bump = {0};
     kvg__subpath subpath = {0};
-    koi_f32_2 subpath_start = koi_f32_2_make(0.0f, 0.0f);
+    kvg__line_sink fill_sink = kvg__line_sink_make(capacity, entry.fill);
+    kvg__line_sink_project(&fill_sink, fill_projection);
+    // (a fill's segment starts where the last ended: its end, mapped once)
+    kvg__mapped subpath_start = kvg__mapped_make(koi_f32_2_make(0.0f, 0.0f), koi_f32_2_make(0.0f, 0.0f));
+    kvg__mapped last_end = subpath_start;
     kvg_u32 offset = first_offset;
     for (kvg_u32 t = tag_first; t < tag_end && bump.failed == 0u; t++)
     {
@@ -44138,15 +44333,15 @@ static kvg_u32 kvg__cpu_flatten_path(
             subpath.start_tag = t;
             subpath.start_offset = offset;
             subpath.is_closed = (tag & kvg__path_tag_subpath_closed) != 0u;
-            if (fill) subpath_start = kvg__transform_apply(fill_transform, kvg__point_load(points, offset));
+            if (fill) subpath_start = kvg__map(&fill_sink, kvg__transform_apply(fill_transform, kvg__point_load(points, offset)));
         }
         const kvg__cubic cubic = kvg__segment_cubic(points, offset, seg);
         if (fill)
         {
-            kvg__line_sink sink = kvg__line_sink_make(capacity, entry.fill);
-            kvg__line_sink_project(&sink, fill_projection);
-            const koi_f32_2 start = kvg__transform_apply(fill_transform, cubic.p0);
-            const koi_f32_2 end = subpath.is_end && subpath.is_closed ? subpath_start : kvg__transform_apply(fill_transform, cubic.p3);
+            kvg__line_sink sink = fill_sink;
+            const kvg__mapped start = subpath.is_start ? subpath_start : last_end;
+            const kvg__mapped end = subpath.is_end && subpath.is_closed ? subpath_start : kvg__map(&sink, kvg__transform_apply(fill_transform, cubic.p3));
+            last_end = end;
             if (seg == kvg__path_tag_line_to)
             {
                 kvg__line_write(lines, (_Atomic unsigned *)&bump, &sink, kvg__lines_alloc((_Atomic unsigned *)&bump, &sink, 1u), start, end);
@@ -44165,7 +44360,7 @@ static kvg_u32 kvg__cpu_flatten_path(
             kvg__line_sink sink = kvg__line_sink_make(capacity, entry.stroke);
             kvg__line_sink_project(&sink, stroke_projection);
             kvg__stroke_segment(
-                lines, (_Atomic unsigned *)&bump, &sink, words, points, segments, t, seg, offset, subpath, cubic, style, stroke_transform
+                lines, (_Atomic unsigned *)&bump, &sink, words, points, segments, mapped, t, seg, offset, subpath, cubic, style, stroke_transform
             );
         }
         offset += seg + (subpath.is_end ? 1u : 0u);
@@ -44186,7 +44381,8 @@ static void kvg__cpu_batch_draws(kvg__cpu_scratch * const s, const kvg__cpu_batc
     kvg__path_monoid * const pm = (kvg__path_monoid *)kvg__scratch_temp(s, (kvg_size)tag_words_n * sizeof(kvg__path_monoid));
     kvg__coverage_monoid * const cm = (kvg__coverage_monoid *)kvg__scratch_temp(s, (kvg_size)coverage_words_n * sizeof(kvg__coverage_monoid));
     kvg__path_entry * const entries = (kvg__path_entry *)kvg__scratch_temp(s, (kvg_size)paths_n * sizeof(kvg__path_entry));
-    kvg__segment * const segments = (kvg__segment *)kvg__scratch_temp(s, (kvg_size)tags_n * sizeof(kvg__segment));
+    // (under projections, their landings after them)
+    kvg__segment * const segments = (kvg__segment *)kvg__scratch_temp(s, (kvg_size)tags_n * (b->projections != KVG_NULL ? 2u : 1u) * sizeof(kvg__segment));
     kvg_u32 * const path_first = (kvg_u32 *)kvg__scratch_temp(s, ((kvg_size)paths_n + 1u) * sizeof(kvg_u32));
     if (s->overflow) return;
 

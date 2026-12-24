@@ -119,13 +119,25 @@ Apple M2 Max, Metal, pipelined (2 frames in flight), 400 frames, 2026-12-21.
 ## The regression gate
 
 `tools/bench-gate.sh BASE HEAD` builds both commits' harness and runs the
-benchmarks with each, alternating between them, twice. It fails when HEAD's
-best frame or encode time for a scene is more than 5% (and 0.02 ms) slower
-than BASE's.
+benchmarks with each, in 5 rounds. It fails when HEAD's best frame or encode
+time for a scene is more than 5% (and 0.02 ms) slower than BASE's, and is
+still slower after 5 more rounds of that scene. A run takes about 3½ minutes.
+
+- **Interleaved.** Each round runs a scene with both builds back to back,
+  and which goes first alternates, so heat and other load fall on both.
+- **Frame and encode apart.** The frame time comes from a pipelined run, as
+  an app draws. The encode time comes from a `--sync` run, because pipelined
+  encoding overlaps the GPU's work and varies with it.
+- **A time budget.** Each run is timed for about a second: a scene gets as
+  many frames as that takes (50 to 2000), from a short run of BASE first.
+  Paris 30k gets about 75, fast-path 2000.
+- **Confirmed.** One noisy round doesn't fail the gate: a scene that looks
+  slower runs again, and fails only if it's still slower with every run
+  counted.
 
 ```sh
-tools/bench-gate.sh main my-branch                 # before merging
-KOIVG_BENCH_ROUNDS=3 tools/bench-gate.sh main HEAD   # more rounds
+tools/bench-gate.sh main my-branch                       # before merging
+KOIVG_BENCH_ROUNDS=8 tools/bench-gate.sh main HEAD         # more rounds
 ```
 
 `tools/install-hooks.sh` installs a `reference-transaction` hook that runs
@@ -139,8 +151,9 @@ a known, accepted cost.
   `.git/koivg-bench`, with its submodules at the commits it records. Release
   builds stay there, so later runs only rebuild what changed. The first run
   also builds koicc, which takes a few minutes.
-- **Tuning.** `KOIVG_BENCH_ROUNDS`, `KOIVG_BENCH_FRAMES`,
-  `KOIVG_BENCH_TOLERANCE` and `KOIVG_BENCH_FLOOR_MS` tune it, and
+- **Tuning.** `KOIVG_BENCH_ROUNDS`, `KOIVG_BENCH_CONFIRM`,
+  `KOIVG_BENCH_BUDGET_MS`, `KOIVG_BENCH_FRAMES`, `KOIVG_BENCH_TOLERANCE` and
+  `KOIVG_BENCH_FLOOR_MS` tune it, and
   `KOIVG_BENCH_SCENES` picks the scenes (the script's comment lists them).
 - **Results.** The last run's numbers are in
   `.git/koivg-bench/logs/results.txt`.

@@ -14,12 +14,25 @@
 # and are clean, else a worktree of that submodule), in a Release build kept
 # there, so later runs only rebuild what changed. Only the harness is built.
 #
+# Each round runs every scene with both builds, back to back (which goes
+# first alternates), so drift (heat, other load) falls on both alike. A
+# run is two: pipelined, for the frame time, and --sync, for the encode
+# time (pipelined, encoding overlaps the GPU's work and varies with it).
+#
 # A scene fails when HEAD's best (least) frame or encode time over the
-# rounds is more than the tolerance above BASE's, and by more than the floor.
+# rounds is more than the tolerance above BASE's, and by more than the
+# floor, and still is after it's run again (KOIVG_BENCH_CONFIRM more
+# rounds, with all its runs counted): one noisy round doesn't fail it.
 #
 # Environment:
-#   KOIVG_BENCH_ROUNDS     rounds, each build once a round (default 2)
-#   KOIVG_BENCH_FRAMES     frames timed a run (default 300)
+#   KOIVG_BENCH_ROUNDS     rounds, each build once a round (default 5)
+#   KOIVG_BENCH_CONFIRM    more rounds for a scene that looks slower
+#                          (default 5)
+#   KOIVG_BENCH_BUDGET_MS  about how long a run is timed (default 1000): a
+#                          scene's frames are as many as take that long
+#                          (BASE's, from a short run first), 50 to 2000
+#   KOIVG_BENCH_FRAMES     frames timed a run, the same for every scene
+#                          (default: by the budget)
 #   KOIVG_BENCH_TOLERANCE  allowed slowdown, a fraction (default 0.05)
 #   KOIVG_BENCH_FLOOR_MS   slowdowns smaller than this pass (default 0.02)
 #   KOIVG_BENCH_SCENES     the scenes, ;-separated harness arguments
@@ -28,7 +41,7 @@
 set -u
 
 if [ $# -ne 2 ]; then
-    sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 fi
 
@@ -40,8 +53,10 @@ head=$(git rev-parse --verify "$2^{commit}") || exit 2
 # this repository)
 for v in $(git rev-parse --local-env-vars); do unset "$v"; done
 
-rounds=${KOIVG_BENCH_ROUNDS:-2}
-frames=${KOIVG_BENCH_FRAMES:-300}
+rounds=${KOIVG_BENCH_ROUNDS:-5}
+confirm=${KOIVG_BENCH_CONFIRM:-5}
+budget=${KOIVG_BENCH_BUDGET_MS:-1000}
+frames=${KOIVG_BENCH_FRAMES:-}
 tolerance=${KOIVG_BENCH_TOLERANCE:-0.05}
 floor=${KOIVG_BENCH_FLOOR_MS:-0.02}
 export KOI_BACKEND=${KOI_BACKEND:-metal}
@@ -123,55 +138,115 @@ done
 
 results=$bench/logs/results.txt
 : > "$results"
-run_build() {
-    role=$1
-    harness=$bench/build-$role/examples/glfw3-harness/glfw3-harness
-    echo "$scenes" | tr ';' '\n' | while read -r name args; do
-        [ -n "$name" ] || continue
+# each scene's frames a run: as many as the budget, from BASE's frame time
+# (a short run), unless KOIVG_BENCH_FRAMES sets them
+counts=$bench/logs/frames.txt
+: > "$counts"
+echo "$scenes" | tr ';' '\n' | while read -r name args; do
+    [ -n "$name" ] || continue
+    n=$frames
+    if [ -z "$n" ]; then
         # shellcheck disable=SC2086
-        line=$(cd "$bench/src-$role" && "$harness" --bench "$frames" --profile 0 --format rgba8 $args 2>&1 | grep ' encode ')
-        echo "$role $name $line" >> "$results"
+        ms=$(cd "$bench/src-base" && "$bench/build-base/examples/glfw3-harness/glfw3-harness" --bench 30 --profile 0 --format rgba8 $args 2>&1 < /dev/null \
+            | sed -n 's/.*frame *\([0-9.]*\) ms.*/\1/p')
+        n=$(python3 -I -c 'import sys; ms = float(sys.argv[1] or 0); b = float(sys.argv[2]); print(max(50, min(2000, int(b / ms) if ms > 0 else 50)))' "$ms" "$budget")
+    fi
+    echo "$name $n" >> "$counts"
+done
+say "frames a run: $(tr '\n' ' ' < "$counts")"
+# a scene with a build: pipelined (its frame time), then synchronized (its
+# encode time)
+run_scene() {
+    role=$1
+    name=$2
+    args=$3
+    harness=$bench/build-$role/examples/glfw3-harness/glfw3-harness
+    n=$(awk -v s="$name" '$1 == s { print $2 }' "$counts")
+    for mode in pipe sync; do
+        sync=""
+        [ "$mode" = sync ] && sync=--sync
+        # shellcheck disable=SC2086
+        line=$(cd "$bench/src-$role" && "$harness" --bench "${n:-50}" $sync --profile 0 --format rgba8 $args 2>&1 < /dev/null | grep ' encode ')
+        echo "$role $name $mode $line" >> "$results"
     done
 }
-for r in $(seq 1 "$rounds"); do
-    say "round $r of $rounds"
-    if [ $((r % 2)) -eq 1 ]; then run_build base; run_build head; else run_build head; run_build base; fi
-done
+# rounds of the scenes named (all when none), each scene both builds in a row
+run_rounds() {
+    n=$1
+    only=$2
+    for r in $(seq 1 "$n"); do
+        say "round $r of $n${only:+ ($only)}"
+        echo "$scenes" | tr ';' '\n' | while read -r name args; do
+            [ -n "$name" ] || continue
+            [ -z "$only" ] || echo " $only " | grep -q " $name " || continue
+            if [ $((r % 2)) -eq 1 ]; then
+                run_scene base "$name" "$args"; run_scene head "$name" "$args"
+            else
+                run_scene head "$name" "$args"; run_scene base "$name" "$args"
+            fi
+        done
+    done
+}
 
-python3 -I - "$results" "$tolerance" "$floor" "${base:0:10}" "${head:0:10}" <<'EOF'
+# the results as a table, then a line SLOWER: and the scenes slower
+compare() {
+    python3 -I - "$results" "$tolerance" "$floor" "${base:0:10}" "${head:0:10}" <<'EOF'
 import re, sys
 path, tolerance, floor, base, head = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), sys.argv[4], sys.argv[5]
 best = {}
+runs = {}
 order = []
 for line in open(path):
-    parts = line.split(None, 2)
-    if len(parts) < 3:
+    parts = line.split(None, 3)
+    if len(parts) < 4:
         continue
-    role, name, rest = parts
-    m = re.search(r'encode\s+([\d.]+) ms.*?frame\s+([\d.]+) ms', rest)
-    if not m:
+    role, name, mode, rest = parts
+    e = re.search(r'encode\s+([\d.]+) ms', rest)
+    f = re.search(r'frame\s+([\d.]+) ms', rest)
+    if not e or not f:
         continue
     if name not in order:
         order.append(name)
-    for metric, value in (('encode', float(m.group(1))), ('frame', float(m.group(2)))):
-        key = (role, name, metric)
-        best[key] = min(best.get(key, value), value)
-failed = []
-print(f"{'scene':18s} {'metric':7s} {'base ' + base:>17s} {'head ' + head:>17s} {'change':>8s}")
+    # (pipelined: the frame; synchronized: the encode)
+    metric, value = ('frame', float(f.group(1))) if mode == 'pipe' else ('encode', float(e.group(1)))
+    key = (role, name, metric)
+    best[key] = min(best.get(key, value), value)
+    runs[key] = runs.get(key, 0) + 1
+slower = []
+print(f"{'scene':18s} {'metric':7s} {'base ' + base:>17s} {'head ' + head:>17s} {'change':>8s} {'runs':>5s}")
 for name in order:
     for metric in ('frame', 'encode'):
         b, h = best.get(('base', name, metric)), best.get(('head', name, metric))
         if b is None or h is None:
             print(f"{name:18s} {metric:7s} {'(missing)':>17s}")
+            if name not in slower:
+                slower.append(name)
             continue
         change = (h - b) / b if b > 0 else 0.0
         bad = h - b > floor and change > tolerance
-        print(f"{name:18s} {metric:7s} {b:14.3f} ms {h:14.3f} ms {change:+7.1%}{'  REGRESSION' if bad else ''}")
-        if bad:
-            failed.append(f"{name} {metric}")
-if failed:
-    print(f"\nbench-gate: slower than {tolerance:.0%} (and {floor} ms): {', '.join(failed)}")
-    print("bench-gate: KOIVG_SKIP_BENCH=1 skips the gate (for a known, accepted cost)")
-    sys.exit(1)
-print("\nbench-gate: no regressions")
+        print(f"{name:18s} {metric:7s} {b:14.3f} ms {h:14.3f} ms {change:+7.1%} {runs[('head', name, metric)]:5d}{'  SLOWER' if bad else ''}")
+        if bad and name not in slower:
+            slower.append(name)
+print('SLOWER: ' + ' '.join(slower))
 EOF
+}
+
+run_rounds "$rounds" ""
+report=$(compare)
+slower=$(echo "$report" | sed -n 's/^SLOWER: *//p')
+if [ -n "$slower" ] && [ "$confirm" -gt 0 ]; then
+    echo "$report" | grep -v '^SLOWER:' >&2
+    say "slower: $slower; confirming with $confirm more rounds"
+    run_rounds "$confirm" "$slower"
+    report=$(compare)
+    slower=$(echo "$report" | sed -n 's/^SLOWER: *//p')
+fi
+echo "$report" | grep -v '^SLOWER:'
+if [ -n "$slower" ]; then
+    echo ""
+    echo "bench-gate: slower than $tolerance (and $floor ms), confirmed: $slower"
+    echo "bench-gate: KOIVG_SKIP_BENCH=1 skips the gate (for a known, accepted cost)"
+    exit 1
+fi
+echo ""
+echo "bench-gate: no regressions"

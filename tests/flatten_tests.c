@@ -1227,8 +1227,8 @@ void flatten_offset(
         c,
         t,
         offset,
-        kvg__transform_apply(t, koi_f32_2_add(c.p0, koi_f32_2_make(-n0.y, n0.x))),
-        kvg__transform_apply(t, koi_f32_2_add(c.p3, koi_f32_2_make(-n3.y, n3.x)))
+        kvg__map(&sink, kvg__transform_apply(t, koi_f32_2_add(c.p0, koi_f32_2_make(-n0.y, n0.x)))),
+        kvg__map(&sink, kvg__transform_apply(t, koi_f32_2_add(c.p3, koi_f32_2_make(-n3.y, n3.x))))
     );
 }
 
