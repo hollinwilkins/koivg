@@ -2607,6 +2607,49 @@ void test_layer_filter_with_texture(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
 }
 
+// An effect (the program's own filter): its code moves the layer right by a
+// uniform's pixels, reading the layer through its source slot. Bad code: an
+// error, at its line.
+void test_layer_effect(void)
+{
+    static const char * const shift_source =
+        "koi_hook_uniform float shift;\n"
+        "koi_f32_4 kvg_effect_color(koi_f32_2 pixel, koi_f32_2 to_uv, koi_f32_4 color)\n"
+        "{\n"
+        "    koi_f32_2 from = koi_f32_2_make(pixel.x - shift, pixel.y);\n"
+        "    return koi_hook_sample_level(source, koi_mul(from, to_uv), 0.0f);\n"
+        "}\n";
+    kvg_effect * effect = NULL;
+    kvg_effect_error error;
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_effect(shift_source, &effect, &error), error.message);
+    const float shift = 20.0f;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_effect_uniform(effect, "shift", &shift, 1u));
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    no_stroke();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_effect, .amount = 25.0f, .effect = effect }));
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    rect_path(40.0f, 20.0f, 80.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    // the rect from 60 to 100: nothing where it began, all of it past its end
+    check_pixel(pixels, 50, 40, 0.0f, 0.0f, 0.0f, 0.0f);
+    check_pixel(pixels, 65, 40, 1.0f, 0.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 95, 40, 1.0f, 0.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 105, 40, 0.0f, 0.0f, 0.0f, 0.0f);
+    free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    kvg_delete_effect(effect);
+
+    effect = NULL;
+    TEST_ASSERT_EQUAL(kvg_error, kvg_create_effect("koi_f32_4 kvg_effect_color(koi_f32_2 pixel, koi_f32_2 to_uv, koi_f32_4 color)\n{\n    return nope;\n}\n", &effect, &error));
+    TEST_ASSERT_NULL(effect);
+    TEST_ASSERT_EQUAL_INT(3, error.line);
+}
+
 // a layer filtered by filters, one rect of color in it
 static void filtered_rect(const kvg_filter * const filters, const kvg_size n, const float x, const kvg_color color)
 {
@@ -3774,6 +3817,7 @@ int main(void)
         RUN_TEST(test_end_frame_targets);
         RUN_TEST(test_layer_filter_blur);
         RUN_TEST(test_layer_filter_with_texture);
+    RUN_TEST(test_layer_effect);
         RUN_TEST(test_layer_color_filters);
         RUN_TEST(test_layer_filter_steps);
         RUN_TEST(test_layer_filter_morphology);

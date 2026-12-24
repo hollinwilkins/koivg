@@ -41,6 +41,12 @@ target_include_directories(
     "${CMAKE_SOURCE_DIR}/dependencies/koicc"
 )
 
+# koi's runtime with its hook compiler (koivg's effects: kvg_create_effect);
+# koicc builds the runtime as it links
+if (NOT EMSCRIPTEN)
+  target_link_options(koivg_headers INTERFACE "$<$<LINK_LANGUAGE:C>:-DKOI_HOOKS>")
+endif()
+
 if (KOIVG_WEBGPU)
   if (EMSCRIPTEN)
     target_link_libraries(koivg PUBLIC dawn)

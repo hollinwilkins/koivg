@@ -27,7 +27,7 @@ file(WRITE "${_kvgweb}/koivg.c.in" "\
 #include \"koivg.h\"
 ")
 configure_file("${_kvgweb}/koivg.c.in" "${_kvgweb}/koivg.c" COPYONLY)
-file(WRITE "${_kvgweb}/koi-runtime.c.in" "#define KOI_IMPLEMENTATION\n#include <koi.h>\n")
+file(WRITE "${_kvgweb}/koi-runtime.c.in" "#define KOI_HOOKS\n#define KOI_IMPLEMENTATION\n#include <koi.h>\n")
 configure_file("${_kvgweb}/koi-runtime.c.in" "${_kvgweb}/koi-runtime.c" COPYONLY)
 # (koicc's koi.h alone, ahead of hw's: dependencies/koicc is a system
 # include already, which hw's directory comes before)

@@ -1498,6 +1498,8 @@ typedef enum kvg_filter_kind_enum
     kvg_filter_convolve = 15,
     kvg_filter_diffuse_lighting = 16,
     kvg_filter_specular_lighting = 17,
+    // the program's own (kvg_create_effect)
+    kvg_filter_effect = 18,
 } kvg_filter_kind_enum;
 typedef kvg_u32 kvg_filter_kind;
 
@@ -1548,9 +1550,13 @@ typedef struct kvg_lighting
     float cone;
 } kvg_lighting;
 
+typedef struct kvg_effect kvg_effect;
+
 typedef struct kvg_filter
 {
     kvg_filter_kind kind;
+    // (effect: how far, in the layer's units, its code may sample from a
+    // pixel; what it reads past that may be cut off)
     float amount;
     // drop_shadow
     kvg_point offset;
@@ -1559,6 +1565,8 @@ typedef struct kvg_filter
     const float * matrix;
     const kvg_convolution * convolution;
     const kvg_lighting * lighting;
+    // effect
+    const kvg_effect * effect;
 } kvg_filter;
 
 // Filters the innermost layer with filters, in order (CSS's filter list,
@@ -1570,6 +1578,41 @@ typedef struct kvg_filter
 // kvg_push_target.
 KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * filters, kvg_size filters_n);
 KVG_EXPORT kvg_result kvg_set_layer_filter(const kvg_filter * filter);
+
+// An effect: a filter of the program's own (kvg_filter_effect), its code
+// compiled now and run on the GPU for each pixel of the filtered layer. The
+// code (Koi C's hook language: koicc's README, "Runtime shader hooks")
+// defines
+//
+//   koi_f32_4 kvg_effect_color(koi_f32_2 pixel, koi_f32_2 to_uv, koi_f32_4 color)
+//
+// returning the pixel's new color: pixel is its center in target pixels,
+// color what the layer has there (linear, premultiplied), and it may read
+// the layer anywhere near, as koi_hook_sample_level(source, uv, 0.0f) with
+// uv = pixel times to_uv (sampled smoothly; past the layer, transparent).
+// Its uniforms (koi_hook_uniform float k; ... at most 1024 bytes) are set
+// by name, and copied into the frame as it ends (so one value a frame: an
+// effect drawn twice with different values is two effects).
+//
+//   koi_hook_uniform float t;
+//   koi_f32_4 kvg_effect_color(koi_f32_2 pixel, koi_f32_2 to_uv, koi_f32_4 color)
+//   {
+//       koi_f32_2 p = koi_f32_2_make(pixel.x + 6.0f * sinf(pixel.y * 0.05f + t), pixel.y);
+//       return koi_hook_sample_level(source, koi_mul(p, to_uv), 0.0f);
+//   }
+//
+// Effects run on koi's backends (and the hybrid's); the CPU backend draws
+// the layer as it is. A compile error: kvg_error, with its place and why in
+// *error (which may be NULL). Deleted after the frames that use it.
+typedef struct kvg_effect_error
+{
+    int line, column;
+    char message[256];
+} kvg_effect_error;
+KVG_EXPORT kvg_result kvg_create_effect(const char * source, kvg_effect ** effect, kvg_effect_error * error);
+KVG_EXPORT void kvg_delete_effect(kvg_effect * effect);
+// a uniform by name: n floats (a vector's components, a matrix's columns)
+KVG_EXPORT kvg_result kvg_set_effect_uniform(kvg_effect * effect, const char * name, const float * values, kvg_u32 n);
 
 // Filters the innermost layer's backdrop (the filters as
 // kvg_set_layer_filters'). Its root is the innermost layer pushed around it
@@ -3017,6 +3060,8 @@ typedef struct kvg__filter_step
     kvg_bool preserve_alpha;
     // lighting, in target pixels: kvg__light_params' floats
     float light[16];
+    // effect: the program's
+    const kvg_effect * effect;
 } kvg__filter_step;
 
 // the GPU's hits: a count, then entries (probe id, hit id, draw, distance
@@ -3502,6 +3547,8 @@ typedef struct kvg__device
     koi_texture2d filter_scratch;
     // a drop shadow's copy of the layer
     koi_texture2d filter_scratch2;
+    // what effects read the layer through (smooth, clamped)
+    koi_sampler effect_sampler;
     kvg_u32 filters_slices;
     // what fine draws, rgba16float, the size of the largest target drawn into
     koi_texture2d coarse_scratch;
@@ -4217,6 +4264,8 @@ static kvg_result kvg__device_upload_winds(kvg__device * device, windz_bundle * 
 static kvg_result kvg__device_filters_reserve(kvg__device * device, kvg_u32 texture);
 // a blur reaches 3 stddevs, at most this many pixels
 #define KVG__BLUR_MAX_RADIUS 256
+// an effect's reach, at most
+#define KVG__EFFECT_MAX_REACH 2048
 static kvg_result kvg__api_render(kvg_api * api);
 static void kvg__cpu_clear(kvg__cpu * cpu, kvg_color color, kvg__viewport viewport);
 static void kvg__api_swap_encoder(kvg_api * api, kvg_target_kind kind);
@@ -15199,7 +15248,8 @@ static kvg_bool kvg__filter_spatial(const kvg_filter_kind kind)
         case kvg_filter_erode:
         case kvg_filter_convolve:
         case kvg_filter_diffuse_lighting:
-        case kvg_filter_specular_lighting: return kvg_true;
+        case kvg_filter_specular_lighting:
+        case kvg_filter_effect: return kvg_true;
         default: return kvg_false;
     }
 }
@@ -15217,6 +15267,7 @@ static kvg_bool kvg__filter_valid(const kvg_filter * const f)
         }
         case kvg_filter_diffuse_lighting:
         case kvg_filter_specular_lighting: return f->lighting != KVG_NULL && f->lighting->light <= kvg_light_spot;
+        case kvg_filter_effect: return f->effect != KVG_NULL;
         default: return f->kind >= kvg_filter_blur && f->kind <= kvg_filter_specular_lighting;
     }
 }
@@ -15319,6 +15370,14 @@ static void kvg__filter_steps_build(
             step.radius_x = 1;
             step.radius_y = 1;
         }
+        else if (f->kind == kvg_filter_effect)
+        {
+            // its reach: the layer's contents with that much room round them
+            const float r = fmaxf(f->amount, 0.0f);
+            step.effect = f->effect;
+            step.radius_x = (kvg_i32)fminf(ceilf(r * scale_x), (float)KVG__EFFECT_MAX_REACH);
+            step.radius_y = (kvg_i32)fminf(ceilf(r * scale_y), (float)KVG__EFFECT_MAX_REACH);
+        }
         else
         {
             const float stddev = fmaxf(f->amount, 0.0f);
@@ -15376,6 +15435,52 @@ static void kvg__filter_steps_build(
 KVG_EXPORT kvg_result kvg_set_layer_filter(const kvg_filter * const filter)
 {
     return kvg_set_layer_filters(filter, 1u);
+}
+
+// an effect: its code, a hook for kvg_effect_color's hook point
+struct kvg_effect
+{
+    koi_hook * hook;
+};
+
+KVG_EXPORT kvg_result kvg_create_effect(const char * const source, kvg_effect ** const effect, kvg_effect_error * const error)
+{
+    if (error != KVG_NULL) KVG_MEMSET(error, 0, sizeof(*error));
+    if (source == KVG_NULL || effect == KVG_NULL) return kvg_error;
+    *effect = KVG_NULL;
+    kvg_effect * const made = (kvg_effect *)KVG_MALLOC(sizeof(kvg_effect));
+    if (made == KVG_NULL) return kvg_alloc;
+    koi_hook_error why;
+    KVG_MEMSET(&why, 0, sizeof(why));
+    const koi_result compiled = koi_hook_create(kvg_effect_color, source, &made->hook, &why);
+    if (compiled != KOI_SUCCESS)
+    {
+        if (error != KVG_NULL)
+        {
+            error->line = why.line;
+            error->column = why.column;
+            if (compiled == KOI_ERROR_UNSUPPORTED) snprintf(error->message, sizeof(error->message), "effects need koi's hooks (KOI_HOOKS)");
+            else KVG_MEMCPY(error->message, why.message, sizeof(error->message) < sizeof(why.message) ? sizeof(error->message) : sizeof(why.message));
+            error->message[sizeof(error->message) - 1u] = '\0';
+        }
+        KVG_FREE(made);
+        return kvg_error;
+    }
+    *effect = made;
+    return kvg_ok;
+}
+
+KVG_EXPORT void kvg_delete_effect(kvg_effect * const effect)
+{
+    if (effect == KVG_NULL) return;
+    koi_hook_destroy(effect->hook);
+    KVG_FREE(effect);
+}
+
+KVG_EXPORT kvg_result kvg_set_effect_uniform(kvg_effect * const effect, const char * const name, const float * const values, const kvg_u32 n)
+{
+    if (effect == KVG_NULL || name == KVG_NULL || values == KVG_NULL || n == 0u) return kvg_error;
+    return koi_hook_set_uniform(effect->hook, name, values, (unsigned)n) == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
 KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * const filters, const kvg_size filters_n)
@@ -40082,6 +40187,51 @@ void kvg__filter_back(
     koi_storage_texture2d_array_store(filters, koi_i32_2_make(x, y), (int)slice, kvg__color_rows_apply(v, post));
 }
 
+// An effect's hook point (kvg_create_effect): a pixel of the layer, its
+// center in target pixels, its color, and to_uv, a target pixel in the
+// source slot's uv. The default: the pixel as it is.
+__hook__ koi_hook_textures(source) koi_hook_uniforms(1024)
+koi_f32_4 kvg_effect_color(koi_f32_2 pixel, koi_f32_2 to_uv, koi_f32_4 color)
+{
+    return color;
+}
+
+// an effect's step: the layer (its pre filter applied) into scratch, which
+// the effect's code reads (its source slot); then the effect's pixels back
+// into the slice
+__compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
+void kvg__filter_pre(
+    koi_texture2d_array filters,
+    __texture_format__(rgba16float) koi_storage_texture2d scratch,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const kvg__color_rows pre
+)
+{
+    const int x = x0 + (int)koi_global_id.x;
+    const int y = y0 + (int)koi_global_id.y;
+    if (x >= x1 || y >= y1) return;
+    koi_storage_texture2d_store(scratch, koi_i32_2_make(x, y), kvg__filter_read(filters, slice, x, y, x0, y0, x1, y1, pre));
+}
+
+__compute__ koi_workgroup_size(KVG__BLUR_WG, KVG__BLUR_WG, 1)
+void kvg__effect_step(
+    koi_texture2d scratch,
+    __texture_format__(rgba16float) koi_storage_texture2d_array filters,
+    const unsigned slice,
+    const int x0, const int y0, const int x1, const int y1,
+    const koi_f32_2 to_uv,
+    const kvg__color_rows post
+)
+{
+    const int x = x0 + (int)koi_global_id.x;
+    const int y = y0 + (int)koi_global_id.y;
+    if (x >= x1 || y >= y1) return;
+    const koi_f32_4 color = koi_texture2d_load(scratch, koi_i32_2_make(x, y), 0);
+    const koi_f32_4 out = kvg_effect_color(koi_f32_2_make((float)x + 0.5f, (float)y + 0.5f), to_uv, color);
+    koi_storage_texture2d_array_store(filters, koi_i32_2_make(x, y), (int)slice, kvg__color_rows_apply(out, post));
+}
+
 typedef struct kvg__coarse_copy_output
 {
     koi_f32_4 position __position__;
@@ -40654,6 +40804,17 @@ __fragment__ koi_f32_4 kvg__hybrid_back_fs(const kvg__encode_output in, koi_text
 {
     (void)in;
     return kvg__color_rows_apply(koi_texture2d_load(scratch, koi_i32_2_make((int)koi_frag_coord.x, (int)koi_frag_coord.y), 0), post);
+}
+
+// an effect's (kvg__effect_step's as a draw): scratch (the layer, by
+// kvg__hybrid_pre_fs) through the effect, into the slice
+__fragment__ koi_f32_4 kvg__hybrid_effect_fs(const kvg__encode_output in, koi_texture2d scratch, const koi_f32_2 to_uv, const kvg__color_rows post)
+{
+    (void)in;
+    const int x = (int)koi_frag_coord.x;
+    const int y = (int)koi_frag_coord.y;
+    const koi_f32_4 color = koi_texture2d_load(scratch, koi_i32_2_make(x, y), 0);
+    return kvg__color_rows_apply(kvg_effect_color(koi_f32_2_make((float)x + 0.5f, (float)y + 0.5f), to_uv, color), post);
 }
 
 /************** GPU: FINE IN THE RENDER PASS ****************/
@@ -42387,6 +42548,8 @@ static kvg_result kvg__device_filter_scratch2_reserve(kvg__device * const device
 
 static void kvg__device_filters_free(kvg__device * const device)
 {
+    if (device->effect_sampler != KVG_NULL) koi_sampler_destroy(device->effect_sampler);
+    device->effect_sampler = KVG_NULL;
     if (device->filter_scratch2 != KVG_NULL) koi_texture_destroy(device->filter_scratch2);
     device->filter_scratch2 = KVG_NULL;
     for (kvg_u32 i = 0; i < 2u; i++)
@@ -42470,6 +42633,23 @@ static kvg_result kvg__device_filter(kvg__device * const device, const kvg__filt
             ) != KOI_SUCCESS) return kvg_error;
             if (koi_launch(
                 kvg__filter_back, groups, device->filter_scratch, slices, f->slice, f->x0, f->y0, f->x1, f->y1, post
+            ) != KOI_SUCCESS) return kvg_error;
+            continue;
+        }
+        if (step->kind == kvg_filter_effect)
+        {
+            // the layer into scratch, the effect's source; its pixels back
+            if (device->effect_sampler == KVG_NULL && koi_sampler_create(
+                koi_sampler_desc(.mag_filter = KOI_FILTER_LINEAR, .min_filter = KOI_FILTER_LINEAR), &device->effect_sampler
+            ) != KOI_SUCCESS) return kvg_error;
+            if (koi_launch(
+                kvg__filter_pre, groups, slices, device->filter_scratch, f->slice, f->x0, f->y0, f->x1, f->y1, pre
+            ) != KOI_SUCCESS) return kvg_error;
+            koi_hook * const hooks[2] = { step->effect->hook, KVG_NULL };
+            if (koi_hook_set_texture(step->effect->hook, "source", device->filter_scratch, device->effect_sampler) != KOI_SUCCESS) return kvg_error;
+            const koi_f32_2 to_uv = koi_f32_2_make(1.0f / (float)device->width, 1.0f / (float)device->height);
+            if (koi_launch_hooks(
+                kvg__effect_step, groups, hooks, device->filter_scratch, slices, f->slice, f->x0, f->y0, f->x1, f->y1, to_uv, post
             ) != KOI_SUCCESS) return kvg_error;
             continue;
         }
@@ -45824,6 +46004,12 @@ static void kvg__cpu_filter_x(void * const job, const kvg_u32 band)
                 kvg__cpu_filter_store(out, kvg__light_pixel(gx, gy, kvg__cpu_filter_read(j, x, y), x, y, j->light));
                 continue;
             }
+            if (step->kind == kvg_filter_effect)
+            {
+                // (the CPU runs no effects: the layer as it is)
+                kvg__cpu_filter_store(out, kvg__cpu_filter_read(j, x, y));
+                continue;
+            }
             if (step->kind == kvg_filter_blur)
             {
                 koi_f32_4 sum = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
@@ -47491,6 +47677,23 @@ static kvg_result kvg__hybrid_filter(kvg_api * const api, const kvg__filter_laye
         {
             KVG__HYBRID_PASS(kvg__hybrid_light_fs, scratch, 0u, slices, fl->slice, x0, y0, x1, y1, kvg__light_params_of(step), pre);
             KVG__HYBRID_PASS(kvg__hybrid_back_fs, slices, fl->slice, scratch, post);
+            continue;
+        }
+        if (step->kind == kvg_filter_effect)
+        {
+            // the layer into scratch (its source), then through the effect
+            if (device->effect_sampler == KVG_NULL && koi_sampler_create(
+                koi_sampler_desc(.mag_filter = KOI_FILTER_LINEAR, .min_filter = KOI_FILTER_LINEAR), &device->effect_sampler
+            ) != KOI_SUCCESS) return kvg_error;
+            KVG__HYBRID_PASS(kvg__hybrid_pre_fs, scratch, 0u, slices, fl->slice, x0, y0, x1, y1, pre);
+            koi_hook * const hooks[2] = { step->effect->hook, KVG_NULL };
+            if (koi_hook_set_texture(step->effect->hook, "source", scratch, device->effect_sampler) != KOI_SUCCESS) return kvg_error;
+            const koi_f32_2 to_uv = koi_f32_2_make(1.0f / (float)device->width, 1.0f / (float)device->height);
+            if (koi_draw(
+                kvg__encode_vs, kvg__hybrid_effect_fs,
+                koi_draw_config(.color = {{ slices, .layer = fl->slice }}, .vertex_count = 3, .viewport = v, .hooks = hooks),
+                (), (scratch, to_uv, post)
+            ) != KOI_SUCCESS) return kvg_error;
             continue;
         }
         if (step->kind == kvg_filter_blur)
