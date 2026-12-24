@@ -1,0 +1,4 @@
+.venv-*/
+koivg_manim/_koivg*.so
+__pycache__/
+media/

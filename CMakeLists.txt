@@ -85,10 +85,16 @@ if (KOIVG_INCLUDE_ALL_EXAMPLES)
   add_subdirectory("examples/kuiapp")
 endif()
 
-# kui hosted in raylib (hosts/raylib: kui_raylib.h, and kui-raylib)
+# kui hosted in raylib (integrations/raylib: kui_raylib.h, and kui-raylib)
 option(KOIVG_RAYLIB "Build kui's raylib host and its example (fetches raylib)" ON)
 if (KOIVG_RAYLIB AND KOIVG_INCLUDE_ALL_EXAMPLES AND NOT EMSCRIPTEN)
-  add_subdirectory("hosts/raylib")
+  add_subdirectory("integrations/raylib")
+endif()
+
+# Manim's backends (integrations/manim: the _koivg Python module)
+option(KOIVG_MANIM "Build _koivg, koivg for Python, for Manim (integrations/manim)" OFF)
+if (KOIVG_MANIM AND NOT EMSCRIPTEN)
+  add_subdirectory("integrations/manim")
 endif()
 
 if (KOIVG_INCLUDE_TESTS)
