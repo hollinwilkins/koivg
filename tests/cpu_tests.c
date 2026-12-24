@@ -2368,6 +2368,429 @@ void test_cpu_text(void) { compare_with_gpu(text_scene, 1u, 0.05); }
 void test_cpu_filters(void) { compare_with_gpu(filters_scene, 1u, 0.02); }
 void test_cpu_filter_effects(void) { compare_with_gpu(effects_scene, 1u, 0.02); }
 void test_cpu_textures(void) { compare_with_gpu(textures_scene, 1u, 0.02); }
+
+/************** perspective ****************/
+
+// row-major 4x4s: a = a b
+static void mat4_mul(float a[16], const float b[16])
+{
+    float out[16];
+    for (int r = 0; r < 4; r++)
+    {
+        for (int c = 0; c < 4; c++)
+        {
+            float v = 0.0f;
+            for (int k = 0; k < 4; k++) v += a[r * 4 + k] * b[k * 4 + c];
+            out[r * 4 + c] = v;
+        }
+    }
+    memcpy(a, out, sizeof(out));
+}
+
+// A camera at the origin looking down -z (60 degrees, near 1, far 10000)
+// seeing the plane: koivg's units (y down) about (cx, cy), scale world units
+// each, turned by yaw about y and then pitch about x, d in front. Column-
+// major, as kvg_projection_init takes it.
+static void plane_matrix(float out[16], const float cx, const float cy, const float scale, const float yaw, const float pitch, const float d)
+{
+    const float f = 1.0f / tanf(0.5f * 1.0471976f);
+    const float n = 1.0f, fa = 10000.0f;
+    float m[16] = { f, 0, 0, 0,  0, f, 0, 0,  0, 0, (fa + n) / (n - fa), 2.0f * fa * n / (n - fa),  0, 0, -1, 0 };
+    const float t[16] = { 1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, -d,  0, 0, 0, 1 };
+    const float rx[16] = { 1, 0, 0, 0,  0, cosf(pitch), -sinf(pitch), 0,  0, sinf(pitch), cosf(pitch), 0,  0, 0, 0, 1 };
+    const float ry[16] = { cosf(yaw), 0, sinf(yaw), 0,  0, 1, 0, 0,  -sinf(yaw), 0, cosf(yaw), 0,  0, 0, 0, 1 };
+    const float s[16] = { scale, 0, 0, -scale * cx,  0, -scale, 0, scale * cy,  0, 0, 1, 0,  0, 0, 0, 1 };
+    mat4_mul(m, t);
+    mat4_mul(m, rx);
+    mat4_mul(m, ry);
+    mat4_mul(m, s);
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) out[c * 4 + r] = m[r * 4 + c];
+}
+
+// a plane on the 512 x 512 target
+static kvg_projection plane(const float yaw, const float pitch, const float d)
+{
+    // (at yaw and pitch 0, a unit is a pixel)
+    const float scale = d / (256.0f * (1.0f / tanf(0.5f * 1.0471976f)));
+    float m[16];
+    plane_matrix(m, 256.0f, 256.0f, scale, yaw, pitch, d);
+    kvg_projection p;
+    kvg_projection_init(&p, m, 0.0f, 0.0f, 512.0f, 512.0f);
+    return p;
+}
+
+// facing the camera, a unit is a pixel; turned, a point and back; behind the
+// camera, nowhere
+void test_projection_math(void)
+{
+    const kvg_projection flat = plane(0.0f, 0.0f, 800.0f);
+    float x = 100.0f, y = 400.0f;
+    TEST_ASSERT_TRUE(kvg_projection_apply(&flat, &x, &y));
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 100.0f, x);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 400.0f, y);
+
+    const kvg_projection turned = plane(0.7f, -0.4f, 800.0f);
+    x = 120.0f;
+    y = 330.0f;
+    TEST_ASSERT_TRUE(kvg_projection_apply(&turned, &x, &y));
+    TEST_ASSERT_TRUE(fabsf(x - 120.0f) > 1.0f);
+    TEST_ASSERT_TRUE(kvg_projection_unproject(&turned, &x, &y));
+    TEST_ASSERT_FLOAT_WITHIN(1e-2f, 120.0f, x);
+    TEST_ASSERT_FLOAT_WITHIN(1e-2f, 330.0f, y);
+
+    // a floor: far down the plane (y up the screen runs away) is behind the
+    // camera, and above the horizon nothing's on it
+    const kvg_projection ground = plane(0.0f, -1.4f, 300.0f);
+    x = 256.0f;
+    y = 5000.0f;
+    TEST_ASSERT_FALSE(kvg_projection_apply(&ground, &x, &y));
+    x = 256.0f;
+    y = 5.0f;
+    TEST_ASSERT_FALSE(kvg_projection_unproject(&ground, &x, &y));
+}
+
+// whether (px, py) is inside the quad's edges by more than m (negative:
+// outside by more than -m), its corners in order
+static kvg_bool quad_inside(const float q[4][2], const float px, const float py, const float m)
+{
+    float area = 0.0f;
+    for (int i = 0; i < 4; i++) area += q[i][0] * q[(i + 1) % 4][1] - q[(i + 1) % 4][0] * q[i][1];
+    const float sign = area > 0.0f ? 1.0f : -1.0f;
+    float least = INFINITY;
+    for (int i = 0; i < 4; i++)
+    {
+        const float ex = q[(i + 1) % 4][0] - q[i][0], ey = q[(i + 1) % 4][1] - q[i][1];
+        const float d = sign * (ex * (py - q[i][1]) - ey * (px - q[i][0])) / sqrtf(ex * ex + ey * ey);
+        least = fminf(least, d);
+    }
+    return m >= 0.0f ? least > m : least < m;
+}
+
+// a rect on a turned plane (a rect record in perspective): covered inside its corners' quad,
+// clear outside it; nothing projected in a frame without a projection
+void test_cpu_perspective_rect(void)
+{
+    kvg_set_api(cpu_api.api);
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    fill_color(1, 0, 0, 1);
+    ok(kvg_draw_rect(10, 10, 20, 20));
+    TEST_ASSERT_NULL(cpu_api.api->encoder.projected);
+    TEST_ASSERT_FALSE(kvg_get_projection(KVG_NULL));
+    const kvg_projection p = plane(0.6f, 0.25f, 700.0f);
+    ok(kvg_push_scope());
+    ok(kvg_set_projection(&p));
+    kvg_projection got;
+    TEST_ASSERT_TRUE(kvg_get_projection(&got));
+    TEST_ASSERT_EQUAL_MEMORY(&p, &got, sizeof(p));
+    ok(kvg_draw_rect(100, 150, 300, 200));
+    // (a rect record in perspective, not a path)
+    const kvg__coverage_tag tag = *kvg__coverage_tags_get_last(&cpu_api.api->encoder.coverage_tags);
+    TEST_ASSERT_EQUAL_UINT32(kvg__coverage_tag_rectangle, tag & kvg__coverage_tag_kind_mask);
+    ok(kvg_pop_scope());
+    TEST_ASSERT_FALSE(kvg_get_projection(KVG_NULL));
+    ok(kvg_end_frame());
+
+    float q[4][2] = { { 100, 150 }, { 400, 150 }, { 400, 350 }, { 100, 350 } };
+    for (int i = 0; i < 4; i++) TEST_ASSERT_TRUE(kvg_projection_apply(&p, &q[i][0], &q[i][1]));
+    const float * const px = cpu_pixels();
+    kvg_u32 inside = 0, outside = 0;
+    for (kvg_u32 y = 40u; y < 512u; y++)
+    {
+        for (kvg_u32 x = 40u; x < 512u; x++)
+        {
+            const float cx = (float)x + 0.5f, cy = (float)y + 0.5f;
+            const float * const c = pixel_at(px, x, y);
+            char message[96];
+            snprintf(message, sizeof(message), "(%u, %u): %.3f %.3f", x, y, c[0], c[3]);
+            if (quad_inside(q, cx, cy, 1.0f))
+            {
+                TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2e-3f, 1.0f, c[3], message);
+                inside++;
+            }
+            else if (quad_inside(q, cx, cy, -1.0f))
+            {
+                TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2e-3f, 0.0f, c[3], message);
+                outside++;
+            }
+        }
+    }
+    TEST_ASSERT_TRUE(inside > 20000u && outside > 20000u);
+}
+
+// a floor running past the camera: drawn up to the horizon, nothing past
+// it (what's behind the camera moved onto the near line, not wrapped round)
+void test_cpu_perspective_floor(void)
+{
+    kvg_set_api(cpu_api.api);
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    const kvg_projection p = plane(0.3f, -1.35f, 150.0f);
+    ok(kvg_set_projection(&p));
+    fill_color(0, 1, 0, 1);
+    ok(kvg_draw_rect(-20000, -20000, 40000, 40000));
+    ok(kvg_set_projection(KVG_NULL));
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    kvg_u32 on = 0, above = 0;
+    for (kvg_u32 y = 0; y < 512u; y += 3u)
+    {
+        for (kvg_u32 x = 0; x < 512u; x += 3u)
+        {
+            // the plane at the pixel and two pixels up and down
+            // (on: the rect's at the pixel and 3 pixels each way; off: past
+            // the horizon there, nothing of the plane)
+            static const float around[5][2] = { { 0, 0 }, { -3, 0 }, { 3, 0 }, { 0, -3 }, { 0, 3 } };
+            kvg_bool on_all = kvg_true, past_all = kvg_true;
+            for (int k = 0; k < 5; k++)
+            {
+                float hx = (float)x + 0.5f + around[k][0], hy = (float)y + 0.5f + around[k][1];
+                const kvg_bool past = !kvg_projection_unproject(&p, &hx, &hy);
+                on_all = on_all && !past && fabsf(hx) < 20000.0f && fabsf(hy) < 20000.0f;
+                past_all = past_all && past;
+            }
+            const float * const c = pixel_at(px, x, y);
+            char message[96];
+            snprintf(message, sizeof(message), "(%u, %u): %.3f", x, y, c[3]);
+            if (on_all)
+            {
+                TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2e-3f, 1.0f, c[3], message);
+                on++;
+            }
+            else if (past_all)
+            {
+                TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2e-3f, 0.0f, c[3], message);
+                above++;
+            }
+        }
+    }
+    TEST_ASSERT_TRUE(on > 1000u && above > 1000u);
+}
+
+// a gradient on a turned plane: each pixel the color the plane has where it
+// lands (the same gradient drawn flat, there)
+void test_cpu_perspective_gradient(void)
+{
+    static kvg_color_stop stops[2] = { { 0.0f, { .c = { 1, 0, 0, 1 } } }, { 1.0f, { .c = { 0, 0, 1, 1 } } } };
+    const kvg_linear_gradient g = { .line = { { 100, 0 }, { 400, 0 } }, .stops = { .len = 2, .stops = stops } };
+    kvg_set_api(cpu_api.api);
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    ok(kvg_set_fill_linear_gradient(&g));
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    ok(kvg_end_frame());
+    float * const flat = malloc(512u * 512u * 4u * sizeof(float));
+    TEST_ASSERT_NOT_NULL(flat);
+    memcpy(flat, cpu_pixels(), 512u * 512u * 4u * sizeof(float));
+
+    const kvg_projection p = plane(-0.7f, 0.3f, 600.0f);
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    ok(kvg_set_projection(&p));
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    ok(kvg_set_fill_linear_gradient(&g));
+    ok(kvg_draw_rect(60, 60, 392, 392));
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    kvg_u32 checked = 0;
+    for (kvg_u32 y = 0; y < 512u; y += 7u)
+    {
+        for (kvg_u32 x = 0; x < 512u; x += 7u)
+        {
+            float qx = (float)x + 0.5f, qy = (float)y + 0.5f;
+            if (!kvg_projection_unproject(&p, &qx, &qy)) continue;
+            if (!(qx > 64.0f && qx < 448.0f && qy > 64.0f && qy < 448.0f)) continue;
+            const float * const c = pixel_at(px, x, y);
+            const float * const e = pixel_at(flat, (kvg_u32)qx, (kvg_u32)qy);
+            char message[128];
+            snprintf(message, sizeof(message), "(%u, %u) at (%.1f, %.1f): %.3f %.3f, flat %.3f %.3f", x, y, qx, qy, c[0], c[2], e[0], e[2]);
+            // (within a flat pixel's step: 1/300 of the ramp)
+            TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.01f, e[0], c[0], message);
+            TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.01f, e[2], c[2], message);
+            TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2e-3f, 1.0f, c[3], message);
+            checked++;
+        }
+    }
+    free(flat);
+    TEST_ASSERT_TRUE(checked > 500u);
+}
+
+// most of what's drawn, on two turned planes: fills, strokes (round joins,
+// caps), gradients, a rect clip and a path clip, a layer with a mix (coarse),
+// a blur, an image, a scene and a tilted child
+static void perspective_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    static kvg_color_stop stops[3] = {
+        { 0.0f, { .c = { 0.9f, 0.1f, 0.1f, 1 } } }, { 0.5f, { .c = { 0.95f, 0.8f, 0.1f, 0.7f } } }, { 1.0f, { .c = { 0.1f, 0.2f, 0.9f, 1 } } },
+    };
+    const kvg_projection p = plane(0.55f, 0.2f, 650.0f);
+    ok(kvg_push_scope());
+    ok(kvg_set_projection(&p));
+    fill_color(0.95f, 0.95f, 0.9f, 1);
+    ok(kvg_draw_rect(40, 40, 432, 432));
+    fill_color(0.9f, 0.2f, 0.1f, 1);
+    circle(140, 140, 60);
+    ok(kvg_set_fill_linear_gradient(&(kvg_linear_gradient){ .line = { { 220, 0 }, { 440, 0 } }, .stops = { .len = 3, .stops = stops } }));
+    ok(kvg_draw_rect(220, 80, 220, 120));
+    ok(kvg_set_fill_radial_gradient(&(kvg_radial_gradient){
+        .start_center = { 330, 330 }, .end_center = { 330, 330 }, .end_radius = 90, .stops = { .len = 3, .stops = stops },
+    }));
+    circle(330, 330, 90);
+    ok(kvg_set_fill(kvg_fill_none));
+    ok(kvg_set_stroke(&(kvg_stroke){ .width = 10.0f, .join = kvg_join_round, .start_cap = kvg_cap_round, .end_cap = kvg_cap_round }));
+    stroke_color(0.1f, 0.6f, 0.3f, 1);
+    ok(kvg_begin_path());
+    ok(kvg_move_to(70, 420));
+    ok(kvg_line_to(150, 260));
+    ok(kvg_cubic_to(200, 200, 260, 460, 300, 420));
+    ok(kvg_end_path());
+    // a rect clip (a path under a projection) around a blurred shadow
+    ok(kvg_clip_rect(60, 230, 160, 160));
+    fill_color(0, 0, 0, 0.6f);
+    ok(kvg_draw_blur(&(kvg_blur){ .rect = { { 90, 260 }, { 180, 340 } }, .radii = { 12, 12, 12, 12 }, .stddev = 8.0f }));
+    ok(kvg_pop_clip());
+    // a layer with a mix: drawn coarse
+    ok(kvg_push_layer());
+    ok(kvg_set_layer_mix(kvg_mix_multiply));
+    ok(kvg_set_fill_linear_gradient(&(kvg_linear_gradient){ .line = { { 0, 300 }, { 0, 460 } }, .stops = { .len = 3, .stops = stops } }));
+    circle(240, 380, 70);
+    ok(kvg_pop_layer());
+    ok(kvg_pop_scope());
+
+    // a child turned on its own plane, steeper
+    const kvg_projection child = plane(-0.9f, -0.5f, 500.0f);
+    ok(kvg_push_scope());
+    ok(kvg_set_projection(&child));
+    ok(kvg_translate(300, 40));
+    ok(kvg_rotate(0.2f));
+    fill_color(0.2f, 0.3f, 0.9f, 0.8f);
+    ok(kvg_draw_rect(0, 0, 150, 90));
+    ok(kvg_pop_scope());
+}
+
+void test_cpu_perspective_matches_gpu(void) { compare_with_gpu(perspective_scene, 1u, 0.03); }
+
+// panels as fast-path's UI draws them: a background, panels with headers,
+// nested rect clips around rows; under a projection when facing is set
+static const kvg_projection * facing;
+static scripz_text * panels_text;
+static int panels_n = 6, panels_columns = 3;
+static float panels_step = 168.0f;
+static void panels_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    if (panels_text == KVG_NULL)
+    {
+        kvg_size len;
+        void * const ttf = read_asset("fonts/IBM_Plex_Mono/IBMPlexMono-Regular.ttf", &len);
+        if (kvg_set_default_font_family("IBM Plex Mono") != kvg_ok)
+        {
+            kvg_get_api()->last_error = kvg_ok;
+            ok(kvg_add_font(ttf, len));
+            ok(kvg_set_default_font_family("IBM Plex Mono"));
+        }
+        scripz_size required = 0;
+        TEST_ASSERT_EQUAL(scripz_alloc, scripz_text_init(&panels_text, 4096, 0, KVG_NULL, &required));
+        void * const buffer = malloc(required);
+        TEST_ASSERT_EQUAL(scripz_ok, scripz_text_init(&panels_text, 4096, required, buffer, &required));
+        scripz_api * const sz = kvg_get_text_builder();
+        TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, panels_text));
+        TEST_ASSERT_EQUAL(scripz_ok, scripz_set_size(sz, 11.0f));
+        TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, "Weekly report 42"));
+        TEST_ASSERT_EQUAL(scripz_ok, scripz_end(sz));
+        free(ttf);
+    }
+    else if (kvg_set_default_font_family("IBM Plex Mono") != kvg_ok)
+    {
+        kvg_size len;
+        void * const ttf = read_asset("fonts/IBM_Plex_Mono/IBMPlexMono-Regular.ttf", &len);
+        kvg_get_api()->last_error = kvg_ok;
+        ok(kvg_add_font(ttf, len));
+        ok(kvg_set_default_font_family("IBM Plex Mono"));
+        free(ttf);
+    }
+    if (facing != KVG_NULL) ok(kvg_set_projection(facing));
+    fill_color(0.93f, 0.94f, 0.96f, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    for (int p = 0; p < panels_n; p++)
+    {
+        const float x = 12.0f + (float)(p % panels_columns) * panels_step, y = 12.0f + (float)(p / panels_columns) * panels_step;
+        ok(kvg_set_fill_color((kvg_color){ .c = { 1, 1, 1, 1 } }));
+        ok(kvg_draw_rect(x, y, 150, 180));
+        ok(kvg_set_fill_color((kvg_color){ .c = { 0.25f, 0.45f, 0.85f, 1 } }));
+        ok(kvg_draw_rect(x, y, 150, 24));
+        ok(kvg_clip_rect(x, y + 24, 150, 156));
+        for (int r = 0; r < 10; r++)
+        {
+            const float ry = y + 24 + (float)r * 16 - 5.0f;
+            ok(kvg_set_fill_color((kvg_color){ .c = { 0.9f, 0.5f, 0.2f, 1 } }));
+            ok(kvg_draw_rect(x + 4, ry + 3, 10, 10));
+        }
+        ok(kvg_clip_rect(x + 20, y + 24, 122, 156));
+        for (int r = 0; r < 10; r++)
+        {
+            ok(kvg_set_fill_color((kvg_color){ .c = { 0.2f, 0.22f, 0.25f, 1 } }));
+            ok(kvg_draw_rect(x + 20, y + 24 + (float)r * 16, 40.0f + (float)(r * 9), 4));
+            ok(kvg_draw_text(panels_text, x + 20, y + 28 + (float)r * 16, kvg_anchor_top_left, scripz_align_margin_left));
+        }
+        ok(kvg_pop_clip());
+        ok(kvg_pop_clip());
+        ok(kvg_set_fill_color((kvg_color){ .c = { 0.95f, 0.3f, 0.4f, 1 } }));
+        ok(kvg_draw_rect(x + 116, y + 146, 26, 26));
+    }
+    if (facing != KVG_NULL) ok(kvg_set_projection(KVG_NULL));
+}
+
+// facing the camera a unit a pixel, a projection draws what's drawn without
+// one: on the CPU, and on the GPU
+void test_perspective_facing_matches_flat(void)
+{
+    const kvg_projection p = plane(0.0f, 0.0f, 800.0f);
+    float * const flat = malloc(512u * 512u * 4u * sizeof(float));
+    TEST_ASSERT_NOT_NULL(flat);
+    kvg_set_api(cpu_api.api);
+    facing = KVG_NULL;
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    panels_scene(0);
+    ok(kvg_end_frame());
+    memcpy(flat, cpu_pixels(), 512u * 512u * 4u * sizeof(float));
+    facing = &p;
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    panels_scene(0);
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    kvg_size off = 0, worst_i = 0;
+    float worst = 0.0f;
+    for (kvg_size i = 0; i < 512u * 512u * 4u; i++)
+    {
+        const float d = fabsf(px[i] - flat[i]);
+        if (d > worst) { worst = d; worst_i = i; }
+        if (d > 0.02f) off++;
+    }
+    free(flat);
+    char message[128];
+    snprintf(message, sizeof(message), "worst %.3f at (%u, %u), %u off", worst, (unsigned)((worst_i / 4u) % 512u), (unsigned)((worst_i / 4u) / 512u), (unsigned)off);
+    // (text: masks flat, winds in perspective)
+    TEST_ASSERT_TRUE_MESSAGE(off < 6000u, message);
+    // and the GPU the CPU's, and with more panels (more clips, overlapping)
+    compare_with_gpu(panels_scene, 1u, 0.03);
+    panels_n = 20;
+    panels_columns = 5;
+    panels_step = 100.0f;
+    compare_with_gpu(panels_scene, 1u, 0.03);
+    panels_n = 6;
+    panels_columns = 3;
+    panels_step = 168.0f;
+    facing = KVG_NULL;
+}
+
+
 void test_cpu_dashes(void) { compare_with_gpu(dashes_scene, 1u, 0.02); }
 void test_cpu_backdrops(void) { compare_with_gpu(backdrops_scene, 1u, 0.02); }
 void test_cpu_fast_clips(void) { compare_with_gpu(fast_clips_scene, 1u, 0.02); }
@@ -3081,6 +3504,10 @@ int main(void)
     RUN_TEST(test_cpu_gradient_spaces);
     RUN_TEST(test_cpu_gradient_formats);
     RUN_TEST(test_cpu_encode);
+    RUN_TEST(test_projection_math);
+    RUN_TEST(test_cpu_perspective_rect);
+    RUN_TEST(test_cpu_perspective_floor);
+    RUN_TEST(test_cpu_perspective_gradient);
     const koi_backend gpu_order[] = { KOI_BACKEND_METAL, KOI_BACKEND_VULKAN, KOI_BACKEND_WEBGPU, KOI_BACKEND_NONE };
     if (getenv("KOI_BACKEND") == KVG_NULL && koi_init(gpu_order, &gpu) == KOI_SUCCESS)
     {
@@ -3112,6 +3539,8 @@ int main(void)
     RUN_TEST(test_cpu_backdrops);
     RUN_TEST(test_cpu_fast_clips);
     RUN_TEST(test_cpu_mask_clips);
+    RUN_TEST(test_cpu_perspective_matches_gpu);
+    RUN_TEST(test_perspective_facing_matches_flat);
     RUN_TEST(test_gpu_hits_match_cpu);
     RUN_TEST(test_gpu_hits_every_frame_in_order);
     RUN_TEST(test_cpu_gradients_half16);

@@ -1041,6 +1041,46 @@ static void scene_fast_path_paths(const float t)
     fast_path_as_paths = kvg_false;
 }
 
+// The plane a camera at the origin looking down -z (50 degrees) sees: the
+// target's pixels (y down) about its center, turned by yaw about y then
+// pitch about x, d in front (a pixel a unit when it faces the camera)
+static kvg_projection plane_projection(const float yaw, const float pitch, const float d)
+{
+    const float w = (float)HARNESS_SIZE, h = (float)HARNESS_SIZE;
+    const float f = 1.0f / tanf(0.5f * 0.8726646f);
+    const float scale = d / (0.5f * h * f);
+    const float cy = cosf(yaw), sy = sinf(yaw), cp = cosf(pitch), sp = sinf(pitch);
+    // the plane's (x, y, 0, 1) in view space
+    const float m[3][4] = {
+        { cy * scale, 0.0f, 0.0f, -cy * scale * 0.5f * w },
+        { sp * sy * scale, -cp * scale, 0.0f, -sp * sy * scale * 0.5f * w + cp * scale * 0.5f * h },
+        { -cp * sy * scale, -sp * scale, 0.0f, cp * sy * scale * 0.5f * w + sp * scale * 0.5f * h - d },
+    };
+    const float n = 1.0f, fa = 10000.0f;
+    float columns[16];
+    for (int c = 0; c < 4; c++)
+    {
+        columns[c * 4 + 0] = f * m[0][c];
+        columns[c * 4 + 1] = f * m[1][c];
+        columns[c * 4 + 2] = (fa + n) / (n - fa) * m[2][c] + (c == 3 ? 2.0f * fa * n / (n - fa) : 0.0f);
+        columns[c * 4 + 3] = -m[2][c];
+    }
+    kvg_projection p;
+    kvg_projection_init(&p, columns, 0.0f, 0.0f, w, h);
+    return p;
+}
+
+// fast-path-large's UI on a plane in perspective, turning
+static void scene_perspective(const float t)
+{
+    if (!fast_texts_init()) return;
+    const kvg_projection p = plane_projection(0.55f * sinf(0.4f * t) + 0.35f, 0.3f, 1.3f * (float)HARNESS_SIZE);
+    kvg_push_scope();
+    kvg_set_projection(&p);
+    fast_path_panels(t, (HARNESS_SIZE - 12) / 168, (HARNESS_SIZE - 12) / 202, kvg_true);
+    kvg_pop_scope();
+}
+
 /************** COLRv1: Google's color-fonts test glyphs ****************/
 
 // test_glyphs-glyf_colr_1.ttf's color glyphs, in code point order
@@ -1271,6 +1311,7 @@ const harness_scene harness_scenes[] = {
     { "fast-path", "a UI: 3,700 rects, 60 rect clips, 60 blurs (scrolling), on the fast path", scene_fast_path },
     { "fast-path-paths", "fast-path's rects and clips as paths", scene_fast_path_paths },
     { "fast-path-large", "fast-path's UI filling the target (120 panels at 2048), with text: about 7,000 text runs", scene_fast_path_large },
+    { "perspective", "fast-path-large's UI on a plane in perspective, turning (kvg_set_projection)", scene_perspective },
     { "layz-demo", "a UI laid out by layz.h: buttons, a menu, a scroll list with a scrollbar, wrapping text, a slider (interactive in a window)", scene_layz_demo },
     { "kui-demo", "the layz demo's UI built with kui.h: elements styled by a CSS-like sheet (interactive in a window)", scene_kui_demo },
     { "kui-immediate", "the kui demo made each frame with kui's immediate API (the same picture; interactive in a window)", scene_kui_immediate },

@@ -115,3 +115,32 @@ Apple M2 Max, Metal, pipelined (2 frames in flight), 400 frames, 2026-12-21.
 | tiger | 0.06 ms | 0.21 ms | 0.74 ms |
 | tigers | 0.22 ms | 0.28 ms | 1.06 ms |
 | fast-path | 0.15 ms | 0.26 ms | 0.48 ms |
+
+## The regression gate
+
+`tools/bench-gate.sh BASE HEAD` builds both commits' harness and runs the
+benchmarks with each, alternating between them, twice. It fails when HEAD's
+best frame or encode time for a scene is more than 5% (and 0.02 ms) slower
+than BASE's.
+
+```sh
+tools/bench-gate.sh main my-branch                 # before merging
+KOIVG_BENCH_ROUNDS=3 tools/bench-gate.sh main HEAD   # more rounds
+```
+
+`tools/install-hooks.sh` installs a `reference-transaction` hook that runs
+the gate whenever `main` is about to move: a fast-forward, a merge, a commit
+on it, a reset. Regressions refuse the move. It only runs when something the
+benchmarks build changed (`koivg.h`, `kui.h`, the dependencies, the harness,
+`benchmarks/`, CMake), and only on macOS. `KOIVG_SKIP_BENCH=1` skips it for
+a known, accepted cost.
+
+- **Worktrees.** Each commit is built in a detached worktree under
+  `.git/koivg-bench`, with its submodules at the commits it records. Release
+  builds stay there, so later runs only rebuild what changed. The first run
+  also builds koicc, which takes a few minutes.
+- **Tuning.** `KOIVG_BENCH_ROUNDS`, `KOIVG_BENCH_FRAMES`,
+  `KOIVG_BENCH_TOLERANCE` and `KOIVG_BENCH_FLOOR_MS` tune it, and
+  `KOIVG_BENCH_SCENES` picks the scenes (the script's comment lists them).
+- **Results.** The last run's numbers are in
+  `.git/koivg-bench/logs/results.txt`.

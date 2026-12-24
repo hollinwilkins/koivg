@@ -1,0 +1,22 @@
+#!/bin/sh
+# Before main moves (a merge, a fast-forward, a commit on it, a reset), the
+# benchmark gate (tools/bench-gate.sh) times the old main against the new one
+# and refuses the move on a regression. Only when what the benchmarks build
+# changed; KOIVG_SKIP_BENCH=1 skips it. Installed by tools/install-hooks.sh.
+[ "$1" = prepared ] || exit 0
+[ -n "${KOIVG_SKIP_BENCH:-}" ] && exit 0
+zero=0000000000000000000000000000000000000000
+old=
+new=
+while read -r from to ref; do
+    [ "$ref" = refs/heads/main ] || continue
+    [ "$from" = "$zero" ] || [ "$to" = "$zero" ] || [ "$from" = "$to" ] && continue
+    old=$from
+    new=$to
+done
+[ -n "$old" ] || exit 0
+[ "$(uname)" = Darwin ] || { echo "bench-gate: skipped (the benchmarks run on Metal)" >&2; exit 0; }
+git diff --quiet "$old" "$new" -- koivg.h kui.h kuijs.h koivg_js.h dependencies examples/glfw3-harness examples/present \
+    benchmarks cmake CMakeLists.txt && exit 0
+echo "bench-gate: main ${old%"${old#???????}"} -> ${new%"${new#???????}"}: benchmarking (KOIVG_SKIP_BENCH=1 skips)" >&2
+exec "$(git rev-parse --show-toplevel)/tools/bench-gate.sh" "$old" "$new" < /dev/null >&2

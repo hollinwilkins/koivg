@@ -875,8 +875,8 @@ void test_failed_flatten_tiles_nothing(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg__flatten_launch(
         (koi_dptr(void))b->uploads[kvg__upload_group_scene], b->path_tags, b->path_monoids, b->points,
         b->coverage_tags, b->coverage_monoids,
-        b->transforms, b->styles, b->segments, b->path_entries, b->fill_starts, b->lines, b->bump, b->coverage_bboxes,
-        b->info.path_tags_n, b->info.draws_n, b->info.paths_n, b->info.stroke_base, f.lines_n / 2
+        b->transforms, b->styles, b->segments, b->path_entries, b->fill_starts, b->projections, b->lines, b->bump, b->coverage_bboxes,
+        b->info.path_tags_n, b->info.draws_n, b->info.paths_n, b->info.stroke_base, b->info.projections_n, f.lines_n / 2
     ));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__device_tile_with(&api->device, f.lines_n / 2, f.tiles_n));
     const kvg__bump bump = read_bump();

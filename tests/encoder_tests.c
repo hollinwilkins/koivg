@@ -1670,7 +1670,7 @@ void test_rect_clips_stay_fast_and_backdrops_cut_passes(void)
     kvg__scheduler * const scheduler = &api->encoder.scheduler;
     TEST_ASSERT_EQUAL_UINT64(9, api->encoder.draw_tags.len);
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_capture, draw_tag_at(6) & kvg__draw_tag_kind_mask);
-    TEST_ASSERT_EQUAL(kvg_ok, kvg__scheduler_build(scheduler, &api->encoder.allocator, 9u, kvg_false));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__scheduler_build(&api->encoder, scheduler, &api->encoder.allocator, 9u, kvg_false));
     TEST_ASSERT_EQUAL_HEX32(kvg__draw_tag_fast_clip, draw_tag_at(1) & kvg__draw_tag_fast_clip);
     TEST_ASSERT_EQUAL_HEX32(0, draw_tag_at(5) & kvg__draw_tag_fast_clip);
     const kvg_u32 firsts[] = { 0, 5, 7 };
@@ -1714,7 +1714,7 @@ void test_schedule_passes(void)
 
     kvg__scheduler * const scheduler = &api->encoder.scheduler;
     TEST_ASSERT_EQUAL_UINT64(12, api->encoder.draw_tags.len);
-    TEST_ASSERT_EQUAL(kvg_ok, kvg__scheduler_build(scheduler, &api->encoder.allocator, 12u, kvg_false));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__scheduler_build(&api->encoder, scheduler, &api->encoder.allocator, 12u, kvg_false));
     const kvg_u32 firsts[] = { 0, 1, 2, 3, 10 };
     const kvg_bool coarse[] = { kvg_false, kvg_true, kvg_false, kvg_true, kvg_false };
     TEST_ASSERT_EQUAL_UINT64(5, scheduler->passes.len);
@@ -1723,6 +1723,59 @@ void test_schedule_passes(void)
         TEST_ASSERT_EQUAL_UINT32(firsts[i], kvg__passes_get(&scheduler->passes, i)->first);
         TEST_ASSERT_EQUAL(coarse[i], kvg__passes_get(&scheduler->passes, i)->coarse);
     }
+    assert_stream_invariants();
+}
+
+// panels apart from each other, each a rect, a clip with a mix inside (a
+// coarse range) and a rect over it after: draw order matters only where
+// they overlap, so the panels' first rects run in one fast pass, their clips
+// in one coarse pass and their last rects in one fast pass; a path outside
+// any clip (it could reach anywhere) keeps its place
+void test_schedule_merges_passes_apart(void)
+{
+    set_fill(kvg_fill_non_zero);
+    // (a path first, away from them: it stays first)
+    triangle(400.0f);
+    for (int p = 0; p < 3; p++)
+    {
+        const float x = 40.0f * (float)p;
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(x, 0.0f, 30.0f, 30.0f));             // fast
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());                                 // coarse..
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_mix(kvg_mix_multiply));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_rect(x, 0.0f, 30.0f, 30.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(x, 0.0f, 30.0f, 10.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());                                  // ..coarse
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(x + 20.0f, 20.0f, 8.0f, 8.0f));      // fast, over the clip
+    }
+    kvg__scheduler * const scheduler = &api->encoder.scheduler;
+    const kvg_u32 draws_n = (kvg_u32)api->encoder.draw_tags.len;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__scheduler_build(&api->encoder, scheduler, &api->encoder.allocator, draws_n, kvg_false));
+    TEST_ASSERT_EQUAL_UINT64(9, scheduler->passes.len);
+    // (in run order: three groups, each in draw order)
+    const kvg_bool coarse[9] = { kvg_false, kvg_false, kvg_false, kvg_true, kvg_true, kvg_true, kvg_false, kvg_false, kvg_false };
+    kvg_u32 last_first[3] = { 0, 0, 0 };
+    for (hwds_size i = 0; i < 9; i++)
+    {
+        const kvg__pass * const pass = kvg__passes_get(&scheduler->passes, i);
+        TEST_ASSERT_EQUAL(coarse[i], pass->coarse);
+        TEST_ASSERT_EQUAL_UINT32(kvg__passes_get(&scheduler->passes, i - i % 3u)->group, pass->group);
+        if (i % 3u > 0u) TEST_ASSERT_TRUE(pass->first > last_first[i / 3u]);
+        last_first[i / 3u] = pass->first;
+    }
+
+    // a path outside any clip after them: everything stays after its own
+    triangle(200.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(0.0f, 0.0f, 5.0f, 5.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_mix(kvg_mix_multiply));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(0.0f, 0.0f, 5.0f, 5.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    const kvg_u32 more = (kvg_u32)api->encoder.draw_tags.len;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__scheduler_build(&api->encoder, scheduler, &api->encoder.allocator, more, kvg_false));
+    const kvg__pass * const last = kvg__passes_get(&scheduler->passes, scheduler->passes.len - 1u);
+    TEST_ASSERT_TRUE(last->coarse);
+    TEST_ASSERT_TRUE(last->first >= draws_n);
     assert_stream_invariants();
 }
 
@@ -1914,6 +1967,7 @@ int main(void)
     RUN_TEST(test_layer_around_mix_is_kept);
     RUN_TEST(test_layers_must_balance);
     RUN_TEST(test_schedule_passes);
+    RUN_TEST(test_schedule_merges_passes_apart);
     RUN_TEST(test_rect_clips_stay_fast_and_backdrops_cut_passes);
     RUN_TEST(test_blends_read_through_rect_clips);
     RUN_TEST(test_mask_clips_nest_to_a_limit);

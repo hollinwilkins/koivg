@@ -249,6 +249,8 @@ static float * read_target(void)
 }
 
 // a coarse draw's index among the coarse passes' draws
+// a coarse draw's index: coarse draws are numbered in run order (the
+// passes' order, merged), each range's from its first
 static kvg_u32 coarse_index(const kvg_u32 draw)
 {
     const kvg__passes * const passes = &api->encoder.scheduler.passes;
@@ -256,10 +258,9 @@ static kvg_u32 coarse_index(const kvg_u32 draw)
     for (hwds_size i = 0; i < passes->len; i++)
     {
         const kvg__pass * const pass = kvg__passes_get(passes, i);
-        const kvg_u32 last = i + 1u < passes->len ? kvg__passes_get(passes, i + 1u)->first : api->device.buffers.info.draws_n;
         if (!pass->coarse) continue;
-        if (draw >= pass->first && draw < last) return c + draw - pass->first;
-        c += last - pass->first;
+        if (draw >= pass->first && draw < pass->last) return c + draw - pass->first;
+        c += pass->last - pass->first;
     }
     TEST_FAIL_MESSAGE("not a coarse draw");
     return 0u;
@@ -448,7 +449,7 @@ static float * composite(const kvg__bump bump)
                     {
                         const koi_f32_4 x0 = kvg__u32_4_as_f32_4(paint.t2);
                         const koi_f32_4 x1 = kvg__u32_4_as_f32_4(paint.t3);
-                        const koi_f32_2 g = koi_f32_2_make(x0.x * px + x0.y * py + x0.z, x1.x * px + x1.y * py + x1.z);
+                        const koi_f32_2 g = kvg__paint_point(paint.t0.x, x0, x1, px, py);
                         const koi_f32_4 c = kvg__cpu_paint_eval(&host, paint.t0.x, d, g);
                         color_painted[0] = c.x, color_painted[1] = c.y, color_painted[2] = c.z, color_painted[3] = c.w;
                         color = color_painted;
@@ -3470,6 +3471,226 @@ void test_end_frame_empty(void)
 
 /************** main ****************/
 
+/************** the strip pool ****************/
+
+// a run's locations grown: the strip pool's copy of the frame's coverage
+// tags stays where it is in the pool (a pool with room for more locations
+// isn't made again, and nothing copies them), and is still the frame's
+void test_strip_pool_keeps_coverage_tags(void)
+{
+    for (int i = 0; i < 40; i++)
+    {
+        fill_with(rgba(0.1f * (float)(i % 10), 0.5f, 0.2f, 1));
+        record_color(rgba(0.1f * (float)(i % 10), 0.5f, 0.2f, 1));
+        circle(20.0f + 7.0f * (float)i, 60.0f, 6.0f);
+    }
+    free(draw_and_check());
+    kvg__device * const device = &api->device;
+    kvg__frame_buffers * const b = &device->buffers;
+    const kvg_size bytes = kvg__coverage_tag_prefix_tag_words_n(b->info.draws_n) * sizeof(kvg_u32);
+    kvg_u32 * const want = read_back(b->coverage_tags, bytes);
+    // (more locations, a row at a time)
+    for (int step = 0; step < 4; step++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg__device_alphas_reserve(device, ((kvg_size)device->alphas_rows + 1u) * KVG__ALPHAS_TEXTURE_WIDTH));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg__device_strip_pool(device));
+        TEST_ASSERT_EQUAL_PTR_MESSAGE(b->strip_pool, b->strip_coverage_tags, backend_name);
+        kvg_u32 * const got = read_back(b->strip_coverage_tags, bytes);
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(want, got, bytes, backend_name);
+        free(got);
+    }
+    free(want);
+}
+
+/************** wind runs ****************/
+
+static kvg_u32 coverage_tags_of(const kvg__coverage_tag kind)
+{
+    kvg_u32 n = 0;
+    for (hwds_size i = 0; i < api->encoder.coverage_tags.len; i++)
+    {
+        if ((*kvg__coverage_tags_get(&api->encoder.coverage_tags, i) & kvg__coverage_tag_kind_mask) == kind) n++;
+    }
+    return n;
+}
+
+static kvg_projection plane_projection(float yaw, float pitch, float d);
+
+// winds with one paint and one linear part, placed apart (in the shapes'
+// units, before the scale), as text's glyphs are: a run, one draw; turned,
+// another; in perspective, another. Each square's middle its color, a ring's
+// hole none.
+void test_wind_runs(void)
+{
+    windz_api * sapi = KVG_NULL;
+    TEST_ASSERT_EQUAL(windz_ok, windz_api_init_alloc(&sapi, KVG_NULL, &mems_system_allocator));
+    kvg_u64 square, ring;
+    TEST_ASSERT_EQUAL(windz_ok, windz_begin(sapi, kvg_get_wind_bundle()));
+    TEST_ASSERT_EQUAL(windz_ok, windz_begin_shape(sapi));
+    wind_square(sapi, 0.0f, 0.0f, 10.0f, 10.0f);
+    TEST_ASSERT_EQUAL(windz_ok, windz_end_shape(sapi, &square));
+    TEST_ASSERT_EQUAL(windz_ok, windz_begin_shape(sapi));
+    wind_square(sapi, 0.0f, 0.0f, 10.0f, 10.0f);
+    wind_square(sapi, 3.0f, 7.0f, 7.0f, 3.0f);
+    TEST_ASSERT_EQUAL(windz_ok, windz_end_shape(sapi, &ring));
+    TEST_ASSERT_EQUAL(windz_ok, windz_end(sapi));
+    no_stroke();
+
+    kvg_transform scale = KVG_IDENTITY;
+    kvg_transform_scale(&scale, 2.0f, 2.0f);
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    record_color(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    for (int i = 0; i < 6; i++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_wind(&(kvg_wind){ .transform = &scale, .x = 5.0f + 15.0f * (float)i, .y = 5.0f, .id = i % 2 ? ring : square }));
+    }
+    TEST_ASSERT_EQUAL_UINT32(1, coverage_tags_of(kvg__coverage_tag_winds));
+
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(60.0f, 80.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_rotate(0.4f));
+    fill_with(rgba(0.0f, 0.0f, 1.0f, 1.0f));
+    record_color(rgba(0.0f, 0.0f, 1.0f, 1.0f));
+    for (int i = 0; i < 4; i++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_wind(&(kvg_wind){ .transform = &scale, .x = 15.0f * (float)i, .y = 0.0f, .id = square }));
+    }
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    TEST_ASSERT_EQUAL_UINT32(2, coverage_tags_of(kvg__coverage_tag_winds));
+
+    const kvg_projection p = plane_projection(0.5f, 0.2f, 500.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_projection(&p));
+    fill_with(rgba(0.0f, 0.6f, 0.0f, 1.0f));
+    record_color(rgba(0.0f, 0.6f, 0.0f, 1.0f));
+    for (int i = 0; i < 5; i++)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_wind(&(kvg_wind){ .transform = &scale, .x = 40.0f + 12.0f * (float)i, .y = 30.0f, .id = square }));
+    }
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    TEST_ASSERT_EQUAL_UINT32(3, coverage_tags_of(kvg__coverage_tag_winds));
+    windz_api_deinit_alloc(sapi, &mems_system_allocator);
+
+    read_winds();
+    float * const pixels = draw_and_check();
+    // (the first square 10 to 30, the ring 40 to 60 with its hole 46 to 54)
+    check_pixel(pixels, 20, 20, 1, 0, 0, 1);
+    check_pixel(pixels, 42, 20, 1, 0, 0, 1);
+    check_pixel(pixels, 50, 20, 0, 0, 0, 0);
+    check_pixel(pixels, 80, 20, 1, 0, 0, 1);
+    // (the turned run's first square: its middle, (10, 10), turned)
+    float tx = 10.0f, ty = 10.0f;
+    kvg_transform turned = KVG_IDENTITY;
+    kvg_transform_init_translate(&turned, 60.0f, 80.0f);
+    kvg_transform_rotate(&turned, 0.4f);
+    kvg_transform_apply_xy(&turned, &tx, &ty);
+    check_pixel(pixels, (int)tx, (int)ty, 0, 0, 1, 1);
+    float cx = 90.0f, cy = 70.0f;
+    TEST_ASSERT_TRUE(kvg_projection_apply(&p, &cx, &cy));
+    check_pixel(pixels, (int)cx, (int)cy, 0, 0.6f, 0, 1);
+    free(pixels);
+}
+
+/************** perspective ****************/
+
+// A plane seen by a camera at the origin looking down -z (60 degrees): its
+// units (y down) about the target's center, turned by yaw about y then
+// pitch about x, d in front; a unit a pixel when it faces the camera
+static kvg_projection plane_projection(const float yaw, const float pitch, const float d)
+{
+    const float w = (float)target_w, h = (float)target_h;
+    const float f = 1.0f / tanf(0.5f * 1.0471976f);
+    const float scale = d / (0.5f * h * f);
+    const float cy = cosf(yaw), sy = sinf(yaw), cp = cosf(pitch), sp = sinf(pitch);
+    // the plane's (x, y, 0, 1) in view space: rows of Rx Ry S T, then -d in z
+    const float m[3][4] = {
+        { cy * scale, 0.0f, 0.0f, -cy * scale * 0.5f * w },
+        { sp * sy * scale, -cp * scale, 0.0f, -sp * sy * scale * 0.5f * w + cp * scale * 0.5f * h },
+        { -cp * sy * scale, -sp * scale, 0.0f, cp * sy * scale * 0.5f * w + sp * scale * 0.5f * h - d },
+    };
+    // clip = P view (aspect w / h; near 1, far 10000), column-major
+    const float a = h / w;
+    const float n = 1.0f, fa = 10000.0f;
+    float clip[4][4];
+    for (int c = 0; c < 4; c++)
+    {
+        clip[0][c] = f * a * m[0][c];
+        clip[1][c] = f * m[1][c];
+        clip[2][c] = (fa + n) / (n - fa) * m[2][c] + (c == 3 ? 2.0f * fa * n / (n - fa) : 0.0f);
+        clip[3][c] = -m[2][c];
+    }
+    float columns[16];
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) columns[c * 4 + r] = clip[r][c];
+    kvg_projection p;
+    kvg_projection_init(&p, columns, 0.0f, 0.0f, w, h);
+    return p;
+}
+
+// a rect, a stroked curve and a gradient on a turned plane, and a floor
+// running past the camera: the composite's, and a rect's pixels inside its
+// corners' quad
+void test_perspective(void)
+{
+    static kvg_color_stop stops[2] = { { 0.0f, { .c = { 1, 0, 0, 1 } } }, { 1.0f, { .c = { 0, 0, 1, 1 } } } };
+    const kvg_projection floor_plane = plane_projection(0.2f, -1.35f, 120.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_projection(&floor_plane));
+    fill_with(rgba(0, 0.5f, 0, 1));
+    record_color(rgba(0, 0.5f, 0, 1));
+    rect_path(-20000.0f, -20000.0f, 20000.0f, 20000.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+
+    const kvg_projection p = plane_projection(0.6f, 0.25f, 500.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_projection(&p));
+    // (a rect record in perspective)
+    fill_with(rgba(1, 0.5f, 0, 1));
+    record_color(rgba(1, 0.5f, 0, 1));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(40.0f, 40.0f, 100.0f, 80.0f));
+    no_stroke();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_linear_gradient(&(kvg_linear_gradient){
+        .line = { { 170, 0 }, { 290, 0 } }, .stops = { .len = 2, .stops = stops },
+    }));
+    record_painted();
+    circle(230.0f, 100.0f, 55.0f);
+    const kvg_stroke stroke = { .width = 6.0f, .join = kvg_join_round, .start_cap = kvg_cap_round, .end_cap = kvg_cap_round };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_none));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&stroke));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(0, 0, 1, 1)));
+    record_color(rgba(0, 0, 1, 1));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(50.0f, 160.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(100.0f, 130.0f, 200.0f, 200.0f, 280.0f, 150.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+
+    float * const pixels = draw_and_check();
+    float q[4][2] = { { 40, 40 }, { 140, 40 }, { 140, 120 }, { 40, 120 } };
+    for (int i = 0; i < 4; i++) TEST_ASSERT_TRUE(kvg_projection_apply(&p, &q[i][0], &q[i][1]));
+    kvg_u32 inside = 0;
+    for (int y = 0; y < target_h; y++)
+    {
+        for (int x = 0; x < target_w; x++)
+        {
+            const float cx = (float)x + 0.5f, cy = (float)y + 0.5f;
+            kvg_bool in = kvg_true;
+            float area = 0.0f;
+            for (int i = 0; i < 4; i++) area += q[i][0] * q[(i + 1) % 4][1] - q[(i + 1) % 4][0] * q[i][1];
+            for (int i = 0; i < 4 && in; i++)
+            {
+                const float ex = q[(i + 1) % 4][0] - q[i][0], ey = q[(i + 1) % 4][1] - q[i][1];
+                const float d = (area > 0.0f ? 1.0f : -1.0f) * (ex * (cy - q[i][1]) - ey * (cx - q[i][0])) / sqrtf(ex * ex + ey * ey);
+                in = d > 1.0f;
+            }
+            if (!in) continue;
+            check_pixel(pixels, x, y, 1, 0.5f, 0, 1);
+            inside++;
+        }
+    }
+    TEST_ASSERT_TRUE(inside > 2000u);
+    free(pixels);
+}
+
 static void run_coarse_tests(void)
 {
     RUN_TEST(test_layer_color_filters);
@@ -3497,6 +3718,8 @@ static void run_coarse_tests(void)
     RUN_TEST(test_schedule_interleaves);
     RUN_TEST(test_render_targets);
     RUN_TEST(test_coarse_bins);
+    RUN_TEST(test_perspective);
+    RUN_TEST(test_wind_runs);
 }
 
 int main(void)
@@ -3567,6 +3790,9 @@ int main(void)
         RUN_TEST(test_end_frame_reruns);
         RUN_TEST(test_end_frame_next_frame);
         RUN_TEST(test_end_frame_empty);
+        RUN_TEST(test_perspective);
+        RUN_TEST(test_wind_runs);
+        RUN_TEST(test_strip_pool_keeps_coverage_tags);
     RUN_TEST(test_end_frame_clear_under_draws);
     RUN_TEST(test_end_frame_clear_viewport);
     RUN_TEST(test_clear_in_frame);
