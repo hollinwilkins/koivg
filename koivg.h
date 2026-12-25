@@ -3701,6 +3701,14 @@ typedef struct kvg__cpu_batch
     kvg_u32 strip_base;
 } kvg__cpu_batch;
 
+// an encoder's batches: what's been sent of it, and the batches, in order
+typedef struct kvg__cpu_stream
+{
+    kvg__cpu_cursor cursor;
+    kvg__cpu_batch * batches;
+    kvg__cpu_batch * batches_last;
+} kvg__cpu_stream;
+
 // a job's room: temp (a batch's scans, a path's lines, a draw's tiles) and
 // its strips and alpha columns so far
 typedef struct kvg__cpu_scratch
@@ -3824,6 +3832,8 @@ struct kvg__cpu
     kvg__cpu_cursor cursor;
     kvg__cpu_batch * batches;
     kvg__cpu_batch * batches_last;
+    // the filtered layers' encoders' (a depth's), while another's is current
+    kvg__cpu_stream filter_streams[KVG__MAX_FILTER_DEPTH];
     kvg_bool failed;
     kvg__cpu_scratch scratch[KVG__CPU_SCRATCH_SLOTS];
     _Atomic kvg_u32 scratch_busy[KVG__CPU_SCRATCH_SLOTS];
@@ -3850,9 +3860,26 @@ typedef struct kvg__hybrid_texture
 // The hybrid backend's device side: its slots' two textures (rows of
 // KVG__HYBRID_SLOT_COLUMNS slots, each a wide tile), its mask levels'
 // texture (r32f, the same layout), and its instances.
+// a stream's data textures (the device's alphas, paints and coverage): the
+// streams take turns with the spares, so one's upload doesn't wait for the
+// GPU to finish drawing from the last's (GL holds a write to a texture in
+// use until it's done)
+#define KVG__HYBRID_DATA_SPARES 3u
+typedef struct kvg__hybrid_data
+{
+    koi_utexture2d alphas;
+    kvg_u32 alphas_rows;
+    koi_utexture2d paints;
+    kvg_u32 paints_rows;
+    koi_utexture2d coverage;
+    kvg_u32 coverage_rows;
+} kvg__hybrid_data;
+
 typedef struct kvg__hybrid
 {
     kvg__hybrid_texture textures[KVG__HYBRID_TEXTURES];
+    kvg__hybrid_data spares[KVG__HYBRID_DATA_SPARES];
+    kvg_u32 spare_next;
     kvg_u32 textures_n;
     koi_texture * slots[2];
     kvg_u32 slot_rows;
@@ -4765,6 +4792,14 @@ KVG_EXPORT void kvg_api_release_device(kvg_api * const api)
         }
         if (h->levels != KVG_NULL) koi_texture_destroy(h->levels);
         h->levels = KVG_NULL;
+        for (kvg_u32 i = 0; i < KVG__HYBRID_DATA_SPARES; i++)
+        {
+            kvg__hybrid_data * const d = &h->spares[i];
+            if (d->alphas != KVG_NULL) koi_texture_destroy(d->alphas);
+            if (d->paints != KVG_NULL) koi_texture_destroy(d->paints);
+            if (d->coverage != KVG_NULL) koi_texture_destroy(d->coverage);
+            *d = (kvg__hybrid_data){0};
+        }
         koi_texture ** const owned[3] = { &h->filter_scratch, &h->filter_scratch2, &h->filter_target };
         for (kvg_u32 i = 0; i < 3u; i++)
         {
@@ -15049,6 +15084,7 @@ static kvg_result kvg__api_end_filter(kvg_api * api, kvg__filter_layer * filter)
 static void kvg__device_hits_collect(kvg_api * api, kvg_bool wait_oldest);
 static kvg__filter_layer * kvg__api_current_filter(kvg_api * api);
 static void kvg__api_swap_encoder_at(kvg_api * api, kvg_u32 index);
+static void kvg__cpu_swap_stream(kvg__cpu * cpu, kvg__cpu_stream * stream);
 static kvg_result kvg__api_target_run(kvg_api * api);
 
 static kvg_result kvg__api_pop_layer_kind(kvg_api * const api, const kvg_u32 kind)
@@ -15587,6 +15623,7 @@ KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * const filters, co
     // its draws into its slice, in its depth's encoder: layers and clips
     // open outside apply to the filtered result, not its contents
     kvg__api_swap_encoder_at(api, 1u + f->depth);
+    kvg__cpu_swap_stream(&api->cpu, &api->cpu.filter_streams[f->depth - 1u]);
     api->encoder.target = (kvg__draw_tag)KVG__TARGET_FILTER << kvg__draw_tag_target_shift |
         (kvg__draw_tag)(f->slice | (f->texture != 0u ? KVG__FILTER_TEXTURE_BIT : 0u)) << kvg__draw_tag_target_layer_shift;
     api->encoder.target_layers = api->encoder.layers.len;
@@ -15603,6 +15640,7 @@ static kvg_result kvg__api_end_filter(kvg_api * const api, kvg__filter_layer * c
     KVG_ENSURE_GUARD(api, kvg_error, api->encoder.layers.len == api->encoder.target_layers);
     const kvg_bounds bounds = api->encoder.bounds;
     kvg__api_swap_encoder_at(api, 1u + f->depth);
+    kvg__cpu_swap_stream(&api->cpu, &api->cpu.filter_streams[f->depth - 1u]);
     api->filter_depth--;
 
     f->x0 = f->y0 = f->x1 = f->y1 = 0;
@@ -16110,6 +16148,17 @@ static void kvg__api_swap_encoder_at(kvg_api * const api, const kvg_u32 index)
     *other = swapped;
     api->encoder.brush_records = records;
     api->encoder.brush_data = data;
+}
+
+// the CPU's current stream (its batches) swapped with an encoder's, as the
+// encoders are
+static void kvg__cpu_swap_stream(kvg__cpu * const cpu, kvg__cpu_stream * const stream)
+{
+    const kvg__cpu_stream current = { cpu->cursor, cpu->batches, cpu->batches_last };
+    cpu->cursor = stream->cursor;
+    cpu->batches = stream->batches;
+    cpu->batches_last = stream->batches_last;
+    *stream = current;
 }
 
 static void kvg__api_swap_encoder(kvg_api * const api, const kvg_target_kind kind)
@@ -44257,7 +44306,7 @@ static void kvg__cpu_submit(kvg_api * const api)
 
 static void kvg__cpu_maybe_submit(kvg_api * const api)
 {
-    if (api->target_kind != kvg_target_main || api->filter_depth != 0 || api->encoder.scene) return;
+    if (api->target_kind != kvg_target_main || api->encoder.scene) return;
     const kvg_encoder * const e = &api->encoder;
     const kvg__cpu_cursor c = api->cpu.cursor;
     const kvg_size tags = KVG_MIN(KVG_MAX((kvg_size)KVG__CPU_BATCH_TAGS, e->path_tags.len / 32u), (kvg_size)KVG__CPU_BATCH_TAGS_MAX);
@@ -45917,6 +45966,7 @@ static void kvg__cpu_begin(kvg_api * const api)
     cpu->cursor = (kvg__cpu_cursor){0};
     cpu->batches = KVG_NULL;
     cpu->batches_last = KVG_NULL;
+    for (kvg_u32 i = 0; i < KVG__MAX_FILTER_DEPTH; i++) cpu->filter_streams[i] = (kvg__cpu_stream){0};
     cpu->failed = kvg_false;
     for (kvg_u32 i = 0; i < KVG__CPU_SCRATCH_SLOTS; i++) cpu->scratch[i] = (kvg__cpu_scratch){0};
 }
@@ -46237,9 +46287,11 @@ static kvg_result kvg__cpu_render_filters(kvg_api * const api)
         if (api->target_encoders[1u + depth].draw_tags.len > 0)
         {
             kvg__api_swap_encoder_at(api, 1u + depth);
-            cpu->cursor = (kvg__cpu_cursor){0};
-            cpu->batches = KVG_NULL;
-            cpu->batches_last = KVG_NULL;
+            // its batches sent while it was encoded, then the rest
+            const kvg__cpu_stream * const stream = &cpu->filter_streams[depth - 1u];
+            cpu->cursor = stream->cursor;
+            cpu->batches = stream->batches;
+            cpu->batches_last = stream->batches_last;
             kvg__cpu_submit(api);
             kvg__cpu_finish(cpu);
             kvg__cpu_frame frame;
@@ -47506,6 +47558,17 @@ static kvg_result kvg__hybrid_cpu_run(kvg_api * const api, kvg__cpu_frame * cons
 static kvg_result kvg__hybrid_upload_frame(kvg_api * const api, const kvg__cpu_frame * const f)
 {
     kvg__device * const device = &api->device;
+    {
+        // the next set of data textures (the one in use goes to the back)
+        kvg__hybrid * const h = &api->hybrid;
+        kvg__hybrid_data * const spare = &h->spares[h->spare_next];
+        h->spare_next = (h->spare_next + 1u) % KVG__HYBRID_DATA_SPARES;
+        const kvg__hybrid_data current = { device->alphas, device->alphas_rows, device->paints, device->paints_rows, device->coverage, device->coverage_rows };
+        device->alphas = spare->alphas, device->alphas_rows = spare->alphas_rows;
+        device->paints = spare->paints, device->paints_rows = spare->paints_rows;
+        device->coverage = spare->coverage, device->coverage_rows = spare->coverage_rows;
+        *spare = current;
+    }
     const kvg_u32 texels = f->alphas_n / 4u;
     KVG_TRY(kvg__device_alphas_reserve(device, (kvg_size)f->alphas_n + 4u));
     if (texels > 0u) KVG_TRY(kvg__device_row_write(device->alphas, KVG__ALPHAS_TEXTURE_WIDTH, f->alphas, texels, sizeof(koi_u32_4)));
