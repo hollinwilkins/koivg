@@ -29,7 +29,8 @@
 #define MAX_TEXTS 64
 // the grid's ripples at once (the warp's uniforms w0..w7) and sinks (s0, s1)
 #define MAX_WAVES 8
-#define MAX_LENSES 2
+// the ship's pull, and the first two sinks'
+#define MAX_LENSES 3
 
 // the grid: a point every GRID_STEP units
 #define GRID_STEP 25.0f
@@ -173,6 +174,9 @@ struct game
     int warp_failed;
     kvg_shader * grid;
     int grid_failed;
+    // the rings' shape: a shockwave, its wake fading behind it
+    kvg_shader * shock;
+    int shock_failed;
 
     // text laid out each frame
     scripz_text * texts[MAX_TEXTS];
@@ -230,13 +234,13 @@ static kvg_color tint(const color3 c, const float a)
 // around its radius out, then up to 2 sinks (x, y, reach, pull), each
 // drawing what's near it in. Where it's moved, the colors part a little and
 // brighten. (Koi C's hook language: koicc's README.)
-// The grid as a shader (a paint, kvg_create_shader): lines a pixel width
-// wide at any scale, antialiased from how far a pixel moves the point (the
-// "pristine grid": where the cells are smaller than a pixel or two, their
-// lines fade to what they'd cover on average). Its parameters: the cell, a
-// major line every so many cells, the minor and major lines' widths in
-// pixels; the minor and major colors; the grid's width and height (the
-// lines stop at its edges).
+// The grid's lines as a coverage shader (kvg_create_coverage_shader): a
+// pixel width wide at any scale, antialiased from how far a pixel moves the
+// point (the "pristine grid": where the cells are smaller than a pixel or
+// two, their lines fade to what they'd cover on average), filled with any
+// brush. Its parameters: the cell, a line every so many cells, the lines'
+// width in pixels; the grid's width and height (the lines stop at its
+// edges). Drawn twice: the minor lines (every cell), the major over them.
 static const char grid_source[] =
     "float grid_line(float u, float du, float width)\n"
     "{\n"
@@ -255,27 +259,33 @@ static const char grid_source[] =
     "    return fminf(fmaxf(fminf(v, extent - v) / dv + 0.5f, 0.0f), 1.0f);\n"
     "}\n"
     "\n"
-    "koi_f32_4 kvg_shading_color(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
+    "float kvg_shading_coverage(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
     "{\n"
-    "    int v = at / 4;\n"
-    "    koi_f32_4 head = koi_hook_load_f32_4(params, v);\n"
-    "    koi_f32_4 minor = koi_hook_load_f32_4(params, v + 1);\n"
-    "    koi_f32_4 major = koi_hook_load_f32_4(params, v + 2);\n"
-    "    koi_f32_4 size = koi_hook_load_f32_4(params, v + 3);\n"
+    "    koi_f32_4 head = koi_hook_load_f32_4(params, at / 4);\n"
+    "    koi_f32_4 size = koi_hook_load_f32_4(params, at / 4 + 1);\n"
     "    float sx = sqrtf(dx.x * dx.x + dy.x * dy.x);\n"
     "    float sy = sqrtf(dx.y * dx.y + dy.y * dy.y);\n"
-    "    float ix = inside(p.y, sy, size.y);\n"
-    "    float iy = inside(p.x, sx, size.x);\n"
-    "    float cell = head.x;\n"
-    "    float big = head.x * head.y;\n"
-    "    float mx = grid_line(p.x / cell, sx / cell, head.z) * ix;\n"
-    "    float my = grid_line(p.y / cell, sy / cell, head.z) * iy;\n"
-    "    float bx = grid_line(p.x / big, sx / big, head.w) * ix;\n"
-    "    float by = grid_line(p.y / big, sy / big, head.w) * iy;\n"
-    "    float a0 = minor.w * (mx + my - mx * my);\n"
-    "    float a1 = major.w * (bx + by - bx * by);\n"
-    "    float k = (1.0f - a1) * a0;\n"
-    "    return koi_f32_4_make(major.x * a1 + minor.x * k, major.y * a1 + minor.y * k, major.z * a1 + minor.z * k, a1 + k);\n"
+    "    float step = head.x * head.y;\n"
+    "    float lx = grid_line(p.x / step, sx / step, head.z) * inside(p.y, sy, size.y);\n"
+    "    float ly = grid_line(p.y / step, sy / step, head.z) * inside(p.x, sx, size.x);\n"
+    "    return lx + ly - lx * ly;\n"
+    "}\n";
+
+// a ring at params (x, y, radius, width), its wake (params 4) inside it:
+// the ring's edge antialiased by a pixel's length, the wake fading in
+static const char shock_source[] =
+    "float kvg_shading_coverage(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
+    "{\n"
+    "    koi_f32_4 r = koi_hook_load_f32_4(params, at / 4);\n"
+    "    float wake = koi_hook_load(params, at + 4);\n"
+    "    float ex = p.x - r.x;\n"
+    "    float ey = p.y - r.y;\n"
+    "    float d = sqrtf(ex * ex + ey * ey);\n"
+    "    float aa = sqrtf(dx.x * dx.x + dx.y * dx.y);\n"
+    "    float edge = fminf(fmaxf((0.5f * r.w - fabsf(d - r.z)) / aa + 0.5f, 0.0f), 1.0f);\n"
+    "    float u = fminf(fmaxf(1.0f - (r.z - d) / wake, 0.0f), 1.0f);\n"
+    "    float behind = d < r.z ? 0.3f * u * u : 0.0f;\n"
+    "    return fmaxf(edge, behind);\n"
     "}\n";
 
 static const char warp_source[] =
@@ -307,7 +317,7 @@ static const char warp_source[] =
     "        if (i >= (int)head.x) break;\n"
     "        o = koi_add(o, ripple(pixel, koi_hook_load_f32_4(params, v + 1 + i), head.z));\n"
     "    }\n"
-    "    for (int i = 0; i < 2; i++)\n"
+    "    for (int i = 0; i < 3; i++)\n"
     "    {\n"
     "        if (i >= (int)head.y) break;\n"
     "        o = koi_add(o, lens(pixel, koi_hook_load_f32_4(params, v + 9 + i)));\n"
@@ -696,6 +706,7 @@ void game_destroy(game * const g)
     }
     kvg_delete_effect(g->warp);
     kvg_delete_shader(g->grid);
+    kvg_delete_shader(g->shock);
     free(g);
 }
 
@@ -1134,6 +1145,14 @@ static void draw_grid(game * const g, const view v, const float px)
             u[2] = w->speed * w->t * v.scale, u[3] = w->amp * k * k * v.scale;
         }
         int lens_n = 0;
+        // the ship's gravity: always there, a little pull breathing with the clock
+        if (g->alive)
+        {
+            const float breath = 1.0f + 0.08f * sinf(g->clock * 2.2f);
+            float * const u = &p[4 + 4 * MAX_WAVES];
+            u[0] = v.x + g->x * v.scale, u[1] = v.y + g->y * v.scale, u[2] = 95.0f * v.scale * breath, u[3] = 0.22f;
+            lens_n++;
+        }
         for (int i = 0; i < g->enemies_n && lens_n < MAX_LENSES; i++)
         {
             const enemy * const e = &g->enemies[i];
@@ -1155,26 +1174,58 @@ static void draw_grid(game * const g, const view v, const float px)
     if (g->grid == NULL && !g->grid_failed && kvg_get_backend() != kvg_backend_cpu)
     {
         kvg_effect_error error;
-        if (kvg_create_shader(grid_source, &g->grid, &error) != kvg_ok)
+        if (kvg_create_coverage_shader(grid_source, &g->grid, &error) != kvg_ok)
         {
             fprintf(stderr, "neon: the grid's shader: %d:%d: %s (lines instead)\n", error.line, error.column, error.message);
             g->grid = NULL;
             g->grid_failed = 1;
         }
     }
+    if (g->shock == NULL && !g->shock_failed && kvg_get_backend() != kvg_backend_cpu)
+    {
+        kvg_effect_error error;
+        if (kvg_create_coverage_shader(shock_source, &g->shock, &error) != kvg_ok)
+        {
+            fprintf(stderr, "neon: the rings' shader: %d:%d: %s (stroked instead)\n", error.line, error.column, error.message);
+            g->shock = NULL;
+            g->shock_failed = 1;
+        }
+    }
     if (g->grid != NULL)
     {
-        const float lines[16] = {
-            GRID_STEP, 4.0f, 1.1f, 1.5f,
-            0.2f, 0.28f, 0.66f, 0.5f,
-            0.3f, 0.42f, 0.9f, 0.7f,
-            GAME_ARENA_W, GAME_ARENA_H, 0.0f, 0.0f,
+        // the minor lines, then the major: each its color, lit up around
+        // the ship (a gradient out from it) while it lives
+        static const struct { float every, width; float base[4], lit[4]; } kinds[2] = {
+            { 1.0f, 1.1f, { 0.2f, 0.28f, 0.66f, 0.5f }, { 0.5f, 0.9f, 1.0f, 1.0f } },
+            { 4.0f, 1.5f, { 0.3f, 0.42f, 0.9f, 0.7f }, { 0.8f, 1.0f, 1.0f, 1.0f } },
         };
-        kvg_set_stroke(&(kvg_stroke){ .width = 0.0f });
-        kvg_set_fill(kvg_fill_non_zero);
-        kvg_set_fill_shading(&(kvg_shading){ .shader = g->grid, .params = lines, .params_n = 16u });
-        // (room for the edges' lines' outer halves)
-        kvg_draw_rect(-4.0f * px, -4.0f * px, GAME_ARENA_W + 8.0f * px, GAME_ARENA_H + 8.0f * px);
+        for (int k = 0; k < 2; k++)
+        {
+            const float lines[8] = { GRID_STEP, kinds[k].every, kinds[k].width, 0.0f, GAME_ARENA_W, GAME_ARENA_H, 0.0f, 0.0f };
+            const float * const b = kinds[k].base;
+            const float * const l = kinds[k].lit;
+            kvg_set_stroke(&(kvg_stroke){ .width = 0.0f });
+            kvg_set_fill(kvg_fill_non_zero);
+            if (g->alive)
+            {
+                kvg_color_stop stops[3] = {
+                    { 0.0f, rgba(l[0], l[1], l[2], l[3]) },
+                    { 0.35f, rgba(0.5f * (l[0] + b[0]), 0.5f * (l[1] + b[1]), 0.5f * (l[2] + b[2]), 0.5f * (l[3] + b[3])) },
+                    { 1.0f, rgba(b[0], b[1], b[2], b[3]) },
+                };
+                kvg_set_fill_radial_gradient(&(kvg_radial_gradient){
+                    .stops = { .len = 3, .stops = stops },
+                    .start_center = { g->x, g->y }, .start_radius = 0.0f,
+                    .end_center = { g->x, g->y }, .end_radius = 380.0f,
+                });
+            }
+            else kvg_set_fill_color(rgba(b[0], b[1], b[2], b[3]));
+            // (room for the edges' lines' outer halves)
+            kvg_draw_coverage(&(kvg_coverage){
+                .shader = g->grid, .x = -4.0f * px, .y = -4.0f * px, .width = GAME_ARENA_W + 8.0f * px, .height = GAME_ARENA_H + 8.0f * px,
+                .params = lines, .params_n = 8u,
+            });
+        }
     }
     else draw_grid_lines(px);
     kvg_pop_scope();
@@ -1308,8 +1359,24 @@ static void draw_world(const game * const g, const float px)
         const ring * const r = &g->rings[i];
         const float u = r->t / r->span;
         const float radius = r->r0 + (r->r1 - r->r0) * (1.0f - (1.0f - u) * (1.0f - u));
-        stroke_style(r->width * (1.0f - 0.5f * u), tint(r->color, 0.9f * (1.0f - u)));
-        circle(r->x, r->y, radius);
+        const float width = r->width * (1.0f - 0.5f * u);
+        const kvg_color c = tint(r->color, 0.9f * (1.0f - u));
+        if (g->shock != NULL)
+        {
+            // (its wake a third of the way in, at most 120 across)
+            const float params[5] = { r->x, r->y, radius, width, fminf(0.35f * radius, 120.0f) };
+            const float reach = radius + width;
+            fill_style(c);
+            kvg_draw_coverage(&(kvg_coverage){
+                .shader = g->shock, .x = r->x - reach, .y = r->y - reach, .width = 2.0f * reach, .height = 2.0f * reach,
+                .params = params, .params_n = 5u,
+            });
+        }
+        else
+        {
+            stroke_style(width, c);
+            circle(r->x, r->y, radius);
+        }
     }
 
     // shards

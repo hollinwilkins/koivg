@@ -2742,6 +2742,88 @@ void test_shading(void)
     TEST_ASSERT_EQUAL_INT(3, error.line);
 }
 
+static kvg_projection plane_projection(float yaw, float pitch, float d);
+
+// Coverage shaders (shapes of the program's own): a draw's, in its user
+// space (scaled 2), with its parameters (a split: wholly covered left of it,
+// dx.x times the second right of it); a clip by one, a path drawn inside;
+// another's, beside them, each its slot. Then the first in perspective.
+void test_coverage_shader(void)
+{
+    static const char * const split =
+        "float kvg_shading_coverage(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
+        "{\n"
+        "    if (p.x < koi_hook_load(params, at)) return 1.0f;\n"
+        "    return dx.x * koi_hook_load(params, at + 1);\n"
+        "}\n";
+    static const char * const quarter =
+        "float kvg_shading_coverage(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
+        "{\n"
+        "    return 0.25f;\n"
+        "}\n";
+    kvg_shader * shader = NULL;
+    kvg_shader * other = NULL;
+    kvg_effect_error error;
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_coverage_shader(split, &shader, &error), error.message);
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_coverage_shader(quarter, &other, &error), error.message);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    no_stroke();
+    // red: whole to x 40 (p.x 20), half to 80
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_scale(2.0f, 2.0f));
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    static const float red[2] = { 20.0f, 1.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_coverage(&(kvg_coverage){ .shader = shader, .x = 10.0f, .y = 10.0f, .width = 30.0f, .height = 20.0f, .params = red, .params_n = 2u }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    // blue: inside the clip, left of 150
+    static const float clip[2] = { 150.0f, 0.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_coverage(&(kvg_coverage){ .shader = shader, .x = 120.0f, .y = 20.0f, .width = 60.0f, .height = 40.0f, .params = clip, .params_n = 2u }));
+    fill_with(rgba(0.0f, 0.0f, 1.0f, 1.0f));
+    rect_path(100.0f, 20.0f, 200.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+    fill_with(rgba(0.0f, 1.0f, 0.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_coverage(&(kvg_coverage){ .shader = other, .x = 220.0f, .y = 20.0f, .width = 40.0f, .height = 40.0f }));
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    check_pixel(pixels, 30, 40, 1.0f, 0.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 60, 40, 0.5f, 0.0f, 0.0f, 0.5f);
+    check_pixel(pixels, 90, 40, 0.0f, 0.0f, 0.0f, 0.0f);
+    check_pixel(pixels, 110, 40, 0.0f, 0.0f, 0.0f, 0.0f);
+    check_pixel(pixels, 130, 40, 0.0f, 0.0f, 1.0f, 1.0f);
+    check_pixel(pixels, 170, 40, 0.0f, 0.0f, 0.0f, 0.0f);
+    check_pixel(pixels, 240, 40, 0.0f, 0.25f, 0.0f, 0.25f);
+    free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+
+    // in perspective: the split at the plane's x 90, the rect 40 to 140
+    const kvg_projection plane = plane_projection(0.6f, 0.25f, 500.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_projection(&plane));
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    static const float far[2] = { 90.0f, 0.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_coverage(&(kvg_coverage){ .shader = shader, .x = 40.0f, .y = 40.0f, .width = 100.0f, .height = 80.0f, .params = far, .params_n = 2u }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const seen = read_target();
+    const float at[3][2] = { { 60.0f, 80.0f }, { 120.0f, 80.0f }, { 20.0f, 80.0f } };
+    for (int i = 0; i < 3; i++)
+    {
+        float x = at[i][0], y = at[i][1];
+        TEST_ASSERT_TRUE(kvg_projection_apply(&plane, &x, &y));
+        if (i == 0) check_pixel(seen, (int)x, (int)y, 1.0f, 0.0f, 0.0f, 1.0f);
+        else check_pixel(seen, (int)x, (int)y, 0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    free(seen);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    // a coverage shader isn't a paint
+    kvg_brush brush;
+    TEST_ASSERT_EQUAL(kvg_error, kvg_create_shading_brush(&(kvg_shading){ .shader = shader }, &brush));
+    kvg_delete_shader(shader);
+    kvg_delete_shader(other);
+}
+
 // a layer filtered by filters, one rect of color in it
 static void filtered_rect(const kvg_filter * const filters, const kvg_size n, const float x, const kvg_color color)
 {
@@ -3912,6 +3994,7 @@ int main(void)
     RUN_TEST(test_layer_effect);
     RUN_TEST(test_layer_effect_params);
     RUN_TEST(test_shading);
+    RUN_TEST(test_coverage_shader);
         RUN_TEST(test_layer_color_filters);
         RUN_TEST(test_layer_filter_steps);
         RUN_TEST(test_layer_filter_morphology);
