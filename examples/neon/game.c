@@ -171,6 +171,8 @@ struct game
     int waves_n;
     kvg_effect * warp;
     int warp_failed;
+    kvg_shader * grid;
+    int grid_failed;
 
     // text laid out each frame
     scripz_text * texts[MAX_TEXTS];
@@ -228,6 +230,54 @@ static kvg_color tint(const color3 c, const float a)
 // around its radius out, then up to 2 sinks (x, y, reach, pull), each
 // drawing what's near it in. Where it's moved, the colors part a little and
 // brighten. (Koi C's hook language: koicc's README.)
+// The grid as a shader (a paint, kvg_create_shader): lines a pixel width
+// wide at any scale, antialiased from how far a pixel moves the point (the
+// "pristine grid": where the cells are smaller than a pixel or two, their
+// lines fade to what they'd cover on average). Its parameters: the cell, a
+// major line every so many cells, the minor and major lines' widths in
+// pixels; the minor and major colors; the grid's width and height (the
+// lines stop at its edges).
+static const char grid_source[] =
+    "float grid_line(float u, float du, float width)\n"
+    "{\n"
+    "    float target = width * du;\n"
+    "    float draw = fminf(fmaxf(target, du), 0.5f);\n"
+    "    float aa = du * 1.5f;\n"
+    "    float d = fabsf(u - floorf(u + 0.5f)) * 2.0f;\n"
+    "    float t = fminf(fmaxf((draw + aa - d) / (2.0f * aa), 0.0f), 1.0f);\n"
+    "    float k = t * t * (3.0f - 2.0f * t) * fminf(target / draw, 1.0f);\n"
+    "    float far = fminf(fmaxf(du * 2.0f - 1.0f, 0.0f), 1.0f);\n"
+    "    return k + (target - k) * far;\n"
+    "}\n"
+    "\n"
+    "float inside(float v, float dv, float extent)\n"
+    "{\n"
+    "    return fminf(fmaxf(fminf(v, extent - v) / dv + 0.5f, 0.0f), 1.0f);\n"
+    "}\n"
+    "\n"
+    "koi_f32_4 kvg_shading_color(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
+    "{\n"
+    "    int v = at / 4;\n"
+    "    koi_f32_4 head = koi_hook_load_f32_4(params, v);\n"
+    "    koi_f32_4 minor = koi_hook_load_f32_4(params, v + 1);\n"
+    "    koi_f32_4 major = koi_hook_load_f32_4(params, v + 2);\n"
+    "    koi_f32_4 size = koi_hook_load_f32_4(params, v + 3);\n"
+    "    float sx = sqrtf(dx.x * dx.x + dy.x * dy.x);\n"
+    "    float sy = sqrtf(dx.y * dx.y + dy.y * dy.y);\n"
+    "    float ix = inside(p.y, sy, size.y);\n"
+    "    float iy = inside(p.x, sx, size.x);\n"
+    "    float cell = head.x;\n"
+    "    float big = head.x * head.y;\n"
+    "    float mx = grid_line(p.x / cell, sx / cell, head.z) * ix;\n"
+    "    float my = grid_line(p.y / cell, sy / cell, head.z) * iy;\n"
+    "    float bx = grid_line(p.x / big, sx / big, head.w) * ix;\n"
+    "    float by = grid_line(p.y / big, sy / big, head.w) * iy;\n"
+    "    float a0 = minor.w * (mx + my - mx * my);\n"
+    "    float a1 = major.w * (bx + by - bx * by);\n"
+    "    float k = (1.0f - a1) * a0;\n"
+    "    return koi_f32_4_make(major.x * a1 + minor.x * k, major.y * a1 + minor.y * k, major.z * a1 + minor.z * k, a1 + k);\n"
+    "}\n";
+
 static const char warp_source[] =
     "koi_f32_2 ripple(koi_f32_2 p, koi_f32_4 w, float band)\n"
     "{\n"
@@ -645,6 +695,7 @@ void game_destroy(game * const g)
         if (g->texts[i] != NULL) scripz_text_deinit_alloc(g->texts[i], &mems_system_allocator);
     }
     kvg_delete_effect(g->warp);
+    kvg_delete_shader(g->grid);
     free(g);
 }
 
@@ -1100,7 +1151,32 @@ static void draw_grid(game * const g, const view v, const float px)
     kvg_push_scope();
     kvg_translate(v.x, v.y);
     kvg_scale_uniform(v.scale);
-    draw_grid_lines(px);
+    // the grid's shader (lines as paths where shaders don't run: the CPU)
+    if (g->grid == NULL && !g->grid_failed && kvg_get_backend() != kvg_backend_cpu)
+    {
+        kvg_effect_error error;
+        if (kvg_create_shader(grid_source, &g->grid, &error) != kvg_ok)
+        {
+            fprintf(stderr, "neon: the grid's shader: %d:%d: %s (lines instead)\n", error.line, error.column, error.message);
+            g->grid = NULL;
+            g->grid_failed = 1;
+        }
+    }
+    if (g->grid != NULL)
+    {
+        const float lines[16] = {
+            GRID_STEP, 4.0f, 1.1f, 1.5f,
+            0.2f, 0.28f, 0.66f, 0.5f,
+            0.3f, 0.42f, 0.9f, 0.7f,
+            GAME_ARENA_W, GAME_ARENA_H, 0.0f, 0.0f,
+        };
+        kvg_set_stroke(&(kvg_stroke){ .width = 0.0f });
+        kvg_set_fill(kvg_fill_non_zero);
+        kvg_set_fill_shading(&(kvg_shading){ .shader = g->grid, .params = lines, .params_n = 16u });
+        // (room for the edges' lines' outer halves)
+        kvg_draw_rect(-4.0f * px, -4.0f * px, GAME_ARENA_W + 8.0f * px, GAME_ARENA_H + 8.0f * px);
+    }
+    else draw_grid_lines(px);
     kvg_pop_scope();
     if (g->warp != NULL) kvg_pop_layer();
 }

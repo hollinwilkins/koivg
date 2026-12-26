@@ -2699,6 +2699,49 @@ void test_layer_effect_params(void)
     kvg_delete_effect(effect);
 }
 
+// A shader (a paint of the program's own): its parameters by use, its point
+// in the shading's space (scaled 2: half the user's), and the point's change
+// a pixel over (dx, dy). A path and a fast path rect, each its own colors.
+void test_shading(void)
+{
+    static const char * const source =
+        "koi_f32_4 kvg_shading_color(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
+        "{\n"
+        "    if (p.x < koi_hook_load(params, at + 4)) return koi_f32_4_make(dx.x, dy.y, dx.y + dy.x, 1.0f);\n"
+        "    return koi_hook_load_f32_4(params, at / 4);\n"
+        "}\n";
+    kvg_shader * shader = NULL;
+    kvg_effect_error error;
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_shader(source, &shader, &error), error.message);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    no_stroke();
+    kvg_transform twice = KVG_IDENTITY;
+    kvg_transform_scale(&twice, 2.0f, 2.0f);
+    // blue past x 40 (p.x 20); green past x 140
+    static const float blue[5] = { 0.0f, 0.0f, 1.0f, 1.0f, 20.0f };
+    static const float green[5] = { 0.0f, 1.0f, 0.0f, 1.0f, 70.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_shading(&(kvg_shading){ .shader = shader, .transform = &twice, .params = blue, .params_n = 5u }));
+    rect_path(20.0f, 20.0f, 60.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_shading(&(kvg_shading){ .shader = shader, .transform = &twice, .params = green, .params_n = 5u }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(120.0f, 20.0f, 40.0f, 40.0f));
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    check_pixel(pixels, 30, 40, 0.5f, 0.5f, 0.0f, 1.0f);
+    check_pixel(pixels, 50, 40, 0.0f, 0.0f, 1.0f, 1.0f);
+    check_pixel(pixels, 70, 40, 0.0f, 0.0f, 0.0f, 0.0f);
+    check_pixel(pixels, 130, 40, 0.5f, 0.5f, 0.0f, 1.0f);
+    check_pixel(pixels, 150, 40, 0.0f, 1.0f, 0.0f, 1.0f);
+    free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    kvg_delete_shader(shader);
+
+    shader = NULL;
+    TEST_ASSERT_EQUAL(kvg_error, kvg_create_shader("koi_f32_4 kvg_shading_color(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n{\n    return nope;\n}\n", &shader, &error));
+    TEST_ASSERT_NULL(shader);
+    TEST_ASSERT_EQUAL_INT(3, error.line);
+}
+
 // a layer filtered by filters, one rect of color in it
 static void filtered_rect(const kvg_filter * const filters, const kvg_size n, const float x, const kvg_color color)
 {
@@ -3868,6 +3911,7 @@ int main(void)
         RUN_TEST(test_layer_filter_with_texture);
     RUN_TEST(test_layer_effect);
     RUN_TEST(test_layer_effect_params);
+    RUN_TEST(test_shading);
         RUN_TEST(test_layer_color_filters);
         RUN_TEST(test_layer_filter_steps);
         RUN_TEST(test_layer_filter_morphology);
