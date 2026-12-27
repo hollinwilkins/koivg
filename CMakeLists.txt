@@ -100,6 +100,11 @@ if (KOIVG_INCLUDE_ALL_EXAMPLES)
   add_subdirectory("examples/solar")
 endif()
 
+# a galaxy's strategy map (examples/galaxy)
+if (KOIVG_INCLUDE_ALL_EXAMPLES)
+  add_subdirectory("examples/galaxy")
+endif()
+
 # kui hosted in raylib (integrations/raylib: kui_raylib.h, and kui-raylib)
 option(KOIVG_RAYLIB "Build kui's raylib host and its example (fetches raylib)" ON)
 if (KOIVG_RAYLIB AND KOIVG_INCLUDE_ALL_EXAMPLES AND NOT EMSCRIPTEN)
