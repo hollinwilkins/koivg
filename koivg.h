@@ -16987,19 +16987,6 @@ static kvg__bbox kvg__bbox_onto_target(const kvg_api * const api, const kvg_enco
     };
 }
 
-// the record whose data starts at offset (records' data runs in order)
-static kvg_u32 kvg__scene_record_at(const kvg__brush_record * const records, const kvg_size n, const kvg_u32 offset)
-{
-    kvg_size lo = 0, hi = n;
-    while (lo + 1u < hi)
-    {
-        const kvg_size mid = (lo + hi) / 2u;
-        if (records[mid].data_offset <= offset) lo = mid;
-        else hi = mid;
-    }
-    return (kvg_u32)lo;
-}
-
 // the scene's draws appended to e, its space mapped by to_target
 static kvg_result kvg__encoder_append_scene(
     kvg_api * const api,
@@ -17012,82 +16999,54 @@ static kvg_result kvg__encoder_append_scene(
     kvg_transform to_scene = *to_target;
     kvg_transform_inverse(&to_scene);
 
-    // brushes again, gradients expanded again: each record's new data offset
+    // brushes: their data and records as they are, each record's data
+    // moved by brush_base (a brush's paint word too), gradients expanded again
     const kvg__brush_record * const records = (const kvg__brush_record *)kvg__scene_items(scene, kvg__scene_brush_records);
-    const koi_u32_4 * const data = (const koi_u32_4 *)kvg__scene_items(scene, kvg__scene_brush_data);
     const kvg__encoder_gradient * const gradients = (const kvg__encoder_gradient *)kvg__scene_items(scene, kvg__scene_gradients);
     const kvg_color_stop * const stops = (const kvg_color_stop *)kvg__scene_items(scene, kvg__scene_stops);
-    const kvg_size records_n = scene->brush_records.len;
-    kvg_u32 * const offsets = records_n > 0u ? (kvg_u32 *)mems_allocator_alloc(&api->frame_allocator, MEMS_ALIGNOF(kvg_u32), records_n * sizeof(kvg_u32)) : KVG_NULL;
-    if (records_n > 0u && offsets == KVG_NULL) return kvg_alloc;
-    kvg_size g = 0;
-    for (kvg_size r = 0; r < records_n; r++)
+    const kvg_u32 brush_base = (kvg_u32)e->brush_data.len;
+    const kvg_u32 records_base = (kvg_u32)e->brush_records.len;
+    if (scene->brush_records.len > 0u)
     {
-        const kvg_size first = records[r].data_offset;
-        const kvg_size last = r + 1u < records_n ? records[r + 1u].data_offset : scene->brush_data.len;
-        const kvg_size n = last - first;
-        koi_u32_4 * const words = (koi_u32_4 *)mems_allocator_alloc(&api->frame_allocator, 16u, (n > 0u ? n : 1u) * sizeof(koi_u32_4));
-        if (words == KVG_NULL) return kvg_alloc;
-        KVG_MEMCPY(words, data + first, n * sizeof(koi_u32_4));
-        while (g < scene->gradients.len && gradients[g].record < r) g++;
-        const kvg_bool gradient = g < scene->gradients.len && gradients[g].record == r;
-        kvg_stops gradient_stops = {0};
-        kvg__gradient_ramp ramp = {0};
-        if (gradient)
+        if (brush_base + scene->brush_data.len > KVG__MAX_BRUSH_WORDS) return kvg_alloc;
+        if (!kvg__brush_data_append_items_alloc(&e->brush_data, &e->allocator, scene->brush_data.len, (const koi_u32_4 *)kvg__scene_items(scene, kvg__scene_brush_data))) return kvg_alloc;
+        kvg__brush_records_segment_iter runs;
+        if (!kvg__brush_records_append_runs_alloc(&e->brush_records, &e->allocator, scene->brush_records.len, &runs)) return kvg_alloc;
+        const kvg__brush_record * from = records;
+        kvg_size len;
+        kvg__brush_record * to;
+        while (kvg__brush_records_segment_iter_next(&runs, &len, &to))
         {
-            gradient_stops = gradients[g].stops;
-            gradient_stops.stops = (kvg_color_stop *)(stops + gradients[g].first);
-            KVG_TRY(kvg__gradient_cache_expand(&api->gradients, gradient_stops, &ramp));
-            const kvg_extend extend = words[0].x >> 30u;
-            words[0].x = kvg__gradient_width_extend(&ramp, extend);
-            words[0].y = ramp.byte_index / api->gradients.texel_bytes;
+            for (kvg_size i = 0; i < len; i++)
+            {
+                to[i] = from[i];
+                to[i].data_offset += brush_base;
+            }
+            from += len;
         }
-        kvg_u32 index;
-        kvg__brush_record * record;
-        KVG_TRY(kvg__encoder_push_brush(e, records[r].kind, words, n * sizeof(koi_u32_4), &index, &record));
-        record->is_hdr = records[r].is_hdr;
-        record->is_opaque = records[r].is_opaque;
-        record->texture = records[r].texture;
-        offsets[r] = record->data_offset;
-        if (gradient) KVG_TRY(kvg__encoder_keep_gradient(e, index, &gradient_stops));
+    }
+    for (kvg_size g = 0; g < scene->gradients.len; g++)
+    {
+        kvg_stops gradient_stops = gradients[g].stops;
+        gradient_stops.stops = (kvg_color_stop *)(stops + gradients[g].first);
+        kvg__gradient_ramp ramp = {0};
+        KVG_TRY(kvg__gradient_cache_expand(&api->gradients, gradient_stops, &ramp));
+        koi_u32_4 * const word = kvg__brush_data_get(&e->brush_data, brush_base + records[gradients[g].record].data_offset);
+        const kvg_extend extend = word->x >> 30u;
+        word->x = kvg__gradient_width_extend(&ramp, extend);
+        word->y = ramp.byte_index / api->gradients.texel_bytes;
+        KVG_TRY(kvg__encoder_keep_gradient(e, records_base + gradients[g].record, &gradient_stops));
     }
 
     // paths, coverage and styles as they are; transforms onto the target
     {
-        const kvg__path_tag * const items = (const kvg__path_tag *)kvg__scene_items(scene, kvg__scene_path_tags);
-        for (kvg_size i = 0; i < scene->path_tags.len; i++)
+        if (!kvg__path_tags_append_items_alloc(&e->path_tags, &e->allocator, scene->path_tags.len, (const kvg__path_tag *)kvg__scene_items(scene, kvg__scene_path_tags)) ||
+            !kvg__points_append_items_alloc(&e->points, &e->allocator, scene->points.len, (const kvg_point *)kvg__scene_items(scene, kvg__scene_points)) ||
+            !kvg__coverage_tags_append_items_alloc(&e->coverage_tags, &e->allocator, scene->coverage_tags.len, (const kvg__coverage_tag *)kvg__scene_items(scene, kvg__scene_coverage_tags)) ||
+            !kvg__styles_append_items_alloc(&e->fill_styles, &e->allocator, scene->fill_styles.len, (const kvg__style *)kvg__scene_items(scene, kvg__scene_fill_styles)) ||
+            !kvg__styles_append_items_alloc(&e->stroke_styles, &e->allocator, scene->stroke_styles.len, (const kvg__style *)kvg__scene_items(scene, kvg__scene_stroke_styles)))
         {
-            kvg__path_tag * const t = kvg__path_tags_append_alloc(&e->path_tags, &e->allocator);
-            if (t == KVG_NULL) return kvg_alloc;
-            *t = items[i];
-        }
-        const kvg_point * const points = (const kvg_point *)kvg__scene_items(scene, kvg__scene_points);
-        for (kvg_size i = 0; i < scene->points.len; i++)
-        {
-            kvg_point * const p = kvg__points_append_alloc(&e->points, &e->allocator);
-            if (p == KVG_NULL) return kvg_alloc;
-            *p = points[i];
-        }
-        const kvg__coverage_tag * const coverage = (const kvg__coverage_tag *)kvg__scene_items(scene, kvg__scene_coverage_tags);
-        for (kvg_size i = 0; i < scene->coverage_tags.len; i++)
-        {
-            kvg__coverage_tag * const c = kvg__coverage_tags_append_alloc(&e->coverage_tags, &e->allocator);
-            if (c == KVG_NULL) return kvg_alloc;
-            *c = coverage[i];
-        }
-        const kvg__style * const fills = (const kvg__style *)kvg__scene_items(scene, kvg__scene_fill_styles);
-        for (kvg_size i = 0; i < scene->fill_styles.len; i++)
-        {
-            kvg__style * const st = kvg__styles_append_alloc(&e->fill_styles, &e->allocator);
-            if (st == KVG_NULL) return kvg_alloc;
-            *st = fills[i];
-        }
-        const kvg__style * const strokes = (const kvg__style *)kvg__scene_items(scene, kvg__scene_stroke_styles);
-        for (kvg_size i = 0; i < scene->stroke_styles.len; i++)
-        {
-            kvg__style * const st = kvg__styles_append_alloc(&e->stroke_styles, &e->allocator);
-            if (st == KVG_NULL) return kvg_alloc;
-            *st = strokes[i];
+            return kvg_alloc;
         }
         // (each with the projection it's appended under, as a draw's)
         const kvg__projection projection = kvg__encoder_projection(e);
@@ -17096,7 +17055,37 @@ static kvg_result kvg__encoder_append_scene(
         kvg__encoder_projections * const projected = projecting || e->projected != KVG_NULL ? kvg__encoder_projections_of(e) : KVG_NULL;
         if ((projecting || e->projected != KVG_NULL) && projected == KVG_NULL) return kvg_alloc;
         const kvg_transform * const transforms = (const kvg_transform *)kvg__scene_items(scene, kvg__scene_transforms);
-        for (kvg_size i = 0; i < scene->transforms.len; i++)
+        const kvg_transform * const brush_transforms = (const kvg_transform *)kvg__scene_items(scene, kvg__scene_brush_transforms);
+        if (projected == KVG_NULL)
+        {
+            // (no projections to keep beside them: written in runs)
+            kvg__transforms_segment_iter runs;
+            kvg_size len;
+            kvg_transform * to;
+            if (!kvg__transforms_append_runs_alloc(&e->transforms, &e->allocator, scene->transforms.len, &runs)) return kvg_alloc;
+            const kvg_transform * from = transforms;
+            while (kvg__transforms_segment_iter_next(&runs, &len, &to))
+            {
+                for (kvg_size i = 0; i < len; i++)
+                {
+                    to[i] = *to_target;
+                    kvg_transform_mul(&to[i], &from[i]);
+                }
+                from += len;
+            }
+            if (!kvg__transforms_append_runs_alloc(&e->brush_transforms, &e->allocator, scene->brush_transforms.len, &runs)) return kvg_alloc;
+            from = brush_transforms;
+            while (kvg__transforms_segment_iter_next(&runs, &len, &to))
+            {
+                for (kvg_size i = 0; i < len; i++)
+                {
+                    to[i] = from[i];
+                    kvg_transform_mul(&to[i], &to_scene);
+                }
+                from += len;
+            }
+        }
+        for (kvg_size i = 0; projected != KVG_NULL && i < scene->transforms.len; i++)
         {
             if (projected != KVG_NULL && (projecting || projected->transforms.len > 0u))
             {
@@ -17110,8 +17099,7 @@ static kvg_result kvg__encoder_append_scene(
             *t = *to_target;
             kvg_transform_mul(t, &transforms[i]);
         }
-        const kvg_transform * const brush_transforms = (const kvg_transform *)kvg__scene_items(scene, kvg__scene_brush_transforms);
-        for (kvg_size i = 0; i < scene->brush_transforms.len; i++)
+        for (kvg_size i = 0; projected != KVG_NULL && i < scene->brush_transforms.len; i++)
         {
             if (projected != KVG_NULL && (projecting || projected->brushes.len > 0u))
             {
@@ -17127,25 +17115,30 @@ static kvg_result kvg__encoder_append_scene(
         }
     }
 
-    // draw tags on e's target; paint words' brush offsets and layer begins
+    // draw tags on e's target; paint words as they are, then brush offsets
+    // and layer begins moved
     {
         const kvg__draw_tag * const tags = (const kvg__draw_tag *)kvg__scene_items(scene, kvg__scene_draw_tags);
-        const kvg_u32 * const words = (const kvg_u32 *)kvg__scene_items(scene, kvg__scene_draw_paints);
+        const kvg_size paints_base = e->draw_paints.len;
+        if (!kvg__draw_paints_append_items_alloc(&e->draw_paints, &e->allocator, scene->draw_paints.len, (const kvg_u32 *)kvg__scene_items(scene, kvg__scene_draw_paints))) return kvg_alloc;
+        kvg__draw_tags_segment_iter runs;
+        if (!kvg__draw_tags_append_runs_alloc(&e->draw_tags, &e->allocator, scene->draw_tags.len, &runs)) return kvg_alloc;
+        const kvg__draw_tag * from = tags;
+        kvg_size len;
+        kvg__draw_tag * to;
+        while (kvg__draw_tags_segment_iter_next(&runs, &len, &to))
+        {
+            for (kvg_size i = 0; i < len; i++) to[i] = (from[i] & ~(kvg__draw_tag)kvg__draw_tag_target_bits) | e->target;
+            from += len;
+        }
         kvg_size w = 0;
         for (kvg_size i = 0; i < scene->draw_tags.len; i++)
         {
-            kvg__draw_tag * const tag = kvg__draw_tags_append_alloc(&e->draw_tags, &e->allocator);
-            if (tag == KVG_NULL) return kvg_alloc;
-            *tag = (tags[i] & ~(kvg__draw_tag)kvg__draw_tag_target_bits) | e->target;
             const kvg_u32 paint_n = kvg__draw_tag_paint_size(tags[i]);
-            for (kvg_u32 k = 0; k < paint_n; k++)
+            if (paint_n > 0u)
             {
-                kvg_u32 word = words[w + k];
-                if (k == 0u && kvg__draw_tag_is_brush(tags[i])) word = offsets[kvg__scene_record_at(records, records_n, word)];
-                else if (k == 0u && (tags[i] & kvg__draw_tag_kind_mask) == kvg__draw_tag_end_layer) word += draws;
-                kvg_u32 * const out = kvg__draw_paints_append_alloc(&e->draw_paints, &e->allocator);
-                if (out == KVG_NULL) return kvg_alloc;
-                *out = word;
+                if (kvg__draw_tag_is_brush(tags[i])) *kvg__draw_paints_get(&e->draw_paints, paints_base + w) += brush_base;
+                else if ((tags[i] & kvg__draw_tag_kind_mask) == kvg__draw_tag_end_layer) *kvg__draw_paints_get(&e->draw_paints, paints_base + w) += draws;
             }
             w += paint_n;
         }
