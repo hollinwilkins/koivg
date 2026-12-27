@@ -16078,6 +16078,26 @@ KVG_EXPORT kvg_result kvg_set_layer_filters(const kvg_filter * const filters, co
     return kvg_ok;
 }
 
+// A filtered slice drawn back over its rect: in the target's pixels, its
+// brush the slice's pixels, under no projection (the scope's would map
+// both as if they were on its plane).
+static kvg_result kvg__api_push_slice(kvg_api * const api, kvg_encoder * const encoder, const kvg_bounds rect, const kvg_brush brush)
+{
+    koi_u32_4 record[KVG__ANALYTIC_HEADER + 1u];
+    kvg__analytic_header(record, &rect, &(kvg_transform)KVG_IDENTITY, kvg__coverage_tag_rectangle);
+    record[KVG__ANALYTIC_HEADER] = kvg__f32_4_bits(rect.min.x, rect.min.y, rect.max.x, rect.max.y);
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    const kvg_projection * const projection = scope->projection;
+    scope->projection = KVG_NULL;
+    const kvg_result result = kvg__encoder_push_analytic(
+        encoder, kvg__coverage_tag_rectangle, record, KVG__ANALYTIC_HEADER + 1u,
+        brush, &(kvg_transform)KVG_IDENTITY, kvg_mix_normal, 1.0f, kvg_false
+    );
+    scope->projection = projection;
+    KVG_TRY_GUARD(api, result);
+    return kvg_ok;
+}
+
 // A filtered layer's contents ended: what it covers once filtered, and
 // the draw of its slice back into the encoder it was pushed in (inside the
 // layer's begin, so it gets the layer's blend).
@@ -16140,14 +16160,7 @@ static kvg_result kvg__api_end_filter(kvg_api * const api, kvg__filter_layer * c
         ));
     }
     const kvg_bounds rect = { { (float)f->x0, (float)f->y0 }, { (float)f->x1, (float)f->y1 } };
-    koi_u32_4 record[KVG__ANALYTIC_HEADER + 1u];
-    kvg__analytic_header(record, &rect, &(kvg_transform)KVG_IDENTITY, kvg__coverage_tag_rectangle);
-    record[KVG__ANALYTIC_HEADER] = kvg__f32_4_bits(rect.min.x, rect.min.y, rect.max.x, rect.max.y);
-    KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
-        &api->encoder, kvg__coverage_tag_rectangle, record, KVG__ANALYTIC_HEADER + 1u,
-        brush, &(kvg_transform)KVG_IDENTITY, kvg_mix_normal, 1.0f, kvg_false
-    ));
-    return kvg_ok;
+    return kvg__api_push_slice(api, &api->encoder, rect, brush);
 }
 
 KVG_EXPORT kvg_result kvg_set_layer_backdrop_filter(const kvg_filter * const filter)
@@ -16307,13 +16320,7 @@ KVG_EXPORT kvg_result kvg_set_layer_backdrop_filters(const kvg_filter * const fi
             &brush
         ));
     }
-    kvg__analytic_header(record, &region, &(kvg_transform)KVG_IDENTITY, kvg__coverage_tag_rectangle);
-    record[KVG__ANALYTIC_HEADER] = kvg__f32_4_bits(region.min.x, region.min.y, region.max.x, region.max.y);
-    KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
-        encoder, kvg__coverage_tag_rectangle, record, KVG__ANALYTIC_HEADER + 1u,
-        brush, &(kvg_transform)KVG_IDENTITY, kvg_mix_normal, 1.0f, kvg_false
-    ));
-    return kvg_ok;
+    return kvg__api_push_slice(api, encoder, region, brush);
 }
 
 KVG_EXPORT kvg_result kvg_set_luma(const float r, const float g, const float b)

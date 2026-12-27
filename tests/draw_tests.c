@@ -3908,6 +3908,48 @@ void test_perspective(void)
     free(pixels);
 }
 
+// Filtered layers in perspective: a blurred layer's contents on the plane,
+// its slice drawn back where they are (in the target's pixels, not through
+// the plane again); a backdrop's, pushed in a projected scope, over what's
+// under it where it is.
+void test_layer_filter_projected(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    no_stroke();
+    // under it, in pixels: a green square
+    fill_with(rgba(0.0f, 1.0f, 0.0f, 1.0f));
+    rect_path(240.0f, 150.0f, 290.0f, 190.0f);
+    const kvg_projection plane = plane_projection(0.6f, 0.25f, 500.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_projection(&plane));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 0.5f }));
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    rect_path(40.0f, 40.0f, 140.0f, 120.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_backdrop_filter(&(kvg_filter){ .kind = kvg_filter_blur, .amount = 0.5f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const seen = read_target();
+    // the plane's rect: its middle red, past its sides nothing
+    const float at[3][2] = { { 90.0f, 80.0f }, { 20.0f, 80.0f }, { 90.0f, 150.0f } };
+    for (int i = 0; i < 3; i++)
+    {
+        float x = at[i][0], y = at[i][1];
+        TEST_ASSERT_TRUE(kvg_projection_apply(&plane, &x, &y));
+        if (i == 0) check_pixel(seen, (int)x, (int)y, 1.0f, 0.0f, 0.0f, 1.0f);
+        else check_pixel(seen, (int)x, (int)y, 0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    // the green square where it was drawn
+    check_pixel(seen, 265, 170, 0.0f, 1.0f, 0.0f, 1.0f);
+    check_pixel(seen, 225, 170, 0.0f, 0.0f, 0.0f, 0.0f);
+    free(seen);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
 static void run_coarse_tests(void)
 {
     RUN_TEST(test_layer_color_filters);
@@ -3995,6 +4037,7 @@ int main(void)
     RUN_TEST(test_layer_effect_params);
     RUN_TEST(test_shading);
     RUN_TEST(test_coverage_shader);
+    RUN_TEST(test_layer_filter_projected);
         RUN_TEST(test_layer_color_filters);
         RUN_TEST(test_layer_filter_steps);
         RUN_TEST(test_layer_filter_morphology);
