@@ -577,11 +577,44 @@ static void scene_paris(const float t)
     tiger_draw(&paris_doc, 0.0f, 0.0f, HARNESS_SIZE, 0.0f, kvg_false);
 }
 
+// an SVG recorded once as a scene (in its own units), drawn filling the
+// target each frame
+static void svg_scene_draw(svg_doc * const doc, kvg_scene ** const scene)
+{
+    if (!tiger_load(doc)) return;
+    if (*scene == KVG_NULL)
+    {
+        if (kvg_begin_scene() != kvg_ok) return;
+        tiger_draw(doc, 0.0f, 0.0f, doc->size, 0.0f, kvg_false);
+        if (kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, scene) != kvg_ok) return;
+    }
+    kvg_push_scope();
+    kvg_scale_uniform(HARNESS_SIZE / doc->size);
+    kvg_draw_scene(*scene);
+    kvg_pop_scope();
+}
+
+static kvg_scene * tiger_once, * paris_once;
+
+static void scene_tiger_scene(const float t)
+{
+    (void)t;
+    svg_scene_draw(&tiger_doc, &tiger_once);
+}
+
+static void scene_paris_scene(const float t)
+{
+    (void)t;
+    svg_scene_draw(&paris_doc, &paris_once);
+}
+
 const harness_scene harness_tiger_scenes[] = {
     { "tiger", "the Ghostscript tiger (--svg), filling the target", scene_tiger },
     { "tigers", "sixteen tigers, turning", scene_tigers },
     { "tiger-layer", "the tiger in a layer (all of it coarse)", scene_tiger_layer },
     { "tiger-winds", "the tiger's fills as cached wind shapes", scene_tiger_winds },
     { "paris", "Paris 30k, filling the target", scene_paris },
+    { "tiger-scene", "the tiger recorded once as a scene, drawn filling the target", scene_tiger_scene },
+    { "paris-scene", "Paris 30k recorded once as a scene, drawn filling the target", scene_paris_scene },
 };
 const int harness_tiger_scenes_n = (int)(sizeof(harness_tiger_scenes) / sizeof(harness_tiger_scenes[0]));
