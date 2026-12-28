@@ -15,10 +15,10 @@
 // frames (90), then the window's frame written as a PNG, and out. The
 // backend: --backend, else KOI_BACKEND, else Metal on macOS, WebGPU
 // elsewhere. kui's clipboard is its own (GLFW's is the main thread's).
-// --edit: in the editor (kuiedit.h), the app's canvas beside its code: a
-// click on the canvas selects what made it, the code's cursor what's around
-// it (the code read only, for now; the file can be changed in another
-// editor: saved, it's taken in, as is a change to a .jsx it imports). --select: what's at a point of the
+// --edit: in the editor (kuiedit.h): a click selects what made it (outlined,
+// its place in the file printed as file:line:col-line:col); the code's
+// edited in another editor (saved, it's taken in, as is a change to a .jsx
+// it imports). --select: what's at a point of the
 // canvas (in points) selected halfway to the shot (for --shot).
 
 #define KOIVG_IMPLEMENTATION
@@ -67,10 +67,6 @@
 
 #ifndef KUIAPP_FONT
 #   define KUIAPP_FONT "tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf"
-#endif
-// (--edit's code)
-#ifndef KUIAPP_MONO_FONT
-#   define KUIAPP_MONO_FONT "tests/assets/fonts/IBM_Plex_Mono/IBMPlexMono-Regular.ttf"
 #endif
 
 #define KUIAPP_MAX 16
@@ -258,26 +254,17 @@ static kvg_bool add_font(const char * const path)
 
 /* ---- --edit: the editor ---- */
 
+// The document's canvas fills the window; the code is edited elsewhere (the
+// host's editor: another app, saved files are taken in). A click selects
+// what made it, outlined, and its place in the file is printed
+// (file:line:col-line:col) for an editor to go to.
 typedef struct editor
 {
-    // the editor's own kui (the code view beside the canvas's place), and
-    // the document's (the canvas)
-    kui * ui;
     kui * doc_ui;
-    kui_el canvas, code;
     kuiedit_doc * doc;
-    // where the canvas is (as last laid out), and the code's selection as
-    // last seen (codepoints)
-    layz_bounds canvas_at;
-    kvg_u32 anchor, caret;
     // its files when last looked at (kuiedit_doc_file's order; 0: not yet)
     long long seen[64];
 } editor;
-
-static const char editor_css[] =
-    "#editor { flex-direction: row; width: 100%; height: 100%; }\n"
-    "#canvas { flex-grow: 1; height: 100%; }\n"
-    "#code { width: 45%; height: 100%; font-family: 'IBM Plex Mono'; font-size: 12px; padding: 8px; background-color: #f4f4f4; }\n";
 
 static kvg_bool editor_init(editor * const e, kui * const doc_ui, const char * const path)
 {
@@ -292,7 +279,7 @@ static kvg_bool editor_init(editor * const e, kui * const doc_ui, const char * c
     const kuiedit_doc_options o = { .name = path, .text = text, .len = n, .ui = doc_ui };
     const kuiedit_result r = kuiedit_doc_init(&e->doc, &o);
     free(text);
-    if (r != kuiedit_ok || kui_init(&e->ui, NULL) != kui_ok || kui_add_rules(e->ui, editor_css) != kui_ok) return kvg_false;
+    if (r != kuiedit_ok) return kvg_false;
     if (kuiedit_doc_error(e->doc) != NULL) fprintf(stderr, "kuiapp: %s\n", kuiedit_doc_error(e->doc));
     return kvg_true;
 }
@@ -300,7 +287,6 @@ static kvg_bool editor_init(editor * const e, kui * const doc_ui, const char * c
 static void editor_deinit(editor * const e)
 {
     kuiedit_doc_deinit(e->doc);
-    kui_deinit(e->ui);
 }
 
 // files changed outside (another editor saved): the document's own text
@@ -331,64 +317,40 @@ static void editor_watch(editor * const e)
     if ((own || imports) && kuiedit_doc_error(e->doc) != NULL) fprintf(stderr, "kuiapp: %s\n", kuiedit_doc_error(e->doc));
 }
 
-// the code's selection on the selected node (its bytes as codepoints)
-static void editor_show_selection(editor * const e)
+// where the selection is in its file: file:line:col-line:col (1-based,
+// columns in codepoints)
+static void editor_print_selection(editor * const e)
 {
     size_t s, t;
     if (!kuiedit_selection_range(e->doc, &s, &t)) return;
     const ropez_rope text = kuiedit_doc_text(e->doc);
-    e->anchor = (kvg_u32)ropez_convert(text, s, ropez_metric_bytes, ropez_metric_codepoints);
-    e->caret = (kvg_u32)ropez_convert(text, t, ropez_metric_bytes, ropez_metric_codepoints);
-    kui_focus(e->ui, e->code);
-    kui_select(e->ui, e->code, e->anchor, e->caret);
+    const size_t l0 = ropez_line_of(text, s), l1 = ropez_line_of(text, t);
+    const size_t c0 = ropez_convert(text, s, ropez_metric_bytes, ropez_metric_codepoints) -
+        ropez_convert(text, ropez_line_start(text, l0), ropez_metric_bytes, ropez_metric_codepoints);
+    const size_t c1 = ropez_convert(text, t, ropez_metric_bytes, ropez_metric_codepoints) -
+        ropez_convert(text, ropez_line_start(text, l1), ropez_metric_bytes, ropez_metric_codepoints);
+    printf("%s:%zu:%zu-%zu:%zu\n", kuiedit_doc_file(e->doc, 0), l0 + 1u, c0 + 1u, l1 + 1u, c1 + 1u);
+    fflush(stdout);
 }
 
-// (press: where the frame's first left press was, if it had one)
+static void editor_select(editor * const e, const float x, const float y)
+{
+    if (kuiedit_select_at(e->doc, x, y)) editor_print_selection(e);
+}
+
+// (press: where the frame's first left press was, if it had one; the
+// document gets only the pointer: the editor's clicks select)
 static void editor_frame(editor * const e, const layz_input * const in, const layz_point * const press, const float dt, const float width, const float height)
 {
     editor_watch(e);
-    // the document, at the canvas's size, given only the pointer (the
-    // editor's clicks select)
-    const layz_point at = e->canvas_at.min;
-    float cw = e->canvas_at.max.x - at.x, ch = e->canvas_at.max.y - at.y;
-    if (!(cw > 0.0f) || !(ch > 0.0f)) cw = width * 0.55f, ch = height;
-    const layz_input doc_in = { .mouse = { in->mouse.x - at.x, in->mouse.y - at.y } };
+    const layz_input doc_in = { .mouse = in->mouse };
     if (kuiedit_doc_frame(e->doc) != kuiedit_ok && kuijs_last_error(kuiedit_doc_js(e->doc)) != NULL)
     {
         static int told;
         if (!told++) fprintf(stderr, "kuiapp: %s\n", kuijs_last_error(kuiedit_doc_js(e->doc)));
     }
-    kui_update(e->doc_ui, &doc_in, dt, cw, ch);
-
-    // the editor: the canvas's place, and the code
-    kui_begin(e->ui, 0u);
-    kui_set_id(e->ui, kui_open(e->ui, "box", "editor", NULL), "editor");
-    e->canvas = kui_leaf(e->ui, "box", "canvas", NULL);
-    kui_set_id(e->ui, e->canvas, "canvas");
-    e->code = kui_leaf(e->ui, "textarea", "code", NULL);
-    kui_set_id(e->ui, e->code, "code");
-    // (its text the document's, every frame: read only)
-    kui_set_value(e->ui, e->code, kuiedit_doc_source(e->doc));
-    kui_close(e->ui);
-    kui_end(e->ui);
-    kui_update(e->ui, in, dt, width, height);
-    e->canvas_at = kui_bounds(e->ui, e->canvas);
-
-    // a click on the canvas: what made it, shown in the code
-    const layz_bounds c = e->canvas_at;
-    if (press != NULL && press->x >= c.min.x && press->x < c.max.x && press->y >= c.min.y && press->y < c.max.y)
-    {
-        if (kuiedit_select_at(e->doc, press->x - c.min.x, press->y - c.min.y)) editor_show_selection(e);
-        return;
-    }
-    // the code's cursor moved: what's around it
-    kvg_u32 anchor, caret;
-    kui_selection(e->ui, e->code, &anchor, &caret);
-    if (anchor != e->anchor || caret != e->caret)
-    {
-        e->anchor = anchor, e->caret = caret;
-        kuiedit_select_offset(e->doc, ropez_convert(kuiedit_doc_text(e->doc), caret, ropez_metric_codepoints, ropez_metric_bytes));
-    }
+    kui_update(e->doc_ui, &doc_in, dt, width, height);
+    if (press != NULL) editor_select(e, press->x, press->y);
 }
 
 static void outline(const layz_bounds b, const float w, const kvg_color color)
@@ -403,11 +365,6 @@ static void outline(const layz_bounds b, const float w, const kvg_color color)
 
 static void editor_draw(editor * const e)
 {
-    kui_draw(e->ui);
-    const layz_bounds c = e->canvas_at;
-    kvg_push_scope();
-    kvg_translate(c.min.x, c.min.y);
-    kvg_clip_rect(0.0f, 0.0f, c.max.x - c.min.x, c.max.y - c.min.y);
     kui_draw(e->doc_ui);
     // the selection: its repeat picked, and the others (a map's items)
     layz_bounds b[64];
@@ -416,8 +373,6 @@ static void editor_draw(editor * const e)
     {
         outline(b[i], i == 0 ? 2.0f : 1.0f, i == 0 ? (kvg_color){ .c = { 0.05f, 0.4f, 1.0f, 1.0f } } : (kvg_color){ .c = { 0.45f, 0.65f, 1.0f, 0.8f } });
     }
-    kvg_pop_clip();
-    kvg_pop_scope();
 }
 
 #ifdef __EMSCRIPTEN__
@@ -502,7 +457,6 @@ static void * render(void * const arg)
     kvg_set_api(api);
     if (!add_font(KUIAPP_FONT)) return NULL;
     for (int i = 0; i < a->fonts_n; i++) add_font(a->fonts[i]);
-    if (a->edit) add_font(KUIAPP_MONO_FONT);
     kvg_set_default_font_family("Open Sans");
 
     kui * ui = NULL;
@@ -582,14 +536,14 @@ static void * render(void * const arg)
         {
             editor_frame(&ed, &in, pressed ? &press : NULL, dt, (float)fw / scale_x, (float)fh / scale_y);
             // (once its layout's settled: halfway to the shot)
-            if (a->select && frame == a->frames / 2 && kuiedit_select_at(ed.doc, a->select_x, a->select_y)) editor_show_selection(&ed);
+            if (a->select && frame == a->frames / 2) editor_select(&ed, a->select_x, a->select_y);
         }
         else
         {
             if (kuijs_frame(js) != kuijs_ok && frame < 3) fprintf(stderr, "kuiapp: %s\n", kuijs_last_error(js));
             kui_update(ui, &in, dt, (float)fw / scale_x, (float)fh / scale_y);
         }
-        kvg_present_cursor(a->present, kui_cursor_name(kui_get_cursor(a->edit ? ed.ui : ui)));
+        kvg_present_cursor(a->present, kui_cursor_name(kui_get_cursor(ui)));
         const float sx = scale_x, sy = scale_y;
         if (fw > max_w) fw = max_w;
         if (fh > max_h) fh = max_h;

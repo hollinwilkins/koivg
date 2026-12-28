@@ -26,7 +26,7 @@
   args.push(app.indexOf('/') >= 0 ? app : '/apps/' + app);
   if (q.get('backend')) args.push('--backend', q.get('backend'));
   if (q.get('data')) { var d = q.get('data'); args.push('--data', d.indexOf('/') >= 0 ? d : '/apps/' + d + (d.endsWith('.json') ? '' : '.json')); }
-  // (&edit=1: in the editor, its canvas beside its code)
+  // (&edit=1: in the editor: a click selects what made it)
   if (q.get('edit')) args.push('--edit');
   var status = document.getElementById('status');
   var Module = {
