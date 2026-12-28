@@ -3088,6 +3088,184 @@ void test_scene_shaders(void)
     kvg_delete_shader(cover);
 }
 
+// a blend shader: the backdrop's channels moved one on (r to g, g to b, b
+// to r), times k (its parameter), whatever the source's color
+static const char * const blend_swap_source =
+    "koi_f32_4 kvg_blend_color(koi_f32_4 b, koi_f32_4 s, koi_f32_2 pixel, int at)\n"
+    "{\n"
+    "    float k = koi_hook_load(params, at);\n"
+    "    return koi_f32_4_make(b.z * k, b.x * k, b.y * k, 1.0f);\n"
+    "}\n";
+
+// a layer mixed by shader (k its parameter), with opacity and compose, a
+// rect in it
+static void blend_shader_layer(kvg_shader * const shader, const float k, const float opacity, const kvg_compose compose, const float x0, const float y0, const float x1, const float y1, const kvg_color color)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_blending(&(kvg_blending){ .shader = shader, .params = &k, .params_n = 1u }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_opacity(opacity));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_compose(compose));
+    fill_with(color);
+    rect_path(x0, y0, x1, y1);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+}
+
+// Blend shaders: layers mixed by the program's own code, each use its own
+// parameters, with the layer's opacity, shown by the backdrop's alpha (as a
+// mix), then composed by the layer's compose (src-in: nothing outside it
+// left). Then what isn't one: a call after the layer drew, outside a
+// layer, a paint shader.
+void test_blend_shader(void)
+{
+    kvg_shader * swap = NULL;
+    kvg_effect_error error;
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_blend_shader(blend_swap_source, &swap, &error), error.message);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    no_stroke();
+    const kvg_color green = rgba(0.0f, 1.0f, 0.0f, 1.0f);
+    const kvg_color blue = rgba(0.0f, 0.0f, 1.0f, 1.0f);
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    rect_path(0.0f, 0.0f, (float)target_w, 100.0f);
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 0.5f));
+    rect_path(110.0f, 110.0f, 170.0f, 170.0f);
+    blend_shader_layer(swap, 0.5f, 1.0f, kvg_compose_src_over, 10.0f, 20.0f, 50.0f, 60.0f, green);
+    blend_shader_layer(swap, 1.0f, 0.5f, kvg_compose_src_over, 60.0f, 20.0f, 100.0f, 60.0f, green);
+    blend_shader_layer(swap, 1.0f, 1.0f, kvg_compose_src_over, 130.0f, 130.0f, 150.0f, 150.0f, blue);
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    check_pixel(pixels, 30, 40, 0.0f, 0.5f, 0.0f, 1.0f);
+    check_pixel(pixels, 80, 40, 0.5f, 0.5f, 0.0f, 1.0f);
+    // (half the backdrop's alpha: half blue, half the mix's green)
+    check_pixel(pixels, 140, 140, 0.0f, 0.5f, 0.5f, 1.0f);
+    check_pixel(pixels, 120, 115, 0.5f, 0.0f, 0.0f, 0.5f);
+    check_pixel(pixels, 250, 50, 1.0f, 0.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 30, 150, 0.0f, 0.0f, 0.0f, 0.0f);
+    free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    rect_path(0.0f, 0.0f, (float)target_w, (float)target_h);
+    blend_shader_layer(swap, 1.0f, 1.0f, kvg_compose_src_in, 200.0f, 150.0f, 240.0f, 190.0f, blue);
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const composed = read_target();
+    check_pixel(composed, 220, 170, 0.0f, 1.0f, 0.0f, 1.0f);
+    check_pixel(composed, 30, 40, 0.0f, 0.0f, 0.0f, 0.0f);
+    check_pixel(composed, 300, 20, 0.0f, 0.0f, 0.0f, 0.0f);
+    free(composed);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+
+    // not blend shaders' layers
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    fill_with(green);
+    rect_path(10.0f, 20.0f, 50.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_error, kvg_set_layer_blending(&(kvg_blending){ .shader = swap }));
+    api->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_error, kvg_set_layer_blending(&(kvg_blending){ .shader = swap }));
+    api->last_error = kvg_ok;
+    kvg_shader * paint = NULL;
+    static const char * const paint_source =
+        "koi_f32_4 kvg_shading_color(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
+        "{\n"
+        "    return koi_f32_4_make(1.0f, 1.0f, 1.0f, 1.0f);\n"
+        "}\n";
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_shader(paint_source, &paint, &error), error.message);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_error, kvg_set_layer_blending(&(kvg_blending){ .shader = paint }));
+    api->last_error = kvg_ok;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    kvg_delete_shader(paint);
+    kvg_delete_shader(swap);
+}
+
+// a red rect and two blend shader layers over it, in their own space
+static void scene_blend_content(kvg_shader * const swap)
+{
+    no_stroke();
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    rect_path(0.0f, 0.0f, 140.0f, 100.0f);
+    blend_shader_layer(swap, 0.5f, 1.0f, kvg_compose_src_over, 10.0f, 20.0f, 60.0f, 70.0f, rgba(0.0f, 1.0f, 0.0f, 1.0f));
+    blend_shader_layer(swap, 1.0f, 0.5f, kvg_compose_src_over, 70.0f, 20.0f, 130.0f, 90.0f, rgba(0.0f, 1.0f, 0.0f, 1.0f));
+}
+
+// Blend shaders in scenes: drawn directly, then as a scene (its layers'
+// words pointing at the frame's list and parameters wherever it's drawn):
+// in two places, on a plane, and inside another scene.
+void test_scene_blend_shaders(void)
+{
+    kvg_shader * swap = NULL;
+    kvg_effect_error error;
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_blend_shader(blend_swap_source, &swap, &error), error.message);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    const kvg_projection plane = plane_projection(0.5f, 0.3f, 500.0f);
+    kvg_scene * scene = NULL;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_scene());
+    scene_blend_content(swap);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_scene_alloc(NULL, &mems_system_allocator, &scene));
+    for (int pass = 0; pass < 2; pass++)
+    {
+        float * direct = NULL;
+        for (int way = 0; way < 2; way++)
+        {
+            for (int i = pass == 0 ? 0 : 2; i < (pass == 0 ? 2 : 3); i++)
+            {
+                TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+                scene_shaders_place(i, &plane);
+                if (way == 0) scene_blend_content(swap);
+                else TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_scene(scene));
+                TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+            }
+            end_frame_cleared();
+            TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+            float * const pixels = read_target();
+            TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+            if (way == 0)
+            {
+                direct = pixels;
+                continue;
+            }
+            check_same_target(direct, pixels);
+            free(pixels);
+        }
+        free(direct);
+    }
+
+    // inside another scene, after a layer of its own
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    scene_shaders_place(1, &plane);
+    blend_shader_layer(swap, 0.25f, 1.0f, kvg_compose_src_over, 0.0f, 0.0f, 20.0f, 20.0f, rgba(0.0f, 1.0f, 0.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(20.0f, -10.0f));
+    scene_blend_content(swap);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    end_frame_cleared();
+    float * const direct = read_target();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    kvg_scene * outer = NULL;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_scene());
+    blend_shader_layer(swap, 0.25f, 1.0f, kvg_compose_src_over, 0.0f, 0.0f, 20.0f, 20.0f, rgba(0.0f, 1.0f, 0.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(20.0f, -10.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_scene(scene));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_scene_alloc(NULL, &mems_system_allocator, &outer));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    scene_shaders_place(1, &plane);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_scene(outer));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const nested = read_target();
+    check_same_target(direct, nested);
+    free(direct);
+    free(nested);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    kvg_scene_deinit_alloc(outer, &mems_system_allocator);
+    kvg_scene_deinit_alloc(scene, &mems_system_allocator);
+    kvg_delete_shader(swap);
+}
+
 // a layer filtered by filters, one rect of color in it
 static void filtered_rect(const kvg_filter * const filters, const kvg_size n, const float x, const kvg_color color)
 {
@@ -4237,6 +4415,7 @@ static void run_coarse_tests(void)
     RUN_TEST(test_mix_modes);
     RUN_TEST(test_layers);
     RUN_TEST(test_destructive_layer);
+    RUN_TEST(test_blend_shader);
     RUN_TEST(test_clips);
     RUN_TEST(test_schedule_interleaves);
     RUN_TEST(test_render_targets);
@@ -4303,6 +4482,8 @@ int main(void)
     RUN_TEST(test_coverage_shader);
     RUN_TEST(test_shader_lists);
     RUN_TEST(test_scene_shaders);
+    RUN_TEST(test_blend_shader);
+    RUN_TEST(test_scene_blend_shaders);
     RUN_TEST(test_layer_filter_projected);
         RUN_TEST(test_layer_color_filters);
         RUN_TEST(test_layer_filter_steps);

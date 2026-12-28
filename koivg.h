@@ -1702,6 +1702,44 @@ KVG_EXPORT kvg_result kvg_draw_coverage(const kvg_coverage * coverage);
 // a clip by it (popped by kvg_pop_clip), as kvg_clip_wind's
 KVG_EXPORT kvg_result kvg_clip_coverage(const kvg_coverage * coverage);
 
+// A blend shader: a layer's mix of the program's own (as a kvg_mix's: the
+// color where the layer's and its backdrop's mix), its code (as a shader's)
+// defining
+//
+//   koi_f32_4 kvg_blend_color(koi_f32_4 backdrop, koi_f32_4 source, koi_f32_2 pixel, int at)
+//
+// returning the mixed color (rgb; w unused): backdrop and source the
+// colors under the layer and the layer's (with its opacity and color
+// filters), linear, unpremultiplied, alpha in w; pixel the target pixel's
+// center. As a kvg_mix's, it shows in proportion to the backdrop's alpha,
+// and the layer's compose (kvg_set_layer_compose) then composes it. Its
+// parameters and uniforms as a shader's; a frame draws with at most
+// KVG_MAX_FRAME_SHADERS of these too. The CPU backend mixes normally. In
+// scenes as a shader.
+//
+//   koi_f32_4 kvg_blend_color(koi_f32_4 backdrop, koi_f32_4 source, koi_f32_2 pixel, int at)
+//   {
+//       // multiply, by k toward it
+//       float k = koi_hook_load(params, at);
+//       return koi_f32_4_make(
+//           source.x + (backdrop.x * source.x - source.x) * k, source.y + (backdrop.y * source.y - source.y) * k,
+//           source.z + (backdrop.z * source.z - source.z) * k, 1.0f
+//       );
+//   }
+KVG_EXPORT kvg_result kvg_create_blend_shader(const char * source, kvg_shader ** shader, kvg_effect_error * error);
+
+// A blend shader's use: params its parameters (as a kvg_shading's).
+typedef struct kvg_blending
+{
+    const kvg_shader * shader;
+    const float * params;
+    kvg_u32 params_n;
+} kvg_blending;
+// The innermost layer mixed by a blend shader in place of its mix (its
+// compose stays). Once a layer, before it draws (as kvg_set_layer_filters,
+// and before a backdrop filter).
+KVG_EXPORT kvg_result kvg_set_layer_blending(const kvg_blending * blending);
+
 // Filters the innermost layer's backdrop (the filters as
 // kvg_set_layer_filters'). Its root is the innermost layer pushed around it
 // (a path, blur, mask or wind clip is one too), else the target; rect clips
@@ -2113,7 +2151,10 @@ typedef enum kvg__draw_tag_enum
     // layer of its own, its coverage a mask on what's drawn inside it
     kvg__draw_tag_mask_clip = 1u << 22u,
 
-    // bit 23 - reserved
+    // bit 23 - a layer mixed by a blend shader (its begin and end): its
+    // begin's 2 more paint words its shader's index in the frame's list and
+    // its parameters' first word
+    kvg__draw_tag_blend_shader = 1u << 23u,
 
     // bits 24-31 - blend: mix in 24-27, compose in 28-31. 0 = normal +
     // src-over, the only blend the fast path supports.
@@ -2143,9 +2184,10 @@ __host__ __device__ static kvg_u32 kvg__draw_tag_paint_size(const kvg__draw_tag 
 
     switch (kind)
     {
-        // a layer begin's opacity; an end's begin draw index, then its color
-        // filter's k and rows
-        case kvg__draw_tag_begin_layer: return 1;
+        // a layer begin's opacity (then a blend shader's index and
+        // parameters); an end's begin draw index, then its color filter's k
+        // and rows
+        case kvg__draw_tag_begin_layer: return (tag & kvg__draw_tag_blend_shader) != 0u ? 3 : 1;
         // a capture's backdrop, its words' offset and its rect
         case kvg__draw_tag_capture: return 4;
         case kvg__draw_tag_end_layer: return (tag & kvg__draw_tag_filter) != 0u ? 14 : 1;
@@ -2397,6 +2439,9 @@ typedef struct kvg__paint
 #define KVG__PAINT_LAYER_BACKDROP (1u << 12u)
 // a mask clip's begin or end (kvg__draw_tag_mask_clip)
 #define KVG__PAINT_LAYER_MASK (1u << 13u)
+// a layer mixed by a blend shader (kvg__draw_tag_blend_shader): its
+// begin's t0.y its parameters' first word, t0.w its index in the frame's list
+#define KVG__PAINT_LAYER_SHADER (1u << 14u)
 // mask clips open at once, at most (deeper ones stay layers)
 #define KVG__MASK_DEPTH 8u
 // a coarse draw (the fast path skips it) and its mix (kvg_mix)
@@ -2830,6 +2875,8 @@ typedef struct kvg__layer
     kvg_bool backdrop;
     kvg_bounds clip_bounds;
     kvg__color_matrix matrix;
+    // mixed by a blend shader (its begin's words)
+    kvg_bool blending;
 } kvg__layer;
 
 #define HWDS_SEGMENT_LIST_DECLARATION
@@ -2961,16 +3008,24 @@ typedef struct kvg__encoder_gradient
 #define HWDS_ITEM kvg_color_stop
 #include "hw_ds.h"
 
+// a shader's kind: a paint's, a coverage shader's or a blend shader's (its
+// list in the frame, its hook point)
+#define KVG__SHADER_PAINT 0u
+#define KVG__SHADER_COVERAGE 1u
+#define KVG__SHADER_BLEND 2u
+#define KVG__SHADER_KINDS 3u
+
 // a scene's use of a shader (its index in the scene's shaders, its
-// parameters' first word in the scene's): a shading brush's record, or a
+// parameters' first word in the scene's): a shading brush's record, a
 // coverage shader's record (its first word in coverage_data), with its rect
-// and user space onto the scene's, to place it again where it's drawn
+// and user space onto the scene's, to place it again where it's drawn, or a
+// blend shader's layer begin (its index's word in draw_paints)
 typedef struct kvg__shader_use
 {
     kvg_u32 shader;
     kvg_u32 at;
     kvg_u32 where;
-    kvg_bool coverage;
+    kvg_u32 kind;
     kvg_bounds rect;
     kvg_transform transform;
 } kvg__shader_use;
@@ -4088,11 +4143,11 @@ struct kvg_api
     float effect_params[KVG_FRAME_EFFECT_PARAMS];
     kvg_u32 effect_params_n;
     kvg_bool effect_params_sent;
-    // the shaders the frame draws with, paints' and coverage's, in the order
-    // of their first use (their hook points' lists), and the frame's number
-    // for them
-    kvg_shader * frame_shaders[2][KVG_MAX_FRAME_SHADERS];
-    kvg_u32 frame_shaders_n[2];
+    // the shaders the frame draws with, paints', coverage's and blends', in
+    // the order of their first use (their hook points' lists), and the
+    // frame's number for them
+    kvg_shader * frame_shaders[KVG__SHADER_KINDS][KVG_MAX_FRAME_SHADERS];
+    kvg_u32 frame_shaders_n[KVG__SHADER_KINDS];
     kvg_u64 shader_frame;
     // hit testing: the probes and the threshold
     kvg_hit_probe hit_probes[KVG_MAX_HIT_PROBES];
@@ -5641,7 +5696,7 @@ KVG_EXPORT kvg_result kvg_begin_frame()
     api->filter_layers_n = 0;
     api->effect_params_n = 0;
     api->effect_params_sent = kvg_false;
-    api->frame_shaders_n[0] = api->frame_shaders_n[1] = 0;
+    for (kvg_u32 kind = 0; kind < KVG__SHADER_KINDS; kind++) api->frame_shaders_n[kind] = 0;
     api->shader_frame++;
     api->capture_words = 0;
     api->filter_slices[0] = api->filter_slices[1] = 0;
@@ -8767,9 +8822,10 @@ static kvg_result kvg__encoder_end_layer(kvg_encoder * const encoder)
     KVG_ASSERT(layer.mix <= (kvg__draw_tag_mix_mask >> kvg__draw_tag_mix_shift));
     KVG_ASSERT(layer.compose <= (kvg__draw_tag_compose_mask >> kvg__draw_tag_compose_shift));
 
-    if (layer.compose != kvg_compose_src_over || layer.mix != kvg_mix_normal) kvg__encoder_keep_layer(encoder, encoder->layers.len);
+    if (layer.compose != kvg_compose_src_over || layer.mix != kvg_mix_normal || layer.blending) kvg__encoder_keep_layer(encoder, encoder->layers.len);
 
-    const kvg_bool plain = !layer.keep && !layer.filter && !layer.backdrop && layer.mix == kvg_mix_normal && layer.compose == kvg_compose_src_over && opacity >= 1.0f;
+    const kvg_bool plain = !layer.keep && !layer.filter && !layer.backdrop && !layer.blending &&
+        layer.mix == kvg_mix_normal && layer.compose == kvg_compose_src_over && opacity >= 1.0f;
     // a plain clip that isn't a rect: a mask on its contents, no layer
     const kvg_bool mask = plain && layer.clip && !layer.rect && layer.masks < KVG__MASK_DEPTH;
     kvg__layer * const around = kvg__layers_get_last(&encoder->layers);
@@ -8799,7 +8855,8 @@ static kvg_result kvg__encoder_end_layer(kvg_encoder * const encoder)
         return kvg_ok;
     }
 
-    const kvg__draw_tag blend = (kvg__draw_tag)layer.mix << kvg__draw_tag_mix_shift |
+    // (a blend shader's mix in place of its own)
+    const kvg__draw_tag blend = (layer.blending ? kvg__draw_tag_blend_shader : (kvg__draw_tag)layer.mix << kvg__draw_tag_mix_shift) |
         (kvg__draw_tag)layer.compose << kvg__draw_tag_compose_shift |
         (mask ? kvg__draw_tag_mask_clip : 0u);
     *layer.begin_tag |= blend;
@@ -10388,7 +10445,7 @@ KVG_EXPORT kvg_result kvg_create_image_brush(
     return kvg_ok;
 }
 
-static kvg_bool kvg__shader_is_coverage(const kvg_shader * shader);
+static kvg_u32 kvg__shader_kind(const kvg_shader * shader);
 static kvg_result kvg__api_shader_index(kvg_api * api, const kvg_shader * shader, kvg_u32 * index);
 static kvg_result kvg__encoder_shader_use(kvg_encoder * encoder, kvg__shader_use use);
 
@@ -10428,7 +10485,7 @@ KVG_EXPORT kvg_result kvg_create_shading_brush(
     KVG_GUARD(api);
     KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
     KVG_ENSURE_GUARD(api, kvg_error, shading != KVG_NULL && shading->shader != KVG_NULL && brush != KVG_NULL);
-    KVG_ENSURE_GUARD(api, kvg_error, !kvg__shader_is_coverage(shading->shader));
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__shader_kind(shading->shader) == KVG__SHADER_PAINT);
     kvg_u32 at, shader;
     KVG_TRY_GUARD(api, kvg__api_shader_index(api, shading->shader, &shader));
     KVG_TRY_GUARD(api, kvg__api_shader_params(api, shading->params, shading->params_n, &at));
@@ -15137,7 +15194,7 @@ static kvg_bool kvg__coverage_shader_record(
 static kvg_result kvg__api_coverage(kvg_api * const api, const kvg_coverage * const coverage, const kvg_bool clip)
 {
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
-    KVG_ENSURE_GUARD(api, kvg_error, coverage != KVG_NULL && coverage->shader != KVG_NULL && kvg__shader_is_coverage(coverage->shader));
+    KVG_ENSURE_GUARD(api, kvg_error, coverage != KVG_NULL && coverage->shader != KVG_NULL && kvg__shader_kind(coverage->shader) == KVG__SHADER_COVERAGE);
     const kvg__scope * const scope = kvg__api_get_current_scope();
     if (!clip && (!kvg__scope_has_fill(scope) || !(scope->object_opacity > 0.0f))) return kvg_ok;
     kvg_u32 at, shader;
@@ -15169,7 +15226,7 @@ static kvg_result kvg__api_coverage(kvg_api * const api, const kvg_coverage * co
     if (api->encoder.scene && api->encoder.coverage_data.len > records)
     {
         KVG_TRY_GUARD(api, kvg__encoder_shader_use(&api->encoder, (kvg__shader_use){
-            .shader = shader, .at = at, .where = (kvg_u32)records, .coverage = kvg_true, .rect = rect, .transform = transform,
+            .shader = shader, .at = at, .where = (kvg_u32)records, .kind = KVG__SHADER_COVERAGE, .rect = rect, .transform = transform,
         }));
     }
     // (its box on the plane, for the scheduler)
@@ -15544,6 +15601,37 @@ KVG_EXPORT kvg_result kvg_set_layer_compose(const kvg_compose compose)
     kvg__layer * const layer = kvg__api_layer(api);
     KVG_ENSURE_GUARD(api, kvg_error, layer != KVG_NULL);
     return kvg_set_layer_blend(layer->mix, compose);
+}
+
+KVG_EXPORT kvg_result kvg_set_layer_blending(const kvg_blending * const blending)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ENSURE_GUARD(api, kvg_error, blending != KVG_NULL && blending->shader != KVG_NULL && kvg__shader_kind(blending->shader) == KVG__SHADER_BLEND);
+    KVG_ENSURE_GUARD(api, kvg_error, api->scopes.len > 1 && kvg__api_get_current_scope()->kind == kvg__scope_kind_layer);
+    // (a filtered layer's begin stays in the encoder it was pushed in)
+    kvg_encoder * const encoder = kvg__api_current_filter(api) != KVG_NULL ? &api->target_encoders[1u + api->filter_depth] : &api->encoder;
+    kvg__layer * const layer = kvg__encoder_top_layer(encoder);
+    // once a layer, before it draws: its begin's words the last
+    KVG_ENSURE_GUARD(api, kvg_error, layer != KVG_NULL && !layer->blending && !layer->backdrop && layer->begin + 1u == encoder->draw_tags.len);
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__draw_paints_get_last(&encoder->draw_paints) == layer->opacity_word);
+    kvg_u32 index, at;
+    KVG_TRY_GUARD(api, kvg__api_shader_index(api, blending->shader, &index));
+    KVG_TRY_GUARD(api, kvg__api_shader_params(api, blending->params, blending->params_n, &at));
+    kvg_u32 * const words = kvg__draw_paints_append_alloc(&encoder->draw_paints, &encoder->allocator);
+    kvg_u32 * const at_word = kvg__draw_paints_append_alloc(&encoder->draw_paints, &encoder->allocator);
+    KVG_ENSURE_GUARD(api, kvg_alloc, words != KVG_NULL && at_word != KVG_NULL);
+    *words = index;
+    *at_word = at;
+    if (encoder->scene)
+    {
+        const kvg__shader_use use = { .shader = index, .at = at, .where = (kvg_u32)(encoder->draw_paints.len - 2u), .kind = KVG__SHADER_BLEND };
+        KVG_TRY_GUARD(api, kvg__encoder_shader_use(encoder, use));
+    }
+    *layer->begin_tag |= kvg__draw_tag_blend_shader;
+    layer->blending = kvg_true;
+    return kvg_ok;
 }
 
 static kvg__color_matrix kvg__color_matrix_identity(void)
@@ -15946,20 +16034,20 @@ KVG_EXPORT kvg_result kvg_set_effect_uniform(kvg_effect * const effect, const ch
 }
 
 // a shader: its code, a hook of kvg__shading's (or a coverage shader's,
-// kvg__coverage's); and the frame it was last drawn with in, by which api,
-// and its index in that frame's list
+// kvg__coverage's, a blend shader's, kvg__blending's); and the frame it was
+// last drawn with in, by which api, and its index in that frame's list
 struct kvg_shader
 {
     koi_hook * hook;
-    kvg_bool coverage;
+    kvg_u32 kind;
     const kvg_api * api;
     kvg_u64 frame;
     kvg_u32 index;
 };
 
-static kvg_bool kvg__shader_is_coverage(const kvg_shader * const shader)
+static kvg_u32 kvg__shader_kind(const kvg_shader * const shader)
 {
-    return shader->coverage;
+    return shader->kind;
 }
 
 // a shader's index in the frame's list of its kind, added at its first use;
@@ -15984,7 +16072,7 @@ static kvg_result kvg__api_shader_index(kvg_api * const api, const kvg_shader * 
     }
     if (s->api != api || s->frame != api->shader_frame)
     {
-        const kvg_u32 kind = s->coverage ? 1u : 0u;
+        const kvg_u32 kind = s->kind;
         if (api->frame_shaders_n[kind] == KVG_MAX_FRAME_SHADERS) return kvg_error;
         s->index = api->frame_shaders_n[kind]++;
         api->frame_shaders[kind][s->index] = s;
@@ -16005,7 +16093,7 @@ static kvg_result kvg__encoder_shader_use(kvg_encoder * const encoder, const kvg
 }
 
 // the code, then the hook point's function calling the one it defines
-static kvg_result kvg__shader_create(const char * const source, const kvg_bool coverage, kvg_shader ** const shader, kvg_effect_error * const error)
+static kvg_result kvg__shader_create(const char * const source, const kvg_u32 kind, kvg_shader ** const shader, kvg_effect_error * const error)
 {
     if (error != KVG_NULL) KVG_MEMSET(error, 0, sizeof(*error));
     if (source == KVG_NULL || shader == KVG_NULL) return kvg_error;
@@ -16014,8 +16102,10 @@ static kvg_result kvg__shader_create(const char * const source, const kvg_bool c
         "{\n    return kvg_shading_color(p, dx, dy, at);\n}\n";
     static const char coverage_tail[] = "\nfloat kvg__coverage(unsigned which, koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
         "{\n    return kvg_shading_coverage(p, dx, dy, at);\n}\n";
-    const char * const tail = coverage ? coverage_tail : color_tail;
-    const kvg_size tail_n = coverage ? sizeof(coverage_tail) : sizeof(color_tail);
+    static const char blend_tail[] = "\nkoi_f32_4 kvg__blending(unsigned which, koi_f32_4 backdrop, koi_f32_4 source, koi_f32_2 pixel, int at)\n"
+        "{\n    return kvg_blend_color(backdrop, source, pixel, at);\n}\n";
+    const char * const tail = kind == KVG__SHADER_COVERAGE ? coverage_tail : kind == KVG__SHADER_BLEND ? blend_tail : color_tail;
+    const kvg_size tail_n = kind == KVG__SHADER_COVERAGE ? sizeof(coverage_tail) : kind == KVG__SHADER_BLEND ? sizeof(blend_tail) : sizeof(color_tail);
     const kvg_size n = KVG_STRLEN(source);
     char * const code = (char *)KVG_MALLOC(n + tail_n);
     kvg_shader * const made = (kvg_shader *)KVG_MALLOC(sizeof(kvg_shader));
@@ -16030,8 +16120,9 @@ static kvg_result kvg__shader_create(const char * const source, const kvg_bool c
     koi_hook_error why;
     KVG_MEMSET(&why, 0, sizeof(why));
     KVG_MEMSET(made, 0, sizeof(*made));
-    made->coverage = coverage;
-    const koi_result compiled = coverage ? koi_hook_create(kvg__coverage, code, &made->hook, &why) : koi_hook_create(kvg__shading, code, &made->hook, &why);
+    made->kind = kind;
+    const koi_result compiled = kind == KVG__SHADER_COVERAGE ? koi_hook_create(kvg__coverage, code, &made->hook, &why) :
+        kind == KVG__SHADER_BLEND ? koi_hook_create(kvg__blending, code, &made->hook, &why) : koi_hook_create(kvg__shading, code, &made->hook, &why);
     KVG_FREE(code);
     if (compiled != KOI_SUCCESS)
     {
@@ -16052,19 +16143,25 @@ static kvg_result kvg__shader_create(const char * const source, const kvg_bool c
 
 KVG_EXPORT kvg_result kvg_create_shader(const char * const source, kvg_shader ** const shader, kvg_effect_error * const error)
 {
-    return kvg__shader_create(source, kvg_false, shader, error);
+    return kvg__shader_create(source, KVG__SHADER_PAINT, shader, error);
 }
 
 KVG_EXPORT kvg_result kvg_create_coverage_shader(const char * const source, kvg_shader ** const shader, kvg_effect_error * const error)
 {
-    return kvg__shader_create(source, kvg_true, shader, error);
+    return kvg__shader_create(source, KVG__SHADER_COVERAGE, shader, error);
+}
+
+KVG_EXPORT kvg_result kvg_create_blend_shader(const char * const source, kvg_shader ** const shader, kvg_effect_error * const error)
+{
+    return kvg__shader_create(source, KVG__SHADER_BLEND, shader, error);
 }
 
 KVG_EXPORT void kvg_delete_shader(kvg_shader * const shader)
 {
     if (shader == KVG_NULL) return;
     // (no list bound holds it: a frame binds its own)
-    if (shader->coverage) koi_hook_bind(kvg__coverage, KVG_NULL);
+    if (shader->kind == KVG__SHADER_COVERAGE) koi_hook_bind(kvg__coverage, KVG_NULL);
+    else if (shader->kind == KVG__SHADER_BLEND) koi_hook_bind(kvg__blending, KVG_NULL);
     else koi_hook_bind(kvg__shading, KVG_NULL);
     koi_hook_destroy(shader->hook);
     KVG_FREE(shader);
@@ -17016,7 +17113,10 @@ KVG_EXPORT kvg_result kvg_end_scene(
         {
             uses[i].shader += (kvg_u32)before[kvg__scene_shaders];
             uses[i].at += (kvg_u32)before[kvg__scene_shader_params] * 4u;
-            uses[i].where += (kvg_u32)before[uses[i].coverage ? kvg__scene_coverage_data : kvg__scene_brush_records];
+            uses[i].where += (kvg_u32)before[
+                uses[i].kind == KVG__SHADER_COVERAGE ? kvg__scene_coverage_data :
+                uses[i].kind == KVG__SHADER_BLEND ? kvg__scene_draw_paints : kvg__scene_brush_records
+            ];
         }
         kvg__shader_ref * r = (kvg__shader_ref *)kvg__scene_items(out, kvg__scene_shaders) + before[kvg__scene_shaders];
         KVG__SCENE_COPY(kvg__shader_refs, &e->shaders, r);
@@ -17080,8 +17180,9 @@ static kvg__bbox kvg__bbox_onto_target(const kvg_api * const api, const kvg_enco
 
 // a scene's shaders where it's appended: each use's shader in e's list
 // (the frame's, or the scene e records), its parameters in e's, a brush's
-// words and a coverage shader's record (placed by to_target, under the
-// projection there) pointing at them; in a scene, the uses kept
+// words, a coverage shader's record (placed by to_target, under the
+// projection there) and a blend shader's layer begin's words pointing at
+// them; in a scene, the uses kept
 static kvg_result kvg__encoder_append_shaders(
     kvg_api * const api,
     kvg_encoder * const e,
@@ -17089,7 +17190,8 @@ static kvg_result kvg__encoder_append_shaders(
     const kvg_transform * const to_target,
     const kvg_u32 brush_base,
     const kvg_u32 records_base,
-    const kvg_u32 coverage_base
+    const kvg_u32 coverage_base,
+    const kvg_u32 paints_base
 )
 {
     KVG_ASSERT(e == &api->encoder);
@@ -17120,7 +17222,13 @@ static kvg_result kvg__encoder_append_shaders(
         KVG_TRY(kvg__api_shader_index(api, shaders[use.shader], &index));
         use.shader = index;
         use.at += params_base;
-        if (!use.coverage)
+        if (use.kind == KVG__SHADER_BLEND)
+        {
+            use.where += paints_base;
+            *kvg__draw_paints_get(&e->draw_paints, use.where) = index;
+            *kvg__draw_paints_get(&e->draw_paints, use.where + 1u) = use.at;
+        }
+        else if (use.kind == KVG__SHADER_PAINT)
         {
             koi_u32_4 * const word = kvg__brush_data_get(&e->brush_data, brush_base + records[use.where].data_offset);
             word->x = KVG__SHADING_BRUSH_FLAG | index;
@@ -17208,7 +17316,6 @@ static kvg_result kvg__encoder_append_scene(
         if (!kvg__brush_data_append_items_alloc(&e->coverage_data, &e->allocator, scene->coverage_data.len, (const koi_u32_4 *)kvg__scene_items(scene, kvg__scene_coverage_data))) return kvg_alloc;
         e->analytic_n += scene->analytic_n;
     }
-    if (scene->shader_uses.len > 0u) KVG_TRY(kvg__encoder_append_shaders(api, e, scene, to_target, brush_base, records_base, coverage_base));
 
     // paths, coverage and styles as they are; transforms onto the target
     {
@@ -17289,9 +17396,9 @@ static kvg_result kvg__encoder_append_scene(
 
     // draw tags on e's target; paint words as they are, then brush offsets
     // and layer begins moved
+    const kvg_u32 paints_base = (kvg_u32)e->draw_paints.len;
     {
         const kvg__draw_tag * const tags = (const kvg__draw_tag *)kvg__scene_items(scene, kvg__scene_draw_tags);
-        const kvg_size paints_base = e->draw_paints.len;
         if (!kvg__draw_paints_append_items_alloc(&e->draw_paints, &e->allocator, scene->draw_paints.len, (const kvg_u32 *)kvg__scene_items(scene, kvg__scene_draw_paints))) return kvg_alloc;
         kvg__draw_tags_segment_iter runs;
         if (!kvg__draw_tags_append_runs_alloc(&e->draw_tags, &e->allocator, scene->draw_tags.len, &runs)) return kvg_alloc;
@@ -17315,6 +17422,7 @@ static kvg_result kvg__encoder_append_scene(
             w += paint_n;
         }
     }
+    if (scene->shader_uses.len > 0u) KVG_TRY(kvg__encoder_append_shaders(api, e, scene, to_target, brush_base, records_base, coverage_base, paints_base));
 
     // the scheduler: textures bound and coarse ranges
     {
@@ -38364,11 +38472,17 @@ __host__ __device__ static kvg__paint kvg__paint_decode(
             ((tag & kvg__draw_tag_compose_mask) >> kvg__draw_tag_compose_shift) << KVG__PAINT_COMPOSE_SHIFT |
             ((tag & kvg__draw_tag_clip) != 0u ? KVG__PAINT_LAYER_CLIP : 0u) |
             ((tag & kvg__draw_tag_backdrop) != 0u ? KVG__PAINT_LAYER_BACKDROP : 0u) |
-            ((tag & kvg__draw_tag_mask_clip) != 0u ? KVG__PAINT_LAYER_MASK : 0u);
+            ((tag & kvg__draw_tag_mask_clip) != 0u ? KVG__PAINT_LAYER_MASK : 0u) |
+            ((tag & kvg__draw_tag_blend_shader) != 0u ? KVG__PAINT_LAYER_SHADER : 0u);
         const unsigned word = draw_paints[monoid.paint_offset];
         if (kind == kvg__draw_tag_begin_layer)
         {
             out.t0 = koi_u32_4_make(KVG__PAINT_BEGIN_LAYER | layer, 0u, word, 0u);
+            if ((tag & kvg__draw_tag_blend_shader) != 0u)
+            {
+                out.t0.y = draw_paints[monoid.paint_offset + 2u];
+                out.t0.w = draw_paints[monoid.paint_offset + 1u];
+            }
         }
         else
         {
@@ -39227,6 +39341,8 @@ __host__ __device__ static koi_f32_4 kvg__blend_unpremultiply(const koi_f32_4 c)
     return kvg__rgb(c.x * k, c.y * k, c.z * k);
 }
 
+__host__ __device__ static koi_f32_4 kvg__blend_mixed(koi_f32_4 backdrop, koi_f32_4 src, koi_f32_4 cb, koi_f32_4 cs, koi_f32_4 mixed, unsigned compose);
+
 __host__ __device__ static koi_f32_4 kvg__blend(const koi_f32_4 backdrop, const koi_f32_4 src, const unsigned mix, const unsigned compose, const koi_f32_4 luma)
 {
     if (mix == kvg_mix_normal && compose == kvg_compose_src_over)
@@ -39235,13 +39351,23 @@ __host__ __device__ static koi_f32_4 kvg__blend(const koi_f32_4 backdrop, const 
         return koi_f32_4_make(src.x + backdrop.x * k, src.y + backdrop.y * k, src.z + backdrop.z * k, src.w + backdrop.w * k);
     }
     const koi_f32_4 cb = kvg__blend_unpremultiply(backdrop);
-    koi_f32_4 cs = kvg__blend_unpremultiply(src);
-    if (mix != kvg_mix_normal)
-    {
-        const koi_f32_4 mixed = kvg__blend_mix(cb, cs, mix, luma);
-        const float ab = backdrop.w;
-        cs = kvg__rgb(cs.x + (mixed.x - cs.x) * ab, cs.y + (mixed.y - cs.y) * ab, cs.z + (mixed.z - cs.z) * ab);
-    }
+    const koi_f32_4 cs = kvg__blend_unpremultiply(src);
+    return kvg__blend_mixed(backdrop, src, cb, cs, mix != kvg_mix_normal ? kvg__blend_mix(cb, cs, mix, luma) : cs, compose);
+}
+
+// src (cs its color) composed onto backdrop (cb its), its color mixed
+// (mixed, by backdrop's alpha)
+__host__ __device__ static koi_f32_4 kvg__blend_mixed(
+    const koi_f32_4 backdrop,
+    const koi_f32_4 src,
+    const koi_f32_4 cb,
+    koi_f32_4 cs,
+    const koi_f32_4 mixed,
+    const unsigned compose
+)
+{
+    const float ab = backdrop.w;
+    cs = kvg__rgb(cs.x + (mixed.x - cs.x) * ab, cs.y + (mixed.y - cs.y) * ab, cs.z + (mixed.z - cs.z) * ab);
     if (compose == kvg_compose_src_over)
     {
         const float k = 1.0f - src.w;
@@ -39251,6 +39377,42 @@ __host__ __device__ static koi_f32_4 kvg__blend(const koi_f32_4 backdrop, const 
         );
     }
     return kvg__blend_compose(cb, cs, backdrop.w, src.w, compose);
+}
+
+// A blend shader's hook point (kvg_create_blend_shader): the frame's blend
+// shaders, a list, which the index of one of them. backdrop and source
+// unpremultiplied (alpha in w), pixel the target pixel's center; the mixed
+// color. The default: normal (the source's).
+__hook__ koi_hook_many(which) koi_hook_buffers(params) koi_hook_uniforms(256)
+koi_f32_4 kvg__blending(unsigned which, koi_f32_4 backdrop, koi_f32_4 source, koi_f32_2 pixel, int at)
+{
+    return source;
+}
+
+// a layer's pixel (end paint t0) onto what's under it: mixed by its blend
+// shader (its begin's words) or its mix, then its compose
+__device__ static koi_f32_4 kvg__layer_blend(
+    const koi_u32_4 t0,
+    const koi_f32_4 backdrop,
+    const koi_f32_4 layer,
+    const koi_f32_2 pixel,
+    koi_utexture2d paints,
+    const koi_f32_4 luma
+)
+{
+    const unsigned compose = (t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
+    if ((t0.x & KVG__PAINT_LAYER_SHADER) != 0u)
+    {
+        const koi_u32_4 begin = kvg__paint_texel(paints, t0.y, 0u);
+        const koi_f32_4 cb = kvg__blend_unpremultiply(backdrop);
+        const koi_f32_4 cs = kvg__blend_unpremultiply(layer);
+        const koi_f32_4 mixed = kvg__blending(
+            begin.w, koi_f32_4_make(cb.x, cb.y, cb.z, backdrop.w), koi_f32_4_make(cs.x, cs.y, cs.z, layer.w), pixel, (int)begin.y
+        );
+        return kvg__blend_mixed(backdrop, layer, cb, cs, mixed, compose);
+    }
+    const unsigned mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
+    return kvg__blend(backdrop, layer, mix, compose, luma);
 }
 
 /************** GPU: COARSE ****************/
@@ -40545,8 +40707,6 @@ void kvg__fine(
                 );
             }
             const koi_u32_4 t0 = kvg__paint_texel(paints, end, 0u);
-            const unsigned mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
-            const unsigned compose = (t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
             const float opacity = koi_u32_as_f32(t0.z);
             if ((t0.x & KVG__PAINT_LAYER_FILTER) != 0u)
             {
@@ -40576,7 +40736,7 @@ void kvg__fine(
                     continue;
                 }
                 const koi_f32_4 layer = koi_f32_4_make(p[r].x * opacity, p[r].y * opacity, p[r].z * opacity, p[r].w * opacity);
-                koi_f32_4 out = kvg__blend(back, layer, mix, compose, luma);
+                koi_f32_4 out = kvg__layer_blend(t0, back, layer, koi_f32_2_make((float)px + 0.5f, (float)row + 0.5f), paints, luma);
                 if (unorm != 0u) out = koi_f32_4_make(fminf(out.x, 1.0f), fminf(out.y, 1.0f), fminf(out.z, 1.0f), fminf(out.w, 1.0f));
                 p[r] = kvg__f32_4_mix(back, out, k);
             }
@@ -41198,6 +41358,10 @@ __fragment__ koi_f32_4 kvg__hybrid_fs(
     }
     if (op == KVG__HYBRID_OVER) return koi_f32_4_make(p.x * a, p.y * a, p.z * a, p.w * a);
     const koi_f32_4 under = b ? kvg__hybrid_load(source_b, in.backdrop, dx, row) : kvg__hybrid_load(source_a, in.backdrop, dx, row);
+    if ((in.word & KVG__HYBRID_IMPLICIT) == 0u && (t0.x & KVG__PAINT_LAYER_SHADER) != 0u)
+    {
+        return kvg__f32_4_mix(under, kvg__layer_blend(t0, under, p, in.scene_at, paints, luma), a);
+    }
     return kvg__f32_4_mix(under, kvg__blend(under, p, mix, compose, luma), a);
 }
 
@@ -41751,8 +41915,6 @@ __device__ static koi_f32_4 kvg__fine_pixel(
             at += 6u;
             k *= clip_mask * kvg__fast_clip_cover(kvg__fast_clip_rect(draw_clip_indices, layer_rects, end, 1u), (float)px, (float)py);
             const koi_u32_4 t0 = kvg__paint_texel(paints, end, 0u);
-            const unsigned mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
-            const unsigned compose = (t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
             const float opacity = koi_u32_as_f32(t0.z);
             if ((t0.x & KVG__PAINT_LAYER_FILTER) != 0u)
             {
@@ -41772,7 +41934,7 @@ __device__ static koi_f32_4 kvg__fine_pixel(
                 continue;
             }
             const koi_f32_4 layer = koi_f32_4_make(p.x * opacity, p.y * opacity, p.z * opacity, p.w * opacity);
-            koi_f32_4 out = kvg__blend(back, layer, mix, compose, luma);
+            koi_f32_4 out = kvg__layer_blend(t0, back, layer, koi_f32_2_make((float)px + 0.5f, (float)py + 0.5f), paints, luma);
             if (unorm != 0u) out = koi_f32_4_make(fminf(out.x, 1.0f), fminf(out.y, 1.0f), fminf(out.z, 1.0f), fminf(out.w, 1.0f));
             p = kvg__f32_4_mix(back, out, k);
             continue;
@@ -43353,7 +43515,7 @@ static kvg_result kvg__shaders_bind_params(kvg__device * const device, kvg_api *
     KVG_TRY(kvg__effect_params_send(device, api));
     const kvg_size bytes = device->effect_params != KVG_NULL ? (kvg_size)device->effect_params_n * sizeof(float) : 0u;
     koi_hook * hooks[KVG_MAX_FRAME_SHADERS];
-    for (kvg_u32 kind = 0; kind < 2u; kind++)
+    for (kvg_u32 kind = 0; kind < KVG__SHADER_KINDS; kind++)
     {
         const kvg_u32 n = api->frame_shaders_n[kind];
         for (kvg_u32 i = 0; i < n; i++)
@@ -43362,8 +43524,9 @@ static kvg_result kvg__shaders_bind_params(kvg__device * const device, kvg_api *
             if (koi_hook_set_buffer(hooks[i], "params", bytes > 0u ? device->effect_params : KVG_NULL, bytes) != KOI_SUCCESS) return kvg_error;
         }
         koi_result bound;
-        if (n == 0u) bound = kind == 1u ? koi_hook_bind(kvg__coverage, KVG_NULL) : koi_hook_bind(kvg__shading, KVG_NULL);
-        else bound = kind == 1u ? koi_hook_bind_many(kvg__coverage, hooks, n) : koi_hook_bind_many(kvg__shading, hooks, n);
+        if (kind == KVG__SHADER_COVERAGE) bound = n == 0u ? koi_hook_bind(kvg__coverage, KVG_NULL) : koi_hook_bind_many(kvg__coverage, hooks, n);
+        else if (kind == KVG__SHADER_BLEND) bound = n == 0u ? koi_hook_bind(kvg__blending, KVG_NULL) : koi_hook_bind_many(kvg__blending, hooks, n);
+        else bound = n == 0u ? koi_hook_bind(kvg__shading, KVG_NULL) : koi_hook_bind_many(kvg__shading, hooks, n);
         if (bound != KOI_SUCCESS) return kvg_error;
     }
     return kvg_ok;
@@ -47890,7 +48053,7 @@ static void kvg__hybrid_composite(
     const koi_u32_4 t0 = f->paints[(kvg_size)draw * KVG__PAINT_TEXELS];
     const kvg_u32 mix = (t0.x & KVG__PAINT_MIX_MASK) >> KVG__PAINT_MIX_SHIFT;
     const kvg_u32 compose = implicit ? kvg_compose_src_over : (t0.x & KVG__PAINT_COMPOSE_MASK) >> KVG__PAINT_COMPOSE_SHIFT;
-    const kvg_bool over = mix == kvg_mix_normal && compose == kvg_compose_src_over;
+    const kvg_bool over = mix == kvg_mix_normal && compose == kvg_compose_src_over && (implicit || (t0.x & KVG__PAINT_LAYER_SHADER) == 0u);
     if (xa < xb && rows != 0u)
     {
         kvg__hybrid_instance inst = {
