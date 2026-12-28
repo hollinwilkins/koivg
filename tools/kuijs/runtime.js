@@ -17,6 +17,14 @@ export function h(type, props, ...children) {
 // (the JSX transform's names for them)
 globalThis.__jsx = h;
 globalThis.__jsxFragment = Fragment;
+// (with kuijs's sources on: the JSX node it's from, file * 2^20 + node, and
+// the component instance whose code made it, 0 at the top)
+globalThis.__jsxAt = (src, type, props, ...children) => {
+  const node = h(type, props, ...children);
+  node.src = src;
+  node.owner = current !== null ? current.id : 0;
+  return node;
+};
 
 /* ---- hooks ---- */
 
@@ -202,6 +210,18 @@ function input(el, props) {
 // spans: parts of a text's text in their own styles (rich text)
 const SPANS = new Set(["span", "b", "strong", "i", "em", "u", "s"]);
 
+// (sources: which of its node's repeats in the frame each element or
+// instance is, by node and owner: a map's items 0, 1, ..., nested maps' in
+// the order they render)
+let repeats = new Map();
+
+function repeat(node) {
+  const k = node.src + ":" + node.owner;
+  const i = repeats.get(k) || 0;
+  repeats.set(k, i + 1);
+  return i;
+}
+
 function element(node) {
   const { type, props } = node;
   const children = flatten(node.children.length > 0 ? node.children : props.children !== undefined ? [props.children] : [], []);
@@ -244,6 +264,7 @@ function element(node) {
     if (typeof props.ref === "function") props.ref(el);
     else props.ref.current = el;
   }
+  if (node.src !== undefined) N.source(el, node.src, node.owner, repeat(node));
   events(el, props);
   if (!text && children.length > 0) {
     for (const child of children) {
@@ -275,7 +296,8 @@ function component(node) {
   if (instance === undefined) instances.set(id, (instance = { hooks: [] }));
   seen.add(id);
   const outer = current;
-  current = { hooks: instance.hooks, index: 0 };
+  if (node.src !== undefined) N.instanceSource(id, node.src, node.owner, repeat(node));
+  current = { hooks: instance.hooks, index: 0, id };
   try {
     const out = type(all);
     current = outer;
@@ -331,6 +353,7 @@ globalThis.__kuiFrame = function frame() {
   if (root === null) return;
   seen = new Set();
   effects = [];
+  repeats = new Map();
   N.begin();
   try {
     render(root);

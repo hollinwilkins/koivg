@@ -87,6 +87,145 @@ static void test_jsx_transform(void)
     free(error);
 }
 
+/* ---- the syntax tree ---- */
+
+// a node's text
+static const char * node_text(const kuijs_syntax * const t, const unsigned i)
+{
+    static char buf[256];
+    const unsigned n = t->nodes[i].end - t->nodes[i].start;
+    snprintf(buf, sizeof(buf), "%.*s", (int)n, t->source + t->nodes[i].start);
+    return buf;
+}
+
+static const char * node_name(const kuijs_syntax * const t, const unsigned i)
+{
+    static char buf[64];
+    const kuijs_node * const n = &t->nodes[i];
+    snprintf(buf, sizeof(buf), "%.*s", (int)(n->name_end - n->name_start), t->source + n->name_start);
+    return buf;
+}
+
+// children inside their parents, in order, linked both ways; tags and
+// attributes' parts inside their nodes
+static void check_tree(const kuijs_syntax * const t)
+{
+    TEST_ASSERT_TRUE(t->n > 0);
+    TEST_ASSERT_EQUAL_UINT32(0, t->nodes[0].start);
+    TEST_ASSERT_EQUAL_UINT32(t->len, t->nodes[0].end);
+    for (unsigned i = 0; i < t->n; i++)
+    {
+        const kuijs_node * const n = &t->nodes[i];
+        TEST_ASSERT_TRUE(n->start <= n->end);
+        unsigned at = n->start, last = KUIJS_NO_NODE;
+        for (unsigned c = n->first_child; c != KUIJS_NO_NODE; c = t->nodes[c].next)
+        {
+            TEST_ASSERT_EQUAL_UINT32(i, t->nodes[c].parent);
+            TEST_ASSERT_TRUE(t->nodes[c].start >= at && t->nodes[c].end <= n->end);
+            at = t->nodes[c].end;
+            last = c;
+        }
+        TEST_ASSERT_EQUAL_UINT32(last, n->last_child);
+        if (n->kind == kuijs_node_element || n->kind == kuijs_node_fragment)
+        {
+            TEST_ASSERT_EQUAL_CHAR('<', t->source[n->start]);
+            TEST_ASSERT_TRUE(n->start < n->name_start && n->name_end < n->open_end && n->open_end <= n->close_start && n->close_start <= n->end);
+            TEST_ASSERT_EQUAL_CHAR('>', t->source[n->open_end - 1u]);
+            TEST_ASSERT_EQUAL_CHAR('>', t->source[n->end - 1u]);
+        }
+        if (n->kind == kuijs_node_attribute)
+        {
+            TEST_ASSERT_TRUE(n->start == n->name_start && n->name_end <= n->eq && n->eq <= n->value_start && n->value_start <= n->end);
+            if (n->value_start != n->name_end) TEST_ASSERT_EQUAL_CHAR('=', t->source[n->eq]);
+        }
+        if (n->kind == kuijs_node_expression || n->kind == kuijs_node_spread)
+        {
+            TEST_ASSERT_EQUAL_CHAR('{', t->source[n->start]);
+            TEST_ASSERT_EQUAL_CHAR('}', t->source[n->end - 1u]);
+            TEST_ASSERT_EQUAL_UINT32(kuijs_node_code, t->nodes[n->first_child].kind);
+        }
+    }
+}
+
+static void test_syntax_tree(void)
+{
+    const char * const src = "const a = <Row a=\"x\" b={1 + <i/>} c {...p}>hi {x}{/* c */}<b/></Row>;";
+    kuijs_syntax t;
+    char * error = NULL;
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_parse(src, strlen(src), "t.jsx", &t, &error));
+    check_tree(&t);
+    const kuijs_node * const nodes = t.nodes;
+    const unsigned row = nodes[0].first_child;
+    TEST_ASSERT_EQUAL_UINT32(kuijs_node_element, nodes[row].kind);
+    TEST_ASSERT_EQUAL_STRING("Row", node_name(&t, row));
+    TEST_ASSERT_EQUAL_UINT32(KUIJS_NO_NODE, nodes[row].next);
+    // attributes, then children, in order
+    static const unsigned kinds[] = { kuijs_node_attribute, kuijs_node_attribute, kuijs_node_attribute, kuijs_node_spread,
+        kuijs_node_text, kuijs_node_expression, kuijs_node_expression, kuijs_node_element };
+    static const char * const texts[] = { "a=\"x\"", "b={1 + <i/>}", "c", "{...p}", "hi ", "{x}", "{/* c */}", "<b/>" };
+    unsigned c = nodes[row].first_child;
+    for (int k = 0; k < 8; k++, c = nodes[c].next)
+    {
+        TEST_ASSERT_EQUAL_UINT32(kinds[k], nodes[c].kind);
+        TEST_ASSERT_EQUAL_STRING(texts[k], node_text(&t, c));
+        if (k == 1)
+        {
+            // b's value: code, with the JSX in it its child
+            const unsigned code = nodes[c].first_child;
+            TEST_ASSERT_EQUAL_STRING("1 + <i/>", node_text(&t, code));
+            TEST_ASSERT_EQUAL_STRING("<i/>", node_text(&t, nodes[code].first_child));
+            TEST_ASSERT_TRUE(nodes[nodes[code].first_child].flags & kuijs_node_self_closing);
+        }
+        if (k == 2) TEST_ASSERT_EQUAL_UINT32(nodes[c].name_end, nodes[c].value_start);
+        if (k == 6) TEST_ASSERT_TRUE(nodes[c].flags & kuijs_node_empty);
+    }
+    TEST_ASSERT_EQUAL_UINT32(KUIJS_NO_NODE, c);
+    TEST_ASSERT_EQUAL_STRING_LEN("</Row>", src + nodes[row].close_start, nodes[row].end - nodes[row].close_start);
+    TEST_ASSERT_EQUAL_UINT32(6, nodes[row].end - nodes[row].close_start);
+    char * const printed = kuijs_syntax_print(&t);
+    TEST_ASSERT_EQUAL_STRING(src, printed);
+    free(printed);
+    kuijs_syntax_free(&t);
+
+    // a fragment, and an error (the tree freed all the same)
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_parse("<>a</>", 6, "t.jsx", &t, NULL));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_node_fragment, t.nodes[t.nodes[0].first_child].kind);
+    kuijs_syntax_free(&t);
+    TEST_ASSERT_EQUAL_UINT32(kuijs_error, kuijs_parse("<a><b></a>", 10, "bad.jsx", &t, &error));
+    TEST_ASSERT_EQUAL_STRING("bad.jsx:1:7: mismatched closing tag", error);
+    free(error);
+    kuijs_syntax_free(&t);
+}
+
+// every app's file parsed and printed back byte for byte
+static void test_syntax_round_trip(void)
+{
+    static const char * const files[] = { "examples/apps/chart.jsx", "examples/apps/gallery.jsx", "examples/apps/invoice.jsx",
+        "examples/apps/kanban.jsx", "examples/apps/sample.jsx", "examples/apps/settings.jsx",
+        "examples/glfw3-harness/kui_demo.jsx", "examples/glfw3-harness/kui_form.jsx", "integrations/raylib/example/app.jsx" };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
+    {
+        FILE * const f = fopen(files[i], "rb");
+        TEST_ASSERT_NOT_NULL_MESSAGE(f, files[i]);
+        fseek(f, 0, SEEK_END);
+        const long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        char * const src = (char *)malloc((size_t)n + 1u);
+        TEST_ASSERT_EQUAL_UINT64((size_t)n, fread(src, 1, (size_t)n, f));
+        src[n] = 0;
+        fclose(f);
+        kuijs_syntax t;
+        char * error = NULL;
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(kuijs_ok, kuijs_parse(src, (size_t)n, files[i], &t, &error), error);
+        check_tree(&t);
+        char * const printed = kuijs_syntax_print(&t);
+        TEST_ASSERT_EQUAL_STRING_MESSAGE(src, printed, files[i]);
+        free(printed);
+        kuijs_syntax_free(&t);
+        free(src);
+    }
+}
+
 /* ---- the runtime ---- */
 
 static void frame(const layz_input * const input)
@@ -120,6 +259,86 @@ static void click(const char * const id)
     frame(&in);
     frame(&in);
     frame(&in);
+}
+
+/* ---- sources ---- */
+
+// the first element node whose text starts with prefix
+static unsigned find_node(const kuijs_syntax * const t, const char * const prefix)
+{
+    for (unsigned i = 0; i < t->n; i++)
+    {
+        if (t->nodes[i].kind == kuijs_node_element && strncmp(t->source + t->nodes[i].start, prefix, strlen(prefix)) == 0) return i;
+    }
+    TEST_FAIL_MESSAGE(prefix);
+    return KUIJS_NO_NODE;
+}
+
+static kuijs_source source_of(const char * const id)
+{
+    kuijs_source s;
+    TEST_ASSERT_TRUE_MESSAGE(kuijs_source_of(js, kui_find(ui, id), &s), id);
+    return s;
+}
+
+static void test_sources(void)
+{
+    // (an editor's run: sources on)
+    kuijs_deinit(js);
+    const kuijs_options options = { .print = print, .sources = 1 };
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_init(&js, ui, &options));
+    const char * const src =
+        "import { mount } from 'kui';\n"
+        "function Card({ title, children }) {\n"
+        "  return <box id={'card-' + title}><text id={'t-' + title}>{title}</text>{children}</box>;\n"
+        "}\n"
+        "function Page() {\n"
+        "  const items = ['a', 'b'];\n"
+        "  return <box id='page'>{items.map((t) => <Card key={t} title={t}><text id={'in-' + t}>in</text></Card>)}<text id='end'>end</text></box>;\n"
+        "}\n"
+        "mount(<Page />);\n";
+    load(src);
+    frame(NULL);
+    kuijs_syntax t;
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_parse(src, strlen(src), "app.jsx", &t, NULL));
+
+    const kuijs_source page = source_of("page");
+    TEST_ASSERT_EQUAL_STRING("app.jsx", kuijs_source_file(js, page.file));
+    TEST_ASSERT_EQUAL_UINT32(find_node(&t, "<box id='page'"), page.node);
+    TEST_ASSERT_EQUAL_UINT32(0, page.index);
+    // (Page's instance: called at the top)
+    kuijs_source call;
+    TEST_ASSERT_TRUE(kuijs_instance_source(js, page.owner, &call));
+    TEST_ASSERT_EQUAL_UINT32(find_node(&t, "<Page"), call.node);
+    TEST_ASSERT_EQUAL_UINT32(0, call.owner);
+
+    // Card's elements: one node, an instance each; the instances one call
+    // site in Page, repeats 0 and 1 (the map's items)
+    const kuijs_source ta = source_of("t-a"), tb = source_of("t-b");
+    TEST_ASSERT_EQUAL_UINT32(find_node(&t, "<text id={'t-'"), ta.node);
+    TEST_ASSERT_EQUAL_UINT32(ta.node, tb.node);
+    TEST_ASSERT_NOT_EQUAL_UINT32(ta.owner, tb.owner);
+    TEST_ASSERT_EQUAL_UINT32(source_of("card-a").owner, ta.owner);
+    kuijs_source ca, cb;
+    TEST_ASSERT_TRUE(kuijs_instance_source(js, ta.owner, &ca));
+    TEST_ASSERT_TRUE(kuijs_instance_source(js, tb.owner, &cb));
+    TEST_ASSERT_EQUAL_UINT32(find_node(&t, "<Card"), ca.node);
+    TEST_ASSERT_EQUAL_UINT32(ca.node, cb.node);
+    TEST_ASSERT_EQUAL_UINT32(page.owner, ca.owner);
+    TEST_ASSERT_EQUAL_UINT32(0, ca.index);
+    TEST_ASSERT_EQUAL_UINT32(1, cb.index);
+
+    // children Page passed in: Page's, though Card rendered them
+    const kuijs_source ia = source_of("in-a");
+    TEST_ASSERT_EQUAL_UINT32(find_node(&t, "<text id={'in-'"), ia.node);
+    TEST_ASSERT_EQUAL_UINT32(page.owner, ia.owner);
+    TEST_ASSERT_EQUAL_UINT32(1, source_of("in-b").index);
+    TEST_ASSERT_EQUAL_UINT32(find_node(&t, "<text id='end'"), source_of("end").node);
+
+    // the same next frame
+    frame(NULL);
+    TEST_ASSERT_EQUAL_UINT32(ta.node, source_of("t-a").node);
+    kuijs_syntax_free(&t);
 }
 
 static void test_counter(void)
@@ -895,7 +1114,10 @@ int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_jsx_transform);
+    RUN_TEST(test_syntax_tree);
+    RUN_TEST(test_syntax_round_trip);
     RUN_TEST(test_counter);
+    RUN_TEST(test_sources);
     RUN_TEST(test_hooks_and_lists);
     RUN_TEST(test_errors);
     RUN_TEST(test_reload);
