@@ -31,9 +31,10 @@
 #
 # Each round runs every scene with both builds, back to back (which goes
 # first alternates), so drift falls on both alike: pipelined, and --hot
-# (the thread polling at the highest priority) when the harness has it.
-# Then KOIVG_BENCH_GPU_ROUNDS rounds trace each scene's GPU work, both
-# builds.
+# (the thread polling at the highest priority) when the harness has it,
+# each run its own process. Then KOIVG_BENCH_GPU_ROUNDS rounds trace the
+# scenes' GPU work, a trace a build a round (each scene its own process in
+# it; which build first alternates).
 #
 # A scene fails when HEAD's GPU time is more than the tolerance above
 # BASE's (and by more than the floor), or its instructions are more than
@@ -42,10 +43,10 @@
 #
 # Environment:
 #   KOIVG_BENCH_ROUNDS     timed rounds, each build once a round (default 3)
-#   KOIVG_BENCH_GPU_ROUNDS traced rounds (default 2)
+#   KOIVG_BENCH_GPU_ROUNDS traced rounds (default 1)
 #   KOIVG_BENCH_CONFIRM    more rounds (of both) for a scene that looks
 #                          slower (default 3)
-#   KOIVG_BENCH_BUDGET_MS  about how long a run is timed (default 1000): a
+#   KOIVG_BENCH_BUDGET_MS  about how long a run is timed (default 250): a
 #                          scene's frames are as many as take that long
 #                          (BASE's, from a short run first), 50 to 2000;
 #                          a traced run's, at most 300
@@ -78,15 +79,17 @@ head=$(git rev-parse --verify "$2^{commit}") || exit 2
 for v in $(git rev-parse --local-env-vars); do unset "$v"; done
 
 rounds=${KOIVG_BENCH_ROUNDS:-3}
-gpu_rounds=${KOIVG_BENCH_GPU_ROUNDS:-2}
+gpu_rounds=${KOIVG_BENCH_GPU_ROUNDS:-1}
 confirm=${KOIVG_BENCH_CONFIRM:-3}
-budget=${KOIVG_BENCH_BUDGET_MS:-1000}
+budget=${KOIVG_BENCH_BUDGET_MS:-250}
 frames=${KOIVG_BENCH_FRAMES:-}
 tolerance=${KOIVG_BENCH_TOLERANCE:-0.05}
 floor=${KOIVG_BENCH_FLOOR_MS:-0.02}
 ins_tolerance=${KOIVG_BENCH_INSTRUCTION_TOLERANCE:-0.02}
 ins_floor=${KOIVG_BENCH_INSTRUCTION_FLOOR:-0.02}
-template=$repo/benchmarks/gpu-maximum.tracetemplate
+# (the benchmarks' scripts beside this one)
+tools=$(cd "$(dirname "$0")/.." && pwd)
+template=$tools/benchmarks/gpu-maximum.tracetemplate
 export KOI_BACKEND=${KOI_BACKEND:-metal}
 # run.sh's scenes: a name, then the harness's arguments
 scenes=${KOIVG_BENCH_SCENES:-"tiger tiger;tigers tigers;paris30k paris;fast-path fast-path;fast-path-coarse --coarse fast-path;fast-path-paths fast-path-paths;fast-path-large --size 2048 fast-path-large"}
@@ -192,67 +195,85 @@ echo "$scenes" | tr ';' '\n' | while read -r name args; do
     echo "$name $n" >> "$counts"
 done
 say "frames a run: $(tr '\n' ' ' < "$counts")"
-# a scene with a build, pipelined: its times, periods and instructions (the
-# harness's lines, joined)
-run_scene() {
+# the scenes named (all when none): each line a scene's name, then its
+# harness arguments
+scene_lines() {
+    only=$1
+    echo "$scenes" | tr ';' '\n' | while read -r name args; do
+        [ -n "$name" ] || continue
+        [ -z "$only" ] || echo " $only " | grep -q " $name " || continue
+        echo "$name $args"
+    done
+}
+# scenes with a build, pipelined, each its own process (one run after
+# another in a process would carry the first's state into the next's
+# numbers): each one's times, periods and instructions (the harness's
+# lines, joined)
+run_scenes() {
     role=$1
-    name=$2
-    args=$3
+    only=$2
     harness=$bench/build-$role/examples/glfw3-harness/glfw3-harness
-    n=$(awk -v s="$name" '$1 == s { print $2 }' "$counts")
     hot=""
     grep -q '"--hot"' "$bench/src-$role/examples/glfw3-harness/main.c" && hot=--hot
-    # shellcheck disable=SC2086
-    out=$(cd "$bench/src-$role" && "$harness" --bench "${n:-50}" $hot --profile 0 --format rgba8 $args 2>&1 < /dev/null \
-        | grep -E ' (encode|period|instructions) ' | tr '\n' ' ')
-    echo "$role $name pipe $out" >> "$results"
+    scene_lines "$only" | while read -r name args; do
+        n=$(awk -v s="$name" '$1 == s { print $2 }' "$counts")
+        # shellcheck disable=SC2086
+        out=$(cd "$bench/src-$role" && "$harness" --bench "${n:-50}" $hot --profile 0 --format rgba8 $args 2>&1 < /dev/null \
+            | grep -E ' (encode|period|instructions) ' | tr '\n' ' ')
+        echo "$role $name pipe $out" >> "$results"
+    done
 }
-# a scene with a build, traced with the GPU pinned: its GPU busy time a frame
-# (left out when the GPU's state didn't hold)
+# scenes with a build, traced with the GPU pinned, in one trace (each scene
+# its own process, told apart by its id): each one's GPU busy time a frame
+# (all left out when the GPU's state didn't hold)
 run_gpu() {
     role=$1
-    name=$2
-    args=$3
+    only=$2
     harness=$bench/build-$role/examples/glfw3-harness/glfw3-harness
-    n=$(awk -v s="$name" '$1 == s { print $2 }' "$counts")
-    n=${n:-50}
-    [ "$n" -gt 300 ] && n=300
-    trace=$bench/traces/$role-$name.trace
+    trace=$bench/traces/$role.trace
+    map=$bench/traces/$role.map
+    drive=$bench/traces/$role.sh
     mkdir -p "$bench/traces"
-    rm -rf "$trace"
-    # shellcheck disable=SC2086
-    (cd "$bench/src-$role" && xcrun xctrace record --quiet --no-prompt --template "$template" --output "$trace" \
-        --env "KOI_BACKEND=$KOI_BACKEND" --launch -- "$harness" --bench "$n" --profile 0 --format rgba8 $args \
-        > /dev/null 2>&1 < /dev/null)
-    if python3 -I "$repo/benchmarks/gpu_state.py" "$trace" --expect Maximum > /dev/null 2>&1; then
-        echo "$role $name gpu $(python3 -I "$repo/benchmarks/gpu_busy.py" "$trace" 2>&1)" >> "$results"
+    rm -rf "$trace" "$map"
+    {
+        echo "#!/bin/sh"
+        echo "cd '$bench/src-$role' || exit 1"
+        scene_lines "$only" | while read -r name args; do
+            n=$(awk -v s="$name" '$1 == s { print $2 }' "$counts")
+            n=${n:-50}
+            [ "$n" -gt 300 ] && n=300
+            echo "sh -c 'echo \"\$\$ $name\" >> \"$map\"; exec \"\$0\" \"\$@\"' '$harness' --bench $n --profile 0 --format rgba8 $args > /dev/null 2>&1 < /dev/null"
+        done
+    } > "$drive"
+    chmod +x "$drive"
+    xcrun xctrace record --quiet --no-prompt --template "$template" --output "$trace" \
+        --env "KOI_BACKEND=$KOI_BACKEND" --launch -- "$drive" > /dev/null 2>&1 < /dev/null
+    if python3 -I "$tools/benchmarks/gpu_state.py" "$trace" --expect Maximum > /dev/null 2>&1; then
+        python3 -I "$tools/benchmarks/gpu_busy.py" "$trace" --map "$map" 2>&1 | while read -r name rest; do
+            echo "$role $name gpu $rest" >> "$results"
+        done
     else
-        say "$role $name: the GPU's state didn't hold at Maximum; run left out"
+        say "$role: the GPU's state didn't hold at Maximum; round left out"
     fi
 }
-# rounds of the scenes named (all when none), each scene both builds in a
-# row: kind run (timed) or gpu (traced)
+# rounds of the scenes named (all when none): kind run (timed), each scene
+# with both builds back to back, or gpu (traced), a trace a build; which
+# build goes first alternates
 run_rounds() {
     n=$1
     only=$2
     kind=$3
     for r in $(seq 1 "$n"); do
         say "$kind round $r of $n${only:+ ($only)}"
-        echo "$scenes" | tr ';' '\n' | while read -r name args; do
-            [ -n "$name" ] || continue
-            [ -z "$only" ] || echo " $only " | grep -q " $name " || continue
-            if [ "$kind" = gpu ]; then
-                if [ $((r % 2)) -eq 1 ]; then
-                    run_gpu base "$name" "$args"; run_gpu head "$name" "$args"
-                else
-                    run_gpu head "$name" "$args"; run_gpu base "$name" "$args"
-                fi
-            elif [ $((r % 2)) -eq 1 ]; then
-                run_scene base "$name" "$args"; run_scene head "$name" "$args"
-            else
-                run_scene head "$name" "$args"; run_scene base "$name" "$args"
-            fi
-        done
+        first=base second=head
+        [ $((r % 2)) -eq 0 ] && first=head second=base
+        if [ "$kind" = gpu ]; then
+            run_gpu "$first" "$only"; run_gpu "$second" "$only"
+        else
+            scene_lines "$only" | while read -r name _; do
+                run_scenes "$first" "$name"; run_scenes "$second" "$name"
+            done
+        fi
     done
 }
 # timed rounds, then traced ones (where xctrace and the template are)

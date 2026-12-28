@@ -152,7 +152,7 @@ benchmarks with each. It judges a scene on its work, as above, not on its
 frame time:
 
 - **GPU:** its GPU busy time a frame, traced with the GPU pinned at
-  Maximum (2 rounds), the least of the runs. It fails more than 5% (and
+  Maximum (1 round), the least of the runs. It fails more than 5% (and
   0.02 ms) above BASE's.
 - **CPU:** the instructions encoding, in `kvg_end_frame` and in the whole
   process a frame (3 timed rounds, `--hot`), the medians. Each fails more
@@ -164,11 +164,18 @@ frame time:
 A scene that fails runs 3 more rounds of both, and fails only if it still
 does with every run counted.
 
-- **Interleaved.** Each round runs a scene with both builds back to back,
-  and which goes first alternates, so heat and other load fall on both.
-- **A time budget.** Each run is timed for about a second: a scene gets as
-  many frames as that takes (50 to 2000), from a short run of BASE first.
-  Paris 30k gets about 75, fast-path 2000.
+- **Interleaved.** Each round runs a scene with both builds back to back
+  (a traced round, one build's trace then the other's), and which goes
+  first alternates, so heat and other load fall on both.
+- **A trace a build a round.** A traced round is one Metal System Trace a
+  build, each scene its own process in it (`gpu_busy.py --map` splits it
+  by process id): launching xctrace, not the frames, was most of a trace's
+  time. Each scene stays its own process, timed or traced: run after
+  another in one process, a scene's numbers carry the first's state
+  (fast-path-paths after fast-path: 4% more instructions submitting).
+- **A time budget.** Each run is timed for about a quarter second: a scene
+  gets as many frames as that takes (50 to 2000), from a short run of BASE
+  first. The instruction counts it judges vary little from frame to frame.
 - **Confirmed.** One noisy round doesn't fail the gate: a scene that looks
   slower runs again, and fails only if it's still slower with every run
   counted.
@@ -196,7 +203,8 @@ a known, accepted cost.
   `KOIVG_BENCH_INSTRUCTION_TOLERANCE` and `KOIVG_BENCH_INSTRUCTION_FLOOR`
   tune it, and `KOIVG_BENCH_SCENES` picks the scenes (the script's comment
   lists them).
-- **Traces.** The last traced runs are in `.git/koivg-bench/traces`, and
-  open in Instruments.
+- **Traces.** The last traced rounds are in `.git/koivg-bench/traces` (a
+  build's trace, its scenes' process ids in its `.map`), and open in
+  Instruments.
 - **Results.** The last run's numbers are in
   `.git/koivg-bench/logs/results.txt`.
