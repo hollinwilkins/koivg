@@ -2824,6 +2824,122 @@ void test_coverage_shader(void)
     kvg_delete_shader(other);
 }
 
+// Many shaders a frame (each kind its hook point's list, in the order of
+// first use): ten paints and six coverage shaders, each its own uniform;
+// then the same in reverse order, a few of them, a uniform changed, and one
+// deleted.
+#define LIST_PAINTS 10
+#define LIST_COVERAGES 6
+static void shader_lists_frame(kvg_shader * const * const paints, kvg_shader * const * const coverages, const int * const order, const int n)
+{
+    no_stroke();
+    for (int k = 0; k < n; k++)
+    {
+        const int i = order[k];
+        if (i < LIST_PAINTS)
+        {
+            TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_shading(&(kvg_shading){ .shader = paints[i] }));
+            TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(10.0f + 30.0f * (float)i, 20.0f, 20.0f, 30.0f));
+        }
+        else
+        {
+            const int j = i - LIST_PAINTS;
+            fill_with(rgba(0.0f, 0.0f, 1.0f, 1.0f));
+            TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_coverage(&(kvg_coverage){ .shader = coverages[j], .x = 10.0f + 40.0f * (float)j, .y = 80.0f, .width = 30.0f, .height = 30.0f }));
+        }
+    }
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+}
+
+// (a level or k below 0: not drawn)
+static void check_shader_lists(const float * const pixels, const float * const levels, const float * const ks)
+{
+    for (int i = 0; i < LIST_PAINTS; i++)
+    {
+        const int x = 20 + 30 * i;
+        if (levels[i] < 0.0f) check_pixel(pixels, x, 35, 0.0f, 0.0f, 0.0f, 0.0f);
+        else check_pixel(pixels, x, 35, levels[i], 1.0f - levels[i], 0.0f, 1.0f);
+    }
+    for (int j = 0; j < LIST_COVERAGES; j++)
+    {
+        const int x = 25 + 40 * j;
+        if (ks[j] < 0.0f) check_pixel(pixels, x, 95, 0.0f, 0.0f, 0.0f, 0.0f);
+        else check_pixel(pixels, x, 95, 0.0f, 0.0f, ks[j], ks[j]);
+    }
+}
+
+void test_shader_lists(void)
+{
+    static const char * const paint =
+        "koi_hook_uniform float level;\n"
+        "koi_f32_4 kvg_shading_color(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
+        "{\n"
+        "    return koi_f32_4_make(level, 1.0f - level, 0.0f, 1.0f);\n"
+        "}\n";
+    static const char * const cover =
+        "koi_hook_uniform float k;\n"
+        "float kvg_shading_coverage(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
+        "{\n"
+        "    return k;\n"
+        "}\n";
+    kvg_shader * paints[LIST_PAINTS];
+    kvg_shader * coverages[LIST_COVERAGES];
+    float levels[LIST_PAINTS], ks[LIST_COVERAGES];
+    kvg_effect_error error;
+    for (int i = 0; i < LIST_PAINTS; i++)
+    {
+        TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_shader(paint, &paints[i], &error), error.message);
+        levels[i] = (float)(i + 1) / (float)(LIST_PAINTS + 1);
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_shader_uniform(paints[i], "level", &levels[i], 1u));
+    }
+    for (int j = 0; j < LIST_COVERAGES; j++)
+    {
+        TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_coverage_shader(cover, &coverages[j], &error), error.message);
+        ks[j] = (float)(j + 1) / 8.0f;
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_shader_uniform(coverages[j], "k", &ks[j], 1u));
+    }
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    int order[LIST_PAINTS + LIST_COVERAGES];
+    const int all = LIST_PAINTS + LIST_COVERAGES;
+
+    // in order, then reversed (other lists, the same pixels)
+    for (int pass = 0; pass < 2; pass++)
+    {
+        for (int k = 0; k < all; k++) order[k] = pass == 0 ? k : all - 1 - k;
+        shader_lists_frame(paints, coverages, order, all);
+        float * const pixels = read_target();
+        check_shader_lists(pixels, levels, ks);
+        free(pixels);
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    }
+
+    // a few, one's uniform changed: the others not drawn
+    levels[7] = 0.9f;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_shader_uniform(paints[7], "level", &levels[7], 1u));
+    const int few[3] = { 7, LIST_PAINTS + 4, 2 };
+    shader_lists_frame(paints, coverages, few, 3);
+    float few_levels[LIST_PAINTS], few_ks[LIST_COVERAGES];
+    for (int i = 0; i < LIST_PAINTS; i++) few_levels[i] = i == 7 || i == 2 ? levels[i] : -1.0f;
+    for (int j = 0; j < LIST_COVERAGES; j++) few_ks[j] = j == 4 ? ks[j] : -1.0f;
+    float * const pixels = read_target();
+    check_shader_lists(pixels, few_levels, few_ks);
+    free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+
+    // one deleted: the rest as before
+    kvg_delete_shader(paints[0]);
+    for (int k = 0; k < all - 1; k++) order[k] = k + 1;
+    shader_lists_frame(paints, coverages, order, all - 1);
+    levels[0] = -1.0f;
+    float * const after = read_target();
+    check_shader_lists(after, levels, ks);
+    free(after);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    for (int i = 1; i < LIST_PAINTS; i++) kvg_delete_shader(paints[i]);
+    for (int j = 0; j < LIST_COVERAGES; j++) kvg_delete_shader(coverages[j]);
+}
+
 // a layer filtered by filters, one rect of color in it
 static void filtered_rect(const kvg_filter * const filters, const kvg_size n, const float x, const kvg_color color)
 {
@@ -4037,6 +4153,7 @@ int main(void)
     RUN_TEST(test_layer_effect_params);
     RUN_TEST(test_shading);
     RUN_TEST(test_coverage_shader);
+    RUN_TEST(test_shader_lists);
     RUN_TEST(test_layer_filter_projected);
         RUN_TEST(test_layer_color_filters);
         RUN_TEST(test_layer_filter_steps);
