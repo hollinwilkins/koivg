@@ -16,9 +16,10 @@
 // backend: --backend, else KOI_BACKEND, else Metal on macOS, WebGPU
 // elsewhere. kui's clipboard is its own (GLFW's is the main thread's).
 // --edit: in the editor (kuiedit.h): a click selects what made it (outlined,
-// its place in the file printed as file:line:col-line:col); the code's
-// edited in another editor (saved, it's taken in, as is a change to a .jsx
-// it imports). --select: what's at a point of the
+// its place in the file printed as file:line:col-line:col), an inspector
+// beside it edits its text, attributes and style (the file written); the
+// code's edited in another editor (saved, it's taken in, as is a change to
+// a .jsx it imports). --select: what's at a point of the
 // canvas (in points) selected halfway to the shot (for --shot).
 
 #define KOIVG_IMPLEMENTATION
@@ -58,6 +59,7 @@
 #   include <png.h>
 #endif
 
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -82,6 +84,9 @@ typedef struct app_input
     // release within a frame still selects in --edit)
     unsigned presses;
     float press_x, press_y;
+    // buttons pressed since the last frame: down for it, if released by then
+    // (a click within a frame still a click)
+    unsigned pressed;
     float wheel_x, wheel_y;
     layz_key keys[KUIAPP_KEYS];
     int keys_n;
@@ -139,7 +144,7 @@ static void on_button(GLFWwindow * const window, const int button, const int act
     pthread_mutex_lock(&in->lock);
     in->mods = (unsigned)mods & 15u;
     if (action == GLFW_PRESS && button == 0 && in->presses++ == 0u) in->press_x = in->mouse_x, in->press_y = in->mouse_y;
-    if (action == GLFW_PRESS) in->buttons |= 1u << button;
+    if (action == GLFW_PRESS) in->buttons |= 1u << button, in->pressed |= 1u << button;
     else in->buttons &= ~(1u << button);
     pthread_mutex_unlock(&in->lock);
 }
@@ -254,21 +259,94 @@ static kvg_bool add_font(const char * const path)
 
 /* ---- --edit: the editor ---- */
 
-// The document's canvas fills the window; the code is edited elsewhere (the
-// host's editor: another app, saved files are taken in). A click selects
-// what made it, outlined, and its place in the file is printed
-// (file:line:col-line:col) for an editor to go to.
+// The document's canvas, and an inspector beside it: the selection's text,
+// attributes (a component's props) and style, each applied on Enter (an
+// empty value removes it), new ones added below; undo, redo, moving and
+// removing. The code's edited in another editor (saved, it's taken in;
+// the editor's edits are written to the file). A click selects what made it
+// (its place printed: file:line:col-line:col); keys, with no field focused:
+// Delete removes, Alt+Up and Down move, Cmd (or Ctrl)+Z undoes and with
+// Shift redoes, Escape selects nothing; a double click goes to its text.
+
+#define EDITOR_ROWS 64
+
+// (an inspector field: an attribute's or style's (a name), the text's, or
+// a new one's)
+typedef enum editor_field_kind
+{
+    editor_field_text = 0,
+    editor_field_attribute = 1,
+    editor_field_style = 2,
+    editor_field_new_attribute = 3,
+    editor_field_new_style = 4,
+} editor_field_kind;
+
+typedef struct editor_field
+{
+    kui_el el;
+    // (a new one's name field)
+    kui_el name_el;
+    int kind;
+    char name[64];
+    kuiedit_value value_kind;
+} editor_field;
+
 typedef struct editor
 {
+    // the editor's own kui (the inspector, beside the canvas's place), and
+    // the document's (the canvas)
+    kui * ui;
     kui * doc_ui;
     kuiedit_doc * doc;
+    kui_el canvas;
+    layz_bounds canvas_at;
     // its files when last looked at (kuiedit_doc_file's order; 0: not yet)
     long long seen[64];
+    // the inspector's fields this frame, its buttons, and what they show
+    // (the revision and selection they were filled for)
+    editor_field fields[EDITOR_ROWS];
+    int fields_n;
+    kui_el undo, redo, up, down, remove;
+    uint64_t shown_rev;
+    kuiedit_selection shown;
+    int refill;
+    // the last press (a double click)
+    double press_at;
+    layz_point press;
 } editor;
+
+static const char editor_css[] =
+    "#editor { flex-direction: row; width: 100%; height: 100%; }\n"
+    "#canvas { flex-grow: 1; height: 100%; }\n"
+    "#inspector { width: 320px; height: 100%; flex-direction: column; gap: 6px; padding: 12px; background-color: #f5f6f8;"
+    " border-left: 1px solid #d8dbe0; font-size: 12px; color: #222; }\n"
+    ".head { font-size: 15px; font-weight: 700; }\n"
+    ".where { color: #777; }\n"
+    ".section { font-weight: 700; color: #444; margin-top: 10px; }\n"
+    ".row { flex-direction: row; gap: 6px; align-items: center; }\n"
+    ".label { width: 96px; color: #555; }\n"
+    ".field { flex-grow: 1; height: 24px; padding: 3px 6px; background-color: #ffffff; border: 1px solid #cfd3da; border-radius: 4px; }\n"
+    ".code { color: #7a3e9d; }\n"
+    ".name { width: 96px; height: 24px; padding: 3px 6px; background-color: #ffffff; border: 1px solid #cfd3da; border-radius: 4px; }\n"
+    ".buttons { flex-direction: row; gap: 4px; }\n"
+    "button { padding: 4px 8px; background-color: #e3e6eb; border-radius: 4px; }\n"
+    ".hint { color: #777; }\n";
+
+static int editor_write(void * const userdata, const char * const name, const char * const text, const size_t len)
+{
+    editor * const e = (editor *)userdata;
+    FILE * const f = fopen(name, "wb");
+    if (f == NULL) return 1;
+    const size_t n = fwrite(text, 1, len, f);
+    fclose(f);
+    // (our own write: not taken in again)
+    e->seen[0] = modified(name);
+    return n == len ? 0 : 1;
+}
 
 static kvg_bool editor_init(editor * const e, kui * const doc_ui, const char * const path)
 {
-    *e = (editor){ .doc_ui = doc_ui };
+    *e = (editor){ .doc_ui = doc_ui, .refill = 1 };
     size_t n = 0;
     char * const text = read_file(path, &n);
     if (text == NULL)
@@ -276,10 +354,10 @@ static kvg_bool editor_init(editor * const e, kui * const doc_ui, const char * c
         fprintf(stderr, "kuiapp: can't read %s\n", path);
         return kvg_false;
     }
-    const kuiedit_doc_options o = { .name = path, .text = text, .len = n, .ui = doc_ui };
+    const kuiedit_doc_options o = { .name = path, .text = text, .len = n, .ui = doc_ui, .write = editor_write, .write_userdata = e };
     const kuiedit_result r = kuiedit_doc_init(&e->doc, &o);
     free(text);
-    if (r != kuiedit_ok) return kvg_false;
+    if (r != kuiedit_ok || kui_init(&e->ui, NULL) != kui_ok || kui_add_rules(e->ui, editor_css) != kui_ok) return kvg_false;
     if (kuiedit_doc_error(e->doc) != NULL) fprintf(stderr, "kuiapp: %s\n", kuiedit_doc_error(e->doc));
     return kvg_true;
 }
@@ -287,6 +365,7 @@ static kvg_bool editor_init(editor * const e, kui * const doc_ui, const char * c
 static void editor_deinit(editor * const e)
 {
     kuiedit_doc_deinit(e->doc);
+    kui_deinit(e->ui);
 }
 
 // files changed outside (another editor saved): the document's own text
@@ -317,19 +396,24 @@ static void editor_watch(editor * const e)
     if ((own || imports) && kuiedit_doc_error(e->doc) != NULL) fprintf(stderr, "kuiapp: %s\n", kuiedit_doc_error(e->doc));
 }
 
-// where the selection is in its file: file:line:col-line:col (1-based,
-// columns in codepoints)
+// a byte offset's line and column (1-based, codepoints)
+static void editor_line_col(editor * const e, const size_t at, size_t * const line, size_t * const col)
+{
+    const ropez_rope text = kuiedit_doc_text(e->doc);
+    const size_t l = ropez_line_of(text, at);
+    *line = l + 1u;
+    *col = ropez_convert(text, at, ropez_metric_bytes, ropez_metric_codepoints) -
+        ropez_convert(text, ropez_line_start(text, l), ropez_metric_bytes, ropez_metric_codepoints) + 1u;
+}
+
+// where the selection is in its file: file:line:col-line:col
 static void editor_print_selection(editor * const e)
 {
-    size_t s, t;
+    size_t s, t, l0, c0, l1, c1;
     if (!kuiedit_selection_range(e->doc, &s, &t)) return;
-    const ropez_rope text = kuiedit_doc_text(e->doc);
-    const size_t l0 = ropez_line_of(text, s), l1 = ropez_line_of(text, t);
-    const size_t c0 = ropez_convert(text, s, ropez_metric_bytes, ropez_metric_codepoints) -
-        ropez_convert(text, ropez_line_start(text, l0), ropez_metric_bytes, ropez_metric_codepoints);
-    const size_t c1 = ropez_convert(text, t, ropez_metric_bytes, ropez_metric_codepoints) -
-        ropez_convert(text, ropez_line_start(text, l1), ropez_metric_bytes, ropez_metric_codepoints);
-    printf("%s:%zu:%zu-%zu:%zu\n", kuiedit_doc_file(e->doc, 0), l0 + 1u, c0 + 1u, l1 + 1u, c1 + 1u);
+    editor_line_col(e, s, &l0, &c0);
+    editor_line_col(e, t, &l1, &c1);
+    printf("%s:%zu:%zu-%zu:%zu\n", kuiedit_doc_file(e->doc, 0), l0, c0, l1, c1);
     fflush(stdout);
 }
 
@@ -338,19 +422,277 @@ static void editor_select(editor * const e, const float x, const float y)
     if (kuiedit_select_at(e->doc, x, y)) editor_print_selection(e);
 }
 
+/* ---- the inspector ---- */
+
+static void editor_label(kui * const ui, const char * const key, const char * const cls, const char * const text)
+{
+    kui_set_text(ui, kui_leaf(ui, "text", key, cls), text);
+}
+
+static kui_el editor_button(kui * const ui, const char * const key, const char * const text)
+{
+    const kui_el b = kui_leaf(ui, "button", key, NULL);
+    kui_set_text(ui, b, text);
+    return b;
+}
+
+// a field: an input, filled with value when the inspector's refilled
+static editor_field * editor_add_field(editor * const e, const int kind, const char * const name, const size_t name_len, const kuiedit_prop * const p, const char * const key)
+{
+    if (e->fields_n >= EDITOR_ROWS) return NULL;
+    editor_field * const f = &e->fields[e->fields_n++];
+    *f = (editor_field){ .kind = kind };
+    snprintf(f->name, sizeof(f->name), "%.*s", (int)name_len, name);
+    f->value_kind = p != NULL ? p->kind : kuiedit_value_string;
+    f->el = kui_leaf(e->ui, "input", key, p != NULL && p->kind == kuiedit_value_code ? "field code" : "field");
+    if (e->refill)
+    {
+        char value[1024] = "";
+        if (p != NULL) snprintf(value, sizeof(value), "%.*s", (int)p->value_len, p->value);
+        if (p != NULL && p->kind == kuiedit_value_bare) snprintf(value, sizeof(value), "true");
+        kui_set_value(e->ui, f->el, value);
+    }
+    return f;
+}
+
+// rows of props (attributes or styles), and one to add another
+static void editor_props(editor * const e, const kuiedit_prop * const props, const size_t n, const int kind, const char * const prefix)
+{
+    char key[96];
+    for (size_t i = 0; i < n; i++)
+    {
+        // (a style's spread or shorthand: no name to edit it by)
+        if (props[i].name_len == 0) continue;
+        snprintf(key, sizeof(key), "%s:%.*s", prefix, (int)props[i].name_len, props[i].name);
+        kui_open(e->ui, "box", key, "row");
+        char name[64];
+        snprintf(name, sizeof(name), "%.*s", (int)props[i].name_len, props[i].name);
+        editor_label(e->ui, "name", "label", name);
+        editor_add_field(e, kind, props[i].name, props[i].name_len, &props[i], "value");
+        kui_close(e->ui);
+    }
+    snprintf(key, sizeof(key), "%s+", prefix);
+    kui_open(e->ui, "box", key, "row");
+    const kui_el name = kui_leaf(e->ui, "input", "name", "name");
+    editor_field * const f = editor_add_field(e, kind == editor_field_attribute ? editor_field_new_attribute : editor_field_new_style, "", 0, NULL, "value");
+    if (e->refill)
+    {
+        kui_set_value(e->ui, name, "");
+        kui_set_placeholder(e->ui, name, "name");
+        if (f != NULL) kui_set_placeholder(e->ui, f->el, "value");
+    }
+    if (f != NULL) f->name_el = name;
+    kui_close(e->ui);
+}
+
+static void editor_inspector(editor * const e)
+{
+    kui * const ui = e->ui;
+    e->fields_n = 0;
+    e->undo = e->redo = e->up = e->down = e->remove = 0u;
+    kui_set_id(ui, kui_open(ui, "box", "inspector", NULL), "inspector");
+    const kuiedit_selection sel = kuiedit_selected(e->doc);
+    const kuijs_syntax * const tree = kuiedit_doc_syntax(e->doc);
+    kui_open(ui, "box", "buttons", "buttons");
+    e->undo = editor_button(ui, "undo", "Undo");
+    e->redo = editor_button(ui, "redo", "Redo");
+    if (sel.node != KUIJS_NO_NODE && tree != NULL)
+    {
+        e->up = editor_button(ui, "up", "Up");
+        e->down = editor_button(ui, "down", "Down");
+        e->remove = editor_button(ui, "remove", "Remove");
+    }
+    kui_close(ui);
+    if (kuiedit_doc_error(e->doc) != NULL) editor_label(ui, "error", "hint", kuiedit_doc_error(e->doc));
+    if (sel.node == KUIJS_NO_NODE || tree == NULL)
+    {
+        editor_label(ui, "hint", "hint", "Click something on the canvas to select it.");
+        kui_close(ui);
+        return;
+    }
+    const kuijs_node * const n = &tree->nodes[sel.node];
+    char head[128];
+    snprintf(head, sizeof(head), "<%.*s>", (int)(n->name_end - n->name_start), tree->source + n->name_start);
+    editor_label(ui, "head", "head", head);
+    size_t line, col;
+    editor_line_col(e, n->start, &line, &col);
+    char where[64];
+    snprintf(where, sizeof(where), "line %zu, column %zu", line, col);
+    editor_label(ui, "where", "where", where);
+
+    const char * text;
+    size_t text_n;
+    if (kuiedit_element_text(e->doc, &text, &text_n))
+    {
+        editor_label(ui, "text-head", "section", "Text");
+        const kuiedit_prop p = { "", 0, text, text_n, kuiedit_value_string };
+        kui_open(ui, "box", "text-row", "row");
+        editor_add_field(e, editor_field_text, "", 0, &p, "text");
+        kui_close(ui);
+    }
+    if (n->kind == kuijs_node_element)
+    {
+        kuiedit_prop props[EDITOR_ROWS];
+        const char c = tree->source[n->name_start];
+        editor_label(ui, "attr-head", "section", c >= 'A' && c <= 'Z' ? "Props" : "Attributes");
+        // (a style object the inspector edits: in Style only)
+        kuiedit_prop styles[EDITOR_ROWS];
+        int editable = 0;
+        const size_t styles_n = kuiedit_styles(e->doc, styles, EDITOR_ROWS, &editable);
+        size_t count = kuiedit_attributes(e->doc, props, EDITOR_ROWS), kept = 0;
+        for (size_t i = 0; i < count && i < EDITOR_ROWS; i++)
+        {
+            if (editable && props[i].name_len == 5 && strncmp(props[i].name, "style", 5) == 0) continue;
+            props[kept++] = props[i];
+        }
+        editor_props(e, props, kept, editor_field_attribute, "a");
+        count = styles_n;
+        memcpy(props, styles, sizeof(styles));
+        editor_label(ui, "style-head", "section", "Style");
+        if (editable) editor_props(e, props, count < EDITOR_ROWS ? count : EDITOR_ROWS, editor_field_style, "s");
+        else editor_label(ui, "style-code", "hint", "Its style is code: edit it in the file.");
+    }
+    kui_close(ui);
+}
+
+// a field's text as a value: what it was (code stays code), else a number,
+// true or false, or a string
+static kuiedit_value editor_kind_of(const editor_field * const f, const char * const v)
+{
+    if (f->value_kind == kuiedit_value_code) return kuiedit_value_code;
+    const char * at;
+    size_t n;
+    const kuiedit_value k = kuiedit__classify(v, strlen(v), &at, &n);
+    return k == kuiedit_value_number || k == kuiedit_value_bool ? k : kuiedit_value_string;
+}
+
+static void editor_apply(editor * const e, const editor_field * const f)
+{
+    const char * const v = kui_get_value(e->ui, f->el);
+    const char * const value = v != NULL && v[0] != '\0' ? v : NULL;
+    kuiedit_result r = kuiedit_ok;
+    switch (f->kind)
+    {
+    case editor_field_text: r = kuiedit_set_element_text(e->doc, v != NULL ? v : ""); break;
+    case editor_field_attribute: r = kuiedit_set_attribute(e->doc, f->name, value != NULL ? editor_kind_of(f, value) : kuiedit_value_bare, value); break;
+    case editor_field_style: r = kuiedit_set_style(e->doc, f->name, value != NULL ? editor_kind_of(f, value) : kuiedit_value_bare, value); break;
+    default:
+    {
+        const char * const name = kui_get_value(e->ui, f->name_el);
+        if (name == NULL || name[0] == '\0' || value == NULL) return;
+        const kuiedit_value kind = editor_kind_of(f, value);
+        r = f->kind == editor_field_new_attribute ? kuiedit_set_attribute(e->doc, name, kind, value) : kuiedit_set_style(e->doc, name, kind, value);
+    }
+    }
+    if (r != kuiedit_ok) fprintf(stderr, "kuiapp: that can't be changed here (edit it in the file)\n");
+}
+
+static int editor_typing(const editor * const e)
+{
+    for (int i = 0; i < e->fields_n; i++)
+    {
+        if (kui_focused(e->ui, e->fields[i].el) || (e->fields[i].name_el != 0u && kui_focused(e->ui, e->fields[i].name_el))) return 1;
+    }
+    return 0;
+}
+
+static void editor_report(const kuiedit_result r)
+{
+    if (r == kuiedit_error) fprintf(stderr, "kuiapp: that can't be done here (edit it in the file)\n");
+}
+
+// keys, with no field focused
+static void editor_keys(editor * const e, const layz_input * const in)
+{
+    if (editor_typing(e)) return;
+    for (layz_u32 i = 0; i < in->keys_n; i++)
+    {
+        const layz_key * const k = &in->keys[i];
+        if (k->codepoint != 0u || k->action == layz_key_release) continue;
+        const int cmd = (k->mods & (GLFW_MOD_SUPER | GLFW_MOD_CONTROL)) != 0u;
+        const int has = kuiedit_selected(e->doc).node != KUIJS_NO_NODE;
+        if (k->key == GLFW_KEY_Z && cmd)
+        {
+            if (k->mods & GLFW_MOD_SHIFT) { if (kuiedit_can_redo(e->doc)) kuiedit_redo(e->doc); }
+            else if (kuiedit_can_undo(e->doc)) kuiedit_undo(e->doc);
+        }
+        else if ((k->key == GLFW_KEY_DELETE || k->key == GLFW_KEY_BACKSPACE) && has) editor_report(kuiedit_remove(e->doc));
+        else if ((k->key == GLFW_KEY_UP || k->key == GLFW_KEY_DOWN) && (k->mods & GLFW_MOD_ALT) && has)
+            editor_report(kuiedit_move(e->doc, k->key == GLFW_KEY_UP ? -1 : 1));
+        else if (k->key == GLFW_KEY_ESCAPE) kuiedit_select(e->doc, (kuiedit_selection){ KUIJS_NO_NODE, 0, 0 });
+    }
+}
+
 // (press: where the frame's first left press was, if it had one; the
 // document gets only the pointer: the editor's clicks select)
 static void editor_frame(editor * const e, const layz_input * const in, const layz_point * const press, const float dt, const float width, const float height)
 {
     editor_watch(e);
-    const layz_input doc_in = { .mouse = in->mouse };
+    // the document, at the canvas's size
+    const layz_point at = e->canvas_at.min;
+    float cw = e->canvas_at.max.x - at.x, ch = e->canvas_at.max.y - at.y;
+    if (!(cw > 0.0f) || !(ch > 0.0f)) cw = width - 320.0f, ch = height;
+    const layz_input doc_in = { .mouse = { in->mouse.x - at.x, in->mouse.y - at.y } };
     if (kuiedit_doc_frame(e->doc) != kuiedit_ok && kuijs_last_error(kuiedit_doc_js(e->doc)) != NULL)
     {
         static int told;
         if (!told++) fprintf(stderr, "kuiapp: %s\n", kuijs_last_error(kuiedit_doc_js(e->doc)));
     }
-    kui_update(e->doc_ui, &doc_in, dt, width, height);
-    if (press != NULL) editor_select(e, press->x, press->y);
+    kui_update(e->doc_ui, &doc_in, dt, cw, ch);
+
+    // the editor: the canvas's place, and the inspector (refilled when the
+    // text or the selection changed)
+    const kuiedit_selection sel = kuiedit_selected(e->doc);
+    const uint64_t rev = kuiedit_doc_revision(e->doc);
+    if (rev != e->shown_rev || sel.node != e->shown.node || sel.owner != e->shown.owner || sel.index != e->shown.index) e->refill = 1;
+    e->shown_rev = rev, e->shown = sel;
+    kui_begin(e->ui, 0u);
+    kui_set_id(e->ui, kui_open(e->ui, "box", "editor", NULL), "editor");
+    e->canvas = kui_leaf(e->ui, "box", "canvas", NULL);
+    kui_set_id(e->ui, e->canvas, "canvas");
+    editor_inspector(e);
+    kui_close(e->ui);
+    kui_end(e->ui);
+    e->refill = 0;
+    kui_update(e->ui, in, dt, width, height);
+    e->canvas_at = kui_bounds(e->ui, e->canvas);
+
+    // the inspector's: a field applied, a button pressed
+    for (int i = 0; i < e->fields_n; i++)
+    {
+        if (kui_submitted(e->ui, e->fields[i].el))
+        {
+            editor_apply(e, &e->fields[i]);
+            break;
+        }
+    }
+    if (e->undo != 0u && kui_clicked(e->ui, e->undo) && kuiedit_can_undo(e->doc)) kuiedit_undo(e->doc);
+    if (e->redo != 0u && kui_clicked(e->ui, e->redo) && kuiedit_can_redo(e->doc)) kuiedit_redo(e->doc);
+    if (e->up != 0u && kui_clicked(e->ui, e->up)) editor_report(kuiedit_move(e->doc, -1));
+    if (e->down != 0u && kui_clicked(e->ui, e->down)) editor_report(kuiedit_move(e->doc, 1));
+    if (e->remove != 0u && kui_clicked(e->ui, e->remove)) editor_report(kuiedit_remove(e->doc));
+    editor_keys(e, in);
+
+    // a click on the canvas: what made it (twice: its text to edit)
+    const layz_bounds c = e->canvas_at;
+    if (press != NULL && press->x >= c.min.x && press->x < c.max.x && press->y >= c.min.y && press->y < c.max.y)
+    {
+        const double now = glfwGetTime();
+        const int twice = now - e->press_at < 0.4 && fabsf(press->x - e->press.x) < 4.0f && fabsf(press->y - e->press.y) < 4.0f;
+        e->press_at = now, e->press = *press;
+        editor_select(e, press->x - c.min.x, press->y - c.min.y);
+        if (twice)
+        {
+            const char * text;
+            size_t n;
+            if (kuiedit_element_text(e->doc, &text, &n)) e->refill = 1, e->press_at = 0.0;
+            // (focused once the inspector's made its field)
+            for (int i = 0; i < e->fields_n; i++)
+            {
+                if (e->fields[i].kind == editor_field_text) kui_focus(e->ui, e->fields[i].el);
+            }
+        }
+    }
 }
 
 static void outline(const layz_bounds b, const float w, const kvg_color color)
@@ -365,6 +707,11 @@ static void outline(const layz_bounds b, const float w, const kvg_color color)
 
 static void editor_draw(editor * const e)
 {
+    kui_draw(e->ui);
+    const layz_bounds c = e->canvas_at;
+    kvg_push_scope();
+    kvg_translate(c.min.x, c.min.y);
+    kvg_clip_rect(0.0f, 0.0f, c.max.x - c.min.x, c.max.y - c.min.y);
     kui_draw(e->doc_ui);
     // the selection: its repeat picked, and the others (a map's items)
     layz_bounds b[64];
@@ -373,6 +720,8 @@ static void editor_draw(editor * const e)
     {
         outline(b[i], i == 0 ? 2.0f : 1.0f, i == 0 ? (kvg_color){ .c = { 0.05f, 0.4f, 1.0f, 1.0f } } : (kvg_color){ .c = { 0.45f, 0.65f, 1.0f, 0.8f } });
     }
+    kvg_pop_clip();
+    kvg_pop_scope();
 }
 
 #ifdef __EMSCRIPTEN__
@@ -508,7 +857,8 @@ static void * render(void * const arg)
         int pressed;
         pthread_mutex_lock(&a->input.lock);
         in.mouse = (layz_point){ a->input.mouse_x, a->input.mouse_y };
-        in.buttons = a->input.buttons;
+        in.buttons = a->input.buttons | a->input.pressed;
+        a->input.pressed = 0u;
         in.wheel = (layz_point){ a->input.wheel_x, a->input.wheel_y };
         memcpy(keys, a->input.keys, sizeof(layz_key) * (size_t)a->input.keys_n);
         in.keys = keys;
@@ -543,7 +893,7 @@ static void * render(void * const arg)
             if (kuijs_frame(js) != kuijs_ok && frame < 3) fprintf(stderr, "kuiapp: %s\n", kuijs_last_error(js));
             kui_update(ui, &in, dt, (float)fw / scale_x, (float)fh / scale_y);
         }
-        kvg_present_cursor(a->present, kui_cursor_name(kui_get_cursor(ui)));
+        kvg_present_cursor(a->present, kui_cursor_name(kui_get_cursor(a->edit ? ed.ui : ui)));
         const float sx = scale_x, sy = scale_y;
         if (fw > max_w) fw = max_w;
         if (fh > max_h) fh = max_h;

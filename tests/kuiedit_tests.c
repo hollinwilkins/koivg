@@ -276,6 +276,274 @@ static void test_broken(void)
     kui_deinit(u);
 }
 
+/* ---- edits ---- */
+
+static const char edit_src[] =
+    "import { mount } from 'kui';\n"
+    "function App() {\n"
+    "  return (\n"
+    "    <box id='root' style={{ padding: 8, color: \"red\" }}>\n"
+    "      <text id='a'>first</text>\n"
+    "      <text id='b' size={12}>second</text>\n"
+    "      <text id='c'/>\n"
+    "      {[1, 2].map((i) => <text key={i} id={'m' + i}>{i}</text>)}\n"
+    "    </box>\n"
+    "  );\n"
+    "}\n"
+    "mount(<App />);\n";
+
+static char written[4096];
+static int writes;
+
+static int write_text(void * const userdata, const char * const name, const char * const text, const size_t len)
+{
+    (void)userdata, (void)name;
+    TEST_ASSERT_TRUE(len < sizeof(written));
+    memcpy(written, text, len);
+    written[len] = 0;
+    writes++;
+    return 0;
+}
+
+// the edit doc: its own kui, run
+static kuiedit_doc * edit_doc(kui ** const u)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_init(u, NULL));
+    kuiedit_doc * d;
+    const kuiedit_doc_options o = { .name = "edit.jsx", .text = edit_src, .len = strlen(edit_src), .ui = *u, .write = write_text };
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_init(&d, &o));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kuiedit_ok, kuiedit_doc_run(d), kuiedit_doc_error(d));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_frame(d));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(*u, NULL, 0.0f, 400.0f, 300.0f));
+    writes = 0;
+    return d;
+}
+
+static void select_text(kuiedit_doc * const d, const char * const at)
+{
+    const char * const p = strstr(kuiedit_doc_source(d), at);
+    TEST_ASSERT_NOT_NULL_MESSAGE(p, at);
+    TEST_ASSERT_TRUE(kuiedit_select_offset(d, (size_t)(p - kuiedit_doc_source(d))));
+}
+
+static void has(kuiedit_doc * const d, const char * const text)
+{
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(kuiedit_doc_source(d), text), kuiedit_doc_source(d));
+    TEST_ASSERT_EQUAL_STRING(kuiedit_doc_source(d), written);
+}
+
+static const char * el_text(kui * const u, const char * const id)
+{
+    const kui__element * const e = kui__get(u, kui_find(u, id));
+    return e != NULL ? e->text : NULL;
+}
+
+static void step(kuiedit_doc * const d, kui * const u)
+{
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_frame(d));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(u, NULL, 0.0f, 400.0f, 300.0f));
+}
+
+static void test_edit_attributes(void)
+{
+    kui * u;
+    kuiedit_doc * const d = edit_doc(&u);
+    select_text(d, "<text id='b'");
+    kuiedit_prop p[8];
+    TEST_ASSERT_EQUAL_UINT64(2, kuiedit_attributes(d, p, 8));
+    TEST_ASSERT_EQUAL_INT(0, strncmp(p[0].name, "id", p[0].name_len));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_value_string, p[0].kind);
+    TEST_ASSERT_EQUAL_INT(0, strncmp(p[0].value, "b", p[0].value_len));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_value_number, p[1].kind);
+    TEST_ASSERT_EQUAL_INT(0, strncmp(p[1].value, "12", p[1].value_len));
+    // changed, added, as a string needing escapes, removed
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_attribute(d, "size", kuiedit_value_number, "14"));
+    has(d, "      <text id='b' size={14}>second</text>\n");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_attribute(d, "title", kuiedit_value_string, "hello"));
+    has(d, "      <text id='b' size={14} title=\"hello\">second</text>\n");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_attribute(d, "title", kuiedit_value_string, "say \"hi\""));
+    has(d, "title={\"say \\\"hi\\\"\"}>");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_attribute(d, "size", kuiedit_value_bare, NULL));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_attribute(d, "title", kuiedit_value_bare, NULL));
+    has(d, "      <text id='b'>second</text>\n");
+    TEST_ASSERT_EQUAL_INT(5, writes);
+    // (the selection kept all along)
+    size_t s, e;
+    TEST_ASSERT_TRUE(kuiedit_selection_range(d, &s, &e));
+    TEST_ASSERT_EQUAL_INT(0, strncmp(kuiedit_doc_source(d) + s, "<text id='b'>", 13));
+    // refused: a bad name, a fragment's (none), an element inside code
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_error, kuiedit_set_attribute(d, "a b", kuiedit_value_number, "1"));
+    select_text(d, "<text key={i}");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_error, kuiedit_remove(d));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_error, kuiedit_move(d, -1));
+    // (its attributes can change: the template's)
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_attribute(d, "size", kuiedit_value_number, "9"));
+    has(d, "<text key={i} id={'m' + i} size={9}>{i}</text>");
+    kuiedit_doc_deinit(d);
+    kui_deinit(u);
+}
+
+static void test_edit_styles(void)
+{
+    kui * u;
+    kuiedit_doc * const d = edit_doc(&u);
+    select_text(d, "<box id='root'");
+    kuiedit_prop p[8];
+    int editable = 0;
+    TEST_ASSERT_EQUAL_UINT64(2, kuiedit_styles(d, p, 8, &editable));
+    TEST_ASSERT_TRUE(editable);
+    TEST_ASSERT_EQUAL_INT(0, strncmp(p[1].name, "color", p[1].name_len));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_value_string, p[1].kind);
+    TEST_ASSERT_EQUAL_INT(0, strncmp(p[1].value, "red", p[1].value_len));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_style(d, "color", kuiedit_value_string, "blue"));
+    has(d, "style={{ padding: 8, color: \"blue\" }}");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_style(d, "margin", kuiedit_value_number, "4"));
+    has(d, "style={{ padding: 8, color: \"blue\", margin: 4 }}");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_style(d, "padding", kuiedit_value_bare, NULL));
+    has(d, "style={{ color: \"blue\", margin: 4 }}");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_style(d, "margin", kuiedit_value_bare, NULL));
+    has(d, "style={{ color: \"blue\" }}");
+    // the last gone: the style with it
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_style(d, "color", kuiedit_value_bare, NULL));
+    has(d, "    <box id='root'>\n");
+    // none: made
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_style(d, "fontSize", kuiedit_value_number, "20"));
+    has(d, "    <box id='root' style={{ fontSize: 20 }}>\n");
+    // a style that's code: read only
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_attribute(d, "style", kuiedit_value_code, "s"));
+    TEST_ASSERT_EQUAL_UINT64(0, kuiedit_styles(d, p, 8, &editable));
+    TEST_ASSERT_FALSE(editable);
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_error, kuiedit_set_style(d, "color", kuiedit_value_string, "red"));
+    kuiedit_doc_deinit(d);
+    kui_deinit(u);
+}
+
+// a multi-line style object: added the way its lines are, its trailing comma kept
+static void test_edit_style_lines(void)
+{
+    kui * u;
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_init(&u, NULL));
+    static const char src[] =
+        "import { mount } from 'kui';\n"
+        "mount(\n"
+        "  <box\n"
+        "    id='x'\n"
+        "    style={{\n"
+        "      padding: 8,\n"
+        "      'flex-grow': 1,\n"
+        "    }}\n"
+        "  />\n"
+        ");\n";
+    kuiedit_doc * d;
+    const kuiedit_doc_options o = { .name = "lines.jsx", .text = src, .len = strlen(src), .ui = u, .write = write_text };
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_init(&d, &o));
+    select_text(d, "<box");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_style(d, "margin", kuiedit_value_number, "2"));
+    has(d, "      'flex-grow': 1,\n      margin: 2,\n    }}");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_style(d, "flex-grow", kuiedit_value_number, "2"));
+    has(d, "      'flex-grow': 2,\n");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_attribute(d, "title", kuiedit_value_string, "t"));
+    has(d, "    }}\n    title=\"t\"\n  />");
+    kuiedit_doc_deinit(d);
+    kui_deinit(u);
+}
+
+static void test_edit_text_remove_move(void)
+{
+    kui * u;
+    kuiedit_doc * const d = edit_doc(&u);
+    select_text(d, "<text id='a'");
+    const char * t;
+    size_t n;
+    TEST_ASSERT_TRUE(kuiedit_element_text(d, &t, &n));
+    TEST_ASSERT_EQUAL_INT(0, strncmp(t, "first", n));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_element_text(d, "one & <two> {3}"));
+    has(d, "<text id='a'>one &amp; &lt;two&gt; &lbrace;3&rbrace;</text>");
+    step(d, u);
+    TEST_ASSERT_EQUAL_STRING("one & <two> {3}", el_text(u, "a"));
+    // self-closing: opened up
+    select_text(d, "<text id='c'");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_element_text(d, "new"));
+    has(d, "      <text id='c'>new</text>\n");
+    // not only text: refused
+    select_text(d, "<box id='root'");
+    TEST_ASSERT_FALSE(kuiedit_element_text(d, &t, &n));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_error, kuiedit_set_element_text(d, "x"));
+    // moved up past a, then down twice (past a, then c)
+    select_text(d, "<text id='b'");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_move(d, -1));
+    has(d, "      <text id='b' size={12}>second</text>\n      <text id='a'>");
+    size_t s, e;
+    TEST_ASSERT_TRUE(kuiedit_selection_range(d, &s, &e));
+    TEST_ASSERT_EQUAL_INT(0, strncmp(kuiedit_doc_source(d) + s, "<text id='b'", 12));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_error, kuiedit_move(d, -1));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_move(d, 1));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_move(d, 1));
+    has(d, "      <text id='c'>new</text>\n      <text id='b' size={12}>second</text>\n      {[1, 2]");
+    TEST_ASSERT_TRUE(kuiedit_selection_range(d, &s, &e));
+    TEST_ASSERT_EQUAL_INT(0, strncmp(kuiedit_doc_source(d) + s, "<text id='b'", 12));
+    // past the map's expression
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_move(d, 1));
+    has(d, "</text>)}\n      <text id='b' size={12}>second</text>\n    </box>");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_error, kuiedit_move(d, 1));
+    // removed with its line
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_remove(d));
+    TEST_ASSERT_NULL(strstr(kuiedit_doc_source(d), "id='b'"));
+    has(d, "</text>)}\n    </box>");
+    TEST_ASSERT_EQUAL_UINT32(KUIJS_NO_NODE, kuiedit_selected(d).node);
+    step(d, u);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_find(u, "b"));
+    kuiedit_doc_deinit(d);
+    kui_deinit(u);
+}
+
+static void test_undo_redo(void)
+{
+    kui * u;
+    kuiedit_doc * const d = edit_doc(&u);
+    TEST_ASSERT_FALSE(kuiedit_can_undo(d));
+    select_text(d, "<text id='a'");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_element_text(d, "1"));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_attribute(d, "size", kuiedit_value_number, "3"));
+    select_text(d, "<text id='c'");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_remove(d));
+    char after[4096];
+    strcpy(after, kuiedit_doc_source(d));
+    // undone back to the start, written each time
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_undo(d));
+    has(d, "      <text id='c'/>\n");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_undo(d));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_undo(d));
+    TEST_ASSERT_EQUAL_STRING(edit_src, kuiedit_doc_source(d));
+    TEST_ASSERT_EQUAL_STRING(edit_src, written);
+    TEST_ASSERT_FALSE(kuiedit_can_undo(d));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_error, kuiedit_undo(d));
+    step(d, u);
+    TEST_ASSERT_EQUAL_STRING("first", el_text(u, "a"));
+    // done again, all of it
+    while (kuiedit_can_redo(d)) TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_redo(d));
+    TEST_ASSERT_EQUAL_STRING(after, kuiedit_doc_source(d));
+    // undone once, then a new edit: nothing to do again
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_undo(d));
+    select_text(d, "<text id='b'");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_element_text(d, "2"));
+    TEST_ASSERT_FALSE(kuiedit_can_redo(d));
+    has(d, "<text id='a' size={3}>1</text>");
+    has(d, "<text id='b' size={12}>2</text>");
+    has(d, "      <text id='c'/>\n");
+    // an outside change between: undo still takes the editor's own back
+    char outside[4096];
+    strcpy(outside, kuiedit_doc_source(d));
+    char * const x = strstr(outside, "mount(<App />);");
+    memcpy(x, "mount(<App/>); ", 15);
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_set_text(d, outside, strlen(outside)));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_undo(d));
+    has(d, "<text id='b' size={12}>second</text>");
+    has(d, "mount(<App/>); ");
+    kuiedit_doc_deinit(d);
+    kui_deinit(u);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -283,5 +551,10 @@ int main(void)
     RUN_TEST(test_select_in_code);
     RUN_TEST(test_external_change);
     RUN_TEST(test_broken);
+    RUN_TEST(test_edit_attributes);
+    RUN_TEST(test_edit_styles);
+    RUN_TEST(test_edit_style_lines);
+    RUN_TEST(test_edit_text_remove_move);
+    RUN_TEST(test_undo_redo);
     return UNITY_END();
 }
