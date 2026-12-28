@@ -284,7 +284,8 @@ static int kuiapp_host_cursor(void) { return -1; }
 // The document's canvas, and an inspector beside it: the selection's text,
 // attributes (a component's props) and style, each applied on Enter (an
 // empty value removes it), new ones added below; undo, redo, moving and
-// removing. The code's edited in another editor (saved, it's taken in;
+// removing; inserting JSX before, inside or after it, wrapping it in a new
+// element and unwrapping it. The code's edited in another editor (saved, it's taken in;
 // the editor's edits are written to the file). A click selects what made it
 // (its place printed: file:line:col-line:col); keys, with no field focused:
 // Delete removes, Alt+Up and Down move, Cmd (or Ctrl)+Z undoes and with
@@ -329,6 +330,8 @@ typedef struct editor
     editor_field fields[EDITOR_ROWS];
     int fields_n;
     kui_el undo, redo, up, down, remove;
+    // inserting (its JSX, and where) and wrapping (its tag)
+    kui_el insert_field, before, inside, after, wrap_field, wrap, unwrap;
     uint64_t shown_rev;
     kuiedit_selection shown;
     int refill;
@@ -523,6 +526,7 @@ static void editor_inspector(editor * const e)
     kui * const ui = e->ui;
     e->fields_n = 0;
     e->undo = e->redo = e->up = e->down = e->remove = 0u;
+    e->insert_field = e->before = e->inside = e->after = e->wrap_field = e->wrap = e->unwrap = 0u;
     kui_set_id(ui, kui_open(ui, "box", "inspector", NULL), "inspector");
     const kuiedit_selection sel = kuiedit_selected(e->doc);
     const kuijs_syntax * const tree = kuiedit_doc_syntax(e->doc);
@@ -552,6 +556,24 @@ static void editor_inspector(editor * const e)
     char where[64];
     snprintf(where, sizeof(where), "line %zu, column %zu", line, col);
     editor_label(ui, "where", "where", where);
+
+    // inserting, wrapping
+    editor_label(ui, "insert-head", "section", "Insert");
+    kui_open(ui, "box", "insert-row", "row");
+    e->insert_field = kui_leaf(ui, "input", "insert", "field code");
+    if (e->refill) kui_set_placeholder(ui, e->insert_field, "<text>Text</text>");
+    kui_close(ui);
+    kui_open(ui, "box", "insert-buttons", "buttons");
+    e->before = editor_button(ui, "before", "Before");
+    e->inside = editor_button(ui, "inside", "Inside");
+    e->after = editor_button(ui, "after", "After");
+    kui_close(ui);
+    kui_open(ui, "box", "wrap-row", "row");
+    e->wrap_field = kui_leaf(ui, "input", "wrap", "name");
+    if (e->refill) kui_set_placeholder(ui, e->wrap_field, "box");
+    e->wrap = editor_button(ui, "wrap", "Wrap");
+    e->unwrap = editor_button(ui, "unwrap", "Unwrap");
+    kui_close(ui);
 
     const char * text;
     size_t text_n;
@@ -620,8 +642,21 @@ static void editor_apply(editor * const e, const editor_field * const f)
     if (r != kuiedit_ok) fprintf(stderr, "kuiapp: that can't be changed here (edit it in the file)\n");
 }
 
+static void editor_report(const kuiedit_result r)
+{
+    if (r == kuiedit_error) fprintf(stderr, "kuiapp: that can't be done here (edit it in the file)\n");
+}
+
+// what the insert field holds (else a text)
+static void editor_insert(editor * const e, const int where)
+{
+    const char * const v = kui_get_value(e->ui, e->insert_field);
+    editor_report(kuiedit_insert(e->doc, v != NULL && v[0] != '\0' ? v : "<text>Text</text>", where));
+}
+
 static int editor_typing(const editor * const e)
 {
+    if ((e->insert_field != 0u && kui_focused(e->ui, e->insert_field)) || (e->wrap_field != 0u && kui_focused(e->ui, e->wrap_field))) return 1;
     for (int i = 0; i < e->fields_n; i++)
     {
         if (kui_focused(e->ui, e->fields[i].el) || (e->fields[i].name_el != 0u && kui_focused(e->ui, e->fields[i].name_el))) return 1;
@@ -629,10 +664,6 @@ static int editor_typing(const editor * const e)
     return 0;
 }
 
-static void editor_report(const kuiedit_result r)
-{
-    if (r == kuiedit_error) fprintf(stderr, "kuiapp: that can't be done here (edit it in the file)\n");
-}
 
 // keys, with no field focused
 static void editor_keys(editor * const e, const layz_input * const in)
@@ -720,6 +751,15 @@ static void editor_frame(editor * const e, const layz_input * const in, const la
     if (e->up != 0u && kui_clicked(e->ui, e->up)) editor_report(kuiedit_move(e->doc, -1));
     if (e->down != 0u && kui_clicked(e->ui, e->down)) editor_report(kuiedit_move(e->doc, 1));
     if (e->remove != 0u && kui_clicked(e->ui, e->remove)) editor_report(kuiedit_remove(e->doc));
+    if (e->before != 0u && kui_clicked(e->ui, e->before)) editor_insert(e, kuiedit_before);
+    if (e->inside != 0u && kui_clicked(e->ui, e->inside)) editor_insert(e, kuiedit_inside);
+    if ((e->after != 0u && kui_clicked(e->ui, e->after)) || (e->insert_field != 0u && kui_submitted(e->ui, e->insert_field))) editor_insert(e, kuiedit_after);
+    if ((e->wrap != 0u && kui_clicked(e->ui, e->wrap)) || (e->wrap_field != 0u && kui_submitted(e->ui, e->wrap_field)))
+    {
+        const char * const tag = kui_get_value(e->ui, e->wrap_field);
+        editor_report(kuiedit_wrap(e->doc, tag != NULL && tag[0] != '\0' ? tag : "box"));
+    }
+    if (e->unwrap != 0u && kui_clicked(e->ui, e->unwrap)) editor_report(kuiedit_unwrap(e->doc));
     editor_keys(e, in);
 
     // a click on the canvas: what made it (twice: its text to edit)

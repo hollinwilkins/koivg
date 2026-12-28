@@ -209,6 +209,26 @@ KUIEDIT_EXPORT kuiedit_result kuiedit_remove(kuiedit_doc * doc);
 // it (> 0), whitespace between them kept
 KUIEDIT_EXPORT kuiedit_result kuiedit_move(kuiedit_doc * doc, int direction);
 
+// where kuiedit_insert puts an element: before the selection, inside it (its
+// last child), or after it
+enum
+{
+    kuiedit_before = -1,
+    kuiedit_inside = 0,
+    kuiedit_after = 1,
+};
+
+// jsx (an element's text) put before, inside or after the selection,
+// indented like what's around it, and selected (before and after: the
+// selection a JSX child)
+KUIEDIT_EXPORT kuiedit_result kuiedit_insert(kuiedit_doc * doc, const char * jsx, int where);
+// the selection put inside a new <tag> (indented a level more), which is
+// selected
+KUIEDIT_EXPORT kuiedit_result kuiedit_wrap(kuiedit_doc * doc, const char * tag);
+// the selection replaced by its children (a level less indented; its
+// attributes gone), the first selected
+KUIEDIT_EXPORT kuiedit_result kuiedit_unwrap(kuiedit_doc * doc);
+
 // the editor's own edits undone and done again (edits taken in from outside
 // are the other editor's to undo)
 KUIEDIT_EXPORT int kuiedit_can_undo(const kuiedit_doc * doc);
@@ -521,12 +541,20 @@ enum
 static kuiedit_result kuiedit__changed(kuiedit_doc * const d, const ropez_rev old, const int select, const size_t select_at, const int write)
 {
     const int had = select != kuiedit__none && d->parsed && d->selection.node < d->syntax.n;
-    size_t at = select_at;
+    size_t at = select_at, at_end = select_at;
+    // (its tag, to find it by after: where its text went, the same tag)
+    char tag[64] = "";
     if (had && select == kuiedit__keep)
     {
+        const kuijs_node * const n = &d->syntax.nodes[d->selection.node];
+        snprintf(tag, sizeof(tag), "%.*s", (int)(n->name_end - n->name_start), d->source + n->name_start);
         ropez_delta delta;
-        if (ropez_engine_delta_since(&d->engine, old, &delta) == ropez_ok) at = ropez_delta_map(&delta, d->syntax.nodes[d->selection.node].start, ropez_bias_after);
-        else at = 0;
+        if (ropez_engine_delta_since(&d->engine, old, &delta) == ropez_ok)
+        {
+            at = ropez_delta_map(&delta, n->start, ropez_bias_after);
+            at_end = ropez_delta_map(&delta, n->end, ropez_bias_before);
+        }
+        else at = at_end = 0;
         ropez_delta_deinit(d->pool, &delta);
     }
     const kuiedit_result r = kuiedit__parse(d);
@@ -534,14 +562,25 @@ static kuiedit_result kuiedit__changed(kuiedit_doc * const d, const ropez_rev ol
     if (!d->parsed || !had) d->selection.node = KUIJS_NO_NODE;
     else
     {
-        // (its node: the one starting there, else the one around it)
-        unsigned node = KUIJS_NO_NODE;
-        for (unsigned i = 0; i < d->syntax.n && node == KUIJS_NO_NODE; i++)
+        // (its node: one with its tag most over where its text went (one
+        // starting there first), else the one starting there, else the one
+        // around it)
+        unsigned node = KUIJS_NO_NODE, best = KUIJS_NO_NODE;
+        size_t best_overlap = 0;
+        const size_t tag_n = strlen(tag);
+        for (unsigned i = 0; i < d->syntax.n; i++)
         {
             const kuijs_node * const n = &d->syntax.nodes[i];
-            if ((n->kind == kuijs_node_element || n->kind == kuijs_node_fragment) && n->start == at) node = i;
+            if (n->kind != kuijs_node_element && n->kind != kuijs_node_fragment) continue;
+            if (n->start == at && node == KUIJS_NO_NODE) node = i;
+            if (select == kuiedit__keep && n->name_end - n->name_start == tag_n && strncmp(d->source + n->name_start, tag, tag_n) == 0)
+            {
+                const size_t lo = n->start > at ? n->start : at, hi = n->end < at_end ? n->end : at_end;
+                const size_t overlap = hi > lo ? hi - lo + (n->start == at ? 1u : 0u) : 0u;
+                if (overlap > best_overlap) best = i, best_overlap = overlap;
+            }
         }
-        d->selection.node = node != KUIJS_NO_NODE ? node : kuiedit__node_at(d, at);
+        d->selection.node = best != KUIJS_NO_NODE ? best : node != KUIJS_NO_NODE ? node : kuiedit__node_at(d, at);
     }
     if (d->parsed) kuiedit_doc_run(d);
     if (write && d->write != NULL && d->write(d->write_userdata, d->name, d->source, d->source_len) != 0) return kuiedit_error;
@@ -1215,6 +1254,236 @@ KUIEDIT_EXPORT kuiedit_result kuiedit_move(kuiedit_doc * const d, const int dire
     const kuiedit_result r = kuiedit__edit(d, sp, 2, kuiedit__at, at);
     free(ta);
     free(tb);
+    return r;
+}
+
+/* ---- inserting, wrapping, unwrapping ---- */
+
+// (where a byte's line starts, and its whitespace there)
+static size_t kuiedit__line_start(const char * const s, size_t at)
+{
+    while (at > 0 && s[at - 1u] != '\n') at--;
+    return at;
+}
+
+// whether a node's alone on its lines: only blanks before it on its first
+// line and after it on its last; its first line's indent
+static int kuiedit__alone(const kuiedit_doc * const d, const size_t start, const size_t end, size_t * const ls, size_t * const indent_n)
+{
+    const char * const s = d->source;
+    *ls = kuiedit__line_start(s, start);
+    for (size_t i = *ls; i < start; i++) if (s[i] != ' ' && s[i] != '\t') return 0;
+    *indent_n = start - *ls;
+    size_t e = end;
+    while (e < d->source_len && (s[e] == ' ' || s[e] == '\t' || s[e] == '\r')) e++;
+    return e >= d->source_len || s[e] == '\n';
+}
+
+// (the file's indent step: a tab where its indents are tabs, else the
+// difference between a parent's indent and its children's, else 2 spaces)
+static void kuiedit__unit(const kuiedit_doc * const d, const kuijs_node * const n, kuiedit__str * const b)
+{
+    const char * const s = d->source;
+    size_t ls, in;
+    const int alone = kuiedit__alone(d, n->start, n->end, &ls, &in);
+    if (alone && in > 0 && s[ls] == '\t')
+    {
+        kuiedit__put(b, "\t", 1);
+        return;
+    }
+    for (unsigned c = n->first_child; c != KUIJS_NO_NODE && alone; c = d->syntax.nodes[c].next)
+    {
+        const kuijs_node * const x = &d->syntax.nodes[c];
+        size_t cls, cin;
+        if ((x->kind == kuijs_node_element || x->kind == kuijs_node_fragment) && kuiedit__alone(d, x->start, x->end, &cls, &cin) && cin > in)
+        {
+            kuiedit__put(b, s + cls + in, cin - in);
+            return;
+        }
+    }
+    kuiedit__puts(b, "  ");
+}
+
+// text with its lines after the first indented by indent
+static void kuiedit__indented(kuiedit__str * const b, const char * const text, const size_t n, const char * const indent, const size_t indent_n)
+{
+    for (size_t i = 0; i < n; i++)
+    {
+        kuiedit__put(b, text + i, 1);
+        if (text[i] == '\n' && i + 1u < n && text[i + 1u] != '\n') kuiedit__put(b, indent, indent_n);
+    }
+}
+
+KUIEDIT_EXPORT kuiedit_result kuiedit_insert(kuiedit_doc * const d, const char * const jsx, const int where)
+{
+    const kuijs_node * const n = where == kuiedit_inside ? kuiedit__element(d) : kuiedit__child(d);
+    if (n == NULL || jsx == NULL || jsx[0] == '\0') return kuiedit_error;
+    const char * const s = d->source;
+    const size_t jsx_n = strlen(jsx);
+    kuiedit__str b = { 0 };
+    size_t ls, in, at, select_at;
+    kuiedit__splice sp;
+    const int alone = kuiedit__alone(d, n->start, n->end, &ls, &in);
+    if (where != kuiedit_inside)
+    {
+        if (alone)
+        {
+            // (a line of its own, indented as it is)
+            if (where < 0)
+            {
+                kuiedit__put(&b, s + ls, in);
+                kuiedit__indented(&b, jsx, jsx_n, s + ls, in);
+                kuiedit__put(&b, "\n", 1);
+                at = ls, select_at = ls + in;
+            }
+            else
+            {
+                kuiedit__put(&b, "\n", 1);
+                kuiedit__put(&b, s + ls, in);
+                kuiedit__indented(&b, jsx, jsx_n, s + ls, in);
+                at = n->end, select_at = n->end + 1u + in;
+            }
+        }
+        else
+        {
+            kuiedit__put(&b, jsx, jsx_n);
+            at = where < 0 ? n->start : n->end;
+            select_at = at;
+        }
+        sp = (kuiedit__splice){ at, at, NULL, 0 };
+    }
+    else
+    {
+        // its children's indent: its own and a step, where it's on its lines
+        kuiedit__str child = { 0 };
+        if (alone)
+        {
+            kuiedit__put(&child, s + ls, in);
+            kuiedit__unit(d, n, &child);
+        }
+        if (n->flags & kuijs_node_self_closing)
+        {
+            // (<x/> opened up around it)
+            size_t slash = n->open_end - 2u;
+            while (slash > n->name_end && kuiedit__space(s[slash - 1u])) slash--;
+            kuiedit__put(&b, ">", 1);
+            if (alone) kuiedit__put(&b, "\n", 1), kuiedit__put(&b, child.s, child.n);
+            select_at = slash + b.n;
+            kuiedit__indented(&b, jsx, jsx_n, child.s != NULL ? child.s : "", child.n);
+            if (alone) kuiedit__put(&b, "\n", 1), kuiedit__put(&b, s + ls, in);
+            kuiedit__puts(&b, "</");
+            kuiedit__put(&b, s + n->name_start, n->name_end - n->name_start);
+            kuiedit__put(&b, ">", 1);
+            sp = (kuiedit__splice){ slash, n->open_end, NULL, 0 };
+        }
+        else
+        {
+            const size_t cls = kuiedit__line_start(s, n->close_start);
+            int close_alone = alone && cls > n->open_end;
+            for (size_t i = cls; i < n->close_start && close_alone; i++) if (s[i] != ' ' && s[i] != '\t') close_alone = 0;
+            if (close_alone)
+            {
+                // (a line before its closing tag's)
+                kuiedit__put(&b, child.s, child.n);
+                kuiedit__indented(&b, jsx, jsx_n, child.s, child.n);
+                kuiedit__put(&b, "\n", 1);
+                at = cls, select_at = cls + child.n;
+            }
+            else
+            {
+                kuiedit__put(&b, jsx, jsx_n);
+                at = n->close_start, select_at = at;
+            }
+            sp = (kuiedit__splice){ at, at, NULL, 0 };
+        }
+        free(child.s);
+    }
+    if (b.failed) return free(b.s), kuiedit_alloc;
+    sp.text = b.s, sp.len = b.n;
+    const kuiedit_result r = kuiedit__edit(d, &sp, 1, kuiedit__at, select_at);
+    free(b.s);
+    return r;
+}
+
+KUIEDIT_EXPORT kuiedit_result kuiedit_wrap(kuiedit_doc * const d, const char * const tag)
+{
+    const kuijs_node * const n = kuiedit__element(d);
+    if (n == NULL || !kuiedit__name_ok(tag)) return kuiedit_error;
+    const char * const s = d->source;
+    size_t ls, in;
+    kuiedit__str b = { 0 }, unit = { 0 };
+    kuiedit__put(&b, "<", 1);
+    kuiedit__puts(&b, tag);
+    kuiedit__put(&b, ">", 1);
+    if (kuiedit__alone(d, n->start, n->end, &ls, &in))
+    {
+        // (its lines a step in, between the new tags' lines)
+        kuiedit__unit(d, d->syntax.nodes[n->parent].kind == kuijs_node_code ? n : &d->syntax.nodes[n->parent], &unit);
+        kuiedit__put(&b, "\n", 1);
+        kuiedit__put(&b, s + ls, in);
+        kuiedit__put(&b, unit.s, unit.n);
+        kuiedit__indented(&b, s + n->start, n->end - n->start, unit.s, unit.n);
+        kuiedit__put(&b, "\n", 1);
+        kuiedit__put(&b, s + ls, in);
+    }
+    else kuiedit__put(&b, s + n->start, n->end - n->start);
+    kuiedit__puts(&b, "</");
+    kuiedit__puts(&b, tag);
+    kuiedit__put(&b, ">", 1);
+    free(unit.s);
+    if (b.failed) return free(b.s), kuiedit_alloc;
+    const kuiedit__splice sp = { n->start, n->end, b.s, b.n };
+    const kuiedit_result r = kuiedit__edit(d, &sp, 1, kuiedit__at, n->start);
+    free(b.s);
+    return r;
+}
+
+KUIEDIT_EXPORT kuiedit_result kuiedit_unwrap(kuiedit_doc * const d)
+{
+    const kuijs_node * const n = kuiedit__child(d);
+    if (n == NULL) return kuiedit_error;
+    const char * const s = d->source;
+    if (n->flags & kuijs_node_self_closing) return kuiedit_remove(d);
+    size_t ls, in;
+    kuiedit__str b = { 0 }, unit = { 0 };
+    size_t from = n->start, to = n->end, first = 0;
+    size_t cs = n->open_end, ce = n->close_start;
+    if (kuiedit__alone(d, n->start, n->end, &ls, &in) && memchr(s + cs, '\n', ce - cs) != NULL)
+    {
+        // (its children's lines, a step out, in place of its own)
+        kuiedit__unit(d, n, &unit);
+        while (cs < ce && s[cs] != '\n') cs++;
+        if (cs < ce) cs++;
+        ce = kuiedit__line_start(s, ce);
+        from = ls, to = n->end;
+        while (to < d->source_len && s[to] != '\n') to++;
+        if (to < d->source_len) to++;
+        for (size_t i = cs; i < ce;)
+        {
+            size_t le = i;
+            while (le < ce && s[le] != '\n') le++;
+            // (each line less its step, where it has it)
+            size_t skip = 0;
+            while (skip < unit.n && i + skip < le && s[i + skip] == unit.s[skip]) skip++;
+            kuiedit__put(&b, s + i + skip, le - i - skip);
+            if (le < ce) kuiedit__put(&b, "\n", 1);
+            i = le + 1u;
+        }
+        if (b.n > 0 && b.s[b.n - 1u] != '\n') kuiedit__put(&b, "\n", 1);
+    }
+    else
+    {
+        size_t a = cs, e = ce;
+        kuiedit__trim(s, &a, &e);
+        kuiedit__put(&b, s + a, e - a);
+    }
+    free(unit.s);
+    if (b.failed) return free(b.s), kuiedit_alloc;
+    while (first < b.n && kuiedit__space(b.s[first])) first++;
+    const kuiedit__splice sp = { from, to, b.s != NULL ? b.s : "", b.n };
+    const int any = first < b.n;
+    const kuiedit_result r = kuiedit__edit(d, &sp, 1, any ? kuiedit__at : kuiedit__none, from + first);
+    free(b.s);
     return r;
 }
 

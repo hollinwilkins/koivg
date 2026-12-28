@@ -544,6 +544,109 @@ static void test_undo_redo(void)
     kui_deinit(u);
 }
 
+static void selected_is(kuiedit_doc * const d, const char * const prefix)
+{
+    size_t s, e;
+    TEST_ASSERT_TRUE_MESSAGE(kuiedit_selection_range(d, &s, &e), prefix);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, strncmp(kuiedit_doc_source(d) + s, prefix, strlen(prefix)), kuiedit_doc_source(d) + s);
+}
+
+static void test_insert_wrap_unwrap(void)
+{
+    kui * u;
+    kuiedit_doc * const d = edit_doc(&u);
+    // before and after, on lines of their own; inside, before the closing tag
+    select_text(d, "<text id='a'");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_insert(d, "<text id='x'>x</text>", kuiedit_before));
+    has(d, "\n      <text id='x'>x</text>\n      <text id='a'>first</text>\n");
+    selected_is(d, "<text id='x'>");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_insert(d, "<text id='y'/>", kuiedit_after));
+    has(d, "      <text id='x'>x</text>\n      <text id='y'/>\n      <text id='a'>");
+    selected_is(d, "<text id='y'/>");
+    select_text(d, "<box id='root'");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_insert(d, "<text id='z'/>", kuiedit_inside));
+    has(d, "</text>)}\n      <text id='z'/>\n    </box>");
+    step(d, u);
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(u, "z"));
+    // inside one with none: opened up, a step in
+    select_text(d, "<text id='c'/>");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_insert(d, "<b>in</b>", kuiedit_inside));
+    has(d, "      <text id='c'>\n        <b>in</b>\n      </text>\n");
+    selected_is(d, "<b>in</b>");
+    // several lines: indented with it
+    select_text(d, "<text id='z'/>");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_insert(d, "<box>\n  <text/>\n</box>", kuiedit_after));
+    has(d, "      <text id='z'/>\n      <box>\n        <text/>\n      </box>\n    </box>");
+    // undone, all of it
+    while (kuiedit_can_undo(d)) TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_undo(d));
+    TEST_ASSERT_EQUAL_STRING(edit_src, kuiedit_doc_source(d));
+
+    // wrapped a step in, then unwrapped: as it was
+    select_text(d, "<text id='b'");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_wrap(d, "row"));
+    has(d, "      <row>\n        <text id='b' size={12}>second</text>\n      </row>\n");
+    selected_is(d, "<row>");
+    step(d, u);
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(u, "b"));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_unwrap(d));
+    TEST_ASSERT_EQUAL_STRING(edit_src, kuiedit_doc_source(d));
+    selected_is(d, "<text id='b'");
+    // the root, in code: wrapped (its lines a step in), not unwrapped
+    select_text(d, "<box id='root'");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_wrap(d, "box"));
+    has(d, "  return (\n    <box>\n      <box id='root' style={{ padding: 8, color: \"red\" }}>\n        <text id='a'>first</text>\n");
+    has(d, "        {[1, 2]");
+    has(d, "\n      </box>\n    </box>\n  );");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_error, kuiedit_unwrap(d));
+    step(d, u);
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(u, "root"));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_undo(d));
+    TEST_ASSERT_EQUAL_STRING(edit_src, kuiedit_doc_source(d));
+    // inline: inline
+    select_text(d, "<text id='a'");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_insert(d, "<b>!</b>", kuiedit_inside));
+    has(d, "<text id='a'>first<b>!</b></text>");
+    // refused: a bad tag, before or after an element in code
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_error, kuiedit_wrap(d, "a b"));
+    select_text(d, "<text key={i}");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_error, kuiedit_insert(d, "<x/>", kuiedit_before));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_wrap(d, "box"));
+    has(d, "<box><text key={i} id={'m' + i}>{i}</text></box>");
+    kuiedit_doc_deinit(d);
+    kui_deinit(u);
+}
+
+// the selection through others' edits: its node kept, by its tag where its
+// start's gone
+static void test_selection_kept(void)
+{
+    kui * u;
+    kuiedit_doc * const d = edit_doc(&u);
+    select_text(d, "<text id='b'");
+    // the line before it gone, and its own retyped from its start
+    char next[4096];
+    strcpy(next, edit_src);
+    char * const a = strstr(next, "      <text id='a'>first</text>\n");
+    memmove(a, a + strlen("      <text id='a'>first</text>\n"), strlen(a) - strlen("      <text id='a'>first</text>\n") + 1u);
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_set_text(d, next, strlen(next)));
+    selected_is(d, "<text id='b'");
+    // its tag changed: still it
+    char * const t = strstr(next, "<text id='b' size={12}>second</text>");
+    memcpy(t, "<span", 5);
+    memcpy(strstr(t, "</text>"), "</span>", 7);
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_set_text(d, next, strlen(next)));
+    selected_is(d, "<span id='b'");
+    // wrapped from outside, on its line: still it
+    char wrapped[4096];
+    const char * const sp = strstr(next, "<span id='b'");
+    snprintf(wrapped, sizeof(wrapped), "%.*s<row>%.*s</row>%s", (int)(sp - next), next,
+        (int)strlen("<span id='b' size={12}>second</span>"), sp, sp + strlen("<span id='b' size={12}>second</span>"));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_set_text(d, wrapped, strlen(wrapped)));
+    selected_is(d, "<span id='b'");
+    kuiedit_doc_deinit(d);
+    kui_deinit(u);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -556,5 +659,7 @@ int main(void)
     RUN_TEST(test_edit_style_lines);
     RUN_TEST(test_edit_text_remove_move);
     RUN_TEST(test_undo_redo);
+    RUN_TEST(test_insert_wrap_unwrap);
+    RUN_TEST(test_selection_kept);
     return UNITY_END();
 }
