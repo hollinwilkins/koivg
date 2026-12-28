@@ -2450,7 +2450,9 @@ typedef enum kvg__dispatch_slot_enum
     kvg__dispatch_slot_locations_scan = 6,
     kvg__dispatch_slot_spans = 9,
     kvg__dispatch_slot_spans_scan = 10,
-    kvg__dispatch_slot_n = 13,
+    // coarse's kernels over the strips (kvg__coarse_setup)
+    kvg__dispatch_slot_coarse_strips = 13,
+    kvg__dispatch_slot_n = 14,
 } kvg__dispatch_slot_enum;
 
 typedef enum kvg__strip_size_enum
@@ -39469,17 +39471,15 @@ __device__ static unsigned kvg__coarse_pass_at(const unsigned * const passes, co
     return lo - 1u;
 }
 
-__compute__ koi_workgroup_size(KVG__COARSE_WG, 1, 1)
-void kvg__coarse_boxes(
-    _Atomic unsigned * const bump,
+// (strip s's)
+__device__ static void kvg__coarse_boxes_strip(
     const kvg__strip * const strips,
     _Atomic unsigned * const boxes,
     const unsigned * const passes,
-    const unsigned passes_n
+    const unsigned passes_n,
+    const unsigned s
 )
 {
-    const unsigned s = koi_global_id.x;
-    if (s >= kvg__coarse_strips_n(bump)) return;
     const kvg__strip strip = strips[s];
     const unsigned c = kvg__coarse_index(passes, passes_n, strip.coverage_index);
     if (c == KVG__NOT_FOUND) return;
@@ -39489,6 +39489,40 @@ void kvg__coarse_boxes(
     koi_atomic_fetch_max_explicit(&boxes[at + 1u], ~box.y0, memory_order_relaxed);
     koi_atomic_fetch_max_explicit(&boxes[at + 2u], box.x1, memory_order_relaxed);
     koi_atomic_fetch_max_explicit(&boxes[at + 3u], box.y1, memory_order_relaxed);
+}
+
+// the frame's strips' dispatch (kvg__dispatch_slot_coarse_strips): a
+// thread a strip, rows of at most 65535 workgroups; none when the stages
+// before failed
+__compute__ koi_workgroup_size(1, 1, 1)
+void kvg__coarse_setup(_Atomic unsigned * const bump, unsigned * const dispatch)
+{
+    const unsigned groups = koi_algo_groups_for(kvg__coarse_strips_n(bump), KVG__COARSE_WG);
+    unsigned * const d = dispatch + kvg__dispatch_slot_coarse_strips * 3u;
+    d[0] = groups > 65535u ? 65535u : groups;
+    d[1] = groups > 65535u ? (groups + 65534u) / 65535u : (groups > 0u ? 1u : 0u);
+    d[2] = groups > 0u ? 1u : 0u;
+}
+
+// a strip's index in kvg__coarse_setup's dispatch
+__device__ static unsigned kvg__coarse_strip_index(void)
+{
+    return (koi_workgroup_id.x + koi_workgroup_id.y * koi_num_workgroups.x) * KVG__COARSE_WG + koi_local_index;
+}
+
+// (a thread a strip: kvg__coarse_setup's dispatch)
+__compute__ koi_workgroup_size(KVG__COARSE_WG, 1, 1)
+void kvg__coarse_boxes(
+    _Atomic unsigned * const bump,
+    const kvg__strip * const strips,
+    _Atomic unsigned * const boxes,
+    const unsigned * const passes,
+    const unsigned passes_n
+)
+{
+    const unsigned s = kvg__coarse_strip_index();
+    if (s >= kvg__coarse_strips_n(bump)) return;
+    kvg__coarse_boxes_strip(strips, boxes, passes, passes_n, s);
 }
 
 // Where coarse visits each draw: a shape its strips' box; a layer that
@@ -39610,8 +39644,8 @@ void kvg__coarse_areas(const unsigned * const boxes, unsigned * const counts, co
 // Entry k of a draw's table is its first strip in wide tile k or after it
 // (row by row over its box); entry `area` is the end of its strips. A rect
 // strip is the draw's only one: every entry is it.
-__compute__ koi_workgroup_size(KVG__COARSE_WG, 1, 1)
-void kvg__coarse_table(
+// (strip s's, of n)
+__device__ static void kvg__coarse_table_strip(
     _Atomic unsigned * const bump,
     const kvg__strip * const strips,
     const unsigned * const boxes,
@@ -39619,12 +39653,11 @@ void kvg__coarse_table(
     unsigned * const table,
     const unsigned * const passes,
     const unsigned passes_n,
-    const unsigned table_capacity
+    const unsigned table_capacity,
+    const unsigned s,
+    const unsigned n
 )
 {
-    const unsigned s = koi_global_id.x;
-    const unsigned n = kvg__coarse_strips_n(bump);
-    if (s >= n) return;
     const kvg__strip strip = strips[s];
     const unsigned draw = strip.coverage_index;
     const unsigned c = kvg__coarse_index(passes, passes_n, draw);
@@ -39667,6 +39700,25 @@ void kvg__coarse_table(
     {
         for (unsigned k = key + 1u; k <= area; k++) table[base + k] = s + 1u;
     }
+}
+
+// (a thread a strip: kvg__coarse_setup's dispatch)
+__compute__ koi_workgroup_size(KVG__COARSE_WG, 1, 1)
+void kvg__coarse_table(
+    _Atomic unsigned * const bump,
+    const kvg__strip * const strips,
+    const unsigned * const boxes,
+    const unsigned * const offsets,
+    unsigned * const table,
+    const unsigned * const passes,
+    const unsigned passes_n,
+    const unsigned table_capacity
+)
+{
+    const unsigned n = kvg__coarse_strips_n(bump);
+    const unsigned s = kvg__coarse_strip_index();
+    if (s >= n) return;
+    kvg__coarse_table_strip(bump, strips, boxes, offsets, table, passes, passes_n, table_capacity, s, n);
 }
 
 __compute__ koi_workgroup_size(KVG__COARSE_WG, 1, 1)
@@ -43954,26 +44006,24 @@ static kvg_result kvg__device_coarse_prepare(kvg__device * const device)
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->ptcl, ((kvg_size)b->fine_passes_n * g.tiles_n + g.tiles_n * KVG__PTCL_INITIAL + 64u * KVG__PTCL_INCREMENT) * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_blend, 16u * KVG__WIDE_TILE_PIXELS * 2u * sizeof(kvg_u32), KVG_NULL));
 
-    kvg_size strips_capacity, table_bytes, ptcl_bytes, blend_bytes;
-    KVG_TRY(kvg__device_strips_capacity(device, &strips_capacity));
+    kvg_size table_bytes, ptcl_bytes, blend_bytes;
     if (koi_get_size(b->coarse_table, &table_bytes) != KOI_SUCCESS) return kvg_error;
     if (koi_get_size(b->ptcl, &ptcl_bytes) != KOI_SUCCESS) return kvg_error;
     if (koi_get_size(b->coarse_blend, &blend_bytes) != KOI_SUCCESS) return kvg_error;
-    const kvg_u32 strip_groups = koi_algo_groups_for((kvg_u32)KVG_MIN(strips_capacity, (kvg_size)0xffffffffu), KVG__COARSE_WG);
-    if (strip_groups > KOI_ALGO_MAX_GROUPS || koi_algo_groups_for(n + 1u, KVG__COARSE_WG) > KOI_ALGO_MAX_GROUPS) return kvg_error;
+    if (koi_algo_groups_for(n + 1u, KVG__COARSE_WG) > KOI_ALGO_MAX_GROUPS) return kvg_error;
     if (g.bins_y > KOI_ALGO_MAX_GROUPS) return kvg_error;
 
     koi_dptr(void) const bump = (koi_dptr(void))b->bump;
     const koi_dim3 draw_groups = koi_dim3_make(koi_algo_groups_for(n, KVG__COARSE_WG), 1, 1);
     if (kvg__fill_words_launch((koi_dptr(void))b->coarse_boxes, 0u, boxes_bytes) != kvg_ok) return kvg_error;
     if (kvg__fill_words_launch((koi_dptr(void))b->coarse_bitmaps, 0u, bitmaps_bytes) != kvg_ok) return kvg_error;
-    if (strip_groups > 0u)
-    {
-        KVG__COARSE_TRY(koi_launch(
-            kvg__coarse_boxes, koi_dim3_make(strip_groups, 1, 1),
-            bump, b->strips, (koi_dptr(void))b->coarse_boxes, b->coarse_passes, passes_n
-        ));
-    }
+    // the strips' kernels: as many threads as the frame has strips
+    koi_dptr(koi_dispatch_indirect_args) const strips_dispatch = b->dispatch + kvg__dispatch_slot_coarse_strips;
+    KVG__COARSE_TRY(koi_launch(kvg__coarse_setup, koi_dim3_make(1, 1, 1), bump, (koi_dptr(void))b->dispatch));
+    KVG__COARSE_TRY(koi_launch_indirect(
+        kvg__coarse_boxes, strips_dispatch,
+        bump, b->strips, (koi_dptr(void))b->coarse_boxes, b->coarse_passes, passes_n
+    ));
     KVG__COARSE_TRY(koi_launch(
         kvg__coarse_visit_init, draw_groups,
         b->coarse_boxes, device->paints, b->draw_monoids, b->layer_monoids, b->layer_clips, b->coarse_passes, passes_n
@@ -43987,14 +44037,11 @@ static kvg_result kvg__device_coarse_prepare(kvg__device * const device)
         b->coarse_boxes, b->coarse_counts, n
     ));
     KVG__COARSE_TRY(kvg__u32_sum_prefix_sum(b->coarse_counts, b->coarse_offsets_reduced, b->coarse_offsets, n + 1u));
-    if (strip_groups > 0u)
-    {
-        KVG__COARSE_TRY(koi_launch(
-            kvg__coarse_table, koi_dim3_make(strip_groups, 1, 1),
-            bump, b->strips, b->coarse_boxes, b->coarse_offsets, b->coarse_table, b->coarse_passes, passes_n,
-            (unsigned)KVG_MIN(table_bytes / sizeof(kvg_u32), (kvg_size)0xffffffffu)
-        ));
-    }
+    KVG__COARSE_TRY(koi_launch_indirect(
+        kvg__coarse_table, strips_dispatch,
+        bump, b->strips, b->coarse_boxes, b->coarse_offsets, b->coarse_table, b->coarse_passes, passes_n,
+        (unsigned)KVG_MIN(table_bytes / sizeof(kvg_u32), (kvg_size)0xffffffffu)
+    ));
     KVG__COARSE_TRY(koi_launch(
         kvg__coarse_bin, draw_groups,
         bump, b->coarse_boxes, (koi_dptr(void))b->coarse_bitmaps, n, g.bins_x, g.bins_y
