@@ -4099,7 +4099,8 @@ static const kui__caret * kui__carets(kui * const ui, kui__element * const e)
     kui__caret * const cs = e->carets;
     const kvg_bool multiline = !input || kui__multiline(ui, e);
     const float line_h = kui__input_line(e);
-    const scripz_align align = input || e->style.text_align == 0u ? scripz_align_left :
+    // (an input's text as typed: its whitespace kept)
+    const scripz_align align = input ? scripz_align_start : e->style.text_align == 0u ? scripz_align_left :
         e->style.text_align == 1u ? scripz_align_center : scripz_align_right;
     if (e->shaped == NULL || n == 0u)
     {
@@ -5701,12 +5702,12 @@ static void kui__draw_input(kui * const ui, kui__element * const e, const layz_b
     if (e->text != NULL && e->text[0] != '\0' && kui__drawable(e->shaped))
     {
         kvg_set_fill_color(kui__faded(s->color, o));
-        kvg_draw_text(e->shaped, tx, ty, kvg_anchor_top_left, scripz_align_left);
+        kvg_draw_text(e->shaped, tx, ty, kvg_anchor_top_left, scripz_align_start);
     }
     else if (e->placeholder != NULL && kui__drawable(e->placeholder_shaped))
     {
         kvg_set_fill_color(kui__faded(s->placeholder_color, o));
-        kvg_draw_text(e->placeholder_shaped, x, ty + e->scroll_y * (kui__multiline(ui, e) ? 1.0f : 0.0f), kvg_anchor_top_left, scripz_align_left);
+        kvg_draw_text(e->placeholder_shaped, x, ty + e->scroll_y * (kui__multiline(ui, e) ? 1.0f : 0.0f), kvg_anchor_top_left, scripz_align_start);
     }
     // (the caret: on for half of each second, from the last edit or move)
     if (cs != NULL && focused && e->caret < e->carets_n && e->blink - (float)(int)e->blink < 0.5f)

@@ -272,6 +272,22 @@ KUIJS_EXPORT int kuijs_instance_source(const kuijs * js, unsigned instance, kuij
 // a source's file's name (NULL: none such)
 KUIJS_EXPORT const char * kuijs_source_file(const kuijs * js, unsigned file);
 
+// what a node made in the last frame: its elements (el), or for a
+// component's call site its instances (el 0), with their sources
+typedef struct kuijs_made
+{
+    kui_el el;
+    unsigned instance;
+    kuijs_source source;
+} kuijs_made;
+
+// file's node's elements or instances, by repeat (then owner): up to cap
+// into out, all of them counted
+KUIJS_EXPORT size_t kuijs_sources_find(const kuijs * js, unsigned file, unsigned node, kuijs_made * out, size_t cap);
+// the elements an instance's code made (whose owner it is): up to cap, all
+// counted
+KUIJS_EXPORT size_t kuijs_owned(const kuijs * js, unsigned instance, kui_el * out, size_t cap);
+
 // a C function or value the ffi module finds by name (before the app's
 // symbols)
 KUIJS_EXPORT kuijs_result kuijs_register(kuijs * js, const char * name, void * pointer);
@@ -2583,6 +2599,49 @@ KUIJS_EXPORT int kuijs_instance_source(const kuijs * const js, const unsigned in
 KUIJS_EXPORT const char * kuijs_source_file(const kuijs * const js, const unsigned file)
 {
     return js != NULL && file < js->files_n ? js->files[file] : NULL;
+}
+
+static int kuijs__made_order(const void * const a, const void * const b)
+{
+    const kuijs_source * const x = &((const kuijs_made *)a)->source, * const y = &((const kuijs_made *)b)->source;
+    if (x->index != y->index) return x->index < y->index ? -1 : 1;
+    return x->owner < y->owner ? -1 : x->owner > y->owner ? 1 : 0;
+}
+
+KUIJS_EXPORT size_t kuijs_sources_find(const kuijs * const js, const unsigned file, const unsigned node, kuijs_made * const out, const size_t cap)
+{
+    if (js == NULL) return 0;
+    kuijs_made * const all = (kuijs_made *)malloc((js->el_sources.n + js->instance_sources.n + 1u) * sizeof(kuijs_made));
+    if (all == NULL) return 0;
+    size_t n = 0;
+    for (int instances = 0; instances < 2; instances++)
+    {
+        const struct kuijs__sources * const s = instances ? &js->instance_sources : &js->el_sources;
+        for (unsigned i = 0; i < s->cap; i++)
+        {
+            const struct kuijs__source_slot * const slot = &s->slots[i];
+            if (slot->key == 0u || slot->source.file != file || slot->source.node != node) continue;
+            all[n++] = (kuijs_made){ instances ? 0u : slot->key, instances ? slot->key : 0u, slot->source };
+        }
+    }
+    qsort(all, n, sizeof(kuijs_made), kuijs__made_order);
+    if (out != NULL) memcpy(out, all, (n < cap ? n : cap) * sizeof(kuijs_made));
+    free(all);
+    return n;
+}
+
+KUIJS_EXPORT size_t kuijs_owned(const kuijs * const js, const unsigned instance, kui_el * const out, const size_t cap)
+{
+    if (js == NULL || instance == 0u) return 0;
+    size_t n = 0;
+    for (unsigned i = 0; i < js->el_sources.cap; i++)
+    {
+        const struct kuijs__source_slot * const slot = &js->el_sources.slots[i];
+        if (slot->key == 0u || slot->source.owner != instance) continue;
+        if (out != NULL && n < cap) out[n] = slot->key;
+        n++;
+    }
+    return n;
 }
 
 static JSValue kuijs__n_component_end(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
