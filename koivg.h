@@ -2443,7 +2443,6 @@ typedef struct kvg__strip_span
 // (a prefix sum's indirect scan takes three slots)
 typedef enum kvg__dispatch_slot_enum
 {
-    kvg__dispatch_slot_sort = 0,
     kvg__dispatch_slot_tiles = 1,
     kvg__dispatch_slot_tiles_scan = 2,
     kvg__dispatch_slot_locations = 5,
@@ -3580,9 +3579,6 @@ typedef struct kvg__frame_buffers
     koi_dptr(kvg_u32) segsort_segs;
     koi_dptr(kvg__segsort_large) segsort_large;
     koi_dptr(kvg__tile) tiles_scratch;
-    koi_dptr(kvg_u32) sort_histograms;
-    koi_dptr(kvg_u32) sort_offsets;
-    koi_dptr(kvg_u32) sort_reduced;
     koi_dptr(kvg__tile) sorted_tiles;
     koi_dptr(koi_dispatch_indirect_args) dispatch;
     koi_dptr(kvg_u32) strip_sizes;
@@ -3711,10 +3707,8 @@ typedef struct kvg__device
     kvg_u32 atlas_height;
     // tests: every draw drawn by coarse rendering (a pass per span)
     kvg_bool force_coarse;
-    // tiles sorted by draw segment (wb_segsort) or by one radix sort over
-    // all of them; tests and benchmarks may pick the radix sort. subgroups:
-    // the segmented sort's register kernels (32-wide subgroups)
-    kvg_bool radix_sort;
+    // tiles sorted by draw segment (wb_segsort). subgroups: the segmented
+    // sort's register kernels (32-wide subgroups)
     kvg_bool segsort_subgroups;
     // the hybrid segmented sort: segments in this bucket and up are packed
     // and merge sorted (moderngpu's segmented sort; default 9: past 256
@@ -19377,54 +19371,6 @@ __host__ __device__ static unsigned kvg__u32_from_input(const unsigned input, co
 #define KOI_ALGO_COMBINE kvg__u32_add
 #define KOI_ALGO_FROM_INPUT kvg__u32_from_input
 #include "koi_algo.h"
-
-__host__ __device__ static unsigned kvg__tile_sort_digit(const kvg__tile tile, const unsigned shift, const unsigned param)
-{
-    const unsigned x_bits = param & 0xffu;
-    const unsigned low_bits = x_bits + ((param >> 8u) & 0xffu);
-    const unsigned low = (kvg__tile_y(tile.xy) << x_bits) | kvg__tile_x(tile.xy);
-    if (shift >= low_bits) return tile.coverage_index >> (shift - low_bits);
-    return (low >> shift) | (tile.coverage_index << (low_bits - shift));
-}
-
-#define KOI_ALGO_RADIX_SORT_DECLARATION
-#define KOI_ALGO_RADIX_SORT_IMPLEMENTATION
-#define KOI_ALGO_STATIC
-#define KOI_ALGO_NAME kvg__tile
-#define KOI_ALGO_ITEM kvg__tile
-#define KOI_ALGO_RADIX_DIGIT kvg__tile_sort_digit
-#define KOI_ALGO_RADIX_SCAN kvg__u32_sum
-#include "koi_algo.h"
-
-static kvg_u32 kvg__bits_below(const kvg_u32 n)
-{
-    if (n <= 1u) return 0;
-    kvg_u32 bits = 0;
-    while (bits < 32u && ((n - 1u) >> bits) != 0u) bits++;
-    return bits;
-}
-
-typedef struct kvg__tile_sort_key
-{
-    kvg_u32 bits;
-    kvg_u32 param;
-} kvg__tile_sort_key;
-
-static kvg__tile_sort_key kvg__tile_sort_key_for(const kvg__frame_info info)
-{
-    const kvg__tile_bounds tb = kvg__tile_bounds_from_pixels(
-        0u,
-        0u,
-        info.viewport_x + info.viewport_width,
-        info.viewport_y + info.viewport_height
-    );
-    const kvg_u32 x_bits = kvg__bits_below(tb.x1);
-    const kvg_u32 y_bits = kvg__bits_below(tb.y1);
-    return (kvg__tile_sort_key){
-        .bits = kvg__bits_below(info.draws_n) + y_bits + x_bits,
-        .param = x_bits | (y_bits << 8u),
-    };
-}
 
 /************** GPU: SEGMENTED TILE SORT ****************/
 
@@ -43094,36 +43040,6 @@ static kvg_result kvg__device_segsort(kvg__device * const device)
     return kvg_ok;
 }
 
-static kvg_result kvg__device_sort_tiles(kvg__device * const device)
-{
-    kvg__frame_buffers * const b = &device->buffers;
-    kvg_size capacity;
-    KVG_TRY(kvg__device_tiles_capacity(device, &capacity));
-    if (capacity > 0xffffffffu) capacity = 0xffffffffu;
-
-    const kvg_u32 histograms_n = kvg__tile_radix_histograms_n((kvg_u32)capacity);
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tiles_scratch, capacity * sizeof(kvg__tile), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->sort_histograms, histograms_n * sizeof(kvg_u32), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->sort_offsets, histograms_n * sizeof(kvg_u32), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->sort_reduced, kvg__u32_sum_prefix_groups_n(histograms_n) * sizeof(kvg_u32), KVG_NULL));
-
-    const kvg__tile_sort_key key = kvg__tile_sort_key_for(b->info);
-    const koi_result result = kvg__tile_radix_sort(
-        b->tiles,
-        b->tiles_scratch,
-        b->sort_histograms,
-        b->sort_offsets,
-        b->sort_reduced,
-        (kvg_u32)capacity,
-        (koi_dptr(kvg_u32))b->bump + kvg__bump_slot_tiles,
-        b->dispatch + kvg__dispatch_slot_sort,
-        key.bits,
-        key.param,
-        &b->sorted_tiles
-    );
-    return result == KOI_SUCCESS ? kvg_ok : kvg_error;
-}
-
 static kvg_result kvg__device_strips_capacity(const kvg__device * const device, kvg_size * const capacity)
 {
     size_t bytes = 0;
@@ -44201,9 +44117,6 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->segsort_tile_meta,
         (koi_dptr(void) *)&b->segsort_segs,
         (koi_dptr(void) *)&b->segsort_large,
-        (koi_dptr(void) *)&b->sort_histograms,
-        (koi_dptr(void) *)&b->sort_offsets,
-        (koi_dptr(void) *)&b->sort_reduced,
         (koi_dptr(void) *)&b->dispatch,
         (koi_dptr(void) *)&b->location_flags,
         (koi_dptr(void) *)&b->location_indices,
@@ -44339,7 +44252,7 @@ static kvg_result kvg__device_run(kvg__device * const device)
     KVG_TRY(kvg__device_flatten(device));
     KVG_TRY(kvg__device_clip(device));
     KVG_TRY(kvg__device_tile(device));
-    KVG_TRY(device->radix_sort ? kvg__device_sort_tiles(device) : kvg__device_segsort(device));
+    KVG_TRY(kvg__device_segsort(device));
     KVG_TRY(kvg__device_strips(device));
     KVG_TRY(kvg__device_coarse_prepare(device));
     return kvg_ok;

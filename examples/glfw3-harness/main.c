@@ -47,7 +47,6 @@
 //   --profile N       with --bench: then GPU-time N frames (koi_profile_begin)
 //                     and print each kernel's and render pass's time a
 //                     frame, slowest first
-//   --radix           tiles sorted by one radix sort instead of per draw
 //   --hybrid BIN      the per-draw sort's buckets BIN and up packed and merge
 //                     sorted (default 9: segments past 256 tiles; 0: none)
 //   --no-subgroups    the per-draw sort's workgroup kernels, not its 32-wide
@@ -941,7 +940,7 @@ typedef struct harness_setup
 {
     kvg_u32 threads;
     kvg_overflow_policy policy;
-    kvg_bool coarse, kernel_fine, radix, no_subgroups;
+    kvg_bool coarse, kernel_fine, no_subgroups;
     int hybrid_bin;
 } harness_setup;
 
@@ -991,7 +990,6 @@ static kvg_api * harness_start(
     kvg_set_api(api);
     api->device.force_coarse = setup->coarse;
     if (setup->kernel_fine) api->device.pls = kvg_false;
-    api->device.radix_sort = setup->radix;
     if (setup->no_subgroups) api->device.segsort_subgroups = kvg_false;
     if (setup->hybrid_bin >= 0) api->device.segsort_hybrid_bin = (kvg_u32)setup->hybrid_bin;
     const kvg_bool on_koi = backend == kvg_backend_koi;
@@ -1001,9 +999,9 @@ static kvg_api * harness_start(
     if (on_koi)
     {
         printf("%s%s, tiles sorted %s", setup->coarse ? ", all coarse" : "", api->device.pls ? ", fine in the render pass" : "",
-            api->device.radix_sort ? "by radix" : api->device.segsort_subgroups ? "per draw (subgroups" : "per draw (workgroups");
-        if (!api->device.radix_sort && api->device.segsort_hybrid_bin != 0u) printf(", hybrid from bucket %u", (unsigned)api->device.segsort_hybrid_bin);
-        if (!api->device.radix_sort) printf(")");
+            api->device.segsort_subgroups ? "per draw (subgroups" : "per draw (workgroups");
+        if (api->device.segsort_hybrid_bin != 0u) printf(", hybrid from bucket %u", (unsigned)api->device.segsort_hybrid_bin);
+        printf(")");
     }
     else printf("; on the CPU, %u thread%s", (unsigned)setup->threads, setup->threads == 1u ? "" : "s");
     printf("\n");
@@ -1231,7 +1229,7 @@ int main(int argc, char ** argv)
     const harness_scene * scenes[MAX_SCENES];
     int scenes_n = 0;
     kvg_overflow_policy policy = kvg_overflow_policy_default;
-    kvg_bool coarse = kvg_false, kernel_fine = kvg_false, radix = kvg_false, no_subgroups = kvg_false;
+    kvg_bool coarse = kvg_false, kernel_fine = kvg_false, no_subgroups = kvg_false;
     int hybrid_bin = -1;
     for (int i = 1; i < argc; i++)
     {
@@ -1310,10 +1308,6 @@ int main(int argc, char ** argv)
         {
             hybrid_bin = atoi(argv[++i]);
         }
-        else if (strcmp(argv[i], "--radix") == 0)
-        {
-            radix = kvg_true;
-        }
         else if (strcmp(argv[i], "--raw") == 0)
         {
             h.raw = kvg_true;
@@ -1375,7 +1369,7 @@ int main(int argc, char ** argv)
 
     harness_setup setup = {
         .threads = cpu_threads, .policy = policy, .coarse = coarse, .kernel_fine = kernel_fine,
-        .radix = radix, .no_subgroups = no_subgroups, .hybrid_bin = hybrid_bin,
+        .no_subgroups = no_subgroups, .hybrid_bin = hybrid_bin,
     };
     if (!h.headless)
     {

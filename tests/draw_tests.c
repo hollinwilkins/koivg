@@ -168,7 +168,7 @@ static void run_pipeline(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg__device_flatten(device));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__device_clip(device));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__device_tile(device));
-    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_sort_tiles(device));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_segsort(device));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__device_strips(device));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__device_coarse_prepare(device));
 }

@@ -164,7 +164,7 @@ static void tile_sort_and_strip(void)
 {
     kvg__device * const device = &api->device;
     TEST_ASSERT_EQUAL(kvg_ok, kvg__device_tile(device));
-    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_sort_tiles(device));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg__device_segsort(device));
     TEST_ASSERT_EQUAL(kvg_ok, kvg__device_strips(device));
 }
 

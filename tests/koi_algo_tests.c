@@ -523,7 +523,9 @@ static void check_radix(const unsigned n, const unsigned extra, const unsigned k
     koi_dptr(unsigned) d_reduced;
     koi_dptr(unsigned) d_count;
     koi_dptr(koi_dispatch_indirect_args) d_indirect;
-    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_indirect, sizeof(koi_dispatch_indirect_args)));
+    koi_dptr(unsigned) d_histograms_count;
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_indirect, pairs_radix_dispatch_n() * sizeof(koi_dispatch_indirect_args)));
+    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_histograms_count, sizeof(unsigned)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_items, alloc_n * sizeof(pair)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_scratch, alloc_n * sizeof(pair)));
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_histograms, (histograms_n > 0 ? histograms_n : 1) * sizeof(unsigned)));
@@ -535,7 +537,8 @@ static void check_radix(const unsigned n, const unsigned extra, const unsigned k
 
     koi_dptr(pair) d_sorted;
     TEST_ASSERT_EQUAL(KOI_SUCCESS, pairs_radix_sort(
-        d_items, d_scratch, d_histograms, d_offsets, d_reduced, capacity, d_count, d_indirect, key_bits, param, &d_sorted
+        d_items, d_scratch, d_histograms, d_offsets, d_reduced, capacity, d_count, d_indirect, d_histograms_count,
+        key_bits, param, &d_sorted
     ));
     const unsigned passes = (key_bits + 3u) / 4u;
     TEST_ASSERT_TRUE(d_sorted == ((capacity > 0 && passes % 2u == 1u) ? d_scratch : d_items));
@@ -570,7 +573,9 @@ static void check_radix(const unsigned n, const unsigned extra, const unsigned k
     koi_free(d_reduced);
     koi_free(d_count);
     koi_free(d_indirect);
+    koi_free(d_histograms_count);
 }
+
 
 /************** tests ****************/
 
@@ -668,7 +673,7 @@ void test_radix_too_many_workgroups_is_refused(void)
     TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_small, sizeof(unsigned)));
     koi_dptr(pair) d_sorted;
     TEST_ASSERT_EQUAL(KOI_ERROR_LIMIT_EXCEEDED, pairs_radix_sort(
-        d_items, d_items, d_small, d_small, d_small, KOI_ALGO_MAX_GROUPS * WG + 1u, d_small, KOI_ALGO_NULL, 8u, 0u, &d_sorted
+        d_items, d_items, d_small, d_small, d_small, KOI_ALGO_MAX_GROUPS * WG + 1u, d_small, KOI_ALGO_NULL, d_small, 8u, 0u, &d_sorted
     ));
     koi_free(d_items);
     koi_free(d_small);
