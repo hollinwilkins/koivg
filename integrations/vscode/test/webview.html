@@ -17,6 +17,8 @@
   // root): what it posts kept in window.received; its 'ready' answered with
   // kanban's files, as /proj/kanban.jsx
   window.received = [];
+  // (?nogpu: as a webview without WebGPU)
+  if (location.search.includes('nogpu')) Object.defineProperty(navigator, 'gpu', { value: undefined });
   window.acquireVsCodeApi = () => ({
     postMessage: (m) => {
       window.received.push(m);
@@ -30,7 +32,7 @@
       { path: '/proj/kanban.jsx', text: window.kanban },
       { path: '/proj/kanban.json', text: await get('/examples/apps/kanban.json') },
     ];
-    window.postMessage({ type: 'init', base: '/integrations/vscode/media', doc: '/proj/kanban.jsx', files, data: '/proj/kanban.json', backend: 'auto' }, '*');
+    window.postMessage({ type: 'init', base: '/integrations/vscode/media', doc: '/proj/kanban.jsx', files, data: '/proj/kanban.json', backend: 'webgpu' }, '*');
   }
   // (as the extension: a message to the webview)
   window.send = (m) => window.postMessage(m, '*');

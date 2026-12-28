@@ -54,7 +54,7 @@ class Editor {
   constructor(context, document, panel) {
     this.document = document;
     this.panel = panel;
-    this.state = { ready: false, rev: null, error: null, edits: 0, selects: 0 };
+    this.state = { ready: false, rev: null, error: null, edits: 0, selects: 0, backend: null };
     this.disposables = [];
     // (a selection this editor set in the code: not sent back)
     this.revealing = null;
@@ -108,7 +108,7 @@ class Editor {
     files.push({ path: webPath(file), text: this.document.getText() });
     // (its data: name.json beside it, as kuiapp's)
     const json = file.replace(/\.jsx$/, '.json');
-    const backend = vscode.workspace.getConfiguration('koivg').get('backend', 'auto');
+    const backend = vscode.workspace.getConfiguration('koivg').get('backend', 'webgpu');
     this.post({
       type: 'init', base: this.media, doc: webPath(file), files, backend,
       data: fs.existsSync(json) ? webPath(json) : null,
@@ -137,9 +137,13 @@ class Editor {
         if (this.state.error) log.appendLine(this.state.error);
         break;
       }
-      case 'log':
-        log.appendLine(m.text);
+      case 'log': {
+        // (kuiapp names the renderer it started: the one it uses)
+        const started = /^kuiapp: (webgpu|gl|cpu)$/.exec(m.text);
+        if (started) this.state.backend = started[1] === 'gl' ? 'webgl' : started[1];
+        log.appendLine(started ? 'koivg: rendering with ' + this.state.backend : m.text);
         break;
+      }
     }
   }
 

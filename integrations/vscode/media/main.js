@@ -8,7 +8,7 @@
 (function () {
   const vscode = acquireVsCodeApi();
   const status = document.getElementById('status');
-  let started = false;
+  let started = false, starting = false;
 
   function write(path, text) {
     const FS = window.Module.FS;
@@ -17,9 +17,20 @@
     FS.writeFile(path, text);
   }
 
-  function start(init) {
-    let backend = init.backend;
-    if (backend === 'auto' || !backend) backend = navigator.gpu ? 'webgpu' : 'gl';
+  // the renderer asked for (webgpu, webgl or cpu), as kuiapp names it:
+  // WebGPU only where the webview has an adapter for it, else WebGL
+  async function backendFor(asked) {
+    if (asked === 'cpu') return 'cpu';
+    if (asked === 'webgl') return 'gl';
+    let adapter = null;
+    try { adapter = navigator.gpu ? await navigator.gpu.requestAdapter() : null; } catch { adapter = null; }
+    if (adapter) return 'webgpu';
+    vscode.postMessage({ type: 'log', text: "koivg: WebGPU isn't available here: WebGL" });
+    return 'gl';
+  }
+
+  async function start(init) {
+    const backend = await backendFor(init.backend || 'webgpu');
     const args = [init.doc, '--edit', '--host', '--backend', backend];
     if (init.data) args.push('--data', init.data);
     window.Module = {
@@ -48,7 +59,10 @@
 
   window.addEventListener('message', (event) => {
     const m = event.data;
-    if (m.type === 'init' && !started && !window.Module) start(m);
+    if (m.type === 'init' && !started && !starting) {
+      starting = true;
+      start(m);
+    }
     else if (!started) return;
     else if (m.type === 'file') write(m.path, m.text);
     else if (m.type === 'cursor') window.Module.kuiHost.cursor = m.offset;

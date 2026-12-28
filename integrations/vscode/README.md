@@ -29,8 +29,9 @@ menu, or the command palette.
 - **Imports**: files beside the document (`.jsx`, `.js`, `.json`) are given
   to the canvas; when one changes on disk, it runs again. `name.json` beside
   `name.jsx` is its data (`useData()`).
-- `koivg.backend` picks the renderer: `auto` uses WebGPU where the webview
-  has it, else WebGL.
+- `koivg.backend` picks the renderer: `webgpu` (the default; WebGL where
+  the webview has no WebGPU), `webgl` or `cpu`. It applies to editors opened
+  after it changes. The one in use is in the koivg output channel.
 
 ## How it works
 

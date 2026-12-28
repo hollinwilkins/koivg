@@ -56,13 +56,17 @@
         "koivg.backend": {
           "type": "string",
           "enum": [
-            "auto",
             "webgpu",
-            "gl",
+            "webgl",
             "cpu"
           ],
-          "default": "auto",
-          "description": "The canvas's renderer: auto (WebGPU where the webview has it, else WebGL)."
+          "default": "webgpu",
+          "enumDescriptions": [
+            "WebGPU (WebGL where the webview has no WebGPU)",
+            "WebGL 2",
+            "koivg's CPU renderer"
+          ],
+          "description": "The canvas's renderer (applies to editors opened after it changes)."
         }
       }
     }

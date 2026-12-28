@@ -25,12 +25,26 @@ async function run() {
   const ext = vscode.extensions.all.find((e) => e.packageJSON.name === 'koivg-editor');
   const doc = await vscode.workspace.openTextDocument(uri);
   await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
-  await vscode.commands.executeCommand('koivg.openToSide', uri);
   const api = await ext.activate();
-  const editor = await until('the editor', () => [...api.editors][0]);
-  // the webview ran it: its first revision, no error
-  await until('its first run', () => editor.state.rev !== null, 60000);
-  assert.strictEqual(editor.state.error, null);
+  // (the editor opened beside it again, with backend set: its first run,
+  // no error, and the renderer it started)
+  const open = async (backend) => {
+    await vscode.workspace.getConfiguration('koivg').update('backend', backend, vscode.ConfigurationTarget.Global);
+    for (const e of [...api.editors]) e.panel.dispose();
+    await vscode.commands.executeCommand('koivg.openToSide', uri);
+    const editor = await until('the editor', () => [...api.editors][0]);
+    await until('its first run with ' + backend, () => editor.state.rev !== null && editor.state.backend !== null, 60000);
+    assert.strictEqual(editor.state.error, null);
+    console.log('koivg: asked for', backend + ', rendering with', editor.state.backend);
+    return editor;
+  };
+  const gpu = await open('webgpu');
+  const webgpu = gpu.state.backend;
+  assert.ok(webgpu === 'webgpu' || webgpu === 'webgl');
+  assert.strictEqual((await open('webgl')).state.backend, 'webgl');
+  assert.strictEqual((await open('cpu')).state.backend, 'cpu');
+  const editor = await open('webgpu');
+  assert.strictEqual(editor.state.backend, webgpu);
   const first = editor.state.rev;
   console.log('koivg: running, revision', first);
 
