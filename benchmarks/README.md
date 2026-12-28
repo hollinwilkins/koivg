@@ -9,6 +9,13 @@ It reports:
 - **frame:** the timed frames' wall time divided by their number. Two frames
   are in flight, and nothing waits for a frame's GPU work except the frame
   two later.
+- **period:** each frame's start to the next's: the median, p90, p99 and
+  max. Stalls show in the tail without moving the median.
+- **instructions** (macOS): those retired by the benchmarking thread
+  encoding and in `kvg_end_frame` (medians), and by the whole process a
+  frame, the driver's threads too. Instructions don't depend on the CPU's
+  clock or on when the thread ran, so they vary far less than times:
+  well under 1% from run to run. Cycles are shown too.
 
 It then GPU-profiles 20 frames and lists each kernel's and render pass's time
 per frame. While warming up, frames use the next-frame overflow policy, so
@@ -20,9 +27,31 @@ cmake --build <build> --target glfw3-harness
 KOI_BACKEND=metal benchmarks/run.sh <build>                 # all of them
 KOI_BACKEND=metal benchmarks/run.sh <build> fast-path       # one
 KOI_BACKEND=metal SYNC=1 PIN=Maximum benchmarks/run.sh <build>   # latency, GPU pinned
+KOI_BACKEND=metal HOT=1 PIN=Maximum benchmarks/run.sh <build>    # steadiest: GPU busy time too
 ```
 
 `FRAMES` and `PROFILE_FRAMES` set how many frames are timed and profiled.
+
+## Steady numbers
+
+A frame's time mixes the GPU's work with when the CPU got to submit it.
+On a GPU-bound scene, a change that makes the CPU's work cheaper can make
+frames *later*: the thread sleeps longer between frames, wakes later or at
+a lower clock, and the GPU waits for it now and then. (Scenes recorded once
+and appended, 2026-12-27: sixteen tigers' encoding went from 0.19 to 0.03 ms
+and their frame from 1.05 to 1.16 ms, the GPU's work the same; spinning
+0.25 ms a frame made the two builds equal.) So:
+
+- **GPU work: `PIN=Maximum`.** `benchmarks/gpu_busy.py` reads the trace's
+  GPU busy time a frame (each command buffer's work, merged; their
+  median). It doesn't depend on the clock or on when frames were submitted.
+- **CPU work: instructions.** Compare the instruction counts, not the
+  encode and submit times.
+- **Times: `HOT=1`** (the harness's `--hot`): the benchmarking thread at
+  the highest priority, polling for frames instead of sleeping, as a game
+  loop does. The tail is shorter and the frame time steadier.
+- **Stalls: the period's p99 and max.** The frame time (wall time / frames)
+  moves with them; the median period doesn't.
 
 ## The GPU's clock
 
@@ -119,15 +148,24 @@ Apple M2 Max, Metal, pipelined (2 frames in flight), 400 frames, 2026-12-21.
 ## The regression gate
 
 `tools/bench-gate.sh BASE HEAD` builds both commits' harness and runs the
-benchmarks with each, in 5 rounds. It fails when HEAD's best frame or encode
-time for a scene is more than 5% (and 0.02 ms) slower than BASE's, and is
-still slower after 5 more rounds of that scene. A run takes about 3½ minutes.
+benchmarks with each. It judges a scene on its work, as above, not on its
+frame time:
+
+- **GPU:** its GPU busy time a frame, traced with the GPU pinned at
+  Maximum (2 rounds), the least of the runs. It fails more than 5% (and
+  0.02 ms) above BASE's.
+- **CPU:** the instructions encoding, in `kvg_end_frame` and in the whole
+  process a frame (3 timed rounds, `--hot`), the medians. Each fails more
+  than 2% (and 0.02 M instructions) above BASE's. A BASE whose harness
+  doesn't count them is judged on its GPU time alone.
+- **Shown, not judged:** the frame time, the period's median and p99, and
+  the encode time.
+
+A scene that fails runs 3 more rounds of both, and fails only if it still
+does with every run counted.
 
 - **Interleaved.** Each round runs a scene with both builds back to back,
   and which goes first alternates, so heat and other load fall on both.
-- **Frame and encode apart.** The frame time comes from a pipelined run, as
-  an app draws. The encode time comes from a `--sync` run, because pipelined
-  encoding overlaps the GPU's work and varies with it.
 - **A time budget.** Each run is timed for about a second: a scene gets as
   many frames as that takes (50 to 2000), from a short run of BASE first.
   Paris 30k gets about 75, fast-path 2000.
@@ -151,9 +189,13 @@ a known, accepted cost.
   `.git/koivg-bench`, with its submodules at the commits it records. Release
   builds stay there, so later runs only rebuild what changed. The first run
   also builds koicc, which takes a few minutes.
-- **Tuning.** `KOIVG_BENCH_ROUNDS`, `KOIVG_BENCH_CONFIRM`,
-  `KOIVG_BENCH_BUDGET_MS`, `KOIVG_BENCH_FRAMES`, `KOIVG_BENCH_TOLERANCE` and
-  `KOIVG_BENCH_FLOOR_MS` tune it, and
-  `KOIVG_BENCH_SCENES` picks the scenes (the script's comment lists them).
+- **Tuning.** `KOIVG_BENCH_ROUNDS`, `KOIVG_BENCH_GPU_ROUNDS`,
+  `KOIVG_BENCH_CONFIRM`, `KOIVG_BENCH_BUDGET_MS`, `KOIVG_BENCH_FRAMES`,
+  `KOIVG_BENCH_TOLERANCE`, `KOIVG_BENCH_FLOOR_MS`,
+  `KOIVG_BENCH_INSTRUCTION_TOLERANCE` and `KOIVG_BENCH_INSTRUCTION_FLOOR`
+  tune it, and `KOIVG_BENCH_SCENES` picks the scenes (the script's comment
+  lists them).
+- **Traces.** The last traced runs are in `.git/koivg-bench/traces`, and
+  open in Instruments.
 - **Results.** The last run's numbers are in
   `.git/koivg-bench/logs/results.txt`.

@@ -35,6 +35,15 @@
 //   --sync            with --bench: wait for each frame's GPU work before
 //                     the next, and print the median submit + GPU time
 //                     (kvg_end_frame, then koi_device_synchronize)
+//                     A second line: the frames' periods (start to start;
+//                     the median, p90, p99 and max), and a third (macOS):
+//                     the instructions and cycles retired by this thread
+//                     encoding and in kvg_end_frame (medians), and by the
+//                     whole process a frame
+//   --hot             with --bench: the thread at the highest priority
+//                     (QOS_CLASS_USER_INTERACTIVE), polling for frames
+//                     instead of sleeping, as a game loop runs: less noise
+//                     from the CPU's clock and wake-ups
 //   --profile N       with --bench: then GPU-time N frames (koi_profile_begin)
 //                     and print each kernel's and render pass's time a
 //                     frame, slowest first
@@ -92,6 +101,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef __APPLE__
+#include <dlfcn.h>
+#include <libproc.h>
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 #define WINDOW_SIZE 512
 #define MAX_SCENES 64
@@ -456,6 +472,9 @@ typedef struct harness
     long bench;
     // --sync: each benchmarked frame waited for before the next
     kvg_bool sync;
+    // --hot: the benchmarking thread at the highest priority, polling for
+    // frames instead of sleeping
+    kvg_bool hot;
     // --capture: the first timed frame's GPU work captured there
     const char * capture;
     long profile;
@@ -480,6 +499,65 @@ static int compare_doubles(const void * const a, const void * const b)
 {
     const double x = *(const double *)a, y = *(const double *)b;
     return x < y ? -1 : x > y;
+}
+
+// this thread's instructions and cycles retired: macOS's thread_selfcounts
+// (no SDK header: looked up), else none (has false)
+typedef struct bench_counts
+{
+    uint64_t instructions, cycles;
+} bench_counts;
+
+static kvg_bool bench_counts_get(bench_counts * const counts)
+{
+#ifdef __APPLE__
+    static int (*selfcounts)(int, void *, size_t);
+    static int looked;
+    if (!looked)
+    {
+        looked = 1;
+        selfcounts = (int (*)(int, void *, size_t))dlsym(RTLD_DEFAULT, "thread_selfcounts");
+    }
+    uint64_t c[2];
+    if (selfcounts != NULL && selfcounts(1, c, sizeof(c)) == 0)
+    {
+        *counts = (bench_counts){ c[0], c[1] };
+        return kvg_true;
+    }
+#endif
+    *counts = (bench_counts){ 0, 0 };
+    return kvg_false;
+}
+
+// the process's instructions retired, all its threads' (0: unknown)
+static uint64_t bench_process_instructions(void)
+{
+#ifdef __APPLE__
+    struct rusage_info_v4 r;
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, (rusage_info_t *)&r) == 0) return r.ri_instructions;
+#endif
+    return 0;
+}
+
+// a sorted array's value at fraction q
+static double bench_quantile(const double * const sorted, const long n, const double q)
+{
+    return n > 0 ? sorted[(long)(q * (double)(n - 1) + 0.5)] : 0.0;
+}
+
+// instructions this thread spent polling (--hot), left out of the process's
+static uint64_t bench_polled;
+
+// a frame waited for: polled (--hot), else slept on
+static koi_result bench_wait(const harness * const h, koi_event * const event)
+{
+    if (!h->hot) return koi_event_wait(event);
+    bench_counts from, to;
+    const kvg_bool counted = bench_counts_get(&from);
+    koi_result result;
+    while ((result = koi_event_query(event)) == KOI_NOT_READY) {}
+    if (counted && bench_counts_get(&to)) bench_polled += to.instructions - from.instructions;
+    return result;
 }
 
 typedef struct profile_entry
@@ -617,28 +695,49 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
     double * const gpu = malloc((size_t)h->bench * sizeof(double));
     double * const submit = malloc((size_t)h->bench * sizeof(double));
     double * const total = malloc((size_t)h->bench * sizeof(double));
+    // each timed frame's start (its period: to the next's), and the thread's
+    // instructions and cycles encoding and in kvg_end_frame
+    double * const starts = malloc((size_t)(h->bench + 1) * sizeof(double));
+    double * const encode_ins = malloc((size_t)h->bench * sizeof(double));
+    double * const submit_ins = malloc((size_t)h->bench * sizeof(double));
+    double * const encode_cycles = malloc((size_t)h->bench * sizeof(double));
+    double * const submit_cycles = malloc((size_t)h->bench * sizeof(double));
+    kvg_bool counted = kvg_true;
+    uint64_t process_from = 0;
     koi_event * in_flight[BENCH_IN_FLIGHT] = {0};
     double timed_from = 0.0;
+#ifdef __APPLE__
+    if (h->hot) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     for (long frame = 0; frame < warm + h->bench; frame++)
     {
         // warmed up under next frame (the buffers grown to fit), the timed
         // frames read nothing back
         if (frame == warm && kvg_set_overflow_policy(kvg_overflow_policy_none) != kvg_ok) return 0;
-        if (frame == warm) timed_from = now_ms();
+        if (frame == warm)
+        {
+            timed_from = now_ms();
+            process_from = bench_process_instructions();
+            bench_polled = 0;
+        }
         if (frame == warm && h->capture != NULL && koi_capture_begin(h->capture) != KOI_SUCCESS)
         {
             fprintf(stderr, "glfw3-harness: --capture: %s\n", koi_get_error_string());
             return 0;
         }
         const double t0 = now_ms();
+        bench_counts c0, c1, c2;
+        counted &= bench_counts_get(&c0);
         if (kvg_begin_frame() != kvg_ok || kvg_clear_viewport(background) != kvg_ok) return 0;
         scene->draw((float)frame / 60.0f);
+        counted &= bench_counts_get(&c1);
         const double t1 = now_ms();
         if (kvg_end_frame() != kvg_ok)
         {
             fprintf(stderr, "glfw3-harness: %s: kvg_end_frame failed (%s)\n", scene->name, koi_get_error_string());
             return 0;
         }
+        counted &= bench_counts_get(&c2);
         const double ts = now_ms();
         if (h->sync)
         {
@@ -650,7 +749,7 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
             koi_event ** const slot = &in_flight[frame % BENCH_IN_FLIGHT];
             if (*slot != NULL)
             {
-                if (koi_event_wait(*slot) != KOI_SUCCESS) return 0;
+                if (bench_wait(h, *slot) != KOI_SUCCESS) return 0;
                 koi_event_destroy(*slot);
                 *slot = NULL;
             }
@@ -663,15 +762,22 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
         }
         const double t2 = now_ms();
         if (frame < warm) continue;
+        starts[frame - warm] = t0;
+        encode_ins[frame - warm] = (double)(c1.instructions - c0.instructions);
+        submit_ins[frame - warm] = (double)(c2.instructions - c1.instructions);
+        encode_cycles[frame - warm] = (double)(c1.cycles - c0.cycles);
+        submit_cycles[frame - warm] = (double)(c2.cycles - c1.cycles);
         encode[frame - warm] = t1 - t0;
         submit[frame - warm] = ts - t1;
         gpu[frame - warm] = t2 - t1;
         total[frame - warm] = t2 - t0;
     }
+    const uint64_t process_to = bench_process_instructions() - bench_polled;
+    starts[h->bench] = now_ms();
     for (int i = 0; i < BENCH_IN_FLIGHT; i++)
     {
         if (in_flight[i] == NULL) continue;
-        if (koi_event_wait(in_flight[i]) != KOI_SUCCESS) return 0;
+        if (bench_wait(h, in_flight[i]) != KOI_SUCCESS) return 0;
         koi_event_destroy(in_flight[i]);
     }
     if (koi_device_synchronize() != KOI_SUCCESS) return 0;
@@ -686,14 +792,37 @@ static int bench_scene(harness * const h, const harness_scene * const scene)
     const long m = h->bench / 2;
     if (h->sync)
     {
-        printf("%-12s encode %7.3f ms   submit+gpu %7.3f ms (submit %.3f)   frame %7.3f ms (median of %ld, synchronized; overflowed %u)\n",
-            scene->name, encode[m], gpu[m], submit[m], total[m], h->bench, (unsigned)stats.overflowed_frames);
+        printf("%-12s encode %7.3f ms   submit+gpu %7.3f ms (submit %.3f)   frame %7.3f ms (median of %ld, synchronized%s; overflowed %u)\n",
+            scene->name, encode[m], gpu[m], submit[m], total[m], h->bench, h->hot ? ", hot" : "", (unsigned)stats.overflowed_frames);
     }
     else
     {
-        printf("%-12s encode %7.3f ms   submit %7.3f ms   frame %7.3f ms (%ld frames, %d in flight; overflowed %u)\n",
-            scene->name, encode[m], submit[m], per_frame, h->bench, BENCH_IN_FLIGHT, (unsigned)stats.overflowed_frames);
+        printf("%-12s encode %7.3f ms   submit %7.3f ms   frame %7.3f ms (%ld frames, %d in flight%s; overflowed %u)\n",
+            scene->name, encode[m], submit[m], per_frame, h->bench, BENCH_IN_FLIGHT, h->hot ? ", hot" : "", (unsigned)stats.overflowed_frames);
     }
+    // the frames' periods (start to start: stalls show in the tail), and
+    // the work: the thread's instructions and cycles (medians), the
+    // process's instructions (all its threads, the driver's too) a frame
+    for (long i = 0; i < h->bench; i++) starts[i] = starts[i + 1] - starts[i];
+    qsort(starts, (size_t)h->bench, sizeof(double), compare_doubles);
+    printf("%-12s period %7.3f ms   p90 %7.3f ms   p99 %7.3f ms   max %7.3f ms\n", scene->name,
+        bench_quantile(starts, h->bench, 0.5), bench_quantile(starts, h->bench, 0.9),
+        bench_quantile(starts, h->bench, 0.99), starts[h->bench - 1]);
+    if (counted && process_to > 0)
+    {
+        qsort(encode_ins, (size_t)h->bench, sizeof(double), compare_doubles);
+        qsort(submit_ins, (size_t)h->bench, sizeof(double), compare_doubles);
+        qsort(encode_cycles, (size_t)h->bench, sizeof(double), compare_doubles);
+        qsort(submit_cycles, (size_t)h->bench, sizeof(double), compare_doubles);
+        printf("%-12s instructions encode %9.4f M   submit %9.4f M   process %9.4f M a frame   cycles encode %9.4f M   submit %9.4f M\n",
+            scene->name, encode_ins[m] / 1e6, submit_ins[m] / 1e6, (double)(process_to - process_from) / (double)h->bench / 1e6,
+            encode_cycles[m] / 1e6, submit_cycles[m] / 1e6);
+    }
+    free(starts);
+    free(encode_ins);
+    free(submit_ins);
+    free(encode_cycles);
+    free(submit_cycles);
     free(encode);
     free(gpu);
     free(submit);
@@ -1160,6 +1289,10 @@ int main(int argc, char ** argv)
         else if (strcmp(argv[i], "--sync") == 0)
         {
             h.sync = kvg_true;
+        }
+        else if (strcmp(argv[i], "--hot") == 0)
+        {
+            h.hot = kvg_true;
         }
         else if (strcmp(argv[i], "--capture") == 0 && i + 1 < argc)
         {

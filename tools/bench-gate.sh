@@ -14,34 +14,58 @@
 # and are clean, else a worktree of that submodule), in a Release build kept
 # there, so later runs only rebuild what changed. Only the harness is built.
 #
-# Each round runs every scene with both builds, back to back (which goes
-# first alternates), so drift (heat, other load) falls on both alike. A
-# run is two: pipelined, for the frame time, and --sync, for the encode
-# time (pipelined, encoding overlaps the GPU's work and varies with it).
+# What fails a scene is the work, not the time a frame took: frame times mix
+# the GPU's work with when the CPU got to submit it (its clock, wake-ups,
+# other load), and a change that makes the CPU's part cheaper can leave a
+# GPU-bound frame later. So each scene is judged on:
+#   gpu       its GPU busy time a frame, from a Metal System Trace with the
+#             GPU pinned at its Maximum state (benchmarks/gpu_busy.py):
+#             the least over the runs
+#   encode, submit, process
+#             the instructions retired encoding and in kvg_end_frame (the
+#             harness's thread), and by the whole process, a frame: the
+#             median over the runs
+# and shows, without judging, its frame time, its frames' periods (median
+# and p99) and its encode time. Instruction counts need a harness that
+# prints them (a BASE from before them is judged on its GPU time alone).
 #
-# A scene fails when HEAD's best (least) frame or encode time over the
-# rounds is more than the tolerance above BASE's, and by more than the
-# floor, and still is after it's run again (KOIVG_BENCH_CONFIRM more
-# rounds, with all its runs counted): one noisy round doesn't fail it.
+# Each round runs every scene with both builds, back to back (which goes
+# first alternates), so drift falls on both alike: pipelined, and --hot
+# (the thread polling at the highest priority) when the harness has it.
+# Then KOIVG_BENCH_GPU_ROUNDS rounds trace each scene's GPU work, both
+# builds.
+#
+# A scene fails when HEAD's GPU time is more than the tolerance above
+# BASE's (and by more than the floor), or its instructions are more than
+# the instruction tolerance above (and by more than that floor), and it
+# still is after KOIVG_BENCH_CONFIRM more rounds of it, all runs counted.
 #
 # Environment:
-#   KOIVG_BENCH_ROUNDS     rounds, each build once a round (default 5)
-#   KOIVG_BENCH_CONFIRM    more rounds for a scene that looks slower
-#                          (default 5)
+#   KOIVG_BENCH_ROUNDS     timed rounds, each build once a round (default 3)
+#   KOIVG_BENCH_GPU_ROUNDS traced rounds (default 2)
+#   KOIVG_BENCH_CONFIRM    more rounds (of both) for a scene that looks
+#                          slower (default 3)
 #   KOIVG_BENCH_BUDGET_MS  about how long a run is timed (default 1000): a
 #                          scene's frames are as many as take that long
-#                          (BASE's, from a short run first), 50 to 2000
+#                          (BASE's, from a short run first), 50 to 2000;
+#                          a traced run's, at most 300
 #   KOIVG_BENCH_FRAMES     frames timed a run, the same for every scene
 #                          (default: by the budget)
-#   KOIVG_BENCH_TOLERANCE  allowed slowdown, a fraction (default 0.05)
-#   KOIVG_BENCH_FLOOR_MS   slowdowns smaller than this pass (default 0.02)
+#   KOIVG_BENCH_TOLERANCE  allowed GPU slowdown, a fraction (default 0.05)
+#   KOIVG_BENCH_FLOOR_MS   GPU slowdowns smaller than this pass (default 0.02)
+#   KOIVG_BENCH_INSTRUCTION_TOLERANCE
+#                          allowed growth in instructions, a fraction
+#                          (default 0.02)
+#   KOIVG_BENCH_INSTRUCTION_FLOOR
+#                          growth smaller than this many million
+#                          instructions passes (default 0.02)
 #   KOIVG_BENCH_SCENES     the scenes, ;-separated harness arguments
 #                          (default: run.sh's)
 #   KOI_BACKEND            the GPU backend (default metal)
 set -u
 
 if [ $# -ne 2 ]; then
-    sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,64p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
 fi
 
@@ -53,12 +77,16 @@ head=$(git rev-parse --verify "$2^{commit}") || exit 2
 # this repository)
 for v in $(git rev-parse --local-env-vars); do unset "$v"; done
 
-rounds=${KOIVG_BENCH_ROUNDS:-5}
-confirm=${KOIVG_BENCH_CONFIRM:-5}
+rounds=${KOIVG_BENCH_ROUNDS:-3}
+gpu_rounds=${KOIVG_BENCH_GPU_ROUNDS:-2}
+confirm=${KOIVG_BENCH_CONFIRM:-3}
 budget=${KOIVG_BENCH_BUDGET_MS:-1000}
 frames=${KOIVG_BENCH_FRAMES:-}
 tolerance=${KOIVG_BENCH_TOLERANCE:-0.05}
 floor=${KOIVG_BENCH_FLOOR_MS:-0.02}
+ins_tolerance=${KOIVG_BENCH_INSTRUCTION_TOLERANCE:-0.02}
+ins_floor=${KOIVG_BENCH_INSTRUCTION_FLOOR:-0.02}
+template=$repo/benchmarks/gpu-maximum.tracetemplate
 export KOI_BACKEND=${KOI_BACKEND:-metal}
 # run.sh's scenes: a name, then the harness's arguments
 scenes=${KOIVG_BENCH_SCENES:-"tiger tiger;tigers tigers;paris30k paris;fast-path fast-path;fast-path-coarse --coarse fast-path;fast-path-paths fast-path-paths;fast-path-large --size 2048 fast-path-large"}
@@ -154,32 +182,62 @@ echo "$scenes" | tr ';' '\n' | while read -r name args; do
     echo "$name $n" >> "$counts"
 done
 say "frames a run: $(tr '\n' ' ' < "$counts")"
-# a scene with a build: pipelined (its frame time), then synchronized (its
-# encode time)
+# a scene with a build, pipelined: its times, periods and instructions (the
+# harness's lines, joined)
 run_scene() {
     role=$1
     name=$2
     args=$3
     harness=$bench/build-$role/examples/glfw3-harness/glfw3-harness
     n=$(awk -v s="$name" '$1 == s { print $2 }' "$counts")
-    for mode in pipe sync; do
-        sync=""
-        [ "$mode" = sync ] && sync=--sync
-        # shellcheck disable=SC2086
-        line=$(cd "$bench/src-$role" && "$harness" --bench "${n:-50}" $sync --profile 0 --format rgba8 $args 2>&1 < /dev/null | grep ' encode ')
-        echo "$role $name $mode $line" >> "$results"
-    done
+    hot=""
+    grep -q '"--hot"' "$bench/src-$role/examples/glfw3-harness/main.c" && hot=--hot
+    # shellcheck disable=SC2086
+    out=$(cd "$bench/src-$role" && "$harness" --bench "${n:-50}" $hot --profile 0 --format rgba8 $args 2>&1 < /dev/null \
+        | grep -E ' (encode|period|instructions) ' | tr '\n' ' ')
+    echo "$role $name pipe $out" >> "$results"
 }
-# rounds of the scenes named (all when none), each scene both builds in a row
+# a scene with a build, traced with the GPU pinned: its GPU busy time a frame
+# (left out when the GPU's state didn't hold)
+run_gpu() {
+    role=$1
+    name=$2
+    args=$3
+    harness=$bench/build-$role/examples/glfw3-harness/glfw3-harness
+    n=$(awk -v s="$name" '$1 == s { print $2 }' "$counts")
+    n=${n:-50}
+    [ "$n" -gt 300 ] && n=300
+    trace=$bench/traces/$role-$name.trace
+    mkdir -p "$bench/traces"
+    rm -rf "$trace"
+    # shellcheck disable=SC2086
+    (cd "$bench/src-$role" && xcrun xctrace record --quiet --no-prompt --template "$template" --output "$trace" \
+        --env "KOI_BACKEND=$KOI_BACKEND" --launch -- "$harness" --bench "$n" --profile 0 --format rgba8 $args \
+        > /dev/null 2>&1 < /dev/null)
+    if python3 -I "$repo/benchmarks/gpu_state.py" "$trace" --expect Maximum > /dev/null 2>&1; then
+        echo "$role $name gpu $(python3 -I "$repo/benchmarks/gpu_busy.py" "$trace" 2>&1)" >> "$results"
+    else
+        say "$role $name: the GPU's state didn't hold at Maximum; run left out"
+    fi
+}
+# rounds of the scenes named (all when none), each scene both builds in a
+# row: kind run (timed) or gpu (traced)
 run_rounds() {
     n=$1
     only=$2
+    kind=$3
     for r in $(seq 1 "$n"); do
-        say "round $r of $n${only:+ ($only)}"
+        say "$kind round $r of $n${only:+ ($only)}"
         echo "$scenes" | tr ';' '\n' | while read -r name args; do
             [ -n "$name" ] || continue
             [ -z "$only" ] || echo " $only " | grep -q " $name " || continue
-            if [ $((r % 2)) -eq 1 ]; then
+            if [ "$kind" = gpu ]; then
+                if [ $((r % 2)) -eq 1 ]; then
+                    run_gpu base "$name" "$args"; run_gpu head "$name" "$args"
+                else
+                    run_gpu head "$name" "$args"; run_gpu base "$name" "$args"
+                fi
+            elif [ $((r % 2)) -eq 1 ]; then
                 run_scene base "$name" "$args"; run_scene head "$name" "$args"
             else
                 run_scene head "$name" "$args"; run_scene base "$name" "$args"
@@ -187,64 +245,86 @@ run_rounds() {
         done
     done
 }
+# timed rounds, then traced ones (where xctrace and the template are)
+rounds_all() {
+    run_rounds "$1" "$2" run
+    if command -v xcrun > /dev/null && [ -f "$template" ]; then
+        run_rounds "$3" "$2" gpu
+    else
+        say "no xctrace or $template: GPU times not traced"
+    fi
+}
 
 # the results as a table, then a line SLOWER: and the scenes slower
 compare() {
-    python3 -I - "$results" "$tolerance" "$floor" "${base:0:10}" "${head:0:10}" <<'EOF'
-import re, sys
-path, tolerance, floor, base, head = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), sys.argv[4], sys.argv[5]
-best = {}
-runs = {}
-order = []
+    python3 -I - "$results" "$tolerance" "$floor" "$ins_tolerance" "$ins_floor" "${base:0:10}" "${head:0:10}" <<'EOF'
+import re, statistics, sys
+path, base, head = sys.argv[1], sys.argv[6], sys.argv[7]
+tolerance, floor, ins_tolerance, ins_floor = (float(v) for v in sys.argv[2:6])
+# a metric: its pattern, unit, how runs combine, and (tolerance, floor) when judged
+metrics = {
+    'gpu': (r'gpu busy\s+([\d.]+) ms', 'ms', min, (tolerance, floor)),
+    'encode': (r'instructions encode\s+([\d.]+) M', 'M ins', statistics.median, (ins_tolerance, ins_floor)),
+    'submit': (r'instructions encode\s+[\d.]+ M\s+submit\s+([\d.]+) M', 'M ins', statistics.median, (ins_tolerance, ins_floor)),
+    'process': (r'process\s+([\d.]+) M', 'M ins', statistics.median, (ins_tolerance, ins_floor)),
+    'frame': (r'\sframe\s+([\d.]+) ms', 'ms', min, None),
+    'period': (r'period\s+([\d.]+) ms', 'ms', statistics.median, None),
+    'p99': (r'p99\s+([\d.]+) ms', 'ms', statistics.median, None),
+    'encode-ms': (r'^\S+\s+encode\s+([\d.]+) ms', 'ms', statistics.median, None),
+}
+values, order = {}, []
 for line in open(path):
     parts = line.split(None, 3)
     if len(parts) < 4:
         continue
-    role, name, mode, rest = parts
-    e = re.search(r'encode\s+([\d.]+) ms', rest)
-    f = re.search(r'frame\s+([\d.]+) ms', rest)
-    if not e or not f:
-        continue
+    role, name, kind, rest = parts
     if name not in order:
         order.append(name)
-    # (pipelined: the frame; synchronized: the encode)
-    metric, value = ('frame', float(f.group(1))) if mode == 'pipe' else ('encode', float(e.group(1)))
-    key = (role, name, metric)
-    best[key] = min(best.get(key, value), value)
-    runs[key] = runs.get(key, 0) + 1
-slower = []
-print(f"{'scene':18s} {'metric':7s} {'base ' + base:>17s} {'head ' + head:>17s} {'change':>8s} {'runs':>5s}")
-for name in order:
-    for metric in ('frame', 'encode'):
-        b, h = best.get(('base', name, metric)), best.get(('head', name, metric))
-        if b is None or h is None:
-            print(f"{name:18s} {metric:7s} {'(missing)':>17s}")
-            if name not in slower:
-                slower.append(name)
+    for metric, (pattern, _, _, _) in metrics.items():
+        if (kind == 'gpu') != (metric == 'gpu'):
             continue
-        change = (h - b) / b if b > 0 else 0.0
-        bad = h - b > floor and change > tolerance
-        print(f"{name:18s} {metric:7s} {b:14.3f} ms {h:14.3f} ms {change:+7.1%} {runs[('head', name, metric)]:5d}{'  SLOWER' if bad else ''}")
+        m = re.search(pattern, rest)
+        if m:
+            values.setdefault((role, name, metric), []).append(float(m.group(1)))
+slower = []
+print(f"{'scene':18s} {'metric':10s} {'base ' + base:>18s} {'head ' + head:>18s} {'change':>8s} {'runs':>5s}")
+for name in order:
+    for metric, (_, unit, combine, judge) in metrics.items():
+        b, h = values.get(('base', name, metric)), values.get(('head', name, metric))
+        if h is None:
+            continue
+        if b is None:
+            print(f"{name:18s} {metric:10s} {'(none)':>18s} {combine(h):12.4f} {unit:5s}")
+            continue
+        bv, hv = combine(b), combine(h)
+        change = (hv - bv) / bv if bv > 0 else 0.0
+        bad = judge is not None and hv - bv > judge[1] and change > judge[0]
+        mark = '  SLOWER' if bad else ('' if judge is not None else '  (shown)')
+        print(f"{name:18s} {metric:10s} {bv:12.4f} {unit:5s} {hv:12.4f} {unit:5s} {change:+7.1%} {len(h):5d}{mark}")
         if bad and name not in slower:
+            slower.append(name)
+    if ('head', name, 'gpu') not in values and ('head', name, 'encode') not in values:
+        print(f"{name:18s} (nothing judged was measured)")
+        if name not in slower:
             slower.append(name)
 print('SLOWER: ' + ' '.join(slower))
 EOF
 }
 
-run_rounds "$rounds" ""
+rounds_all "$rounds" "" "$gpu_rounds"
 report=$(compare)
 slower=$(echo "$report" | sed -n 's/^SLOWER: *//p')
 if [ -n "$slower" ] && [ "$confirm" -gt 0 ]; then
     echo "$report" | grep -v '^SLOWER:' >&2
     say "slower: $slower; confirming with $confirm more rounds"
-    run_rounds "$confirm" "$slower"
+    rounds_all "$confirm" "$slower" "$confirm"
     report=$(compare)
     slower=$(echo "$report" | sed -n 's/^SLOWER: *//p')
 fi
 echo "$report" | grep -v '^SLOWER:'
 if [ -n "$slower" ]; then
     echo ""
-    echo "bench-gate: slower than $tolerance (and $floor ms), confirmed: $slower"
+    echo "bench-gate: more GPU time than $tolerance (and $floor ms) or more instructions than $ins_tolerance (and $ins_floor M), confirmed: $slower"
     echo "bench-gate: KOIVG_SKIP_BENCH=1 skips the gate (for a known, accepted cost)"
     exit 1
 fi
