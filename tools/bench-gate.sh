@@ -125,11 +125,20 @@ prepare_source() {
     done || return 1
 }
 
-# the harness of the source in dir, built in build
+# the harness of the source in dir, built in build. A build is kept for the
+# submodule commits it was configured with (in build/.submodules): koicc is
+# built when configuring, and a submodule moved is a link to another
+# worktree whose files ninja's times can't tell from those built, so other
+# commits build afresh
 build_harness() {
     dir=$1
     build=$2
     log=$3
+    submodules=$(git -C "$dir" ls-tree -r HEAD | awk '$2 == "commit" { print $4, $3 }')
+    if [ -f "$build/CMakeCache.txt" ] && [ "$(cat "$build/.submodules" 2>/dev/null)" != "$submodules" ]; then
+        say "$(basename "$build"): its submodules moved; building afresh"
+        rm -rf "$build"
+    fi
     if [ ! -f "$build/CMakeCache.txt" ]; then
         # (dependencies fetched already, by the checkout's own builds, reused)
         reuse=""
@@ -145,7 +154,8 @@ build_harness() {
         done
         # shellcheck disable=SC2086
         cmake -S "$dir" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DKOIVG_INCLUDE_TESTS=OFF \
-            -DKOIVG_RAYLIB=OFF $reuse > "$log" 2>&1 || return 1
+            -DKOIVG_RAYLIB=OFF $reuse > "$log" 2>&1 || { rm -f "$build/CMakeCache.txt"; return 1; }
+        echo "$submodules" > "$build/.submodules"
     fi
     cmake --build "$build" --target glfw3-harness >> "$log" 2>&1
 }

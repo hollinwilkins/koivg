@@ -188,7 +188,8 @@ a known, accepted cost.
 - **Worktrees.** Each commit is built in a detached worktree under
   `.git/koivg-bench`, with its submodules at the commits it records. Release
   builds stay there, so later runs only rebuild what changed. The first run
-  also builds koicc, which takes a few minutes.
+  also builds koicc, which takes a few minutes, and so does a run whose
+  commit moves a submodule: that build starts afresh.
 - **Tuning.** `KOIVG_BENCH_ROUNDS`, `KOIVG_BENCH_GPU_ROUNDS`,
   `KOIVG_BENCH_CONFIRM`, `KOIVG_BENCH_BUDGET_MS`, `KOIVG_BENCH_FRAMES`,
   `KOIVG_BENCH_TOLERANCE`, `KOIVG_BENCH_FLOOR_MS`,
