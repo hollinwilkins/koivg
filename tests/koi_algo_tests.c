@@ -615,24 +615,14 @@ void test_u8_tags(void)
     for (unsigned k = 0; k < sizeof(tag_sizes) / sizeof(tag_sizes[0]); k++) check_tags(tag_sizes[k], 500u + k);
 }
 
-void test_too_many_workgroups_is_refused(void)
+// past one launch's workgroups (KOI_ALGO_MAX_GROUPS of them): the scans'
+// launches are rows of them, direct and indirect (one workgroup into a
+// second row, and the row's last few inputs)
+#define PAST_ONE_DISPATCH (KOI_ALGO_MAX_GROUPS * WG + 200u)
+void test_past_one_dispatch(void)
 {
-    koi_dptr(unsigned) d_inputs;
-    koi_dptr(unsigned) d_reduced;
-    koi_dptr(unsigned) d_monoids;
-    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_inputs, sizeof(unsigned)));
-    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_reduced, sizeof(unsigned)));
-    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_monoids, sizeof(unsigned)));
-
-    // one workgroup too many: refused before anything is launched
-    const unsigned n = KOI_ALGO_MAX_GROUPS * WG + 1u;
-    TEST_ASSERT_EQUAL_UINT32(KOI_ALGO_MAX_GROUPS + 1u, last_prefix_groups_n(n));
-    TEST_ASSERT_EQUAL(KOI_ERROR_LIMIT_EXCEEDED, last_prefix_sum(d_inputs, d_reduced, d_monoids, n));
-    TEST_ASSERT_EQUAL(KOI_ERROR_LIMIT_EXCEEDED, last_prefix_sum_indirect(d_inputs, d_reduced, d_monoids, n, d_inputs, KOI_ALGO_NULL));
-
-    koi_free(d_inputs);
-    koi_free(d_reduced);
-    koi_free(d_monoids);
+    TEST_ASSERT_TRUE(last_prefix_groups_n(PAST_ONE_DISPATCH) > KOI_ALGO_MAX_GROUPS);
+    check_last(PAST_ONE_DISPATCH, 1000u);
 }
 
 void test_radix_sizes(void)
@@ -665,18 +655,11 @@ void test_radix_count_below_capacity(void)
     check_radix(WG * 5u + 1u, WG * 3u + 9u, 16u, 32u, 0u, 901u);
 }
 
-void test_radix_too_many_workgroups_is_refused(void)
+// the sort's launches past one dispatch's workgroups too (its items just
+// under 128 MiB: WebGPU's default binding limit)
+void test_radix_past_one_dispatch(void)
 {
-    koi_dptr(pair) d_items;
-    koi_dptr(unsigned) d_small;
-    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_items, sizeof(pair)));
-    TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_malloc(&d_small, sizeof(unsigned)));
-    koi_dptr(pair) d_sorted;
-    TEST_ASSERT_EQUAL(KOI_ERROR_LIMIT_EXCEEDED, pairs_radix_sort(
-        d_items, d_items, d_small, d_small, d_small, KOI_ALGO_MAX_GROUPS * WG + 1u, d_small, KOI_ALGO_NULL, d_small, 8u, 0u, &d_sorted
-    ));
-    koi_free(d_items);
-    koi_free(d_small);
+    check_radix(PAST_ONE_DISPATCH, 0u, 8u, 32u, 0u, 1001u);
 }
 
 void test_sequential_total(void)
@@ -697,12 +680,12 @@ static void run_all(void)
     RUN_TEST(test_bicyclic);
     RUN_TEST(test_index_argument);
     RUN_TEST(test_u8_tags);
-    RUN_TEST(test_too_many_workgroups_is_refused);
+    RUN_TEST(test_past_one_dispatch);
     RUN_TEST(test_radix_sizes);
     RUN_TEST(test_radix_is_stable);
     RUN_TEST(test_radix_key_bits);
     RUN_TEST(test_radix_count_below_capacity);
-    RUN_TEST(test_radix_too_many_workgroups_is_refused);
+    RUN_TEST(test_radix_past_one_dispatch);
 }
 
 int main(void)
