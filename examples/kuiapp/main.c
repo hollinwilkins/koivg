@@ -5,7 +5,7 @@
 //
 //     kuiapp app[.jsx] [--data state.json] [--css style.css]... [--font file.ttf]...
 //         [--backend metal|webgpu|vulkan|gl|cpu] [--size WxH] [--title text] [--shot file.png [--frames N]]
-//         [--edit [--select X,Y]]
+//         [--edit [--select X,Y] [--host]]
 //
 // The app by its name: app.jsx (app, app.jsx or app.json given), its data
 // app.json beside it, if there's one (--data: another). Saved, the app's
@@ -20,7 +20,12 @@
 // beside it edits its text, attributes and style (the file written); the
 // code's edited in another editor (saved, it's taken in, as is a change to
 // a .jsx it imports). --select: what's at a point of the
-// canvas (in points) selected halfway to the shot (for --shot).
+// canvas (in points) selected halfway to the shot (for --shot). --host (the
+// web): the page hosting it is the editor around it (the VS Code
+// extension): its files are put in the page's file system (taken in as any
+// saved file), and edits, selections and the document's state are posted to
+// it (Module.kuiHost.post(kind, text)); the code's cursor comes from it
+// (Module.kuiHost.cursor: a byte offset).
 
 #define KOIVG_IMPLEMENTATION
 #ifndef __EMSCRIPTEN__
@@ -103,7 +108,7 @@ typedef struct app
     app_input input;
     const char * path, * data, * shot;
     const char * css[KUIAPP_MAX], * fonts[KUIAPP_MAX];
-    int css_n, fonts_n, frames, edit;
+    int css_n, fonts_n, frames, edit, host;
     float select_x, select_y;
     int select;
     // koivg's largest frame (the largest monitor's pixels)
@@ -259,6 +264,23 @@ static kvg_bool add_font(const char * const path)
 
 /* ---- --edit: the editor ---- */
 
+#ifdef __EMSCRIPTEN__
+// (--host: the page's hooks)
+EM_JS(void, kuiapp_host_post, (const char * kind, const char * text), {
+    if (Module.kuiHost && Module.kuiHost.post) Module.kuiHost.post(UTF8ToString(kind), UTF8ToString(text));
+});
+// the code's cursor's byte offset, once each time it's moved (-1: not moved)
+EM_JS(int, kuiapp_host_cursor, (void), {
+    if (!Module.kuiHost || Module.kuiHost.cursor === undefined || Module.kuiHost.cursor < 0) return -1;
+    var c = Module.kuiHost.cursor;
+    Module.kuiHost.cursor = -1;
+    return c;
+});
+#else
+static void kuiapp_host_post(const char * const kind, const char * const text) { (void)kind, (void)text; }
+static int kuiapp_host_cursor(void) { return -1; }
+#endif
+
 // The document's canvas, and an inspector beside it: the selection's text,
 // attributes (a component's props) and style, each applied on Enter (an
 // empty value removes it), new ones added below; undo, redo, moving and
@@ -313,6 +335,9 @@ typedef struct editor
     // the last press (a double click)
     double press_at;
     layz_point press;
+    // (--host) posting to the page, and the revision last told it
+    int host;
+    uint64_t told_rev;
 } editor;
 
 static const char editor_css[] =
@@ -341,6 +366,8 @@ static int editor_write(void * const userdata, const char * const name, const ch
     fclose(f);
     // (our own write: not taken in again)
     e->seen[0] = modified(name);
+    // (the host's editor holds the text: the edit's its)
+    if (e->host) kuiapp_host_post("edit", text);
     return n == len ? 0 : 1;
 }
 
@@ -415,6 +442,12 @@ static void editor_print_selection(editor * const e)
     editor_line_col(e, t, &l1, &c1);
     printf("%s:%zu:%zu-%zu:%zu\n", kuiedit_doc_file(e->doc, 0), l0, c0, l1, c1);
     fflush(stdout);
+    if (e->host)
+    {
+        char range[64];
+        snprintf(range, sizeof(range), "%zu %zu", s, t);
+        kuiapp_host_post("select", range);
+    }
 }
 
 static void editor_select(editor * const e, const float x, const float y)
@@ -628,6 +661,22 @@ static void editor_keys(editor * const e, const layz_input * const in)
 static void editor_frame(editor * const e, const layz_input * const in, const layz_point * const press, const float dt, const float width, const float height)
 {
     editor_watch(e);
+    if (e->host)
+    {
+        // the code's cursor: what's around it; the document's state told
+        // when it changed (its revision, and its error or none)
+        const int cursor = kuiapp_host_cursor();
+        if (cursor >= 0) kuiedit_select_offset(e->doc, (size_t)cursor);
+        const uint64_t rev = kuiedit_doc_revision(e->doc);
+        if (rev != e->told_rev)
+        {
+            e->told_rev = rev;
+            const char * const error = kuiedit_doc_error(e->doc);
+            char state[1024];
+            snprintf(state, sizeof(state), "%llu %s", (unsigned long long)rev, error != NULL ? error : "");
+            kuiapp_host_post("state", state);
+        }
+    }
     // the document, at the canvas's size
     const layz_point at = e->canvas_at.min;
     float cw = e->canvas_at.max.x - at.x, ch = e->canvas_at.max.y - at.y;
@@ -815,6 +864,7 @@ static void * render(void * const arg)
     if (a->edit)
     {
         if (!editor_init(&ed, ui, a->path)) return NULL;
+        ed.host = a->host;
         js = kuiedit_doc_js(ed.doc);
     }
     else if (kuijs_init(&js, ui, NULL) != kuijs_ok) return NULL;
@@ -944,7 +994,7 @@ static void * render(void * const arg)
 static int usage(void)
 {
     fprintf(stderr, "usage: kuiapp app[.jsx] [--data state.json] [--css style.css]... [--font file.ttf]... "
-        "[--backend metal|webgpu|vulkan|gl|cpu] [--size WxH] [--title text] [--shot file.png [--frames N]] [--edit [--select X,Y]]\n");
+        "[--backend metal|webgpu|vulkan|gl|cpu] [--size WxH] [--title text] [--shot file.png [--frames N]] [--edit [--select X,Y] [--host]]\n");
     return 2;
 }
 
@@ -969,6 +1019,7 @@ int main(int argc, char ** argv)
         else if (strcmp(argv[i], "--shot") == 0 && more) a.shot = argv[++i];
         else if (strcmp(argv[i], "--frames") == 0 && more) a.frames = atoi(argv[++i]);
         else if (strcmp(argv[i], "--edit") == 0) a.edit = 1;
+        else if (strcmp(argv[i], "--host") == 0) a.host = 1;
         else if (strcmp(argv[i], "--select") == 0 && more)
         {
             if (sscanf(argv[++i], "%f,%f", &a.select_x, &a.select_y) != 2) return usage();

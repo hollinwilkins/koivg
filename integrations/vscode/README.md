@@ -1,0 +1,59 @@
+# koivg WYSIWYG editor for VS Code
+
+Edit kuijs components (`.jsx`) on a canvas beside their code. The file stays
+the source of truth: what you type shows on the canvas as you type, and
+edits on the canvas become edits in the code, with VS Code's undo and saving
+as usual.
+
+## Try it
+
+```sh
+cd integrations/vscode
+npm run build-media     # kuiapp's wasm build (build-wasm) into media/
+code --extensionDevelopmentPath="$PWD" ../../examples/apps
+```
+
+Open a `.jsx` file (`kanban.jsx`, for one) and run **koivg: Open WYSIWYG
+Editor to the Side**, from the editor's title bar, the explorer's context
+menu, or the command palette.
+
+- **Click** something on the canvas: what made it is selected and outlined,
+  and its code is selected beside it. Moving the cursor in the code selects
+  on the canvas.
+- **The inspector** shows the selection's text, attributes (a component's
+  props) and style. Change a value and press Enter; an empty value removes
+  it; the empty row at the bottom adds one. A value that's code stays code.
+- **Keys**, with no field focused: Delete removes, Alt+Up and Alt+Down move
+  among siblings, Cmd/Ctrl+Z undoes the canvas's edits (Shift redoes), and
+  Escape selects nothing. Double-click goes to the text.
+- **Imports**: files beside the document (`.jsx`, `.js`, `.json`) are given
+  to the canvas; when one changes on disk, it runs again. `name.json` beside
+  `name.jsx` is its data (`useData()`).
+- `koivg.backend` picks the renderer: `auto` uses WebGPU where the webview
+  has it, else WebGL.
+
+## How it works
+
+- `extension.js`: a custom editor (`koivg.jsx`) whose webview runs kuiapp's
+  editor (`kuiapp --edit --host`, the wasm build).
+- `protocol.js`: byte ↔ UTF-16 offsets, the one edit between two texts, and
+  the files given.
+- `media/main.js`: the webview. It puts the files in the wasm file system
+  (kuiapp takes them in as saved files) and passes messages both ways.
+
+| Extension → webview | Webview → extension |
+|---|---|
+| `init` (files, document, data, backend) | `ready`, `running` |
+| `file` (a file's text: the document's as it's typed) | `edit` (the document's whole new text) |
+| `cursor` (the code's cursor, a byte offset) | `select` (a byte range) |
+| | `state` (its revision, and its error), `log` |
+
+## Tests
+
+```sh
+npm test               # protocol.js
+sh test/vscode.sh      # the extension in VS Code (a window of its own)
+```
+
+`test/webview.html` runs the webview in a browser, standing in for VS Code
+(serve koivg's root and open `/integrations/vscode/test/webview.html`).

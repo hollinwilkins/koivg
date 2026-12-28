@@ -1,0 +1,4 @@
+# (built: npm run build-media)
+media/kuiapp.*
+node_modules/
+*.vsix

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #ffffff; }
+  #canvas-container { width: 100vw; height: 100vh; }
+  #canvas { display: block; }
+  #status { position: fixed; left: 12px; bottom: 8px; font: 12px system-ui, sans-serif; color: #5b6270; }
+</style>
+</head>
+<body>
+<div id="canvas-container"><canvas id="canvas" tabindex="-1"></canvas></div>
+<div id="status"></div>
+<script>
+  // VS Code's part, for media/main.js in a browser (served from koivg's
+  // root): what it posts kept in window.received; its 'ready' answered with
+  // kanban's files, as /proj/kanban.jsx
+  window.received = [];
+  window.acquireVsCodeApi = () => ({
+    postMessage: (m) => {
+      window.received.push(m);
+      if (m.type === 'ready') init();
+    },
+  });
+  async function init() {
+    const get = async (p) => (await fetch(p)).text();
+    window.kanban = await get('/examples/apps/kanban.jsx');
+    const files = [
+      { path: '/proj/kanban.jsx', text: window.kanban },
+      { path: '/proj/kanban.json', text: await get('/examples/apps/kanban.json') },
+    ];
+    window.postMessage({ type: 'init', base: '/integrations/vscode/media', doc: '/proj/kanban.jsx', files, data: '/proj/kanban.json', backend: 'auto' }, '*');
+  }
+  // (as the extension: a message to the webview)
+  window.send = (m) => window.postMessage(m, '*');
+</script>
+<script src="/integrations/vscode/media/main.js"></script>
+</body>
+</html>

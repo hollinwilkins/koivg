@@ -1,0 +1,75 @@
+{
+  "name": "koivg-editor",
+  "displayName": "koivg WYSIWYG editor",
+  "description": "Edit kuijs (.jsx) components on a canvas, beside their code: the file stays the source of truth.",
+  "version": "0.1.0",
+  "publisher": "koivg",
+  "license": "Zlib",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization",
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "customEditors": [
+      {
+        "viewType": "koivg.jsx",
+        "displayName": "koivg WYSIWYG",
+        "selector": [
+          {
+            "filenamePattern": "*.jsx"
+          }
+        ],
+        "priority": "option"
+      }
+    ],
+    "commands": [
+      {
+        "command": "koivg.openToSide",
+        "title": "Open WYSIWYG Editor to the Side",
+        "category": "koivg",
+        "icon": "$(preview)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "koivg.openToSide",
+          "when": "resourceExtname == .jsx && activeCustomEditorId != koivg.jsx",
+          "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "koivg.openToSide",
+          "when": "resourceExtname == .jsx"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "koivg",
+      "properties": {
+        "koivg.backend": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "webgpu",
+            "gl",
+            "cpu"
+          ],
+          "default": "auto",
+          "description": "The canvas's renderer: auto (WebGPU where the webview has it, else WebGL)."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build-media": "sh scripts/build-media.sh",
+    "test": "node test/protocol.test.js",
+    "test:vscode": "sh test/vscode.sh"
+  }
+}
