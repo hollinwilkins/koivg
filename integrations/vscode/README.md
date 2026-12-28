@@ -5,7 +5,15 @@ the source of truth: what you type shows on the canvas as you type, and
 edits on the canvas become edits in the code, with VS Code's undo and saving
 as usual.
 
-## Try it
+## Install
+
+```sh
+cd integrations/vscode
+npm run package        # media built, then koivg-editor-0.1.0.vsix
+code --install-extension koivg-editor-0.1.0.vsix
+```
+
+## Try it from the source
 
 ```sh
 cd integrations/vscode
@@ -54,6 +62,7 @@ menu, or the command palette.
 ```sh
 npm test               # protocol.js
 sh test/vscode.sh      # the extension in VS Code (a window of its own)
+EXTENSION=dir sh test/vscode.sh   # a packaged one (the .vsix unzipped: dir/extension)
 ```
 
 `test/webview.html` runs the webview in a browser, standing in for VS Code

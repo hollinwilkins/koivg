@@ -74,6 +74,12 @@
   "scripts": {
     "build-media": "sh scripts/build-media.sh",
     "test": "node test/protocol.test.js",
-    "test:vscode": "sh test/vscode.sh"
+    "test:vscode": "sh test/vscode.sh",
+    "package": "sh scripts/build-media.sh && npx --yes @vscode/vsce package --no-dependencies"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hollinwilkins/koivg.git",
+    "directory": "integrations/vscode"
   }
 }
