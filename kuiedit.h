@@ -22,6 +22,12 @@ WHAT DOES THIS LIBRARY DO?
     It's a library: the host gives it a kui for the canvas (and draws it),
     and places the parts it wants. The document model needs no UI.
 
+    The file stays the source of truth, and other editors can change it: a
+    host watching the files (kuiedit_doc_file lists them) gives the
+    document's new text to kuiedit_doc_set_text (one edit in its history;
+    the selection follows its node), or runs it again when a file it imports
+    changed (kuiedit_doc_reload).
+
 COMPILING & LINKING
     After kui's and kuijs's (and with hw_mems.h, hw_ds.h and ropez.h's
     implementations somewhere, ropez.h's with ROPEZ_ENGINE):
@@ -95,6 +101,18 @@ KUIEDIT_EXPORT const kuijs_syntax * kuiedit_doc_syntax(const kuiedit_doc * doc);
 KUIEDIT_EXPORT const char * kuiedit_doc_error(const kuiedit_doc * doc);
 // the kuijs it runs in
 KUIEDIT_EXPORT kuijs * kuiedit_doc_js(const kuiedit_doc * doc);
+// the files its run read, for a host to watch: its own first, then the .jsx
+// it imports (NULL past the last)
+KUIEDIT_EXPORT const char * kuiedit_doc_file(const kuiedit_doc * doc, unsigned i);
+
+// its text replaced (the file changed outside, in another editor): the
+// change one edit in its history, the text parsed and run again (hooks'
+// state starts again), the selection on its node where that's still there.
+// Text that doesn't parse leaves the last run on the canvas (its error:
+// kuiedit_doc_error). The same text: nothing happens.
+KUIEDIT_EXPORT kuiedit_result kuiedit_doc_set_text(kuiedit_doc * doc, const char * text, size_t len);
+// run again, its text as it is (a file it imports changed)
+KUIEDIT_EXPORT kuiedit_result kuiedit_doc_reload(kuiedit_doc * doc);
 
 // a frame of it (kuijs_frame: the host then updates and draws the canvas's
 // kui)
@@ -152,6 +170,10 @@ struct kuiedit_doc
     int parsed;
     char * error;
     kuiedit_selection selection;
+    // whether its script has run (a reload then runs it again), and the next
+    // undo group (text set from outside: one each)
+    int ran;
+    unsigned next_group;
 };
 
 static char * kuiedit__strdup(const char * const s, const size_t n)
@@ -236,7 +258,9 @@ KUIEDIT_EXPORT kuiedit_result kuiedit_doc_run(kuiedit_doc * const d)
 {
     if (!d->parsed) return kuiedit_error;
     // (a script that doesn't run is the document's error, not the editor's)
-    if (kuijs_load_source(d->js, d->name, d->source) == kuijs_ok) return kuiedit_ok;
+    const kuijs_result r = d->ran ? kuijs_reload_source(d->js, d->source) : kuijs_load_source(d->js, d->name, d->source);
+    d->ran = 1;
+    if (r == kuijs_ok) return kuiedit_ok;
     const char * const e = kuijs_last_error(d->js);
     free(d->error);
     d->error = kuiedit__strdup(e != NULL ? e : "error", strlen(e != NULL ? e : "error"));
@@ -248,6 +272,83 @@ KUIEDIT_EXPORT const char * kuiedit_doc_source(const kuiedit_doc * const d) { re
 KUIEDIT_EXPORT const kuijs_syntax * kuiedit_doc_syntax(const kuiedit_doc * const d) { return d->parsed ? &d->syntax : NULL; }
 KUIEDIT_EXPORT const char * kuiedit_doc_error(const kuiedit_doc * const d) { return d->error; }
 KUIEDIT_EXPORT kuijs * kuiedit_doc_js(const kuiedit_doc * const d) { return d->js; }
+
+KUIEDIT_EXPORT const char * kuiedit_doc_file(const kuiedit_doc * const d, const unsigned i)
+{
+    if (i == 0) return d->name;
+    // (the rest: kuijs's sources but its own)
+    unsigned k = 0;
+    for (unsigned f = 0;; f++)
+    {
+        const char * const name = kuijs_source_file(d->js, f);
+        if (name == NULL) return NULL;
+        if (strcmp(name, d->name) != 0 && ++k == i) return name;
+    }
+}
+
+// (the innermost element or fragment holding offset, KUIJS_NO_NODE: none;
+// one starting at it first)
+static unsigned kuiedit__node_at(const kuiedit_doc * const d, const size_t offset)
+{
+    unsigned best = KUIJS_NO_NODE;
+    for (unsigned i = 0; i < d->syntax.n; i++)
+    {
+        const kuijs_node * const n = &d->syntax.nodes[i];
+        if (n->kind != kuijs_node_element && n->kind != kuijs_node_fragment) continue;
+        if (offset < n->start || offset >= n->end) continue;
+        if (best == KUIJS_NO_NODE || n->end - n->start < d->syntax.nodes[best].end - d->syntax.nodes[best].start) best = i;
+    }
+    return best;
+}
+
+KUIEDIT_EXPORT kuiedit_result kuiedit_doc_set_text(kuiedit_doc * const d, const char * const text, const size_t len)
+{
+    if (d == NULL || (text == NULL && len > 0)) return kuiedit_error;
+    const char * const old = d->source;
+    const size_t old_len = d->source_len;
+    // the change: what's between the common start and end
+    size_t pre = 0, post = 0;
+    while (pre < old_len && pre < len && old[pre] == text[pre]) pre++;
+    if (pre == old_len && pre == len) return kuiedit_ok;
+    while (post < old_len - pre && post < len - pre && old[old_len - 1u - post] == text[len - 1u - post]) post++;
+    ropez_rope inserted = { NULL };
+    if (ropez_from_utf8(d->pool, text + pre, len - pre - post, &inserted) != ropez_ok) return kuiedit_alloc;
+    ropez_delta delta;
+    ropez_delta_init(&delta, old_len, d->allocator);
+    ropez_result rr = ropez_delta_replace(&delta, pre, old_len - post, inserted);
+    ropez_release(d->pool, inserted);
+    if (rr == ropez_ok) rr = ropez_engine_edit(&d->engine, ropez_engine_head_rev(&d->engine), &delta, ++d->next_group, 0);
+    // (where the selected node starts, in the new text)
+    const int had = d->parsed && d->selection.node < d->syntax.n;
+    const size_t at = had ? ropez_delta_map(&delta, d->syntax.nodes[d->selection.node].start, ropez_bias_after) : 0;
+    ropez_delta_deinit(d->pool, &delta);
+    if (rr != ropez_ok) return rr == ropez_alloc ? kuiedit_alloc : kuiedit_error;
+    const kuiedit_result r = kuiedit__parse(d);
+    if (r != kuiedit_ok) return r;
+    if (!d->parsed)
+    {
+        d->selection.node = KUIJS_NO_NODE;
+        return kuiedit_ok;
+    }
+    if (had)
+    {
+        // (its node: the one starting there, else the one around it)
+        unsigned node = KUIJS_NO_NODE;
+        for (unsigned i = 0; i < d->syntax.n && node == KUIJS_NO_NODE; i++)
+        {
+            const kuijs_node * const n = &d->syntax.nodes[i];
+            if ((n->kind == kuijs_node_element || n->kind == kuijs_node_fragment) && n->start == at) node = i;
+        }
+        d->selection.node = node != KUIJS_NO_NODE ? node : kuiedit__node_at(d, at);
+    }
+    kuiedit_doc_run(d);
+    return kuiedit_ok;
+}
+
+KUIEDIT_EXPORT kuiedit_result kuiedit_doc_reload(kuiedit_doc * const d)
+{
+    return d != NULL ? kuiedit_doc_run(d) : kuiedit_error;
+}
 
 KUIEDIT_EXPORT kuiedit_result kuiedit_doc_frame(kuiedit_doc * const d)
 {
@@ -296,15 +397,7 @@ KUIEDIT_EXPORT int kuiedit_select_offset(kuiedit_doc * const d, const size_t off
 {
     d->selection = (kuiedit_selection){ KUIJS_NO_NODE, 0, 0 };
     if (!d->parsed) return 0;
-    // (the innermost: nodes nest, so the smallest that holds it)
-    unsigned best = KUIJS_NO_NODE;
-    for (unsigned i = 0; i < d->syntax.n; i++)
-    {
-        const kuijs_node * const n = &d->syntax.nodes[i];
-        if (n->kind != kuijs_node_element && n->kind != kuijs_node_fragment) continue;
-        if (offset < n->start || offset >= n->end) continue;
-        if (best == KUIJS_NO_NODE || n->end - n->start < d->syntax.nodes[best].end - d->syntax.nodes[best].start) best = i;
-    }
+    const unsigned best = kuiedit__node_at(d, offset);
     if (best == KUIJS_NO_NODE) return 0;
     d->selection.node = best;
     const unsigned file = kuiedit__file(d);

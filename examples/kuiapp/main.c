@@ -17,7 +17,8 @@
 // elsewhere. kui's clipboard is its own (GLFW's is the main thread's).
 // --edit: in the editor (kuiedit.h), the app's canvas beside its code: a
 // click on the canvas selects what made it, the code's cursor what's around
-// it (the code read only, for now). --select: what's at a point of the
+// it (the code read only, for now; the file can be changed in another
+// editor: saved, it's taken in, as is a change to a .jsx it imports). --select: what's at a point of the
 // canvas (in points) selected halfway to the shot (for --shot).
 
 #define KOIVG_IMPLEMENTATION
@@ -200,10 +201,20 @@ static void on_char(GLFWwindow * const window, const unsigned codepoint)
 
 /* ---- the render thread ---- */
 
+// when a file last changed (ns; its size too, so two saves within a clock
+// tick still differ), 0: none
 static long long modified(const char * const path)
 {
     struct stat st;
-    return path != NULL && stat(path, &st) == 0 ? (long long)st.st_mtime : 0;
+    if (path == NULL || stat(path, &st) != 0) return 0;
+#if defined(__APPLE__)
+    const long long ns = (long long)st.st_mtimespec.tv_sec * 1000000000ll + st.st_mtimespec.tv_nsec;
+#elif defined(__linux__)
+    const long long ns = (long long)st.st_mtim.tv_sec * 1000000000ll + st.st_mtim.tv_nsec;
+#else
+    const long long ns = (long long)st.st_mtime * 1000000000ll;
+#endif
+    return ns ^ (long long)st.st_size << 1;
 }
 
 static char * read_file(const char * const path, size_t * const len)
@@ -259,6 +270,8 @@ typedef struct editor
     // last seen (codepoints)
     layz_bounds canvas_at;
     kvg_u32 anchor, caret;
+    // its files when last looked at (kuiedit_doc_file's order; 0: not yet)
+    long long seen[64];
 } editor;
 
 static const char editor_css[] =
@@ -290,6 +303,34 @@ static void editor_deinit(editor * const e)
     kui_deinit(e->ui);
 }
 
+// files changed outside (another editor saved): the document's own text
+// taken in, else it run again for an import's
+static void editor_watch(editor * const e)
+{
+    int own = 0, imports = 0;
+    for (unsigned i = 0; i < 64; i++)
+    {
+        const char * const name = kuiedit_doc_file(e->doc, i);
+        if (name == NULL) break;
+        const long long m = modified(name);
+        if (e->seen[i] != 0 && m != e->seen[i] && m != 0)
+        {
+            if (i == 0) own = 1;
+            else imports = 1;
+        }
+        e->seen[i] = m;
+    }
+    if (own)
+    {
+        size_t n = 0;
+        char * const text = read_file(kuiedit_doc_file(e->doc, 0), &n);
+        if (text != NULL) kuiedit_doc_set_text(e->doc, text, n);
+        free(text);
+    }
+    else if (imports) kuiedit_doc_reload(e->doc);
+    if ((own || imports) && kuiedit_doc_error(e->doc) != NULL) fprintf(stderr, "kuiapp: %s\n", kuiedit_doc_error(e->doc));
+}
+
 // the code's selection on the selected node (its bytes as codepoints)
 static void editor_show_selection(editor * const e)
 {
@@ -305,6 +346,7 @@ static void editor_show_selection(editor * const e)
 // (press: where the frame's first left press was, if it had one)
 static void editor_frame(editor * const e, const layz_input * const in, const layz_point * const press, const float dt, const float width, const float height)
 {
+    editor_watch(e);
     // the document, at the canvas's size, given only the pointer (the
     // editor's clicks select)
     const layz_point at = e->canvas_at.min;

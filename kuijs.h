@@ -247,6 +247,9 @@ KUIJS_EXPORT kuijs_result kuijs_load_source(kuijs * js, const char * name, const
 // the script loaded again, in a new JS context (hooks' state starts again;
 // kui's elements kept where they match)
 KUIJS_EXPORT kuijs_result kuijs_reload(kuijs * js);
+// the same with new source for it (its name kept: its imports still from
+// beside it)
+KUIJS_EXPORT kuijs_result kuijs_reload_source(kuijs * js, const char * source);
 
 // a frame: the mounted element rendered into kui (kui_begin ... kui_end),
 // effects and promises run; before kui_update
@@ -4260,6 +4263,16 @@ KUIJS_EXPORT kuijs_result kuijs_reload(kuijs * const js)
     if (r != kuijs_ok) return r;
     if (js->data != NULL && kuijs__apply_data(js, js->data, js->data_len) != kuijs_ok) return kuijs_error;
     return js->entry_source != NULL ? kuijs_load_source(js, js->entry, js->entry_source) : kuijs_load(js, js->entry);
+}
+
+KUIJS_EXPORT kuijs_result kuijs_reload_source(kuijs * const js, const char * const source)
+{
+    if (js == NULL || js->entry == NULL || source == NULL) return kuijs_error;
+    char * const copy = kuijs__strdup(source);
+    if (copy == NULL) return kuijs_alloc;
+    free(js->entry_source);
+    js->entry_source = copy;
+    return kuijs_reload(js);
 }
 
 // a global function of the runtime's called (an exception: kuijs_error)

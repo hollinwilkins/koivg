@@ -193,6 +193,71 @@ static void test_select_in_code(void)
     TEST_ASSERT_EQUAL_UINT32(0, kuiedit_selected(doc).index);
 }
 
+static void frame(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_frame(doc));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 1.0f / 60.0f, 400.0f, 300.0f));
+}
+
+static const char * text_of(const char * const id)
+{
+    const kui__element * const e = kui__get(ui, kui_find(ui, id));
+    return e != NULL ? e->text : NULL;
+}
+
+// the file changed in another editor: taken in, run again, the selection on
+// its node
+static void test_external_change(void)
+{
+    TEST_ASSERT_EQUAL_STRING(page_path, kuiedit_doc_file(doc, 0));
+    TEST_ASSERT_NOT_NULL(strstr(kuiedit_doc_file(doc, 1), "card.jsx"));
+    TEST_ASSERT_NULL(kuiedit_doc_file(doc, 2));
+    const size_t end = (size_t)(strstr(page_src, "<text id='end'") - page_src);
+    TEST_ASSERT_TRUE(kuiedit_select_offset(doc, end));
+    // a line before it, and its text changed
+    static char changed[sizeof(page_src) + 64];
+    const char * const box = strstr(page_src, "    <box id='page'>\n");
+    snprintf(changed, sizeof(changed), "%.*s    <box id='page'>\n      <text id='new'>new</text>\n%s",
+        (int)(box - page_src), page_src, box + strlen("    <box id='page'>\n"));
+    char * const e = strstr(changed, ">end<");
+    memcpy(e, ">END<", 5);
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_set_text(doc, changed, strlen(changed)));
+    TEST_ASSERT_EQUAL_STRING(changed, kuiedit_doc_source(doc));
+    frame();
+    TEST_ASSERT_EQUAL_STRING("END", text_of("end"));
+    TEST_ASSERT_EQUAL_STRING("new", text_of("new"));
+    size_t s, t;
+    TEST_ASSERT_TRUE(kuiedit_selection_range(doc, &s, &t));
+    TEST_ASSERT_EQUAL_INT(0, strncmp(changed + s, "<text id='end'>END</text>", t - s));
+    layz_bounds b[2];
+    TEST_ASSERT_EQUAL_UINT64(1, kuiedit_selection_bounds(doc, b, 2));
+    // the same text: nothing
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_set_text(doc, changed, strlen(changed)));
+    // text that doesn't parse: the error, the last run still there
+    static const char broken[] = "import { mount } from 'kui';\nmount(<box></text>);\n";
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_set_text(doc, broken, strlen(broken)));
+    TEST_ASSERT_NOT_NULL(kuiedit_doc_error(doc));
+    TEST_ASSERT_NULL(kuiedit_doc_syntax(doc));
+    frame();
+    TEST_ASSERT_EQUAL_STRING("END", text_of("end"));
+    // fixed: run again
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_set_text(doc, page_src, strlen(page_src)));
+    TEST_ASSERT_NULL(kuiedit_doc_error(doc));
+    frame();
+    TEST_ASSERT_EQUAL_STRING("end", text_of("end"));
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_find(ui, "new"));
+    // an import changed on disk: run again, it read again
+    char card_path[300];
+    snprintf(card_path, sizeof(card_path), "%s/card.jsx", dir);
+    write_file(card_path,
+        "export function Card({ title, children }) {\n"
+        "  return <box id={'card-' + title}><text id={'t-' + title}>{title + '!'}</text>{children}</box>;\n"
+        "}\n");
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_reload(doc));
+    frame();
+    TEST_ASSERT_EQUAL_STRING("a!", text_of("t-a"));
+}
+
 // a file that doesn't parse: the error, and no tree (nothing selected)
 static void test_broken(void)
 {
@@ -216,6 +281,7 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(test_select_on_canvas);
     RUN_TEST(test_select_in_code);
+    RUN_TEST(test_external_change);
     RUN_TEST(test_broken);
     return UNITY_END();
 }
