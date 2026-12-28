@@ -1645,7 +1645,9 @@ KVG_EXPORT kvg_result kvg_set_effect_uniform(kvg_effect * effect, const char * n
 // them are built for each new list of them a frame draws with, in the order
 // it first draws with each (a list drawn with before builds nothing).
 // Shaders run on koi's backends and the hybrid's; the CPU backend paints
-// nothing. Not in scenes.
+// nothing. A scene keeps the shaders it uses (keep them while it's drawn)
+// and its uses' parameters, copied into the frame's each time it's drawn
+// (KVG_FRAME_EFFECT_PARAMS a frame).
 //
 //   koi_f32_4 kvg_shading_color(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)
 //   {
@@ -1683,7 +1685,8 @@ typedef struct kvg_shading
 // known to be covered or not before). A frame draws with at most
 // KVG_MAX_FRAME_SHADERS of these too (apart from paints'); uniforms as a
 // shader's. The CPU backend
-// draws nothing with them (and clips by them all away). Not in scenes.
+// draws nothing with them (and clips by them all away). In scenes as a
+// shader.
 KVG_EXPORT kvg_result kvg_create_coverage_shader(const char * source, kvg_shader ** shader, kvg_effect_error * error);
 
 // A coverage shader's use: the rect (user space) that holds what it covers,
@@ -2957,6 +2960,33 @@ typedef struct kvg__encoder_gradient
 #define HWDS_ITEM kvg_color_stop
 #include "hw_ds.h"
 
+// a scene's use of a shader (its index in the scene's shaders, its
+// parameters' first word in the scene's): a shading brush's record, or a
+// coverage shader's record (its first word in coverage_data), with its rect
+// and user space onto the scene's, to place it again where it's drawn
+typedef struct kvg__shader_use
+{
+    kvg_u32 shader;
+    kvg_u32 at;
+    kvg_u32 where;
+    kvg_bool coverage;
+    kvg_bounds rect;
+    kvg_transform transform;
+} kvg__shader_use;
+
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__shader_uses
+#define HWDS_ITEM kvg__shader_use
+#include "hw_ds.h"
+
+typedef kvg_shader * kvg__shader_ref;
+#define HWDS_SEGMENT_LIST_DECLARATION
+#define HWDS_SEGMENT_LIST_IMPLEMENTATION
+#define HWDS_NAME kvg__shader_refs
+#define HWDS_ITEM kvg__shader_ref
+#include "hw_ds.h"
+
 // the last mask run's state (kvg__encoder_push_mask_instance)
 typedef struct kvg__masks_run
 {
@@ -3034,6 +3064,11 @@ struct kvg_encoder
     kvg_u32 masks_outside;
     kvg__encoder_gradients gradients;
     kvg__encoder_stops stops;
+    // a scene's shaders, their uses and the uses' parameters (each use's
+    // from a multiple of 4 floats)
+    kvg__shader_refs shaders;
+    kvg__shader_uses shader_uses;
+    kvg__brush_data shader_params;
     // the api's scopes (the current one's projection, kvg__encoder_projecting)
     const struct kvg__scopes * scopes;
     // each transform's and brush transform's projection, once the frame has
@@ -3126,6 +3161,11 @@ struct kvg_scene
     kvg__scene_section textures;
     kvg__scene_section gradients;
     kvg__scene_section stops;
+    kvg__scene_section coverage_data;
+    kvg__scene_section shader_uses;
+    kvg__scene_section shaders;
+    kvg__scene_section shader_params;
+    kvg_size analytic_n;
 };
 
 #define KVG__SCENE_ITEMS(scene, section, type) ((type *)((kvg_u8 *)(scene) + (scene)->section.offset))
@@ -10354,13 +10394,28 @@ KVG_EXPORT kvg_result kvg_create_image_brush(
 
 static kvg_bool kvg__shader_is_coverage(const kvg_shader * shader);
 static kvg_result kvg__api_shader_index(kvg_api * api, const kvg_shader * shader, kvg_u32 * index);
+static kvg_result kvg__encoder_shader_use(kvg_encoder * encoder, kvg__shader_use use);
 
-// a shader's use's parameters into the frame's (at: their first word, a
-// multiple of 4). Not in a scene: its draws outlive the frame's.
+// a shader's use's parameters into the frame's, or a scene's own (at:
+// their first word, a multiple of 4)
 static kvg_result kvg__api_shader_params(kvg_api * const api, const float * const params, const kvg_u32 params_n, kvg_u32 * const at)
 {
-    if (params_n > KVG_MAX_EFFECT_PARAMS || (params_n > 0u && params == KVG_NULL) || api->encoder.scene) return kvg_error;
+    if (params_n > KVG_MAX_EFFECT_PARAMS || (params_n > 0u && params == KVG_NULL)) return kvg_error;
     const kvg_u32 room = (params_n + 3u) & ~3u;
+    if (api->encoder.scene)
+    {
+        kvg_encoder * const e = &api->encoder;
+        *at = (kvg_u32)e->shader_params.len * 4u;
+        for (kvg_u32 i = 0; i < room; i += 4u)
+        {
+            koi_u32_4 * const word = kvg__brush_data_append_alloc(&e->shader_params, &e->allocator);
+            if (word == KVG_NULL) return kvg_alloc;
+            float f[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            for (kvg_u32 j = 0; j < 4u && i + j < params_n; j++) f[j] = params[i + j];
+            KVG_MEMCPY(word, f, sizeof(f));
+        }
+        return kvg_ok;
+    }
     if (api->effect_params_n + room > KVG_FRAME_EFFECT_PARAMS) return kvg_error;
     *at = api->effect_params_n;
     if (params_n > 0u) KVG_MEMCPY(api->effect_params + *at, params, params_n * sizeof(float));
@@ -10398,6 +10453,7 @@ KVG_EXPORT kvg_result kvg_create_shading_brush(
         &index, &record
     ));
     record->is_opaque = shading->is_opaque;
+    if (api->encoder.scene) KVG_TRY_GUARD(api, kvg__encoder_shader_use(&api->encoder, (kvg__shader_use){ .shader = shader, .at = at, .where = index }));
     *brush = (kvg_brush){
         .kind = kvg_brush_kind_index,
         .data.index = index,
@@ -14243,8 +14299,9 @@ static kvg_result kvg__encoder_push_analytic(
     KVG_ASSERT(kvg__coverage_is_analytic(kind));
     KVG_ASSERT(record_n == kvg__coverage_tag_data_size(kind));
     KVG_ASSERT(encoder->coverage_tags.len == encoder->draw_tags.len);
-    // analytic records are in target pixels: not in a scene
-    if (encoder->scene) return kvg_error;
+    // analytic records are in target pixels: not in a scene, but a coverage
+    // shader's (placed again where the scene's drawn)
+    if (encoder->scene && (record[2].z & KVG__ANALYTIC_SHADER) == 0u) return kvg_error;
     if (!clip && !(opacity > 0.0f)) return kvg_ok;
 
     kvg__coverage_tag * const coverage_tag = kvg__coverage_tags_append_alloc(&encoder->coverage_tags, &encoder->allocator);
@@ -15005,9 +15062,82 @@ KVG_EXPORT kvg_result kvg_draw_wind(const kvg_wind * const wind)
     return kvg__api_wind(api, wind, kvg_false);
 }
 
-// A coverage shader's rect: a rect record (KVG__ANALYTIC_SHADER) whose
-// header maps target pixels to the draw's user space, over w in
-// perspective (w 1 at a point in front, so positive there), 1 else.
+// A coverage shader's rect record: its header maps target pixels to the
+// draw's user space (transform: user space onto the target, or onto the
+// plane under projection), over w in perspective (w 1 at a point in front,
+// so positive there), 1 else. kvg_false: nothing of it on the target.
+static kvg_bool kvg__coverage_shader_record(
+    const kvg__projection * const projection,
+    const kvg_transform * const transform,
+    const kvg_bounds rect,
+    const kvg_u32 shader,
+    const kvg_u32 at,
+    koi_u32_4 * const record
+)
+{
+    kvg_bounds bounds = rect;
+    kvg_transform header;
+    float w[3] = { 0.0f, 0.0f, 1.0f };
+    if (projection != KVG_NULL)
+    {
+        // user space onto the target: h after the transform
+        const kvg__projection p = *projection;
+        const kvg_transform * const t = transform;
+        const float r[9] = {
+            t->c[0], t->c[2], t->c[4],
+            t->c[1], t->c[3], t->c[5],
+            0.0f, 0.0f, 1.0f,
+        };
+        kvg__projection user = p;
+        for (kvg_u32 i = 0; i < 3u; i++)
+        {
+            for (kvg_u32 j = 0; j < 3u; j++)
+            {
+                user.h[i * 3u + j] = p.h[i * 3u] * r[j] + p.h[i * 3u + 1u] * r[3u + j] + p.h[i * 3u + 2u] * r[6u + j];
+            }
+        }
+        bounds = kvg__projected_bounds(&user, rect);
+        if (!(bounds.min.x < bounds.max.x) || !(bounds.min.y < bounds.max.y)) return kvg_false;
+        kvg_bounds_inflate_in_place(&bounds, (kvg_point){ 1.0f, 1.0f });
+        float m[9];
+        kvg__h_inverse(user.h, m);
+        // (w 1 at the first of its center and corners in front)
+        float k = 0.0f;
+        for (kvg_u32 i = 0; i < 5u && !(k > 0.0f) && !(k < 0.0f); i++)
+        {
+            const float x = i == 0u ? 0.5f * (rect.min.x + rect.max.x) : (i & 1u) != 0u ? rect.min.x : rect.max.x;
+            const float y = i == 0u ? 0.5f * (rect.min.y + rect.max.y) : i < 3u ? rect.min.y : rect.max.y;
+            const float wc = user.h[6] * x + user.h[7] * y + user.h[8];
+            if (!(wc > p.w_min)) continue;
+            const float tx = (user.h[0] * x + user.h[1] * y + user.h[2]) / wc;
+            const float ty = (user.h[3] * x + user.h[4] * y + user.h[5]) / wc;
+            k = m[6] * tx + m[7] * ty + m[8];
+        }
+        if (k == 0.0f) return kvg_false;
+        for (kvg_u32 i = 0; i < 9u; i++) m[i] /= k;
+        header = (kvg_transform){ .c = { m[0], m[3], m[1], m[4], m[2], m[5] } };
+        w[0] = m[6];
+        w[1] = m[7];
+        w[2] = m[8];
+    }
+    else
+    {
+        kvg_bounds_transform_in_place(&bounds, transform);
+        if (!(bounds.min.x < bounds.max.x) || !(bounds.min.y < bounds.max.y)) return kvg_false;
+        header = *transform;
+        kvg_transform_inverse(&header);
+    }
+    kvg__analytic_header(
+        record, &bounds, &header,
+        kvg__coverage_tag_rectangle | KVG__ANALYTIC_SHADER | (shader << KVG__ANALYTIC_SHADER_SHIFT)
+    );
+    record[2].w = at;
+    record[KVG__ANALYTIC_HEADER] = kvg__f32_4_bits(w[0], w[1], w[2], 0.0f);
+    return kvg_true;
+}
+
+// A coverage shader's rect (kvg__coverage_shader_record); in a scene, its
+// use kept too.
 static kvg_result kvg__api_coverage(kvg_api * const api, const kvg_coverage * const coverage, const kvg_bool clip)
 {
     KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
@@ -15028,71 +15158,24 @@ static kvg_result kvg__api_coverage(kvg_api * const api, const kvg_coverage * co
     if (!(rect.min.x < rect.max.x) || !(rect.min.y < rect.max.y)) return clip ? kvg__api_empty_clip(api) : kvg_ok;
 
     const kvg_bool projected = kvg__api_projected(api);
-    kvg_bounds bounds = rect;
-    kvg_transform header;
-    float w[3] = { 0.0f, 0.0f, 1.0f };
-    if (projected)
-    {
-        // user space onto the target: h after the transform
-        const kvg__projection p = kvg__encoder_projection(&api->encoder);
-        const kvg_transform * const t = &transform;
-        const float r[9] = {
-            t->c[0], t->c[2], t->c[4],
-            t->c[1], t->c[3], t->c[5],
-            0.0f, 0.0f, 1.0f,
-        };
-        kvg__projection user = p;
-        for (kvg_u32 i = 0; i < 3u; i++)
-        {
-            for (kvg_u32 j = 0; j < 3u; j++)
-            {
-                user.h[i * 3u + j] = p.h[i * 3u] * r[j] + p.h[i * 3u + 1u] * r[3u + j] + p.h[i * 3u + 2u] * r[6u + j];
-            }
-        }
-        bounds = kvg__projected_bounds(&user, rect);
-        if (!(bounds.min.x < bounds.max.x) || !(bounds.min.y < bounds.max.y)) return clip ? kvg__api_empty_clip(api) : kvg_ok;
-        kvg_bounds_inflate_in_place(&bounds, (kvg_point){ 1.0f, 1.0f });
-        float m[9];
-        kvg__h_inverse(user.h, m);
-        // (w 1 at the first of its center and corners in front)
-        float k = 0.0f;
-        for (kvg_u32 i = 0; i < 5u && !(k > 0.0f) && !(k < 0.0f); i++)
-        {
-            const float x = i == 0u ? 0.5f * (rect.min.x + rect.max.x) : (i & 1u) != 0u ? rect.min.x : rect.max.x;
-            const float y = i == 0u ? 0.5f * (rect.min.y + rect.max.y) : i < 3u ? rect.min.y : rect.max.y;
-            const float wc = user.h[6] * x + user.h[7] * y + user.h[8];
-            if (!(wc > p.w_min)) continue;
-            const float tx = (user.h[0] * x + user.h[1] * y + user.h[2]) / wc;
-            const float ty = (user.h[3] * x + user.h[4] * y + user.h[5]) / wc;
-            k = m[6] * tx + m[7] * ty + m[8];
-        }
-        if (k == 0.0f) return clip ? kvg__api_empty_clip(api) : kvg_ok;
-        for (kvg_u32 i = 0; i < 9u; i++) m[i] /= k;
-        header = (kvg_transform){ .c = { m[0], m[3], m[1], m[4], m[2], m[5] } };
-        w[0] = m[6];
-        w[1] = m[7];
-        w[2] = m[8];
-    }
-    else
-    {
-        kvg_bounds_transform_in_place(&bounds, &transform);
-        if (!(bounds.min.x < bounds.max.x) || !(bounds.min.y < bounds.max.y)) return clip ? kvg__api_empty_clip(api) : kvg_ok;
-        header = transform;
-        kvg_transform_inverse(&header);
-    }
-
+    const kvg__projection projection = kvg__encoder_projection(&api->encoder);
     koi_u32_4 record[KVG__ANALYTIC_HEADER + 1u];
-    kvg__analytic_header(
-        record, &bounds, &header,
-        kvg__coverage_tag_rectangle | KVG__ANALYTIC_SHADER | (shader << KVG__ANALYTIC_SHADER_SHIFT)
-    );
-    record[2].w = at;
-    record[KVG__ANALYTIC_HEADER] = kvg__f32_4_bits(w[0], w[1], w[2], 0.0f);
+    if (!kvg__coverage_shader_record(projected ? &projection : KVG_NULL, &transform, rect, shader, at, record))
+    {
+        return clip ? kvg__api_empty_clip(api) : kvg_ok;
+    }
+    const kvg_size records = api->encoder.coverage_data.len;
     const kvg_size draws = api->encoder.draw_tags.len;
     KVG_TRY_GUARD(api, kvg__encoder_push_analytic(
         &api->encoder, kvg__coverage_tag_rectangle, record, KVG__ANALYTIC_HEADER + 1u,
         scope->brushes[0], &brush_transform, scope->object_mix, scope->object_opacity, clip
     ));
+    if (api->encoder.scene && api->encoder.coverage_data.len > records)
+    {
+        KVG_TRY_GUARD(api, kvg__encoder_shader_use(&api->encoder, (kvg__shader_use){
+            .shader = shader, .at = at, .where = (kvg_u32)records, .coverage = kvg_true, .rect = rect, .transform = transform,
+        }));
+    }
     // (its box on the plane, for the scheduler)
     if (projected && api->encoder.draw_tags.len > draws)
     {
@@ -15883,10 +15966,26 @@ static kvg_bool kvg__shader_is_coverage(const kvg_shader * const shader)
     return shader->coverage;
 }
 
-// a shader's index in the frame's list of its kind, added at its first use
+// a shader's index in the frame's list of its kind, added at its first use;
+// in a scene, in the scene's shaders
 static kvg_result kvg__api_shader_index(kvg_api * const api, const kvg_shader * const shader, kvg_u32 * const index)
 {
     kvg_shader * const s = (kvg_shader *)shader;
+    if (api->encoder.scene)
+    {
+        kvg_encoder * const e = &api->encoder;
+        for (hwds_size i = 0; i < e->shaders.len; i++)
+        {
+            if (*kvg__shader_refs_get(&e->shaders, i) != s) continue;
+            *index = (kvg_u32)i;
+            return kvg_ok;
+        }
+        kvg__shader_ref * const add = kvg__shader_refs_append_alloc(&e->shaders, &e->allocator);
+        if (add == KVG_NULL) return kvg_alloc;
+        *add = s;
+        *index = (kvg_u32)(e->shaders.len - 1u);
+        return kvg_ok;
+    }
     if (s->api != api || s->frame != api->shader_frame)
     {
         const kvg_u32 kind = s->coverage ? 1u : 0u;
@@ -15897,6 +15996,15 @@ static kvg_result kvg__api_shader_index(kvg_api * const api, const kvg_shader * 
         s->frame = api->shader_frame;
     }
     *index = s->index;
+    return kvg_ok;
+}
+
+// a scene's use of a shader kept
+static kvg_result kvg__encoder_shader_use(kvg_encoder * const encoder, const kvg__shader_use use)
+{
+    kvg__shader_use * const add = kvg__shader_uses_append_alloc(&encoder->shader_uses, &encoder->allocator);
+    if (add == KVG_NULL) return kvg_alloc;
+    *add = use;
     return kvg_ok;
 }
 
@@ -16685,7 +16793,8 @@ enum
     kvg__scene_draw_paints, kvg__scene_transforms, kvg__scene_brush_transforms, kvg__scene_brush_records,
     kvg__scene_brush_data, kvg__scene_fill_styles, kvg__scene_stroke_styles, kvg__scene_trims,
     kvg__scene_hit_draws, kvg__scene_hit_chain, kvg__scene_coarse, kvg__scene_textures,
-    kvg__scene_gradients, kvg__scene_stops, kvg__scene_sections_n,
+    kvg__scene_gradients, kvg__scene_stops, kvg__scene_coverage_data, kvg__scene_shader_uses,
+    kvg__scene_shaders, kvg__scene_shader_params, kvg__scene_sections_n,
 };
 
 static const kvg_size kvg__scene_item_sizes[kvg__scene_sections_n] = {
@@ -16693,7 +16802,8 @@ static const kvg_size kvg__scene_item_sizes[kvg__scene_sections_n] = {
     sizeof(kvg_u32), sizeof(kvg_transform), sizeof(kvg_transform), sizeof(kvg__brush_record),
     sizeof(koi_u32_4), sizeof(kvg__style), sizeof(kvg__style), sizeof(kvg__trim_run),
     sizeof(kvg__hit_draw), sizeof(kvg_u32), sizeof(kvg__draw_range), sizeof(kvg__scene_texture),
-    sizeof(kvg__encoder_gradient), sizeof(kvg_color_stop),
+    sizeof(kvg__encoder_gradient), sizeof(kvg_color_stop), sizeof(koi_u32_4), sizeof(kvg__shader_use),
+    sizeof(kvg__shader_ref), sizeof(koi_u32_4),
 };
 
 static kvg__scene_section * kvg__scene_sections(kvg_scene * const scene)
@@ -16752,7 +16862,8 @@ KVG_EXPORT kvg_result kvg_end_scene(
         e->draw_paints.len, e->transforms.len, e->brush_transforms.len, e->brush_records.len,
         e->brush_data.len, e->fill_styles.len, e->stroke_styles.len, e->trims.len,
         e->hit_draws.len, e->hit_chain.len, e->scheduler.coarse.len, e->scheduler.span_uses.len,
-        e->gradients.len, e->stops.len,
+        e->gradients.len, e->stops.len, e->coverage_data.len, e->shader_uses.len,
+        e->shaders.len, e->shader_params.len,
     };
     kvg_scene header = {0};
     kvg__scene_section * const sections = kvg__scene_sections(&header);
@@ -16776,6 +16887,7 @@ KVG_EXPORT kvg_result kvg_end_scene(
     out->layer_begins_n = e->layer_begins_n;
     out->keep_outside = e->keep_outside;
     out->masks_outside = e->masks_outside;
+    out->analytic_n = e->analytic_n;
     kvg_size before[kvg__scene_sections_n] = {0};
     if (base != KVG_NULL)
     {
@@ -16789,6 +16901,7 @@ KVG_EXPORT kvg_result kvg_end_scene(
         out->layer_begins_n += base->layer_begins_n;
         out->keep_outside |= base->keep_outside;
         out->masks_outside = KVG_MAX(out->masks_outside, base->masks_outside);
+        out->analytic_n += base->analytic_n;
         kvg_bounds_extend_point_in_place(&out->bounds, base->bounds.min);
         kvg_bounds_extend_point_in_place(&out->bounds, base->bounds.max);
     }
@@ -16896,6 +17009,24 @@ KVG_EXPORT kvg_result kvg_end_scene(
         kvg_color_stop * s = (kvg_color_stop *)kvg__scene_items(out, kvg__scene_stops) + before[kvg__scene_stops];
         KVG__SCENE_COPY(kvg__encoder_stops, &e->stops, s);
     }
+    {
+        // shaders: their uses' records, shaders and parameters after base's
+        koi_u32_4 * d = (koi_u32_4 *)kvg__scene_items(out, kvg__scene_coverage_data) + before[kvg__scene_coverage_data];
+        KVG__SCENE_COPY(kvg__brush_data, &e->coverage_data, d);
+        kvg__shader_use * const uses = (kvg__shader_use *)kvg__scene_items(out, kvg__scene_shader_uses) + before[kvg__scene_shader_uses];
+        kvg__shader_use * u = uses;
+        KVG__SCENE_COPY(kvg__shader_uses, &e->shader_uses, u);
+        for (kvg_size i = 0; i < recorded[kvg__scene_shader_uses]; i++)
+        {
+            uses[i].shader += (kvg_u32)before[kvg__scene_shaders];
+            uses[i].at += (kvg_u32)before[kvg__scene_shader_params] * 4u;
+            uses[i].where += (kvg_u32)before[uses[i].coverage ? kvg__scene_coverage_data : kvg__scene_brush_records];
+        }
+        kvg__shader_ref * r = (kvg__shader_ref *)kvg__scene_items(out, kvg__scene_shaders) + before[kvg__scene_shaders];
+        KVG__SCENE_COPY(kvg__shader_refs, &e->shaders, r);
+        koi_u32_4 * q = (koi_u32_4 *)kvg__scene_items(out, kvg__scene_shader_params) + before[kvg__scene_shader_params];
+        KVG__SCENE_COPY(kvg__brush_data, &e->shader_params, q);
+    }
 
     // back to the main encoder (the recording's memory is the frame's)
     api->encoder = api->scene_saved;
@@ -16951,6 +17082,78 @@ static kvg__bbox kvg__bbox_onto_target(const kvg_api * const api, const kvg_enco
     };
 }
 
+// a scene's shaders where it's appended: each use's shader in e's list
+// (the frame's, or the scene e records), its parameters in e's, a brush's
+// words and a coverage shader's record (placed by to_target, under the
+// projection there) pointing at them; in a scene, the uses kept
+static kvg_result kvg__encoder_append_shaders(
+    kvg_api * const api,
+    kvg_encoder * const e,
+    const kvg_scene * const scene,
+    const kvg_transform * const to_target,
+    const kvg_u32 brush_base,
+    const kvg_u32 records_base,
+    const kvg_u32 coverage_base
+)
+{
+    KVG_ASSERT(e == &api->encoder);
+    const kvg__shader_use * const uses = (const kvg__shader_use *)kvg__scene_items(scene, kvg__scene_shader_uses);
+    kvg_shader * const * const shaders = (kvg_shader * const *)kvg__scene_items(scene, kvg__scene_shaders);
+    const kvg__brush_record * const records = (const kvg__brush_record *)kvg__scene_items(scene, kvg__scene_brush_records);
+    const koi_u32_4 * const params = (const koi_u32_4 *)kvg__scene_items(scene, kvg__scene_shader_params);
+    const kvg_u32 params_n = (kvg_u32)scene->shader_params.len * 4u;
+    kvg_u32 params_base;
+    if (e->scene)
+    {
+        params_base = (kvg_u32)e->shader_params.len * 4u;
+        if (!kvg__brush_data_append_items_alloc(&e->shader_params, &e->allocator, scene->shader_params.len, params)) return kvg_alloc;
+    }
+    else
+    {
+        if (api->effect_params_n + params_n > KVG_FRAME_EFFECT_PARAMS) return kvg_error;
+        params_base = api->effect_params_n;
+        if (params_n > 0u) KVG_MEMCPY(api->effect_params + params_base, params, (kvg_size)params_n * sizeof(float));
+        api->effect_params_n += params_n;
+    }
+    const kvg__projection projection = kvg__encoder_projection(e);
+    const kvg_bool projecting = projection.w_min > 0.0f;
+    for (kvg_size i = 0; i < scene->shader_uses.len; i++)
+    {
+        kvg__shader_use use = uses[i];
+        kvg_u32 index;
+        KVG_TRY(kvg__api_shader_index(api, shaders[use.shader], &index));
+        use.shader = index;
+        use.at += params_base;
+        if (!use.coverage)
+        {
+            koi_u32_4 * const word = kvg__brush_data_get(&e->brush_data, brush_base + records[use.where].data_offset);
+            word->x = KVG__SHADING_BRUSH_FLAG | index;
+            word->y = use.at;
+            use.where += records_base;
+        }
+        else
+        {
+            kvg_transform t = *to_target;
+            kvg_transform_mul(&t, &use.transform);
+            use.transform = t;
+            use.where += coverage_base;
+            koi_u32_4 record[KVG__ANALYTIC_HEADER + 1u];
+            if (!kvg__coverage_shader_record(projecting ? &projection : KVG_NULL, &t, use.rect, index, use.at, record))
+            {
+                // (nothing of it on the target: w never positive, covers nothing)
+                const kvg_bounds none = { { 0.0f, 0.0f }, { 0.0f, 0.0f } };
+                const kvg_transform identity = KVG_IDENTITY;
+                kvg__analytic_header(record, &none, &identity, kvg__coverage_tag_rectangle | KVG__ANALYTIC_SHADER | (index << KVG__ANALYTIC_SHADER_SHIFT));
+                record[2].w = use.at;
+                record[KVG__ANALYTIC_HEADER] = kvg__f32_4_bits(0.0f, 0.0f, -1.0f, 0.0f);
+            }
+            for (kvg_u32 w = 0; w < KVG__ANALYTIC_HEADER + 1u; w++) *kvg__brush_data_get(&e->coverage_data, use.where + w) = record[w];
+        }
+        if (e->scene) KVG_TRY(kvg__encoder_shader_use(e, use));
+    }
+    return kvg_ok;
+}
+
 // the scene's draws appended to e, its space mapped by to_target
 static kvg_result kvg__encoder_append_scene(
     kvg_api * const api,
@@ -17001,6 +17204,15 @@ static kvg_result kvg__encoder_append_scene(
         word->y = ramp.byte_index / api->gradients.texel_bytes;
         KVG_TRY(kvg__encoder_keep_gradient(e, records_base + gradients[g].record, &gradient_stops));
     }
+
+    // analytic records (coverage shaders') as they are, placed again below
+    const kvg_u32 coverage_base = (kvg_u32)e->coverage_data.len;
+    if (scene->coverage_data.len > 0u)
+    {
+        if (!kvg__brush_data_append_items_alloc(&e->coverage_data, &e->allocator, scene->coverage_data.len, (const koi_u32_4 *)kvg__scene_items(scene, kvg__scene_coverage_data))) return kvg_alloc;
+        e->analytic_n += scene->analytic_n;
+    }
+    if (scene->shader_uses.len > 0u) KVG_TRY(kvg__encoder_append_shaders(api, e, scene, to_target, brush_base, records_base, coverage_base));
 
     // paths, coverage and styles as they are; transforms onto the target
     {

@@ -2940,6 +2940,154 @@ void test_shader_lists(void)
     for (int j = 0; j < LIST_COVERAGES; j++) kvg_delete_shader(coverages[j]);
 }
 
+// a paint shader's rect, a coverage shader's draw and a clip by it (a path
+// inside), in their own space
+static void scene_shaders_content(kvg_shader * const paint, kvg_shader * const cover)
+{
+    no_stroke();
+    kvg_transform twice = KVG_IDENTITY;
+    kvg_transform_scale(&twice, 2.0f, 2.0f);
+    static const float blue[5] = { 0.0f, 0.0f, 1.0f, 1.0f, 20.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_shading(&(kvg_shading){ .shader = paint, .transform = &twice, .params = blue, .params_n = 5u }));
+    rect_path(20.0f, 20.0f, 60.0f, 60.0f);
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    static const float red[2] = { 40.0f, 1.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_coverage(&(kvg_coverage){ .shader = cover, .x = 10.0f, .y = 70.0f, .width = 60.0f, .height = 30.0f, .params = red, .params_n = 2u }));
+    static const float clip[2] = { 110.0f, 0.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_clip_coverage(&(kvg_coverage){ .shader = cover, .x = 80.0f, .y = 20.0f, .width = 60.0f, .height = 40.0f, .params = clip, .params_n = 2u }));
+    fill_with(rgba(0.0f, 1.0f, 0.0f, 1.0f));
+    rect_path(70.0f, 10.0f, 150.0f, 70.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_clip());
+}
+
+// where the content goes: i 0 and 1 two places, 2 on a plane
+static void scene_shaders_place(const int i, const kvg_projection * const plane)
+{
+    if (i == 0)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(10.0f, 5.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_scale(0.9f, 0.8f));
+    }
+    else if (i == 1)
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(170.0f, 70.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_rotate(0.3f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_scale(0.7f, 0.7f));
+    }
+    else
+    {
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_projection(plane));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(60.0f, 40.0f));
+    }
+}
+
+// the same pixels (within rounding), and something drawn
+static void check_same_target(const float * const a, const float * const b)
+{
+    int off = 0, drawn = 0;
+    for (int i = 0; i < target_w * target_h * 4; i++)
+    {
+        if (a[i] > 0.1f) drawn++;
+        if (fabsf(a[i] - b[i]) <= 3.0f / 255.0f) continue;
+        if (off < 8) printf("%s: pixel %d, %d channel %d: %f, directly %f\n", backend_name, (i / 4) % target_w, (i / 4) / target_w, i % 4, b[i], a[i]);
+        off++;
+    }
+    TEST_ASSERT_TRUE(drawn > 1000);
+    TEST_ASSERT_EQUAL_INT(0, off);
+}
+
+// Shaders in scenes: drawn directly, then as a scene recorded once (its
+// uses' parameters its own, its coverage shaders' rects placed again where
+// it's drawn): in two places, on a plane, and inside another scene.
+void test_scene_shaders(void)
+{
+    static const char * const paint_source =
+        "koi_f32_4 kvg_shading_color(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
+        "{\n"
+        "    if (p.x < koi_hook_load(params, at + 4)) return koi_f32_4_make(dx.x, dy.y, 0.5f, 1.0f);\n"
+        "    return koi_hook_load_f32_4(params, at / 4);\n"
+        "}\n";
+    static const char * const cover_source =
+        "float kvg_shading_coverage(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
+        "{\n"
+        "    if (p.x < koi_hook_load(params, at)) return 1.0f;\n"
+        "    return 0.5f * fminf(dx.x * koi_hook_load(params, at + 1), 1.0f);\n"
+        "}\n";
+    kvg_shader * paint = NULL;
+    kvg_shader * cover = NULL;
+    kvg_effect_error error;
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_shader(paint_source, &paint, &error), error.message);
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_coverage_shader(cover_source, &cover, &error), error.message);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    const kvg_projection plane = plane_projection(0.5f, 0.3f, 500.0f);
+
+    // two places, then a plane: directly, then the scene
+    kvg_scene * scene = NULL;
+    for (int pass = 0; pass < 2; pass++)
+    {
+        float * direct = NULL;
+        for (int way = 0; way < 2; way++)
+        {
+            if (way == 1 && scene == NULL)
+            {
+                TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_scene());
+                scene_shaders_content(paint, cover);
+                TEST_ASSERT_EQUAL(kvg_ok, kvg_end_scene_alloc(NULL, &mems_system_allocator, &scene));
+            }
+            for (int i = pass == 0 ? 0 : 2; i < (pass == 0 ? 2 : 3); i++)
+            {
+                TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+                scene_shaders_place(i, &plane);
+                if (way == 0) scene_shaders_content(paint, cover);
+                else TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_scene(scene));
+                TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+            }
+            end_frame_cleared();
+            TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+            float * const pixels = read_target();
+            TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+            if (way == 0)
+            {
+                direct = pixels;
+                continue;
+            }
+            check_same_target(direct, pixels);
+            free(pixels);
+        }
+        free(direct);
+    }
+
+    // inside another scene, moved there; that one drawn in place 1
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    scene_shaders_place(1, &plane);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(20.0f, -10.0f));
+    scene_shaders_content(paint, cover);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    end_frame_cleared();
+    float * const direct = read_target();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    kvg_scene * outer = NULL;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_scene());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(20.0f, -10.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_scene(scene));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_scene_alloc(NULL, &mems_system_allocator, &outer));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    scene_shaders_place(1, &plane);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_scene(outer));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const nested = read_target();
+    check_same_target(direct, nested);
+    free(direct);
+    free(nested);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    kvg_scene_deinit_alloc(outer, &mems_system_allocator);
+    kvg_scene_deinit_alloc(scene, &mems_system_allocator);
+    kvg_delete_shader(paint);
+    kvg_delete_shader(cover);
+}
+
 // a layer filtered by filters, one rect of color in it
 static void filtered_rect(const kvg_filter * const filters, const kvg_size n, const float x, const kvg_color color)
 {
@@ -4154,6 +4302,7 @@ int main(void)
     RUN_TEST(test_shading);
     RUN_TEST(test_coverage_shader);
     RUN_TEST(test_shader_lists);
+    RUN_TEST(test_scene_shaders);
     RUN_TEST(test_layer_filter_projected);
         RUN_TEST(test_layer_color_filters);
         RUN_TEST(test_layer_filter_steps);
