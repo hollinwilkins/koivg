@@ -461,6 +461,15 @@ KUI_EXPORT kui_el kui_next_sibling(const kui * ui, kui_el el);
 // what an element is and has
 KUI_EXPORT kui_result kui_set_id(kui * ui, kui_el el, const char * id);
 KUI_EXPORT kui_result kui_add_class(kui * ui, kui_el el, const char * name);
+// classes it has while a size holds (breakpoints, as CSS's container
+// queries): spec "name: condition; ..." (NULL or "": none), each condition
+// "width < 600", "height >= 300" (its parent's box: the one it's placed
+// in) or "window.width > 1200" (the area it's laid out in), joined by
+// "and" (<, <=, >, >=, ==). Worked out as it's laid out: one that changes
+// is restyled and laid out again in the same kui_update (none a frame
+// late). kui_has_class sees them; the immediate API's classes don't touch
+// them.
+KUI_EXPORT kui_result kui_set_size_classes(kui * ui, kui_el el, const char * spec);
 KUI_EXPORT kui_result kui_remove_class(kui * ui, kui_el el, const char * name);
 KUI_EXPORT kvg_bool kui_has_class(const kui * ui, kui_el el, const char * name);
 KUI_EXPORT kui_result kui_set_text(kui * ui, kui_el el, const char * text);
@@ -900,6 +909,10 @@ typedef struct kui__element
     kvg_u32 id;
     kvg_u32 * classes;
     kvg_u32 classes_n, classes_cap;
+    // (kui_set_size_classes': its spec (interned), the classes holding)
+    const char * size_spec;
+    kvg_u32 size_on[8];
+    kvg_u32 size_on_n;
     kvg_u32 state;
     // (kui_force_state's: states styled as if input gave them)
     kvg_u32 forced;
@@ -1107,6 +1120,8 @@ struct kui
     kui__element * elements;
     kvg_u32 free_first;
     kui__element * root;
+    // whether a size-class spec was ever set (the pass skipped until then)
+    kvg_bool size_specs;
     // atoms: interned strings (index + 1), and their hash table
     char ** atoms;
     kvg_u32 atoms_n, atoms_cap;
@@ -2762,7 +2777,89 @@ KUI_EXPORT kui_result kui_add_rule(kui * const ui, const char * const selector, 
 static kvg_bool kui__has_class_atom(const kui__element * const e, const kvg_u32 a)
 {
     for (kvg_u32 i = 0; i < e->classes_n; i++) if (e->classes[i] == a) return kvg_true;
+    for (kvg_u32 i = 0; i < e->size_on_n; i++) if (e->size_on[i] == a) return kvg_true;
     return kvg_false;
+}
+
+// (a size class's condition: "width < 600", "window.width >= 1200", terms
+// joined by "and"; box its parent's size, area the area's)
+static kvg_bool kui__size_holds(const char * c, const char * const end, const float box[2], const float area[2])
+{
+    kvg_bool holds = kvg_true;
+    while (c < end)
+    {
+        while (c < end && kui__space(*c)) c++;
+        if (c >= end) break;
+        const float * size = box;
+        if (end - c >= 7 && KVG_MEMCMP(c, "window.", 7) == 0) size = area, c += 7;
+        float x;
+        if (end - c >= 5 && KVG_MEMCMP(c, "width", 5) == 0) x = size[0], c += 5;
+        else if (end - c >= 6 && KVG_MEMCMP(c, "height", 6) == 0) x = size[1], c += 6;
+        else return kvg_false;
+        while (c < end && kui__space(*c)) c++;
+        char op[3] = { 0, 0, 0 };
+        if (c < end && (*c == '<' || *c == '>' || *c == '=')) op[0] = *c++;
+        if (c < end && *c == '=') op[1] = *c++;
+        while (c < end && kui__space(*c)) c++;
+        const char * after = NULL;
+        const float n = kui__number(c, end, &after);
+        if (after == NULL) return kvg_false;
+        c = after;
+        while (c < end && (*c == 'p' || *c == 'x')) c++;
+        const kvg_bool ok = (op[0] == '<' && op[1] == 0) ? x < n : (op[0] == '<') ? x <= n : (op[0] == '>' && op[1] == 0) ? x > n :
+            (op[0] == '>') ? x >= n : (op[0] == '=' && op[1] == '=') ? x == n : kvg_false;
+        holds = holds && ok;
+        while (c < end && kui__space(*c)) c++;
+        if (end - c >= 3 && KVG_MEMCMP(c, "and", 3) == 0) c += 3;
+        else if (c < end) return kvg_false;
+    }
+    return holds;
+}
+
+static kui__element * kui__next(kui__element * root, kui__element * e, kvg_bool descend);
+
+// (its size classes worked out from its parent's box and the area as laid
+// out: whether any changed (restyled))
+static kvg_bool kui__size_classes(kui * const ui, const float area_w, const float area_h)
+{
+    kvg_bool changed = kvg_false;
+    const float area[2] = { area_w, area_h };
+    for (kui__element * e = ui->root; e != NULL; e = kui__next(ui->root, e, kvg_true))
+    {
+        if (e->size_spec == NULL) continue;
+        float box[2] = { area_w, area_h };
+        if (e->parent != NULL)
+        {
+            const layz_bounds b = e->parent->node.bounds;
+            box[0] = b.max.x - b.min.x, box[1] = b.max.y - b.min.y;
+        }
+        kvg_u32 on[8], on_n = 0;
+        for (const char * p = e->size_spec; *p != '\0' && on_n < 8u;)
+        {
+            const char * stop = p;
+            while (*stop != '\0' && *stop != ';') stop++;
+            const char * colon = p;
+            while (colon < stop && *colon != ':') colon++;
+            if (colon < stop)
+            {
+                const char * a = p, * z = colon;
+                while (a < z && kui__space(*a)) a++;
+                while (z > a && kui__space(z[-1])) z--;
+                if (z > a && kui__size_holds(colon + 1, stop, box, area))
+                {
+                    const kvg_u32 atom = kui__atom_n(ui, a, (kvg_size)(z - a), kvg_true);
+                    if (atom != 0u) on[on_n++] = atom;
+                }
+            }
+            p = *stop == ';' ? stop + 1 : stop;
+        }
+        if (on_n == e->size_on_n && KVG_MEMCMP(on, e->size_on, sizeof(kvg_u32) * on_n) == 0) continue;
+        KVG_MEMCPY(e->size_on, on, sizeof(kvg_u32) * on_n);
+        e->size_on_n = on_n;
+        kui__dirty(e);
+        changed = kvg_true;
+    }
+    return changed;
 }
 
 static kvg_bool kui__compound_matches(const kui__compound * const c, const kui__element * const e)
@@ -4613,6 +4710,23 @@ KUI_EXPORT kui_result kui_remove_class(kui * const ui, const kui_el el, const ch
         e->classes[i] = e->classes[--e->classes_n];
         kui__dirty(e);
         break;
+    }
+    return kui_ok;
+}
+
+KUI_EXPORT kui_result kui_set_size_classes(kui * const ui, const kui_el el, const char * const spec)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL) return kui_error;
+    const char * const s = spec != NULL && spec[0] != '\0' ? kui__atom_string(ui, kui__atom(ui, spec)) : NULL;
+    if (spec != NULL && spec[0] != '\0' && s == NULL) return kui_alloc;
+    if (s == e->size_spec) return kui_ok;
+    e->size_spec = s;
+    if (s != NULL) ui->size_specs = kvg_true;
+    if (s == NULL && e->size_on_n > 0u)
+    {
+        e->size_on_n = 0;
+        kui__dirty(e);
     }
     return kui_ok;
 }
@@ -8279,6 +8393,15 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
     if (layz_layout(&ui->root->node, lw, lh, ui) != layz_ok) return kui_error;
     if (kui__animate_layout(ui, tick, resized) && layz_layout(&ui->root->node, lw, lh, ui) != layz_ok) return kui_error;
     if (kui__reveal_options(ui) && layz_layout(&ui->root->node, lw, lh, ui) != layz_ok) return kui_error;
+    // (size classes from the boxes as laid out: those that changed styled
+    // and laid out again, now (a few rounds at most: one that changes the
+    // box it's measured by is held where the last round left it))
+    for (int round = 0; round < 3 && ui->size_specs && kui__size_classes(ui, lw, lh); round++)
+    {
+        const kui_result r = kui__prepare(ui);
+        if (r != kui_ok) return r;
+        if (layz_layout(&ui->root->node, lw, lh, ui) != layz_ok) return kui_error;
+    }
     // (transforms in their boxes as laid out, and transitions' as they
     // are: worlds placed again where they changed)
     {

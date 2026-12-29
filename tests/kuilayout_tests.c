@@ -553,16 +553,16 @@ static void test_export(void)
     static const char * const want[] = {
         "import { addRules, useHost } from \"kui\";",
         "import { Badge } from \"./badge.jsx\";",
-        "// breakpoint narrow (width < 300): not exported",
-        "export function Card({ title, items, size, onPick, children }) {",
+        "export function Card({ title, items, size, onPick, children, __scope }) {",
         "const player = useHost(\"player\");",
-        "<box class={[\"card\", \"kl-Card\", __variant(\"size\", size)]}>",
-        "addRules(`.card.kl-Card, .kl-Card .card { gap: 4px; }`);",
-        "<text>{__format(player.hp, \"{0:0.0} HP\")}</text>",
+        "<box class={[\"card\", \"kl-Card\", __scope, __variant(\"size\", size)]} sizeClasses=\"narrow: width < 300\">",
+        "addRules(`.card.kl-Card { gap: 4px; }`);",
+        "<text class={[null, \"kl-Card\"]}>",
+        "{__format(player.hp, \"{0:0.0} HP\")}</text>",
         "{(items || []).map((item, index, all) => { const last = index === all.length - 1; return <button key={item.id} "
-            "onClick={() => onPick && onPick(index)} disabled={!((index) === (0))}>{item.name}</button>; })}",
-        "{(player.on) ? <Badge label={title} onTap={(...args) => onPick && onPick(...args)} /> : null}",
-        "style={{ width: (player.hp) * 100 + \"%\", height: (4) + \"px\" }} onClick={() => player.set({ on: false })}",
+            "onClick={() => onPick && onPick(index)} disabled={!((index) === (0))} class={[null, \"kl-Card\"]}>{item.name}</button>; })}",
+        "{(player.on) ? <Badge label={title} onTap={(...args) => onPick && onPick(...args)} __scope=\"kl-Card\" /> : null}",
+        "style={{ width: (player.hp) * 100 + \"%\", height: (4) + \"px\" }} onClick={() => player.set({ on: false })} class={[null, \"kl-Card\"]}",
         "{__slot(children, \"footer\")}",
     };
     for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++)

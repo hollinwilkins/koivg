@@ -238,6 +238,8 @@ function element(node) {
   if (type === "sprite" || type === "bar") {
     for (const a of SPRITE_ATTRS) if (props[a] !== undefined && props[a] !== null) N.setAttr(el, a, String(props[a]));
   }
+  // (breakpoints: kui's size classes, "name: width < 600; ...")
+  if (props.sizeClasses !== undefined) N.setSizeClasses(el, props.sizeClasses == null ? "" : String(props.sizeClasses));
   if (props.disabled !== undefined) N.setDisabled(el, !!props.disabled);
   if (props.draggable !== undefined || props.onDrag !== undefined) N.setDraggable(el, props.draggable !== undefined ? !!props.draggable : true);
   else if (tag !== undefined && tag.draggable) N.setDraggable(el, true);

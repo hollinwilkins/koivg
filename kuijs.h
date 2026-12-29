@@ -1366,6 +1366,8 @@ static const char kuijs__runtime_js[] =
     "  if (type === \"sprite\" || type === \"bar\") {\n"
     "    for (const a of SPRITE_ATTRS) if (props[a] !== undefined && props[a] !== null) N.setAttr(el, a, String(props[a]));\n"
     "  }\n"
+    "  // (breakpoints: kui's size classes, \"name: width < 600; ...\")\n"
+    "  if (props.sizeClasses !== undefined) N.setSizeClasses(el, props.sizeClasses == null ? \"\" : String(props.sizeClasses));\n"
     "  if (props.disabled !== undefined) N.setDisabled(el, !!props.disabled);\n"
     "  if (props.draggable !== undefined || props.onDrag !== undefined) N.setDraggable(el, props.draggable !== undefined ? !!props.draggable : true);\n"
     "  else if (tag !== undefined && tag.draggable) N.setDraggable(el, true);\n"
@@ -2399,6 +2401,16 @@ static JSValue kuijs__n_set_draggable(JSContext * ctx, JSValueConst self, int ar
 {
     (void)self;
     kui_set_draggable(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0)), JS_ToBool(ctx, KUIJS__ARG(1)) ? kvg_true : kvg_false);
+    return JS_UNDEFINED;
+}
+
+// N.setSizeClasses(el, spec): kui_set_size_classes
+static JSValue kuijs__n_set_size_classes(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    const char * const spec = kuijs__str(ctx, KUIJS__ARG(1));
+    (void)kui_set_size_classes(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0)), spec);
+    kuijs__unstr(ctx, spec);
     return JS_UNDEFINED;
 }
 
@@ -4142,6 +4154,7 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("focus", 1, kuijs__n_focus),
     JS_CFUNC_DEF("setDisabled", 2, kuijs__n_set_disabled),
     JS_CFUNC_DEF("setDraggable", 2, kuijs__n_set_draggable),
+    JS_CFUNC_DEF("setSizeClasses", 2, kuijs__n_set_size_classes),
     JS_CFUNC_DEF("clicked", 1, kuijs__n_clicked),
     JS_CFUNC_DEF("happened", 1, kuijs__n_happened),
     JS_CFUNC_DEF("dragged", 1, kuijs__n_dragged),

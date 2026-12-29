@@ -58,6 +58,8 @@ addRules(`
 .strip { gap: 12px; flex-wrap: wrap; }
 .edit.size { width: 150px; flex-grow: 0; }
 .edit.bad { border-color: #c2410c; }
+.marked { font-size: 11px; color: #4b5263; }
+.spot { background: #fde2d4; color: #c2410c; text-decoration: underline; }
 .pins { flex-direction: column; gap: 2px; }
 .tool.pin { width: 22px; height: 18px; padding: 0; justify-content: center; font-size: 10px; }
 `);

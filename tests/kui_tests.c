@@ -3301,6 +3301,7 @@ static void test_layout_scoped_css(void)
         "});\n"
         "\n"
         "export const Both = layout({\n"
+        "  css: `.x { min-height: 7px; }`,\n"
         "  render: () => (\n"
         "    <box style={{ flexDirection: \"column\" }}>\n"
         "      <A />\n"
@@ -3325,11 +3326,42 @@ static void test_layout_scoped_css(void)
     TEST_ASSERT_EQUAL_FLOAT(30.0f, width_of(kui_find(ui, "bx")));
     TEST_ASSERT_TRUE(width_of(kui_find(ui, "outside")) != 10.0f && width_of(kui_find(ui, "outside")) != 20.0f);
     TEST_ASSERT_TRUE(kui_has_class(ui, kui_find(ui, "a"), "kl-A"));
+    // (Both's .x: its own elements' and a child's root (a's: in Both's scope
+    // too), not inside a child (bx keeps B's 5 high))
+    TEST_ASSERT_EQUAL_FLOAT(7.0f, kui_bounds(ui, kui_find(ui, "a")).max.y - kui_bounds(ui, kui_find(ui, "a")).min.y);
+    TEST_ASSERT_EQUAL_FLOAT(5.0f, kui_bounds(ui, kui_find(ui, "bx")).max.y - kui_bounds(ui, kui_find(ui, "bx")).min.y);
+    TEST_ASSERT_EQUAL_FLOAT(7.0f, kui_bounds(ui, kui_find(ui, "outside")).max.y - kui_bounds(ui, kui_find(ui, "outside")).min.y);
     // (A's :hover scoped too)
     kui_force_state(ui, kui_find(ui, "a"), kvg_true, kvg_false);
     update(NULL);
     TEST_ASSERT_EQUAL_FLOAT(15.0f, width_of(kui_find(ui, "a")));
     kuilayout_doc_deinit_alloc(doc, &mems_system_allocator);
+}
+
+// size classes (kui_set_size_classes): worked out as it's laid out, and
+// styled in the same update (the first one too); by its parent's box and
+// the area; gone as the size goes
+static void test_size_classes(void)
+{
+    kui_add_rules(ui, ".p { width: 400px; } .c { height: 10px; } .c.wide { height: 50px; } .c.big { width: 30px; }");
+    const kui_el p = add(kui_root(ui), "box", "p");
+    const kui_el c = add(p, "box", "c");
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_size_classes(ui, c, "wide: width >= 300; big: window.width > 350 and window.height > 100; tiny: width < 10"));
+    update(NULL);
+    TEST_ASSERT_TRUE(kui_has_class(ui, c, "wide"));
+    TEST_ASSERT_TRUE(kui_has_class(ui, c, "big"));
+    TEST_ASSERT_FALSE(kui_has_class(ui, c, "tiny"));
+    TEST_ASSERT_EQUAL_FLOAT(50.0f, kui_bounds(ui, c).max.y - kui_bounds(ui, c).min.y);
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, width_of(c));
+    // (its parent narrower: not wide, in the same update)
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, p, "width: 200px"));
+    update(NULL);
+    TEST_ASSERT_FALSE(kui_has_class(ui, c, "wide"));
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, kui_bounds(ui, c).max.y - kui_bounds(ui, c).min.y);
+    // (its spec gone: its classes too)
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_size_classes(ui, c, NULL));
+    update(NULL);
+    TEST_ASSERT_FALSE(kui_has_class(ui, c, "big"));
 }
 
 int main(void)
@@ -3342,6 +3374,7 @@ int main(void)
     RUN_TEST(test_layout_runtime);
     RUN_TEST(test_box_model_and_forced_states);
     RUN_TEST(test_layout_scoped_css);
+    RUN_TEST(test_size_classes);
     RUN_TEST(test_transform_transitions);
     RUN_TEST(test_transformed_text_hit);
     RUN_TEST(test_cascade);

@@ -10,8 +10,9 @@ import { toExpr, membersExpr, namesOf, namesText, COLOR, TYPES } from "./expr.js
 let failed = null;
 
 // (an edit: done, else its error shown: under its field when it has one
-// (id), else at the panel's top)
-export function attempt(setError, f, id) {
+// (id), else at the panel's top; text: the expression it read, its error's
+// place marked in it)
+export function attempt(setError, f, id, text) {
   try {
     f();
     setError(null);
@@ -19,7 +20,7 @@ export function attempt(setError, f, id) {
   } catch (e) {
     const message = String(e.message || e);
     if (id) {
-      failed = { id, message };
+      failed = { id, message, text };
       setError(null);
     } else setError(message);
   }
@@ -27,6 +28,26 @@ export function attempt(setError, f, id) {
 
 // an input applying its value on Enter (Ctrl+Enter in a textarea); reset
 // to the model's value after each edit (its key's steps)
+// (an expression with its error's place marked: the token at its line and
+// column (from "line:column: why"), or its end)
+function Marked({ text, message }) {
+  const m = /^(\d+):(\d+):/.exec(message || "");
+  if (typeof text !== "string" || m === null) return null;
+  const lines = text.split("\n");
+  const line = lines[Math.min(lines.length, Math.max(1, Number(m[1]))) - 1];
+  const at = Math.min(line.length, Math.max(0, Number(m[2]) - 1));
+  let end = at;
+  while (end < line.length && !/[\s,()\[\]{}:]/.test(line[end])) end++;
+  if (end === at && end < line.length) end++;
+  return (
+    <text class="marked">
+      <span>{line.slice(0, at)}</span>
+      <span class="spot">{end > at ? line.slice(at, end) : " "}</span>
+      <span>{line.slice(end)}</span>
+    </text>
+  );
+}
+
 export function Edit({ id, value, steps, long, onApply, placeholder }) {
   const bad = failed !== null && failed.id === id;
   const props = { key: id + ":" + steps, class: (long ? "edit long" : "edit") + (bad ? " bad" : ""), defaultValue: value, placeholder,
@@ -35,6 +56,7 @@ export function Edit({ id, value, steps, long, onApply, placeholder }) {
     <box class="members">
       {long ? <textarea {...props} /> : <input {...props} />}
       {bad ? <text class="error">{failed.message}</text> : null}
+      {bad ? <Marked text={failed.text} message={failed.message} /> : null}
     </box>
   );
 }
@@ -97,7 +119,7 @@ export function Inspector({ doc, node, path, steps, can, onBind, setError, error
   const [member, setMember] = useState("");
   if (node === null) return <text class="label">Pick a node in Layers or a preview.</text>;
   // (an attribute set; its error under its field)
-  const set = (name, expr, id) => attempt(setError, () => N.editSetAttr(doc, node.id, name, expr), id || node.id + ":" + name);
+  const set = (name, expr, id) => attempt(setError, () => N.editSetAttr(doc, node.id, name, expr), id || node.id + ":" + name, expr);
   const canHere = can(repeats(path));
   return (
     <box class="section">
@@ -153,7 +175,7 @@ export function Inspector({ doc, node, path, steps, can, onBind, setError, error
       {node.kind === "expr" ? (
         <Field label="expression">
           <Value id={"expr:" + node.id} text={node.text} kind={/^"/.test(node.text) ? "string" : "call"} value={node.text} steps={steps} can={canHere}
-            onSet={(expr) => attempt(setError, () => N.editSetText(doc, node.id, expr), "expr:" + node.id)} />
+            onSet={(expr) => attempt(setError, () => N.editSetText(doc, node.id, expr), "expr:" + node.id, expr)} />
         </Field>
       ) : null}
     </box>
