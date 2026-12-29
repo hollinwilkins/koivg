@@ -64,7 +64,7 @@ button:disabled { cursor: default; }
 .marked { font-size: 11px; color: #4b5263; }
 .spot { background: #fde2d4; color: #c2410c; text-decoration: underline; }
 .pins { flex-direction: column; gap: 2px; }
-.tool.pin { width: 22px; height: 18px; padding: 0; justify-content: center; font-size: 10px; }
+.tool.pin { width: 22px; padding: 2px 0; text-align: center; font-size: 10px; }
 `);
 
 // preview sizes to start with, and presets to add
