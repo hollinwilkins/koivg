@@ -186,6 +186,13 @@ static void on_key(GLFWwindow * const window, const int key, const int scancode,
 
 static void on_char(GLFWwindow * const window, const unsigned codepoint)
 {
+    // (none for a shortcut: the browser's GLFW sends Command+Z's z, as
+    // macOS's doesn't; Control with Alt is AltGr's, typing)
+    app_input * const in = &app_of(window)->input;
+    pthread_mutex_lock(&in->lock);
+    const unsigned mods = in->mods;
+    pthread_mutex_unlock(&in->lock);
+    if ((mods & GLFW_MOD_SUPER) != 0u || (mods & (GLFW_MOD_CONTROL | GLFW_MOD_ALT)) == GLFW_MOD_CONTROL) return;
     push_key(window, (layz_key){ .codepoint = codepoint });
 }
 

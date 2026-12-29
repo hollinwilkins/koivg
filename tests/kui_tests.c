@@ -1352,7 +1352,9 @@ static void test_input_graphemes_and_words(void)
     const char * const text = "cafe\xcc\x81 au-lait, don't";
     kui_set_value(ui, el, text);
     update(NULL);
-    TEST_ASSERT_NOT_NULL(kui__get(ui, el)->shaped);
+    // (an input's text shaped a paragraph at a time: one)
+    TEST_ASSERT_EQUAL_UINT32(1u, kui__get(ui, el)->paras_n);
+    TEST_ASSERT_NOT_NULL(kui__get(ui, el)->paras[0].shaped);
     kvg_u32 anchor, caret;
     // over e and its accent together
     kui_select(ui, el, 5u, 5u);
@@ -1530,6 +1532,125 @@ static void test_textarea_undo(void)
     type_keys(undo, 1);
     TEST_ASSERT_EQUAL_STRING("ab", kui_get_value(ui, el));
     TEST_ASSERT_EQUAL_UINT32(2u, caret_of(el));
+}
+
+// an edit's paragraphs shaped and placed again, the others' moved: the
+// same carets, lines and break flags as all of them placed afresh, after
+// each of many edits (typing, newlines, deletions, pastes of lines, undo
+// and redo) in a wrapped textarea
+static void test_textarea_edits_placed(void)
+{
+    kvg_api * const api = start_shaping();
+    const kui_el el = make_textarea();
+    kui_set_style(ui, el, "width: 120px; height: 80px");
+    kui_set_value(ui, el, "first line here\nsecond\n\nfourth line that wraps around the width\nlast");
+    update(NULL);
+    kui__element * const e = kui__get(ui, el);
+    kui__caret carets[2048];
+    kui__line lines[512];
+    scripz_break_flag breaks[2048];
+    kvg_u32 seed = 12345u;
+    for (int step = 0; step < 300; step++)
+    {
+        seed = seed * 1664525u + 1013904223u;
+        const kvg_u32 r = seed >> 8;
+        const kvg_u32 n = e->carets_n > 0u ? e->carets_n - 1u : 0u;
+        if (n > 1500u) kui_set_value(ui, el, "reset\nagain"), update(NULL);
+        kui_select(ui, el, r % (n + 1u), (r / 7u) % 4u == 0u ? (r / 13u) % (n + 1u) : r % (n + 1u));
+        const char * const pastes[] = { "a\nb\nc", "\n", "\n\n", "xyz", "longer words to wrap the line" };
+        switch (r % 9u)
+        {
+            case 0: case 1: type_text("wo rd"); break;
+            case 2: { const layz_key k[] = { key_of(KUI_KEY_ENTER, 0) }; type_keys(k, 1); break; }
+            case 3: { const layz_key k[] = { key_of(KUI_KEY_BACKSPACE, 0), key_of(KUI_KEY_BACKSPACE, 0) }; type_keys(k, 2); break; }
+            case 4: { const layz_key k[] = { key_of(KUI_KEY_DELETE, 0) }; type_keys(k, 1); break; }
+            case 5:
+            {
+                kui__free(ui, ui->clipboard);
+                const char * const t = pastes[(r / 3u) % 5u];
+                ui->clipboard = kui__strndup(ui, t, strlen(t));
+                const layz_key k[] = { key_of(KUI_KEY_V, KUI_MOD_CONTROL) };
+                type_keys(k, 1);
+                break;
+            }
+            case 6: { const layz_key k[] = { key_of(KUI_KEY_Z, KUI_MOD_CONTROL) }; type_keys(k, 1); break; }
+            case 7: { const layz_key k[] = { key_of(KUI_KEY_Z, KUI_MOD_CONTROL | KUI_MOD_SHIFT) }; type_keys(k, 1); break; }
+            default: { const layz_key k[] = { key_of(KUI_KEY_BACKSPACE, KUI_MOD_ALT) }; type_keys(k, 1); break; }
+        }
+        TEST_ASSERT_NOT_NULL(kui__carets(ui, e));
+        const kvg_u32 cn = e->carets_n, ln = e->lines_n;
+        TEST_ASSERT_TRUE(cn <= 2048u && ln <= 512u);
+        TEST_ASSERT_EQUAL_UINT32(kui__utf8_count(e->text) + 1u, cn);
+        memcpy(carets, e->carets, cn * sizeof(kui__caret));
+        memcpy(lines, e->lines, ln * sizeof(kui__line));
+        memcpy(breaks, e->breaks, (cn - 1u) * sizeof(scripz_break_flag));
+        e->reshape_all = e->text_dirty = kvg_true;
+        TEST_ASSERT_NOT_NULL(kui__carets(ui, e));
+        TEST_ASSERT_EQUAL_UINT32(cn, e->carets_n);
+        TEST_ASSERT_EQUAL_UINT32(ln, e->lines_n);
+        for (kvg_u32 i = 0; i < cn; i++)
+        {
+            TEST_ASSERT_EQUAL_UINT32(e->carets[i].line, carets[i].line);
+            TEST_ASSERT_EQUAL_FLOAT(e->carets[i].x, carets[i].x);
+        }
+        for (kvg_u32 i = 0; i < ln; i++)
+        {
+            TEST_ASSERT_EQUAL_UINT32(e->lines[i].first, lines[i].first);
+            TEST_ASSERT_FLOAT_WITHIN(0.001f, e->lines[i].top, lines[i].top);
+            TEST_ASSERT_EQUAL_FLOAT(e->lines[i].height, lines[i].height);
+            TEST_ASSERT_EQUAL_FLOAT(e->lines[i].end, lines[i].end);
+        }
+        TEST_ASSERT_EQUAL_MEMORY(e->breaks, breaks, (cn - 1u) * sizeof(scripz_break_flag));
+    }
+    TEST_ASSERT_TRUE(e->paras_n > 3u);
+    stop_shaping(api);
+}
+
+#include <time.h>
+
+// (a keystroke's time in a textarea of lines lines, typed in its middle and
+// drawn: the least of 3 rounds of 10)
+static double keystroke_ms(const kui_el el, const int lines)
+{
+    const size_t n = (size_t)lines * 61u;
+    char * const text = (char *)malloc(n + 1u);
+    for (size_t i = 0; i < n; i++) text[i] = i % 61u == 60u ? '\n' : i % 7u == 6u ? ' ' : (char)('a' + i % 26u);
+    text[n] = '\0';
+    kui_set_value(ui, el, text);
+    free(text);
+    update(NULL);
+    kui_select(ui, el, (kvg_u32)(n / 2u), (kvg_u32)(n / 2u));
+    update(NULL);
+    double best = 1.0e9;
+    for (int round = 0; round < 3; round++)
+    {
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int k = 0; k < 10; k++)
+        {
+            type_text("x");
+            TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_begin_frame());
+            TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_draw(ui));
+            TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        const double ms = ((double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6) / 10.0;
+        if (ms < best) best = ms;
+    }
+    return best;
+}
+
+// typing in a long textarea costs about what it does in a short one: an
+// edit shapes its own paragraph again, and only those in view are drawn
+// (6400 lines under 5 times 100's; shaping it all again was some 60 times)
+static void test_textarea_typing_flat(void)
+{
+    kvg_api * const api = start_shaping();
+    const kui_el el = make_textarea();
+    kui_set_style(ui, el, "width: 300px; height: 200px");
+    const double small = keystroke_ms(el, 100), large = keystroke_ms(el, 6400);
+    TEST_ASSERT_TRUE_MESSAGE(large < 5.0 * small, "a keystroke in 6400 lines costs 5 times one in 100");
+    stop_shaping(api);
 }
 
 static void test_textarea_wrapped(void)
@@ -2589,6 +2710,8 @@ int main(void)
     RUN_TEST(test_input_graphemes_and_words);
     RUN_TEST(test_rich_text);
     RUN_TEST(test_textarea_lines);
+    RUN_TEST(test_textarea_edits_placed);
+    RUN_TEST(test_textarea_typing_flat);
     RUN_TEST(test_textarea_undo);
     RUN_TEST(test_textarea_wrapped);
     RUN_TEST(test_textarea_long);

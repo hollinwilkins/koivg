@@ -775,6 +775,28 @@ typedef struct kui__line
     float start;
 } kui__line;
 
+// An input's paragraph: a line of its value (to a '\n', not it), shaped on
+// its own (NULL: empty), its codepoints, and its wrapped lines and height as
+// it was flowed
+typedef struct kui__para
+{
+    scripz_text * shaped;
+    scripz_size capacity;
+    kvg_u32 codepoints, lines;
+    float height;
+} kui__para;
+
+// (paragraphs' carets, lines, break flags and codepoints, placed: an
+// input's, or the ones an edit placed again)
+typedef struct kui__placed
+{
+    kui__caret * carets;
+    kui__line * lines;
+    scripz_break_flag * breaks;
+    scripz_i32 * codepoints;
+    kvg_u32 carets_n, carets_cap, lines_n, lines_cap, breaks_n, breaks_cap, codepoints_cap;
+} kui__placed;
+
 typedef struct kui__element
 {
     layz_node node;
@@ -865,6 +887,14 @@ typedef struct kui__element
     kvg_u32 changed_update, submitted_update;
     // its value's history (its first edit's on): undo and redo
     struct kui__history * history;
+    // its paragraphs (its carets and lines placed from them; an edit shapes
+    // only its own again), the edit since they were (paragraphs [edit_first,
+    // + edit_old) became edit_new), and whether all are shaped again (its
+    // font changed, its value set)
+    kui__para * paras;
+    kvg_u32 paras_n, paras_cap;
+    kvg_u32 edit_first, edit_old, edit_new;
+    kvg_bool edit_pending, reshape_all;
     // an option's value, a select's (its option's: NULL its first), and a
     // select's menu (its picker: its options laid out in it, out of its
     // children)
@@ -1049,6 +1079,8 @@ struct kui
     kvg_u32 sheets_n, sheets_cap;
     // inputs' histories' ropes (made at the first edit)
     ropez_pool * ropes;
+    // (an edit's paragraphs placed)
+    kui__placed placed;
     kvg_u32 tag_sprite, tag_meter;
     // a pixel root's place in the area: its offset and whole-number scale,
     // and its base size (0: none)
@@ -3267,9 +3299,10 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
         (kvg_color){ .c = { s->color.c[0], s->color.c[1], s->color.c[2], s->color.c[3] * 0.45f } };
     s->hidden = v[kui_prop_display].unit == kui_unit_keyword && v[kui_prop_display].keyword == kui_keyword_none;
     s->scrolls = sx || sy;
-    if (e->text != NULL && (e->shaped == NULL || e->shaped_family != s->font_family || e->shaped_size != s->font_size ||
+    // (an input's shaped as paragraphs: all again)
+    if (e->text != NULL && ((e->shaped == NULL && e->paras_n == 0u) || e->shaped_family != s->font_family || e->shaped_size != s->font_size ||
         e->shaped_weight != s->font_weight || e->shaped_italic != s->italic || e->shaped_decoration != s->decoration ||
-        e->shaped_pixelated != s->pixelated || e->shaped_pixel_unit != s->pixel_unit)) e->text_dirty = kvg_true;
+        e->shaped_pixelated != s->pixelated || e->shaped_pixel_unit != s->pixel_unit)) e->text_dirty = e->reshape_all = kvg_true;
     kui__start_transitions(ui, e, &old);
     e->styled = kvg_true;
     return kui_ok;
@@ -3398,6 +3431,7 @@ KUI_EXPORT kui_result kui_init(kui ** const out, const kui_options * const optio
 }
 
 static void kui__history_free(kui * ui, kui__element * e);
+static void kui__paras_free(kui * ui, kui__element * e);
 
 static void kui__release(kui * const ui, kui__element * const e)
 {
@@ -3405,6 +3439,7 @@ static void kui__release(kui * const ui, kui__element * const e)
     kui__free(ui, e->classes);
     kui__free(ui, e->text);
     kui__history_free(ui, e);
+    kui__paras_free(ui, e);
     kui__free(ui, e->inline_decls);
     kui__free(ui, e->style_text);
     kui__free(ui, e->placeholder);
@@ -3471,6 +3506,10 @@ KUI_EXPORT void kui_deinit(kui * const ui)
     if (ui->display_iter != NULL) scripz_display_iter_deinit_alloc(ui->display_iter, &ui->allocator);
     kui__free(ui, ui->clipboard);
     if (ui->ropes != NULL) ropez_pool_deinit_alloc(ui->ropes, &ui->allocator);
+    kui__free(ui, ui->placed.carets);
+    kui__free(ui, ui->placed.lines);
+    kui__free(ui, ui->placed.breaks);
+    kui__free(ui, ui->placed.codepoints);
     mems_allocator allocator = ui->allocator;
     mems_allocator_free(&allocator, ui);
 }
@@ -3707,6 +3746,7 @@ KUI_EXPORT kui_result kui_set_text(kui * const ui, const kui_el el, const char *
     if (text != NULL && e->text == NULL) return kui_alloc;
     e->text_dirty = kvg_true;
     e->carets_dirty = kvg_true;
+    e->reshape_all = kvg_true;
     // (an input's selection kept, where it can be)
     const kvg_u32 n = kui__utf8_count(e->text);
     if (e->caret > n) e->caret = n;
@@ -4739,6 +4779,8 @@ static void kui__flow(kui * const ui, kui__element * const e, const kvg_bool pla
     }
 }
 
+static kui_result kui__input_shape(kui * ui, kui__element * e);
+
 // an element's text shaped at its style's font (scripz, through koivg's);
 // an input's on one line, and its placeholder (or " ", for its height)
 static kui_result kui__shape(kui * const ui, kui__element * const e)
@@ -4754,6 +4796,8 @@ static kui_result kui__shape(kui * const ui, kui__element * const e)
         kui__flow(ui, e, kvg_true, flow);
         e->placeholder_dirty = kvg_false;
     }
+    // (an input's as paragraphs)
+    if (input && kvg_get_text_builder() != NULL) return e->text_dirty || e->carets_dirty || e->paras_n == 0u ? kui__input_shape(ui, e) : kui_ok;
     const kvg_bool rich = !input && kui__rich(ui, e);
     if (!e->text_dirty || (e->text == NULL && !rich)) return kui_ok;
     if (rich)
@@ -5163,6 +5207,333 @@ static float kui__input_line(const kui__element * const e)
     return h > 0.0f ? h : e->style.font_size * 1.25f;
 }
 
+/* ---- an input's paragraphs ---- */
+
+// (a paragraph's text shaped (none: NULL) and flowed at width; out of room,
+// in twice as much)
+static kui_result kui__para_shape(kui * const ui, const kui__element * const e, kui__para * const p, const char * const text,
+    const kvg_size len, const float width)
+{
+    p->codepoints = 0;
+    for (kvg_size i = 0; i < len; i++) p->codepoints += ((kvg_u8)text[i] & 0xc0u) != 0x80u;
+    scripz_api * const sz = kvg_get_text_builder();
+    if (len == 0u || sz == NULL)
+    {
+        if (p->shaped != NULL) scripz_text_deinit_alloc(p->shaped, &ui->allocator);
+        p->shaped = NULL;
+        return kui_ok;
+    }
+    for (;;)
+    {
+        if (p->shaped == NULL)
+        {
+            if (p->capacity < 1024u + 96u * len) p->capacity = 1024u + 96u * len;
+            if (scripz_text_init_alloc(&p->shaped, p->capacity, &ui->allocator) != scripz_ok) return kui_alloc;
+        }
+        scripz_text_reset(p->shaped);
+        scripz_begin(sz, p->shaped);
+        kui__set_font(sz, &e->style);
+        scripz_write_n(sz, text, len);
+        if (scripz_end(sz) == scripz_ok && scripz_text_flow(p->shaped, width) == scripz_ok) return kui_ok;
+        scripz_text_deinit_alloc(p->shaped, &ui->allocator);
+        p->shaped = NULL;
+        if (p->capacity >= (1u << 26)) return kui_alloc;
+        p->capacity *= 2u;
+    }
+}
+
+// (the end of the paragraph starting at text: its '\n', or the value's end)
+static const char * kui__para_end(const char * const text)
+{
+    const char * c = text;
+    while (*c != '\0' && *c != '\n') c++;
+    return c;
+}
+
+// (its paragraphs flowed at width, as they're shaped: each's lines and
+// height; one out of room shaped again)
+static kui_result kui__paras_flow(kui * const ui, kui__element * const e, const float width)
+{
+    const float line_h = kui__input_line(e);
+    const char * t = e->text != NULL ? e->text : "";
+    for (kvg_u32 i = 0; i < e->paras_n; i++)
+    {
+        kui__para * const p = &e->paras[i];
+        const char * const end = kui__para_end(t);
+        if (p->shaped != NULL && scripz_text_flow(p->shaped, width) != scripz_ok)
+        {
+            const kui_result r = kui__para_shape(ui, e, p, t, (kvg_size)(end - t), width);
+            if (r != kui_ok) return r;
+        }
+        float w = 0.0f, h = 0.0f;
+        if (p->shaped != NULL) scripz_text_measure(p->shaped, &w, &h);
+        p->height = h > 0.0f ? h : line_h;
+        t = *end == '\n' ? end + 1 : end;
+    }
+    e->flowed = width;
+    return kui_ok;
+}
+
+static kvg_bool kui__placed_grow(kui * const ui, kui__placed * const o, const kvg_u32 carets, const kvg_u32 lines, const kvg_u32 breaks)
+{
+    return kui__grow(ui, (void **)&o->carets, &o->carets_cap, o->carets_n + carets, sizeof(kui__caret)) &&
+        kui__grow(ui, (void **)&o->lines, &o->lines_cap, o->lines_n + lines, sizeof(kui__line)) &&
+        kui__grow(ui, (void **)&o->breaks, &o->breaks_cap, o->breaks_n + breaks, sizeof(scripz_break_flag)) &&
+        kui__grow(ui, (void **)&o->codepoints, &o->codepoints_cap, o->breaks_n + breaks, sizeof(scripz_i32));
+}
+
+// a paragraph placed after o's: its carets (its codepoints' and its end's:
+// its '\n', or the value's end), its lines (from top, its codepoints' from
+// cp), and its break flags and codepoints (its '\n''s after them, newline);
+// p's lines counted. Its codepoints without glyphs: those between glyphs
+// shared out between them, those after its line's last at its end
+static kvg_bool kui__para_place(kui * const ui, const kui__element * const e, kui__para * const p, const kvg_bool newline,
+    const kvg_u32 cp, const float top, kui__placed * const o)
+{
+    const kvg_u32 n = p->codepoints, line0 = o->lines_n, at0 = o->carets_n;
+    const float line_h = kui__input_line(e);
+    if (!kui__placed_grow(ui, o, n + 1u, 1u, n + 1u)) return kvg_false;
+    kui__caret * cs = o->carets + at0;
+    if (p->shaped == NULL || n == 0u)
+    {
+        o->lines[o->lines_n++] = (kui__line){ top, line_h, 0.0f, cp, 0.0f };
+        for (kvg_u32 i = 0; i <= n; i++) cs[i] = (kui__caret){ 0.0f, line0 };
+    }
+    else
+    {
+        if (ui->display_iter == NULL && scripz_display_iter_init_alloc(&ui->display_iter, &ui->allocator) != scripz_ok) return kvg_false;
+        for (kvg_u32 i = 0; i <= n; i++) cs[i] = (kui__caret){ -1.0e30f, line0 };
+        kvg_u32 base = 0;
+        if (scripz_display_iter_begin(ui->display_iter, p->shaped, scripz_align_start) == scripz_ok)
+        {
+            scripz_display d;
+            while (scripz_display_iter_next(ui->display_iter, &d))
+            {
+                if (d.kind == scripz_display_kind_line)
+                {
+                    const scripz_segment * const seg = scripz_text_get_line(p->shaped, d.data.line.id);
+                    const scripz_paragraph * const q = scripz_text_get_paragraph(p->shaped, d.data.line.paragraph_id);
+                    if (!kui__grow(ui, (void **)&o->lines, &o->lines_cap, o->lines_n + 1u, sizeof(kui__line))) return kvg_false;
+                    const float over = seg != NULL ? seg->over : line_h, under = seg != NULL ? seg->under : 0.0f;
+                    base = q != NULL ? q->cluster : 0u;
+                    o->lines[o->lines_n++] = (kui__line){ top + d.data.line.y - over, over + under, 0.0f, base | 0x80000000u, 0.0f };
+                    continue;
+                }
+                if (d.kind != scripz_display_kind_glyph || o->lines_n == line0) continue;
+                const scripz_display_glyph g = d.data.glyph;
+                const kvg_u32 at = base + g.cluster, line = o->lines_n - 1u;
+                kui__line * const l = &o->lines[line];
+                if (at < n && (cs[at].x < -1.0e29f || g.x < cs[at].x)) cs[at] = (kui__caret){ g.x, line };
+                if (at < n && ((l->first & 0x80000000u) != 0u || at < l->first)) l->first = at;
+                l->end = l->end > g.x + g.advance_x ? l->end : g.x + g.advance_x;
+            }
+        }
+        if (o->lines_n == line0) o->lines[o->lines_n++] = (kui__line){ top, line_h, 0.0f, 0u, 0.0f };
+        for (kvg_u32 l = line0; l < o->lines_n; l++) o->lines[l].first &= 0x7fffffffu;
+        kvg_u32 line = line0;
+        for (kvg_u32 i = 0; i < n; i++)
+        {
+            while (line + 1u < o->lines_n && o->lines[line + 1u].first <= i) line++;
+            if (cs[i].x > -1.0e29f) continue;
+            kvg_u32 j = i;
+            while (j < n && cs[j].x < -1.0e29f) j++;
+            const kvg_bool between = j < n && cs[j].line == line;
+            const float a = i > 0u && cs[i - 1u].line == line ? cs[i - 1u].x : 0.0f;
+            const float b = between ? cs[j].x : o->lines[line].end;
+            for (kvg_u32 k = i; k < j; k++)
+            {
+                kvg_u32 kl = line;
+                while (kl + 1u < o->lines_n && o->lines[kl + 1u].first <= k) kl++;
+                cs[k] = (kui__caret){ between && kl == line ? a + (b - a) * (float)(k - i + 1u) / (float)(j - i + 1u) : o->lines[kl].end, kl };
+            }
+            i = j - 1u;
+        }
+        cs[n] = (kui__caret){ o->lines[o->lines_n - 1u].end, o->lines_n - 1u };
+        for (kvg_u32 l = line0; l < o->lines_n; l++) o->lines[l].first += cp;
+    }
+    o->carets_n += n + 1u;
+    p->lines = o->lines_n - line0;
+    // (its break flags: its paragraph's, as scripz found them; none (not
+    // shaped): each codepoint a grapheme, a word's start)
+    scripz_break_flag * const flags = o->breaks + o->breaks_n;
+    scripz_i32 * const cps = o->codepoints + o->breaks_n;
+    kvg_u32 got = 0;
+    const scripz_size ps = p->shaped != NULL ? scripz_text_get_paragraphs_len(p->shaped) : 0u;
+    for (scripz_size i = 0; i < ps && got < n; i++)
+    {
+        const scripz_paragraph * const q = scripz_text_get_paragraph(p->shaped, i);
+        kvg_u32 len = q != NULL ? (kvg_u32)scripz_paragraph_get_codepoints_len(q) : 0u;
+        if (len > n - got) len = n - got;
+        KVG_MEMCPY(flags + got, scripz_paragraph_get_breaks(q), len * sizeof(scripz_break_flag));
+        KVG_MEMCPY(cps + got, scripz_paragraph_get_codepoints(q), len * sizeof(scripz_i32));
+        got += len;
+    }
+    for (; got < n; got++) flags[got] = (scripz_break_flag)(scripz_break_flag_grapheme_break | scripz_break_flag_word_break), cps[got] = 0;
+    if (newline)
+    {
+        flags[n] = (scripz_break_flag)(scripz_break_flag_grapheme_break | scripz_break_flag_word_break | scripz_break_flag_hard_break |
+            scripz_break_flag_is_whitespace);
+        cps[n] = '\n';
+    }
+    o->breaks_n += n + (newline ? 1u : 0u);
+    return kvg_true;
+}
+
+// (an edit's paragraphs merged with the one before it, not yet shaped:
+// paragraphs [first, + old) became [first, + now))
+static void kui__input_edited(kui__element * const e, const kvg_u32 first, const kvg_u32 old, const kvg_u32 now)
+{
+    if (old == 0u && now == 0u) return;
+    if (!e->edit_pending)
+    {
+        e->edit_first = first, e->edit_old = old, e->edit_new = now;
+        e->edit_pending = kvg_true;
+        return;
+    }
+    // (both as one: what the two touched, and the paragraphs between)
+    const kvg_u32 a1 = e->edit_first, b1 = a1 + e->edit_new, a2 = first, b2 = first + old;
+    const kvg_u32 a = a1 < a2 ? a1 : a2, b = b1 > b2 ? b1 : b2, u = b - a;
+    e->edit_old = u + e->edit_old - e->edit_new;
+    e->edit_new = u + now - old;
+    e->edit_first = a;
+}
+
+// An input's paragraphs shaped and placed, its carets, lines and break
+// flags from them: all of them (its value set, its font changed, its width),
+// else those an edit changed (shaped again, placed, and put in place of
+// theirs, those after them moved), else placed again (flowed again)
+static kui_result kui__input_shape(kui * const ui, kui__element * const e)
+{
+    const float width = kui__multiline(ui, e) && e->flow_width > 0.0f ? e->flow_width : 1.0e6f;
+    const char * const text = e->text != NULL ? e->text : "";
+    kui__placed * const o = &ui->placed;
+    o->carets_n = o->lines_n = o->breaks_n = 0;
+    const kvg_bool all = e->reshape_all || e->paras_n == 0u || (e->text_dirty && !e->edit_pending) || e->flowed != width;
+    if (all || e->edit_pending)
+    {
+        kvg_u32 first = 0, old = e->paras_n, now = 0;
+        const char * t = text;
+        if (all)
+        {
+            for (const char * c = text; *c != '\0'; c++) now += *c == '\n';
+            now++;
+        }
+        else
+        {
+            first = e->edit_first, old = e->edit_old, now = e->edit_new;
+            for (kvg_u32 i = 0; i < first; i++) t = kui__para_end(t) + 1;
+        }
+        // (the paragraphs it replaces: their room (their shaped text's
+        // buffers kept for the new ones), the new ones' after it)
+        if (now > old && !kui__grow(ui, (void **)&e->paras, &e->paras_cap, e->paras_n + now - old, sizeof(kui__para))) return kui_alloc;
+        for (kvg_u32 i = now; i < old; i++)
+            if (e->paras[first + i].shaped != NULL) scripz_text_deinit_alloc(e->paras[first + i].shaped, &ui->allocator);
+        // (what they took: codepoints, carets (theirs, and their '\n''s or
+        // the end), lines, height)
+        kvg_u32 old_carets = 0, old_lines = 0;
+        float old_h = 0.0f;
+        for (kvg_u32 i = first; i < first + old; i++) old_carets += e->paras[i].codepoints + 1u, old_lines += e->paras[i].lines, old_h += e->paras[i].height;
+        const kvg_bool last = first + old == e->paras_n;
+        KVG_MEMMOVE(e->paras + first + now, e->paras + first + old, (e->paras_n - first - old) * sizeof(kui__para));
+        for (kvg_u32 i = old; i < now; i++) KVG_MEMSET(&e->paras[first + i], 0, sizeof(kui__para));
+        e->paras_n = e->paras_n + now - old;
+        const float line_h = kui__input_line(e);
+        kvg_u32 cp = 0, line = 0;
+        float top = 0.0f;
+        for (kvg_u32 i = 0; i < first; i++) cp += e->paras[i].codepoints + 1u, line += e->paras[i].lines, top += e->paras[i].height;
+        const kvg_u32 cp0 = cp, line0 = line;
+        float new_h = 0.0f;
+        for (kvg_u32 i = first; i < first + now; i++)
+        {
+            kui__para * const p = &e->paras[i];
+            const char * const end = kui__para_end(t);
+            const kui_result r = kui__para_shape(ui, e, p, t, (kvg_size)(end - t), width);
+            if (r != kui_ok) return r;
+            float w = 0.0f, h = 0.0f;
+            if (p->shaped != NULL) scripz_text_measure(p->shaped, &w, &h);
+            p->height = h > 0.0f ? h : line_h;
+            if (!kui__para_place(ui, e, p, i + 1u < e->paras_n, cp, top, o)) return kui_alloc;
+            cp += p->codepoints + 1u, top += p->height, new_h += p->height;
+            t = *end == '\n' ? end + 1 : end;
+        }
+        if (all)
+        {
+            // (its arrays o's: swapped)
+            const kui__placed mine = { e->carets, e->lines, e->breaks, e->codepoints, 0, e->carets_cap, 0, e->lines_cap, 0, e->breaks_cap, e->codepoints_cap };
+            e->carets = o->carets, e->carets_n = o->carets_n, e->carets_cap = o->carets_cap;
+            e->lines = o->lines, e->lines_n = o->lines_n, e->lines_cap = o->lines_cap;
+            e->breaks = o->breaks, e->breaks_cap = o->breaks_cap;
+            e->codepoints = o->codepoints, e->codepoints_cap = o->codepoints_cap;
+            *o = mine;
+        }
+        else
+        {
+            // (theirs replaced: those after moved by the lines, codepoints and
+            // height it changed by)
+            const kvg_u32 old_breaks = old_carets - (last ? 1u : 0u);
+            const kvg_u32 carets_n = e->carets_n - old_carets + o->carets_n, lines_n = e->lines_n - old_lines + o->lines_n;
+            const kvg_u32 breaks_n = e->carets_n - 1u - old_breaks + o->breaks_n;
+            if (!kui__grow(ui, (void **)&e->carets, &e->carets_cap, carets_n, sizeof(kui__caret)) ||
+                !kui__grow(ui, (void **)&e->lines, &e->lines_cap, lines_n, sizeof(kui__line)) ||
+                !kui__grow(ui, (void **)&e->breaks, &e->breaks_cap, breaks_n + 1u, sizeof(scripz_break_flag)) ||
+                !kui__grow(ui, (void **)&e->codepoints, &e->codepoints_cap, breaks_n + 1u, sizeof(scripz_i32))) return kui_alloc;
+            const kvg_u32 tail_carets = e->carets_n - cp0 - old_carets, tail_lines = e->lines_n - line0 - old_lines;
+            const kvg_u32 tail_breaks = e->carets_n - 1u - cp0 - old_breaks;
+            KVG_MEMMOVE(e->carets + cp0 + o->carets_n, e->carets + cp0 + old_carets, tail_carets * sizeof(kui__caret));
+            KVG_MEMMOVE(e->lines + line0 + o->lines_n, e->lines + line0 + old_lines, tail_lines * sizeof(kui__line));
+            KVG_MEMMOVE(e->breaks + cp0 + o->breaks_n, e->breaks + cp0 + old_breaks, tail_breaks * sizeof(scripz_break_flag));
+            KVG_MEMMOVE(e->codepoints + cp0 + o->breaks_n, e->codepoints + cp0 + old_breaks, tail_breaks * sizeof(scripz_i32));
+            KVG_MEMCPY(e->carets + cp0, o->carets, o->carets_n * sizeof(kui__caret));
+            KVG_MEMCPY(e->lines + line0, o->lines, o->lines_n * sizeof(kui__line));
+            KVG_MEMCPY(e->breaks + cp0, o->breaks, o->breaks_n * sizeof(scripz_break_flag));
+            KVG_MEMCPY(e->codepoints + cp0, o->codepoints, o->breaks_n * sizeof(scripz_i32));
+            const kvg_u32 dl = o->lines_n - old_lines, dc = o->carets_n - old_carets;
+            const float dh = new_h - old_h;
+            for (kvg_u32 i = cp0; i < cp0 + o->carets_n; i++) e->carets[i].line += line0;
+            for (kvg_u32 i = cp0 + o->carets_n; i < carets_n; i++) e->carets[i].line += dl;
+            for (kvg_u32 i = line0 + o->lines_n; i < lines_n; i++) e->lines[i].top += dh, e->lines[i].first += dc;
+            e->carets_n = carets_n, e->lines_n = lines_n;
+        }
+        e->flowed = width;
+    }
+    else
+    {
+        // (placed again, as they're shaped and flowed)
+        kvg_u32 cp = 0;
+        float top = 0.0f;
+        for (kvg_u32 i = 0; i < e->paras_n; i++)
+        {
+            if (!kui__para_place(ui, e, &e->paras[i], i + 1u < e->paras_n, cp, top, o)) return kui_alloc;
+            cp += e->paras[i].codepoints + 1u, top += e->paras[i].height;
+        }
+        const kui__placed mine = { e->carets, e->lines, e->breaks, e->codepoints, 0, e->carets_cap, 0, e->lines_cap, 0, e->breaks_cap, e->codepoints_cap };
+        e->carets = o->carets, e->carets_n = o->carets_n, e->carets_cap = o->carets_cap;
+        e->lines = o->lines, e->lines_n = o->lines_n, e->lines_cap = o->lines_cap;
+        e->breaks = o->breaks, e->breaks_cap = o->breaks_cap;
+        e->codepoints = o->codepoints, e->codepoints_cap = o->codepoints_cap;
+        *o = mine;
+    }
+    e->text_dirty = e->carets_dirty = e->edit_pending = e->reshape_all = kvg_false;
+    e->carets_flowed = e->flowed;
+    e->shape_gen++;
+    e->shaped_family = e->style.font_family;
+    e->shaped_italic = e->style.italic;
+    e->shaped_decoration = e->style.decoration;
+    e->shaped_pixelated = e->style.pixelated;
+    e->shaped_pixel_unit = e->style.pixel_unit;
+    e->shaped_size = e->style.font_size;
+    e->shaped_weight = e->style.font_weight;
+    return kui_ok;
+}
+
+static void kui__paras_free(kui * const ui, kui__element * const e)
+{
+    for (kvg_u32 i = 0; i < e->paras_n; i++) if (e->paras[i].shaped != NULL) scripz_text_deinit_alloc(e->paras[i].shaped, &ui->allocator);
+    kui__free(ui, e->paras);
+    e->paras = NULL;
+    e->paras_n = e->paras_cap = 0;
+}
+
 // (its width the style's: its content doesn't widen it)
 static void kui__input_width(const layz_node * const n, void * const userdata, float * const min, float * const width)
 {
@@ -5177,7 +5548,18 @@ static float kui__input_height(const layz_node * const n, void * const userdata,
     kui * const ui = (kui *)userdata;
     kui__element * const e = (kui__element *)n;
     const float line = kui__input_line(e);
-    if (!kui__multiline(ui, e) || e->shaped == NULL || !(width > 0.0f)) return line;
+    if (!kui__multiline(ui, e) || !(width > 0.0f)) return line;
+    // (its paragraphs' heights at width)
+    if (e->paras_n > 0u)
+    {
+        const float was = e->flowed;
+        if (width != was) kui__paras_flow(ui, e, width);
+        float h = 0.0f;
+        for (kvg_u32 i = 0; i < e->paras_n; i++) h += e->paras[i].height;
+        if (width != was) kui__paras_flow(ui, e, was);
+        return h > line ? h : line;
+    }
+    if (e->shaped == NULL) return line;
     float w = 0.0f, h = 0.0f;
     kui__flow(ui, e, kvg_false, width);
     if (e->shaped != NULL) scripz_text_measure(e->shaped, &w, &h);
@@ -5197,6 +5579,12 @@ static float kui__input_height(const layz_node * const n, void * const userdata,
 static const kui__caret * kui__carets(kui * const ui, kui__element * const e)
 {
     const kvg_bool input = kui__editable(ui, e);
+    // (an input's: its paragraphs')
+    if (input && kvg_get_text_builder() != NULL)
+    {
+        if ((e->text_dirty || e->carets_dirty || e->paras_n == 0u) && kui__input_shape(ui, e) != kui_ok) return NULL;
+        return e->carets;
+    }
     if (e->text_dirty && (e->text != NULL || kui__rich(ui, e)) && kui__shape(ui, e) != kui_ok) return NULL;
     const char * const text = kui__plain(ui, e);
     const kvg_u32 n = kui__utf8_count(text);
@@ -5325,6 +5713,12 @@ typedef struct kui__breaks
 
 static kui__breaks kui__input_breaks(kui * const ui, kui__element * const e)
 {
+    // (an input's: its paragraphs', as they're placed)
+    if (kui__editable(ui, e) && kvg_get_text_builder() != NULL)
+    {
+        if (kui__carets(ui, e) == NULL) return (kui__breaks){ KVG_NULL, KVG_NULL, kui__utf8_count(kui__plain(ui, e)) };
+        return (kui__breaks){ e->breaks, e->codepoints, e->carets_n - 1u };
+    }
     if (e->text_dirty && kui__shape(ui, e) != kui_ok) return (kui__breaks){ KVG_NULL, KVG_NULL, kui__utf8_count(kui__plain(ui, e)) };
     kui__breaks b = { KVG_NULL, KVG_NULL, kui__utf8_count(kui__plain(ui, e)) };
     if (b.n == 0u) return b;
@@ -5596,9 +5990,14 @@ static void kui__input_replace(kui * const ui, kui__element * const e, kvg_u32 f
             ok = kui__grow(ui, (void **)&h->done, &h->done_cap, h->done_n + 1u, sizeof(kvg_u32));
             if (ok) h->open = h->next++, h->done[h->done_n++] = h->open;
         }
+        const ropez_rope before = ropez_retain(ropez_engine_head(&h->engine));
         if (ok) ok = ropez_engine_edit(&h->engine, ropez_engine_head_rev(&h->engine), &d, h->open, 0u) == ropez_ok;
         if (ok)
         {
+            // (the paragraphs it changed: shaped again)
+            ropez_size first = 0, old_lines = 0, new_lines = 0;
+            ropez_delta_lines(&d, before, ropez_engine_head(&h->engine), &first, &old_lines, &new_lines);
+            kui__input_edited(e, (kvg_u32)first, (kvg_u32)old_lines, (kvg_u32)new_lines);
             h->kind = kind;
             h->at = kind == KUI__EDIT_TYPE ? a + added : a;
             h->space = space;
@@ -5606,6 +6005,7 @@ static void kui__input_replace(kui * const ui, kui__element * const e, kvg_u32 f
             if (kind == KUI__EDIT_OWN) h->open = 0u;
             ok = kui__history_text(ui, e);
         }
+        ropez_release(ui->ropes, before);
     }
     ropez_release(ui->ropes, r);
     ropez_delta_deinit(ui->ropes, &d);
@@ -5626,12 +6026,14 @@ static void kui__input_undo(kui * const ui, kui__element * const e, const kvg_bo
     if (!redo && !kui__grow(ui, (void **)&h->undone, &h->undone_cap, h->undone_n + 1u, sizeof(kvg_u32))) return;
     if (redo && !kui__grow(ui, (void **)&h->done, &h->done_cap, h->done_n + 1u, sizeof(kvg_u32))) return;
     const ropez_rev before = ropez_engine_head_rev(&h->engine);
+    const ropez_rope old = ropez_retain(ropez_engine_head(&h->engine));
     if (redo) h->done[h->done_n++] = h->undone[--h->undone_n];
     else h->undone[h->undone_n++] = h->done[--h->done_n];
     if (ropez_engine_undo(&h->engine, h->undone, h->undone_n) != ropez_ok)
     {
         if (redo) h->undone[h->undone_n++] = h->done[--h->done_n];
         else h->done[h->done_n++] = h->undone[--h->undone_n];
+        ropez_release(ui->ropes, old);
         return;
     }
     h->open = 0u;
@@ -5654,7 +6056,12 @@ static void kui__input_undo(kui * const ui, kui__element * const e, const kvg_bo
             copied = el->end;
         }
         if (copied < d.base_len) at = pos;
+        ropez_size first = 0, old_lines = 0, new_lines = 0;
+        ropez_delta_lines(&d, old, ropez_engine_head(&h->engine), &first, &old_lines, &new_lines);
+        kui__input_edited(e, (kvg_u32)first, (kvg_u32)old_lines, (kvg_u32)new_lines);
     }
+    else e->reshape_all = kvg_true;
+    ropez_release(ui->ropes, old);
     ropez_delta_deinit(ui->ropes, &d);
     if (!kui__history_text(ui, e)) return;
     e->caret = e->anchor = (kvg_u32)ropez_convert(ropez_engine_head(&h->engine), at, ropez_metric_bytes, ropez_metric_codepoints);
@@ -6884,6 +7291,7 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
         if (kui__multiline(ui, e) && w > 0.0f && w != e->flow_width)
         {
             e->flow_width = w;
+            if (e->paras_n > 0u) kui__paras_flow(ui, e, w);
             kui__flow(ui, e, kvg_false, w);
             kui__flow(ui, e, kvg_true, w);
             e->carets_dirty = kvg_true;
@@ -7014,10 +7422,17 @@ static void kui__draw_input(kui * const ui, kui__element * const e, const layz_b
             }
         }
     }
-    if (e->text != NULL && e->text[0] != '\0' && kui__drawable(e->shaped))
+    if (e->text != NULL && e->text[0] != '\0' && e->paras_n > 0u)
     {
+        // (its paragraphs in view)
         kvg_set_fill_color(kui__faded(s->color, o));
-        kvg_draw_text(e->shaped, tx, ty, kvg_anchor_top_left, scripz_align_start);
+        float top = ty;
+        for (kvg_u32 i = 0; i < e->paras_n && top < y + h; i++)
+        {
+            const kui__para * const p = &e->paras[i];
+            if (top + p->height > y && kui__drawable(p->shaped)) kvg_draw_text(p->shaped, tx, top, kvg_anchor_top_left, scripz_align_start);
+            top += p->height;
+        }
     }
     else if (e->placeholder != NULL && kui__drawable(e->placeholder_shaped))
     {
