@@ -201,7 +201,7 @@ static void test_syntax_tree(void)
 static void test_syntax_round_trip(void)
 {
     static const char * const files[] = { "examples/apps/chart.jsx", "examples/apps/gallery.jsx", "examples/apps/invoice.jsx",
-        "examples/apps/kanban.jsx", "examples/apps/sample.jsx", "examples/apps/settings.jsx",
+        "examples/apps/kanban.jsx", "examples/apps/sample.jsx", "examples/apps/settings.jsx", "examples/apps/team.jsx", "examples/apps/team-card.jsx",
         "examples/glfw3-harness/kui_demo.jsx", "examples/glfw3-harness/kui_form.jsx", "integrations/raylib/example/app.jsx" };
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
     {

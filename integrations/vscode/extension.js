@@ -9,7 +9,11 @@
 const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
-const { byteOffset, charIndex, diff, sourceFiles, webPath } = require('./protocol');
+const { byteOffset, charIndex, diff, sourceFiles, webPath, fsPath } = require('./protocol');
+
+// components' files opened from a page (Edit component): each's page, run
+// while it's edited, and where its element is
+const components = new Map();
 
 let log;
 
@@ -101,17 +105,22 @@ class Editor {
 
   init() {
     const file = this.document.uri.fsPath;
-    const files = sourceFiles(path.dirname(file))
+    // (a component's file: its page runs, the page's files given too)
+    const component = components.get(file);
+    const entry = component ? component.entry : null;
+    const dirs = [...new Set([path.dirname(file), ...(entry ? [path.dirname(entry)] : [])])];
+    const files = [...new Set(dirs.flatMap((d) => sourceFiles(d)))]
       .filter((f) => f !== file)
       .map((f) => { try { return { path: webPath(f), text: fs.readFileSync(f, 'utf8') }; } catch { return null; } })
       .filter((f) => f !== null);
     files.push({ path: webPath(file), text: this.document.getText() });
-    // (its data: name.json beside it, as kuiapp's)
-    const json = file.replace(/\.jsx$/, '.json');
+    // (its data: name.json beside it, as kuiapp's; its page's)
+    const json = (entry || file).replace(/\.jsx$/, '.json');
     const backend = vscode.workspace.getConfiguration('koivg').get('backend', 'webgpu');
     this.post({
       type: 'init', base: this.media, doc: webPath(file), files, backend,
       data: fs.existsSync(json) ? webPath(json) : null,
+      entry: entry ? webPath(entry) : null,
     });
   }
 
@@ -120,9 +129,19 @@ class Editor {
       case 'ready':
         this.init();
         break;
-      case 'running':
+      case 'running': {
         this.state.ready = true;
+        // (a component's file: its element selected)
+        const component = components.get(this.document.uri.fsPath);
+        if (component) this.post({ type: 'cursor', offset: component.offset });
         break;
+      }
+      case 'open': {
+        // Edit component: its file, at its element, the page running it
+        const [offset, file, entry] = m.text.split('\t');
+        await this.openComponent(fsPath(file), Number(offset), fsPath(entry));
+        break;
+      }
       case 'edit':
         await this.applyEdit(m.text);
         break;
@@ -155,6 +174,14 @@ class Editor {
     edit.replace(this.document.uri, new vscode.Range(this.document.positionAt(d.start), this.document.positionAt(d.end)), d.text);
     this.state.edits++;
     await vscode.workspace.applyEdit(edit);
+  }
+
+  async openComponent(file, offset, entry) {
+    components.set(file, { entry, offset });
+    const doc = await vscode.workspace.openTextDocument(file);
+    const at = doc.positionAt(charIndex(doc.getText(), offset));
+    await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, selection: new vscode.Selection(at, at), preserveFocus: true });
+    await vscode.commands.executeCommand('vscode.openWith', doc.uri, 'koivg.jsx', vscode.ViewColumn.Beside);
   }
 
   // a canvas selection (its byte range): selected and shown in the code

@@ -258,6 +258,63 @@ static void test_external_change(void)
     TEST_ASSERT_EQUAL_STRING("a!", text_of("t-a"));
 }
 
+static int write_file_cb(void * const userdata, const char * const name, const char * const text, const size_t len)
+{
+    (void)userdata;
+    FILE * const f = fopen(name, "wb");
+    if (f == NULL) return 1;
+    fwrite(text, 1, len, f);
+    fclose(f);
+    return 0;
+}
+
+// a call site's component: its file; then that file edited while the page
+// runs (its edits written, the page run again with them)
+static void test_component(void)
+{
+    const layz_point p = center_of("t-b");
+    TEST_ASSERT_TRUE(kuiedit_select_at(doc, p.x, p.y));
+    char file[300];
+    size_t offset = 0;
+    TEST_ASSERT_TRUE(kuiedit_component(doc, file, sizeof(file), &offset, NULL));
+    TEST_ASSERT_NOT_NULL(strstr(file, "card.jsx"));
+    TEST_ASSERT_EQUAL_INT(0, strncmp(card_src + offset, "<box id={'card-'", 16));
+    // not a component's call site
+    TEST_ASSERT_TRUE(kuiedit_select_offset(doc, (size_t)(strstr(page_src, "<text id='end'") - page_src)));
+    TEST_ASSERT_FALSE(kuiedit_component(doc, file, sizeof(file), &offset, NULL));
+
+    // card.jsx edited, page.jsx run
+    kui * u;
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_init(&u, NULL));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(u, "box { flex-direction: column; } text { width: 100px; height: 20px; }"));
+    kuiedit_doc * card;
+    const kuiedit_doc_options o = { .name = file, .text = card_src, .len = strlen(card_src), .ui = u, .entry = page_path, .write = write_file_cb };
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_init(&card, &o));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kuiedit_ok, kuiedit_doc_run(card), kuiedit_doc_error(card));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_frame(card));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(u, NULL, 0.0f, 400.0f, 300.0f));
+    // its elements selected on the canvas; the page's not
+    TEST_ASSERT_TRUE(kuiedit_select_offset(card, offset));
+    const layz_bounds b = kui_bounds(u, kui_find(u, "t-a"));
+    TEST_ASSERT_TRUE(kuiedit_select_at(card, (b.min.x + b.max.x) / 2, (b.min.y + b.max.y) / 2));
+    size_t s, e;
+    TEST_ASSERT_TRUE(kuiedit_selection_range(card, &s, &e));
+    TEST_ASSERT_EQUAL_INT(0, strncmp(card_src + s, "<text id={'t-'", 14));
+    const layz_bounds end = kui_bounds(u, kui_find(u, "end"));
+    TEST_ASSERT_FALSE(kuiedit_select_at(card, (end.min.x + end.max.x) / 2, (end.min.y + end.max.y) / 2));
+    // an edit: written, the page run again with it
+    TEST_ASSERT_TRUE(kuiedit_select_at(card, (b.min.x + b.max.x) / 2, (b.min.y + b.max.y) / 2));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_set_attribute(card, "id", kuiedit_value_code, "'u-' + title"));
+    TEST_ASSERT_NULL(kuiedit_doc_error(card));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_frame(card));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(u, NULL, 0.0f, 400.0f, 300.0f));
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(u, "u-a"));
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_find(u, "t-a"));
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(u, "end"));
+    kuiedit_doc_deinit(card);
+    kui_deinit(u);
+}
+
 // a file that doesn't parse: the error, and no tree (nothing selected)
 static void test_broken(void)
 {
@@ -653,6 +710,7 @@ int main(void)
     RUN_TEST(test_select_on_canvas);
     RUN_TEST(test_select_in_code);
     RUN_TEST(test_external_change);
+    RUN_TEST(test_component);
     RUN_TEST(test_broken);
     RUN_TEST(test_edit_attributes);
     RUN_TEST(test_edit_styles);

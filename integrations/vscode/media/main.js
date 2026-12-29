@@ -33,6 +33,7 @@
     const backend = await backendFor(init.backend || 'webgpu');
     const args = [init.doc, '--edit', '--host', '--backend', backend];
     if (init.data) args.push('--data', init.data);
+    if (init.entry) args.push('--entry', init.entry);
     window.Module = {
       arguments: args,
       canvas: document.getElementById('canvas'),

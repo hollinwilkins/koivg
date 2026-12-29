@@ -6,7 +6,7 @@
 here="$(cd "$(dirname "$0")/.." && pwd)"
 root="$here/../.."
 work="$(mktemp -d)"
-cp "$root/examples/apps/kanban.jsx" "$root/examples/apps/kanban.json" "$work/"
+cp "$root/examples/apps/kanban.jsx" "$root/examples/apps/kanban.json" "$root/examples/apps/team.jsx" "$root/examples/apps/team-card.jsx" "$work/"
 vscode="${VSCODE:-/Applications/Visual Studio Code.app/Contents/MacOS/Code}"
 "$vscode" --new-window --disable-extensions --disable-workspace-trust --skip-welcome --skip-release-notes \
   --user-data-dir "$work/.user" --extensions-dir "$work/.extensions" \

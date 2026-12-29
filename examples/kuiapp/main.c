@@ -5,7 +5,7 @@
 //
 //     kuiapp app[.jsx] [--data state.json] [--css style.css]... [--font file.ttf]...
 //         [--backend metal|webgpu|vulkan|gl|cpu] [--size WxH] [--title text] [--shot file.png [--frames N]]
-//         [--edit [--select X,Y] [--host]]
+//         [--edit [--select X,Y] [--host] [--entry page.jsx]]
 //
 // The app by its name: app.jsx (app, app.jsx or app.json given), its data
 // app.json beside it, if there's one (--data: another). Saved, the app's
@@ -25,7 +25,8 @@
 // extension): its files are put in the page's file system (taken in as any
 // saved file), and edits, selections and the document's state are posted to
 // it (Module.kuiHost.post(kind, text)); the code's cursor comes from it
-// (Module.kuiHost.cursor: a byte offset).
+// (Module.kuiHost.cursor: a byte offset). --entry: the page that runs while
+// the app's file (a component's) is edited.
 
 #define KOIVG_IMPLEMENTATION
 #ifndef __EMSCRIPTEN__
@@ -109,6 +110,7 @@ typedef struct app
     const char * path, * data, * shot;
     const char * css[KUIAPP_MAX], * fonts[KUIAPP_MAX];
     int css_n, fonts_n, frames, edit, host;
+    const char * entry;
     float select_x, select_y;
     int select;
     // koivg's largest frame (the largest monitor's pixels)
@@ -341,6 +343,22 @@ typedef struct editor
     // (--host) posting to the page, and the revision last told it
     int host;
     uint64_t told_rev;
+    // editing components: the selection's (its file and where there, found
+    // when the inspector's refilled), the documents come from (to go back
+    // to), the data the documents run with, and a selection to make once one
+    // has run
+    char component[1024];
+    size_t component_at;
+    unsigned component_instance;
+    kui_el edit_component, back;
+    struct editor_place { char * path, * entry; size_t at; kuiedit_selection selection; } trail[16];
+    int trail_n;
+    const char * data;
+    size_t pending_at;
+    int pending;
+    // (its repeat: the instance whose element it is, and which, if it's
+    // there; owner 0: the first)
+    unsigned pending_owner, pending_index;
 } editor;
 
 static const char editor_css[] =
@@ -374,9 +392,12 @@ static int editor_write(void * const userdata, const char * const name, const ch
     return n == len ? 0 : 1;
 }
 
-static kvg_bool editor_init(editor * const e, kui * const doc_ui, const char * const path)
+static void load_data(kuijs * js, const char * path);
+
+// a document opened (its text from its file; entry: the page that runs, or
+// NULL), its data given, run
+static kvg_bool editor_open(editor * const e, const char * const path, const char * const entry)
 {
-    *e = (editor){ .doc_ui = doc_ui, .refill = 1 };
     size_t n = 0;
     char * const text = read_file(path, &n);
     if (text == NULL)
@@ -384,18 +405,90 @@ static kvg_bool editor_init(editor * const e, kui * const doc_ui, const char * c
         fprintf(stderr, "kuiapp: can't read %s\n", path);
         return kvg_false;
     }
-    const kuiedit_doc_options o = { .name = path, .text = text, .len = n, .ui = doc_ui, .write = editor_write, .write_userdata = e };
-    const kuiedit_result r = kuiedit_doc_init(&e->doc, &o);
+    kuiedit_doc * doc;
+    const kuiedit_doc_options o = { .name = path, .text = text, .len = n, .ui = e->doc_ui, .write = editor_write, .write_userdata = e, .entry = entry };
+    const kuiedit_result r = kuiedit_doc_init(&doc, &o);
     free(text);
-    if (r != kuiedit_ok || kui_init(&e->ui, NULL) != kui_ok || kui_add_rules(e->ui, editor_css) != kui_ok) return kvg_false;
-    if (kuiedit_doc_error(e->doc) != NULL) fprintf(stderr, "kuiapp: %s\n", kuiedit_doc_error(e->doc));
+    if (r != kuiedit_ok) return kvg_false;
+    if (e->doc != NULL) kuiedit_doc_deinit(e->doc);
+    e->doc = doc;
+    memset(e->seen, 0, sizeof(e->seen));
+    e->refill = 1;
+    if (e->data != NULL) load_data(kuiedit_doc_js(doc), e->data);
+    kuiedit_doc_run(doc);
+    if (kuiedit_doc_error(doc) != NULL) fprintf(stderr, "kuiapp: %s\n", kuiedit_doc_error(doc));
     return kvg_true;
+}
+
+static kvg_bool editor_init(editor * const e, kui * const doc_ui, const char * const path, const char * const entry, const char * const data)
+{
+    *e = (editor){ .doc_ui = doc_ui, .refill = 1, .data = data };
+    if (kui_init(&e->ui, NULL) != kui_ok || kui_add_rules(e->ui, editor_css) != kui_ok) return kvg_false;
+    return editor_open(e, path, entry);
 }
 
 static void editor_deinit(editor * const e)
 {
     kuiedit_doc_deinit(e->doc);
+    for (int i = 0; i < e->trail_n; i++) free(e->trail[i].path), free(e->trail[i].entry);
     kui_deinit(e->ui);
+}
+
+static char * editor_strdup(const char * const s)
+{
+    if (s == NULL) return NULL;
+    char * const c = (char *)malloc(strlen(s) + 1u);
+    if (c != NULL) strcpy(c, s);
+    return c;
+}
+
+// the selected call site's component edited: its file, with the page (this
+// document's entry, else this document) running; back: the document before
+static void editor_edit_component(editor * const e)
+{
+    if (e->component[0] == '\0') return;
+    const char * const here = kuiedit_doc_file(e->doc, 0);
+    // (defined here: just selected)
+    if (strcmp(e->component, here) == 0)
+    {
+        kuiedit_select_offset(e->doc, e->component_at);
+        return;
+    }
+    const char * const page = kuiedit_doc_entry(e->doc) != NULL ? kuiedit_doc_entry(e->doc) : here;
+    if (e->host)
+    {
+        char open[2400];
+        snprintf(open, sizeof(open), "%zu\t%s\t%s", e->component_at, e->component, page);
+        kuiapp_host_post("open", open);
+        return;
+    }
+    if (e->trail_n == 16) return;
+    size_t s = 0, t;
+    kuiedit_selection_range(e->doc, &s, &t);
+    struct editor_place * const back = &e->trail[e->trail_n];
+    *back = (struct editor_place){ editor_strdup(here), editor_strdup(kuiedit_doc_entry(e->doc)), s, kuiedit_selected(e->doc) };
+    char component[1024];
+    strcpy(component, e->component);
+    char * const entry = editor_strdup(page);
+    if (editor_open(e, component, entry))
+    {
+        e->trail_n++;
+        e->pending = 1, e->pending_at = e->component_at, e->pending_owner = e->component_instance, e->pending_index = 0;
+    }
+    else free(back->path), free(back->entry);
+    free(entry);
+}
+
+static void editor_back(editor * const e)
+{
+    if (e->trail_n == 0) return;
+    struct editor_place * const back = &e->trail[--e->trail_n];
+    if (editor_open(e, back->path, back->entry))
+    {
+        e->pending = 1, e->pending_at = back->at;
+        e->pending_owner = back->selection.owner, e->pending_index = back->selection.index;
+    }
+    free(back->path), free(back->entry);
 }
 
 // files changed outside (another editor saved): the document's own text
@@ -527,9 +620,18 @@ static void editor_inspector(editor * const e)
     e->fields_n = 0;
     e->undo = e->redo = e->up = e->down = e->remove = 0u;
     e->insert_field = e->before = e->inside = e->after = e->wrap_field = e->wrap = e->unwrap = 0u;
+    e->edit_component = e->back = 0u;
     kui_set_id(ui, kui_open(ui, "box", "inspector", NULL), "inspector");
     const kuiedit_selection sel = kuiedit_selected(e->doc);
     const kuijs_syntax * const tree = kuiedit_doc_syntax(e->doc);
+    if (e->trail_n > 0)
+    {
+        char back[300];
+        const char * const from = e->trail[e->trail_n - 1].path;
+        const char * const slash = strrchr(from, '/');
+        snprintf(back, sizeof(back), "Back to %s", slash != NULL ? slash + 1 : from);
+        e->back = editor_button(ui, "back", back);
+    }
     kui_open(ui, "box", "buttons", "buttons");
     e->undo = editor_button(ui, "undo", "Undo");
     e->redo = editor_button(ui, "redo", "Redo");
@@ -556,6 +658,9 @@ static void editor_inspector(editor * const e)
     char where[64];
     snprintf(where, sizeof(where), "line %zu, column %zu", line, col);
     editor_label(ui, "where", "where", where);
+    // (a component's call site: its own file to edit)
+    if (e->refill) e->component[0] = '\0', kuiedit_component(e->doc, e->component, sizeof(e->component), &e->component_at, &e->component_instance);
+    if (e->component[0] != '\0') e->edit_component = editor_button(ui, "edit-component", "Edit component");
 
     // inserting, wrapping
     editor_label(ui, "insert-head", "section", "Insert");
@@ -577,7 +682,9 @@ static void editor_inspector(editor * const e)
 
     const char * text;
     size_t text_n;
-    if (kuiedit_element_text(e->doc, &text, &text_n))
+    // (text: not a component's that has none)
+    const char c0 = tree->source[n->name_start];
+    if (kuiedit_element_text(e->doc, &text, &text_n) && !(c0 >= 'A' && c0 <= 'Z' && (n->flags & kuijs_node_self_closing)))
     {
         editor_label(ui, "text-head", "section", "Text");
         const kuiedit_prop p = { "", 0, text, text_n, kuiedit_value_string };
@@ -719,6 +826,24 @@ static void editor_frame(editor * const e, const layz_input * const in, const la
         if (!told++) fprintf(stderr, "kuiapp: %s\n", kuijs_last_error(kuiedit_doc_js(e->doc)));
     }
     kui_update(e->doc_ui, &doc_in, dt, cw, ch);
+    // (a document just opened: its selection, now it's run)
+    if (e->pending)
+    {
+        e->pending = 0;
+        if (kuiedit_select_offset(e->doc, e->pending_at))
+        {
+            // (the repeat it was, where it's there)
+            kuiedit_selection sel = kuiedit_selected(e->doc);
+            if (e->pending_owner != 0u)
+            {
+                sel.owner = e->pending_owner, sel.index = e->pending_index;
+                kuiedit_select(e->doc, sel);
+                layz_bounds b;
+                if (kuiedit_selection_bounds(e->doc, &b, 1) == 0) kuiedit_select_offset(e->doc, e->pending_at);
+            }
+            editor_print_selection(e);
+        }
+    }
 
     // the editor: the canvas's place, and the inspector (refilled when the
     // text or the selection changed)
@@ -760,6 +885,8 @@ static void editor_frame(editor * const e, const layz_input * const in, const la
         editor_report(kuiedit_wrap(e->doc, tag != NULL && tag[0] != '\0' ? tag : "box"));
     }
     if (e->unwrap != 0u && kui_clicked(e->ui, e->unwrap)) editor_report(kuiedit_unwrap(e->doc));
+    if (e->edit_component != 0u && kui_clicked(e->ui, e->edit_component)) editor_edit_component(e);
+    else if (e->back != 0u && kui_clicked(e->ui, e->back)) editor_back(e);
     editor_keys(e, in);
 
     // a click on the canvas: what made it (twice: its text to edit)
@@ -903,7 +1030,8 @@ static void * render(void * const arg)
     if (kui_init(&ui, NULL) != kui_ok) return NULL;
     if (a->edit)
     {
-        if (!editor_init(&ed, ui, a->path)) return NULL;
+        ed.host = a->host;
+        if (!editor_init(&ed, ui, a->path, a->entry, a->data)) return NULL;
         ed.host = a->host;
         js = kuiedit_doc_js(ed.doc);
     }
@@ -914,9 +1042,9 @@ static void * render(void * const arg)
         if (css == NULL || kui_add_rules(ui, css) != kui_ok) fprintf(stderr, "kuiapp: the styles of %s failed\n", a->css[i]);
         free(css);
     }
-    if (a->data != NULL) load_data(js, a->data);
+    if (a->data != NULL && !a->edit) load_data(js, a->data);
     long long app_at = modified(a->path), data_at = modified(a->data);
-    if (a->edit) kuiedit_doc_run(ed.doc);
+    if (a->edit) { }
     else if (kuijs_load(js, a->path) != kuijs_ok) fprintf(stderr, "kuiapp: %s\n", kuijs_last_error(js));
 
     double last = glfwGetTime();
@@ -937,7 +1065,7 @@ static void * render(void * const arg)
         if (a->data != NULL && modified(a->data) != data_at)
         {
             data_at = modified(a->data);
-            load_data(js, a->data);
+            load_data(a->edit ? kuiedit_doc_js(ed.doc) : js, a->data);
         }
         // (the input since the last frame)
         layz_key keys[KUIAPP_KEYS];
@@ -1034,7 +1162,7 @@ static void * render(void * const arg)
 static int usage(void)
 {
     fprintf(stderr, "usage: kuiapp app[.jsx] [--data state.json] [--css style.css]... [--font file.ttf]... "
-        "[--backend metal|webgpu|vulkan|gl|cpu] [--size WxH] [--title text] [--shot file.png [--frames N]] [--edit [--select X,Y] [--host]]\n");
+        "[--backend metal|webgpu|vulkan|gl|cpu] [--size WxH] [--title text] [--shot file.png [--frames N]] [--edit [--select X,Y] [--host] [--entry page.jsx]]\n");
     return 2;
 }
 
@@ -1060,6 +1188,7 @@ int main(int argc, char ** argv)
         else if (strcmp(argv[i], "--frames") == 0 && more) a.frames = atoi(argv[++i]);
         else if (strcmp(argv[i], "--edit") == 0) a.edit = 1;
         else if (strcmp(argv[i], "--host") == 0) a.host = 1;
+        else if (strcmp(argv[i], "--entry") == 0 && more) a.entry = argv[++i];
         else if (strcmp(argv[i], "--select") == 0 && more)
         {
             if (sscanf(argv[++i], "%f,%f", &a.select_x, &a.select_y) != 2) return usage();

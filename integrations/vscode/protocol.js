@@ -63,4 +63,10 @@ function webPath(file) {
   return /^[A-Za-z]:/.test(p) ? '/' + p[0].toLowerCase() + p.slice(2) : p;
 }
 
-module.exports = { byteOffset, charIndex, diff, sourceFiles, webPath };
+// webPath's inverse
+function fsPath(web) {
+  if (path.sep === '\\' && /^\/[a-z]\//.test(web)) return web[1] + ':' + web.slice(2).split('/').join('\\');
+  return web;
+}
+
+module.exports = { byteOffset, charIndex, diff, sourceFiles, webPath, fsPath };

@@ -86,6 +86,10 @@ typedef struct kuiedit_doc_options
     // failed). NULL: the host writes it (kuiedit_doc_source).
     int (*write)(void * userdata, const char * name, const char * text, size_t len);
     void * write_userdata;
+    // the file whose script runs (NULL: its own): a component's file edited
+    // while the page using it runs (read from its file each run: the
+    // document's text written before, by write)
+    const char * entry;
 } kuiedit_doc_options;
 
 // a document, parsed (its kuijs made, the script not run yet: the host can
@@ -105,6 +109,8 @@ KUIEDIT_EXPORT const kuijs_syntax * kuiedit_doc_syntax(const kuiedit_doc * doc);
 KUIEDIT_EXPORT const char * kuiedit_doc_error(const kuiedit_doc * doc);
 // the kuijs it runs in
 KUIEDIT_EXPORT kuijs * kuiedit_doc_js(const kuiedit_doc * doc);
+// the page it runs (NULL: itself)
+KUIEDIT_EXPORT const char * kuiedit_doc_entry(const kuiedit_doc * doc);
 // its text's revision: another each time it changes (an edit, an undo, a
 // change taken in)
 KUIEDIT_EXPORT uint64_t kuiedit_doc_revision(const kuiedit_doc * doc);
@@ -184,6 +190,12 @@ typedef struct kuiedit_prop
     kuiedit_value kind;
 } kuiedit_prop;
 
+// where the selected component call site's component is: its file (up to
+// cap bytes, 0-ended), the byte offset there of the element it makes, and
+// the selected repeat's instance (that element's owner, for selecting it
+// there; NULL: not wanted); 0: not a component, or not run
+KUIEDIT_EXPORT int kuiedit_component(const kuiedit_doc * doc, char * file, size_t cap, size_t * offset, unsigned * instance);
+
 // the selected element's attributes (its props, for a component's call
 // site; spreads left out): up to cap into out, all counted
 KUIEDIT_EXPORT size_t kuiedit_attributes(const kuiedit_doc * doc, kuiedit_prop * out, size_t cap);
@@ -242,6 +254,7 @@ KUIEDIT_EXPORT kuiedit_result kuiedit_redo(kuiedit_doc * doc);
 #ifndef KUIEDIT_IMPLEMENTATION_DONE
 #define KUIEDIT_IMPLEMENTATION_DONE
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -268,6 +281,7 @@ struct kuiedit_doc
     unsigned next_group;
     int (*write)(void * userdata, const char * name, const char * text, size_t len);
     void * write_userdata;
+    char * entry;
     // the editor's own edits' undo groups: done (in order), undone (undo's
     // stack), and every group undone (the engine's set: redo's, and those a
     // new edit left behind)
@@ -315,6 +329,7 @@ KUIEDIT_EXPORT kuiedit_result kuiedit_doc_init(kuiedit_doc ** const out, const k
     d->allocator = o->allocator != NULL ? o->allocator : &mems_system_allocator;
     d->selection.node = KUIJS_NO_NODE;
     d->name = kuiedit__strdup(o->name, strlen(o->name));
+    if (o->entry != NULL) d->entry = kuiedit__strdup(o->entry, strlen(o->entry));
     kuiedit_result r = d->name != NULL ? kuiedit_ok : kuiedit_alloc;
     d->pool = o->pool;
     if (r == kuiedit_ok && d->pool == NULL)
@@ -352,6 +367,7 @@ KUIEDIT_EXPORT void kuiedit_doc_deinit(kuiedit_doc * const d)
     free(d->source);
     free(d->error);
     free(d->name);
+    free(d->entry);
     free(d->done);
     free(d->redo);
     free(d->undone);
@@ -362,7 +378,9 @@ KUIEDIT_EXPORT kuiedit_result kuiedit_doc_run(kuiedit_doc * const d)
 {
     if (!d->parsed) return kuiedit_error;
     // (a script that doesn't run is the document's error, not the editor's)
-    const kuijs_result r = d->ran ? kuijs_reload_source(d->js, d->source) : kuijs_load_source(d->js, d->name, d->source);
+    // (its entry's script, from its file; else its own text)
+    const kuijs_result r = d->entry != NULL ? (d->ran ? kuijs_reload(d->js) : kuijs_load(d->js, d->entry))
+        : d->ran ? kuijs_reload_source(d->js, d->source) : kuijs_load_source(d->js, d->name, d->source);
     d->ran = 1;
     if (r == kuijs_ok) return kuiedit_ok;
     const char * const e = kuijs_last_error(d->js);
@@ -376,6 +394,7 @@ KUIEDIT_EXPORT const char * kuiedit_doc_source(const kuiedit_doc * const d) { re
 KUIEDIT_EXPORT const kuijs_syntax * kuiedit_doc_syntax(const kuiedit_doc * const d) { return d->parsed ? &d->syntax : NULL; }
 KUIEDIT_EXPORT const char * kuiedit_doc_error(const kuiedit_doc * const d) { return d->error; }
 KUIEDIT_EXPORT kuijs * kuiedit_doc_js(const kuiedit_doc * const d) { return d->js; }
+KUIEDIT_EXPORT const char * kuiedit_doc_entry(const kuiedit_doc * const d) { return d->entry; }
 KUIEDIT_EXPORT uint64_t kuiedit_doc_revision(const kuiedit_doc * const d) { return ropez_engine_head_rev(&d->engine); }
 
 KUIEDIT_EXPORT const char * kuiedit_doc_file(const kuiedit_doc * const d, const unsigned i)
@@ -582,9 +601,10 @@ static kuiedit_result kuiedit__changed(kuiedit_doc * const d, const ropez_rev ol
         }
         d->selection.node = best != KUIJS_NO_NODE ? best : node != KUIJS_NO_NODE ? node : kuiedit__node_at(d, at);
     }
+    // (written before it runs: an entry reads it from its file)
+    const int failed = write && d->write != NULL && d->write(d->write_userdata, d->name, d->source, d->source_len) != 0;
     if (d->parsed) kuiedit_doc_run(d);
-    if (write && d->write != NULL && d->write(d->write_userdata, d->name, d->source, d->source_len) != 0) return kuiedit_error;
-    return kuiedit_ok;
+    return failed ? kuiedit_error : kuiedit_ok;
 }
 
 // (bytes [start, end) of the source replaced by text)
@@ -1255,6 +1275,72 @@ KUIEDIT_EXPORT kuiedit_result kuiedit_move(kuiedit_doc * const d, const int dire
     free(ta);
     free(tb);
     return r;
+}
+
+/* ---- components ---- */
+
+KUIEDIT_EXPORT int kuiedit_component(const kuiedit_doc * const d, char * const file, const size_t cap, size_t * const offset, unsigned * const instance_out)
+{
+    const kuijs_node * const n = kuiedit__element(d);
+    const unsigned f = kuiedit__file(d);
+    if (n == NULL || n->kind != kuijs_node_element || f == KUIJS_NO_NODE || cap == 0) return 0;
+    // its instance: the selected repeat's, else the first
+    const size_t count = kuijs_sources_find(d->js, f, d->selection.node, NULL, 0);
+    kuijs_made * const made = (kuijs_made *)malloc((count + 1u) * sizeof(kuijs_made));
+    if (made == NULL) return 0;
+    kuijs_sources_find(d->js, f, d->selection.node, made, count);
+    unsigned instance = 0;
+    for (size_t i = 0; i < count; i++)
+    {
+        if (made[i].el != 0u) continue;
+        if (instance == 0u || (made[i].source.owner == d->selection.owner && made[i].source.index == d->selection.index)) instance = made[i].instance;
+    }
+    free(made);
+    if (instance == 0u) return 0;
+    // what its code made, the outermost: its parent not made by it
+    const size_t k = kuijs_owned(d->js, instance, NULL, 0);
+    kui_el * const els = (kui_el *)malloc((k + 1u) * sizeof(kui_el));
+    if (els == NULL) return 0;
+    kuijs_owned(d->js, instance, els, k);
+    kui_el root = 0u;
+    for (size_t i = 0; i < k && root == 0u; i++)
+    {
+        const kui_el parent = kui_parent(d->ui, els[i]);
+        int inside = 0;
+        for (size_t j = 0; j < k && !inside; j++) inside = els[j] == parent;
+        if (!inside) root = els[i];
+    }
+    free(els);
+    kuijs_source s;
+    if (root == 0u || !kuijs_source_of(d->js, root, &s)) return 0;
+    if (instance_out != NULL) *instance_out = instance;
+    const char * const name = kuijs_source_file(d->js, s.file);
+    if (name == NULL || strlen(name) >= cap) return 0;
+    memcpy(file, name, strlen(name) + 1u);
+    // (its node's start: here, or in its file parsed)
+    if (s.file == f)
+    {
+        *offset = d->syntax.nodes[s.node].start;
+        return 1;
+    }
+    FILE * const fp = fopen(name, "rb");
+    if (fp == NULL) return 0;
+    fseek(fp, 0, SEEK_END);
+    const long len = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    char * const text = len >= 0 ? (char *)malloc((size_t)len + 1u) : NULL;
+    const int read = text != NULL && fread(text, 1, (size_t)len, fp) == (size_t)len;
+    fclose(fp);
+    kuijs_syntax tree;
+    int found = 0;
+    if (read && kuijs_parse(text, (size_t)len, name, &tree, NULL) == kuijs_ok && s.node < tree.n)
+    {
+        *offset = tree.nodes[s.node].start;
+        found = 1;
+    }
+    if (read) kuijs_syntax_free(&tree);
+    free(text);
+    return found;
 }
 
 /* ---- inserting, wrapping, unwrapping ---- */

@@ -74,6 +74,20 @@ async function run() {
   assert.strictEqual(doc.getText(shown.selection), '<box');
   console.log('koivg: an edit and a selection from the canvas made in the code');
   await vscode.commands.executeCommand('workbench.action.files.revert');
+
+  // Edit component (as the webview posts it, from team.jsx's MemberCard):
+  // team-card.jsx in the code at its element, its canvas running team.jsx
+  const team = path.join(folder, 'team.jsx'), card = path.join(folder, 'team-card.jsx');
+  const cardText = require('fs').readFileSync(card, 'utf8');
+  const cardAt = Buffer.byteLength(cardText.slice(0, cardText.indexOf('<box style')));
+  await editor.received({ type: 'open', text: cardAt + '\t' + card + '\t' + team });
+  const cardEditor = await until('its editor', () => [...api.editors].find((e) => e.document.uri.fsPath === card));
+  await until('its run', () => cardEditor.state.rev !== null && cardEditor.state.ready, 60000);
+  assert.strictEqual(cardEditor.state.error, null);
+  const shownCard = vscode.window.visibleTextEditors.find((t) => t.document.uri.fsPath === card);
+  assert.ok(shownCard);
+  assert.strictEqual(shownCard.document.offsetAt(shownCard.selection.active), cardText.indexOf('<box style'));
+  console.log('koivg: Edit component: team-card.jsx open at its element, team.jsx running it');
 }
 
 module.exports = { run };
