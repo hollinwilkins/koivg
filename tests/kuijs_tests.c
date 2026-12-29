@@ -959,6 +959,113 @@ static void test_layout_editing(void)
     rmdir(dir);
 }
 
+// direct manipulation in a preview (the layout editor's): a drag from a
+// node moving it where it's dropped (after the last of its siblings); a
+// drag on the selection's resize handle (its width and height); driven by
+// kui's input over the preview's element
+static void test_layout_dragging(void)
+{
+    char dir[] = "/tmp/kuilayout-drag-XXXXXX";
+    TEST_ASSERT_NOT_NULL(mkdtemp(dir));
+    char file[256], app[4096];
+    snprintf(file, sizeof(file), "%s/row.kui.jsx", dir);
+    write_text(file,
+        "import { layout } from \"kui/layout\";\n"
+        "\n"
+        "export const Row = layout({\n"
+        "  render: () => (\n"
+        "    <box style={{ gap: 10, padding: 10 }}>\n"
+        "      <box id=\"a\" style={{ width: 50, height: 20 }} />\n"
+        "      <box id=\"b\" style={{ width: 50, height: 20 }} />\n"
+        "      <box id=\"c\" style={{ width: 50, height: 20 }} />\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n");
+    snprintf(app, sizeof(app),
+        "import { mount, useState, useRef } from 'kui';\n"
+        "import * as N from 'kui:native';\n"
+        "const doc = N.editOpen('%s');\n"
+        "globalThis.log = [];\n"
+        "function App() {\n"
+        "  const [picked, setPicked] = useState(0);\n"
+        "  const d = useRef(null);\n"
+        "  N.preview(0, doc, 'Row', picked);\n"
+        "  const drag = N.previewDrag(0);\n"
+        "  if (drag) {\n"
+        "    if (drag.phase === 'start') {\n"
+        "      const node = drag.handle ? picked : drag.node;\n"
+        "      d.current = { node, handle: drag.handle, box: N.previewBox(0, node) };\n"
+        "      log.push('start:' + drag.handle);\n"
+        "    } else if (drag.phase === 'end' && d.current) {\n"
+        "      const c = d.current;\n"
+        "      if (c.handle) N.editSetAttr(doc, c.node, 'style', '{ width: ' + Math.round(c.box.width + drag.x - drag.fromX) + ', height: ' + Math.round(c.box.height + drag.y - drag.fromY) + ' }');\n"
+        "      else { const drop = N.previewDrop(0, drag.x, drag.y, c.node, false); N.editMove(doc, c.node, drop.parent, drop.index); }\n"
+        "      d.current = null;\n"
+        "      log.push('end');\n"
+        "    }\n"
+        "  }\n"
+        "  const ids = N.editTree(doc, 'Row').children.map((n) => n.attrs[0][1]).join('');\n"
+        "  globalThis.select = (id) => setPicked(id);\n"
+        "  globalThis.tree = () => N.editTree(doc, 'Row');\n"
+        "  return <box><canvas id='pv' paint='kuilayout-preview' data='0' draggable style={{ width: 400, height: 300 }} /><text id='r'>{ids + '|' + log.join(',')}</text></box>;\n"
+        "}\n"
+        "mount(<App />);\n", file);
+    load(app);
+    frame(NULL);
+    // (its element, as its painter would have it: painted at its size)
+    kuijs__preview * const p = &js->previews[0];
+    p->el = kui_find(ui, "pv");
+    p->w = 400.0f, p->h = 300.0f;
+    frame(NULL);
+    frame(NULL);
+    float bx, by, bw, bh;
+    kui_paint_box(ui, p->el, &bx, &by, &bw, &bh);
+    // a drag from a (its middle: 10 + 25) to past c (230 + 10): a last
+    layz_input in = { .mouse = { bx + 35.0f, by + 20.0f } };
+    frame(&in);
+    in.buttons = layz_button_left;
+    frame(&in);
+    for (int i = 1; i <= 8; i++)
+    {
+        in.mouse.x = bx + 35.0f + 25.0f * (float)i;
+        frame(&in);
+    }
+    // (released: the drag's end seen a frame after the update that has it)
+    in.buttons = 0;
+    for (int i = 0; i < 3; i++) frame(&in);
+    TEST_ASSERT_EQUAL_STRING("\"b\"\"c\"\"a\"|start:false,end", text_of("r"));
+    // the first (b now) picked; a drag from its handle (its bottom right:
+    // 60, 30) 30 right and 10 down: 80 by 30
+    JSValue tree = JS_Eval(js->ctx, "tree().children[0].id", 21, "<test>", JS_EVAL_TYPE_GLOBAL);
+    int32_t b_id = 0;
+    JS_ToInt32(js->ctx, &b_id, tree);
+    JS_FreeValue(js->ctx, tree);
+    char call[64];
+    snprintf(call, sizeof(call), "select(%d)", b_id);
+    JS_FreeValue(js->ctx, JS_Eval(js->ctx, call, strlen(call), "<test>", JS_EVAL_TYPE_GLOBAL));
+    frame(NULL);
+    frame(NULL);
+    in = (layz_input){ .mouse = { bx + 60.0f, by + 30.0f } };
+    frame(&in);
+    in.buttons = layz_button_left;
+    frame(&in);
+    for (int i = 1; i <= 5; i++)
+    {
+        in.mouse.x = bx + 60.0f + 6.0f * (float)i, in.mouse.y = by + 30.0f + 2.0f * (float)i;
+        frame(&in);
+    }
+    in.buttons = 0;
+    for (int i = 0; i < 3; i++) frame(&in);
+    TEST_ASSERT_NOT_NULL(strstr(text_of("r"), "start:true,end"));
+    JSValue style = JS_Eval(js->ctx, "tree().children[0].attrs[1][1]", 30, "<test>", JS_EVAL_TYPE_GLOBAL);
+    const char * const s = JS_ToCString(js->ctx, style);
+    TEST_ASSERT_EQUAL_STRING("{ width: 80, height: 30 }", s);
+    JS_FreeCString(js->ctx, s);
+    JS_FreeValue(js->ctx, style);
+    unlink(file);
+    rmdir(dir);
+}
+
 static void test_textarea(void)
 {
     load(
@@ -1225,6 +1332,7 @@ int main(void)
     RUN_TEST(test_host_state);
     RUN_TEST(test_layouts);
     RUN_TEST(test_layout_editing);
+    RUN_TEST(test_layout_dragging);
     RUN_TEST(test_textarea);
     RUN_TEST(test_rich_text);
     RUN_TEST(test_canvas);

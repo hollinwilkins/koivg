@@ -3449,6 +3449,16 @@ typedef struct kuijs__preview
     // what its kui's rules came from (its document, component, its css's
     // edits): another, a kui made again (rules can't be taken out of one)
     kvg_u64 rules;
+    // a drag in it: going on, from where (its layout's space), on the
+    // selection's resize handle; where a drop would go (a line drawn; w or
+    // h 0: none)
+    int dragging, handle;
+    float drag_x, drag_y;
+    // (where it was last pressed: a drag begins there)
+    float last_x, last_y;
+    // its component's root (what's dropped outside all else goes into)
+    unsigned root;
+    float drop[4];
 } kuijs__preview;
 
 // (a preview's build: N.layout's env (its imports read beside it), the
@@ -3459,14 +3469,20 @@ typedef struct kuijs__preview_env
     kuijs__preview * p;
     const kuilayout_doc * doc;
     kuilayout_value hosts;
+    // the previewed component's root (another component's nodes, of this
+    // document or not, aren't its: their elements its use's)
+    unsigned root;
 } kuijs__preview_env;
 
 static void kuijs__preview_built(void * const userdata, const kuilayout_doc * const doc, const unsigned node, const kui_el el)
 {
     kuijs__preview_env * const e = (kuijs__preview_env *)userdata;
     kuijs__preview * const p = e->p;
-    // (an import's elements: none of this document's nodes)
+    // (an import's elements, or another component's: none of its nodes)
     if (doc != e->doc) return;
+    unsigned top = node;
+    while (kuilayout_node_of(doc, top)->parent != KUILAYOUT_NONE) top = kuilayout_node_of(doc, top)->parent;
+    if (top != e->root) return;
     if (p->built_n == p->built_cap)
     {
         const size_t cap = p->built_cap > 0u ? p->built_cap * 2u : 64u;
@@ -3514,7 +3530,195 @@ static void kuijs__preview_paint(kui * const ui, const kui_el el, const float wi
         (void)kvg_draw_rect(x0 - t, y1, x1 - x0 + 2.0f * t, t);
         (void)kvg_draw_rect(x0 - t, y0, t, y1 - y0);
         (void)kvg_draw_rect(x1, y0, t, y1 - y0);
+        // (its resize handle: its bottom right corner)
+        (void)kvg_draw_rect(x1 - 4.0f, y1 - 4.0f, 8.0f, 8.0f);
     }
+    if (p->drop[2] > 0.0f || p->drop[3] > 0.0f)
+    {
+        (void)kvg_set_fill_color((kvg_color){ .c = { 0.96f, 0.45f, 0.10f, 1.0f } });
+        (void)kvg_draw_rect(vx + k * p->drop[0], vy + k * p->drop[1], k * p->drop[2] > 2.0f ? k * p->drop[2] : 2.0f, k * p->drop[3] > 2.0f ? k * p->drop[3] : 2.0f);
+    }
+}
+
+// (a point in a preview's layout space: the app's pointer, through its
+// element's box and its view)
+static int kuijs__preview_point(kuijs * const js, kuijs__preview * const p, float * const x, float * const y)
+{
+    layz_point at;
+    if (p->el == 0u || !kui_pointer(js->ui, &at)) return 0;
+    float bx, by, bw, bh, vx, vy, k;
+    kui_paint_box(js->ui, p->el, &bx, &by, &bw, &bh);
+    kui_view(p->ui, &vx, &vy, &k);
+    *x = (at.x - bx - vx) / k, *y = (at.y - by - vy) / k;
+    return 1;
+}
+
+// (the node an element's built from, or the nearest above it's; 0: none)
+static unsigned kuijs__preview_node(const kuijs__preview * const p, kui_el el)
+{
+    for (; el != 0u; el = kui_parent(p->ui, el))
+        for (size_t i = 0; i < p->built_n; i++) if (p->built[i].el == el) return p->built[i].node;
+    return 0u;
+}
+
+// (a node's first element's box in its layout's space; 0: none built)
+static int kuijs__preview_box(const kuijs__preview * const p, const unsigned node, layz_bounds * const b)
+{
+    for (size_t i = 0; i < p->built_n; i++)
+        if (p->built[i].node == node)
+        {
+            *b = kui_bounds(p->ui, p->built[i].el);
+            return 1;
+        }
+    return 0;
+}
+
+// N.previewDrag(id): its drag this update: null, or { phase: "start",
+// "move" or "end", x, y (its layout's space, now), fromX, fromY, node (the
+// node under where it began), handle (begun on the selection's resize
+// handle) }
+static JSValue kuijs__n_preview_drag(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kuijs * const js = kuijs__of(ctx);
+    int32_t id = -1;
+    JS_ToInt32(ctx, &id, KUIJS__ARG(0));
+    kuijs__preview * const p = kuijs__preview_of(js, id);
+    if (p == NULL || p->ui == NULL || p->el == 0u) return JS_NULL;
+    const kvg_bool dragged = kui_dragged(js->ui, p->el, NULL);
+    float x = 0.0f, y = 0.0f;
+    if (!kuijs__preview_point(js, p, &x, &y)) return JS_NULL;
+    const char * phase = NULL;
+    if (dragged && !p->dragging)
+    {
+        // (begun where it was pressed)
+        float vx, vy, k;
+        kui_view(p->ui, &vx, &vy, &k);
+        p->dragging = 1;
+        p->drag_x = p->last_x, p->drag_y = p->last_y;
+        layz_bounds b;
+        p->handle = p->selected != 0u && kuijs__preview_box(p, p->selected, &b) &&
+            p->drag_x >= b.max.x - 8.0f / k && p->drag_x <= b.max.x + 8.0f / k && p->drag_y >= b.max.y - 8.0f / k && p->drag_y <= b.max.y + 8.0f / k;
+        phase = "start";
+    }
+    else if (dragged) phase = "move";
+    else if (p->dragging)
+    {
+        p->dragging = 0;
+        p->drop[2] = p->drop[3] = 0.0f;
+        phase = "end";
+    }
+    // (where it was pressed: a drag's start)
+    if (!dragged && (kui_happened(js->ui, p->el) & (1u << layz_event_press)) != 0u) p->last_x = x, p->last_y = y;
+    if (phase == NULL) return JS_NULL;
+    JSValue o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "phase", JS_NewString(ctx, phase));
+    JS_SetPropertyStr(ctx, o, "x", JS_NewFloat64(ctx, x));
+    JS_SetPropertyStr(ctx, o, "y", JS_NewFloat64(ctx, y));
+    JS_SetPropertyStr(ctx, o, "fromX", JS_NewFloat64(ctx, p->drag_x));
+    JS_SetPropertyStr(ctx, o, "fromY", JS_NewFloat64(ctx, p->drag_y));
+    JS_SetPropertyStr(ctx, o, "node", JS_NewUint32(ctx, kuijs__preview_node(p, kui_hit(p->ui, p->drag_x, p->drag_y))));
+    JS_SetPropertyStr(ctx, o, "handle", JS_NewBool(ctx, p->handle));
+    return o;
+}
+
+// N.previewBox(id, node): its box ({ x, y, width, height }, its layout's
+// space; null: not built)
+static JSValue kuijs__n_preview_box(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kuijs * const js = kuijs__of(ctx);
+    int32_t id = -1;
+    JS_ToInt32(ctx, &id, KUIJS__ARG(0));
+    kuijs__preview * const p = kuijs__preview_of(js, id);
+    layz_bounds b;
+    if (p == NULL || p->ui == NULL || !kuijs__preview_box(p, kuijs__edit_u32(ctx, KUIJS__ARG(1)), &b)) return JS_NULL;
+    JSValue o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "x", JS_NewFloat64(ctx, b.min.x));
+    JS_SetPropertyStr(ctx, o, "y", JS_NewFloat64(ctx, b.min.y));
+    JS_SetPropertyStr(ctx, o, "width", JS_NewFloat64(ctx, b.max.x - b.min.x));
+    JS_SetPropertyStr(ctx, o, "height", JS_NewFloat64(ctx, b.max.y - b.min.y));
+    return o;
+}
+
+// N.previewDrop(id, x, y, dragged, show): where dragged would go dropped
+// at x, y ({ parent, index }; null: nowhere): into the element under it
+// that holds others (between its children by the point along how they're
+// laid out), else beside the one under it; never into dragged itself. show:
+// its line drawn there
+static JSValue kuijs__n_preview_drop(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kuijs * const js = kuijs__of(ctx);
+    int32_t id = -1;
+    JS_ToInt32(ctx, &id, KUIJS__ARG(0));
+    kuijs__preview * const p = kuijs__preview_of(js, id);
+    double fx = 0.0, fy = 0.0;
+    JS_ToFloat64(ctx, &fx, KUIJS__ARG(1));
+    JS_ToFloat64(ctx, &fy, KUIJS__ARG(2));
+    const unsigned dragged = kuijs__edit_u32(ctx, KUIJS__ARG(3));
+    const int show = JS_ToBool(ctx, KUIJS__ARG(4));
+    if (p == NULL || p->ui == NULL || p->doc < 0 || (size_t)p->doc >= js->layouts_n) return JS_NULL;
+    const kuilayout_doc * const doc = js->layouts[p->doc].doc;
+    const float x = (float)fx, y = (float)fy;
+    // (the node under it, out of dragged and what's inside it)
+    unsigned node = kuijs__preview_node(p, kui_hit(p->ui, x, y));
+    if (node == 0u) node = p->root;
+    for (unsigned a = node; a != KUILAYOUT_NONE; a = kuilayout_node_of(doc, a)->parent) if (a == dragged) node = kuilayout_node_of(doc, dragged)->parent;
+    const kuilayout_node * n = kuilayout_node_of(doc, node);
+    if (n == NULL || n->kind != kuilayout_element) return JS_NULL;
+    // (into it when it's a kui element that holds others; else beside it)
+    unsigned parent = node, index = n->children_n;
+    const int holder = !(n->tag[0] >= 'A' && n->tag[0] <= 'Z') && strcmp(n->tag, "text") != 0 && strcmp(n->tag, "button") != 0;
+    if (!holder)
+    {
+        parent = n->parent;
+        if (parent == KUILAYOUT_NONE) return JS_NULL;
+    }
+    const kuilayout_node * const pn = kuilayout_node_of(doc, parent);
+    // (its children's boxes: laid out across (x) or down (y), by their spread)
+    float lo = 1e30f, hi = -1e30f, lo_y = 1e30f, hi_y = -1e30f;
+    for (unsigned i = 0; i < pn->children_n; i++)
+    {
+        layz_bounds b;
+        if (pn->children[i] == dragged || !kuijs__preview_box(p, pn->children[i], &b)) continue;
+        lo = b.min.x < lo ? b.min.x : lo, hi = b.min.x > hi ? b.min.x : hi;
+        lo_y = b.min.y < lo_y ? b.min.y : lo_y, hi_y = b.min.y > hi_y ? b.min.y : hi_y;
+    }
+    const int across = hi - lo > hi_y - lo_y;
+    index = 0;
+    layz_bounds line = { { 0, 0 }, { 0, 0 } };
+    int any = 0;
+    for (unsigned i = 0; i < pn->children_n; i++)
+    {
+        layz_bounds b;
+        if (pn->children[i] == dragged) continue;
+        if (!kuijs__preview_box(p, pn->children[i], &b)) { index++; continue; }
+        const float mid = across ? 0.5f * (b.min.x + b.max.x) : 0.5f * (b.min.y + b.max.y);
+        if ((across ? x : y) < mid)
+        {
+            line = across ? (layz_bounds){ { b.min.x - 1.0f, b.min.y }, { b.min.x + 1.0f, b.max.y } }
+                          : (layz_bounds){ { b.min.x, b.min.y - 1.0f }, { b.max.x, b.min.y + 1.0f } };
+            any = 1;
+            break;
+        }
+        line = across ? (layz_bounds){ { b.max.x - 1.0f, b.min.y }, { b.max.x + 1.0f, b.max.y } }
+                      : (layz_bounds){ { b.min.x, b.max.y - 1.0f }, { b.max.x, b.max.y + 1.0f } };
+        any = 1;
+        index++;
+    }
+    if (!any)
+    {
+        layz_bounds b;
+        if (kuijs__preview_box(p, parent, &b)) line = (layz_bounds){ { b.min.x, b.min.y }, { b.max.x, b.min.y + 2.0f } };
+    }
+    // (its index among them all, dragged too: as kuilayout_move's is without it)
+    if (show) p->drop[0] = line.min.x, p->drop[1] = line.min.y, p->drop[2] = line.max.x - line.min.x, p->drop[3] = line.max.y - line.min.y;
+    if (kui_draw_hash(p->ui) != 0u && p->el != 0u) kui_repaint(js->ui, p->el);
+    JSValue o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "parent", JS_NewUint32(ctx, parent));
+    JS_SetPropertyStr(ctx, o, "index", JS_NewUint32(ctx, index));
+    return o;
 }
 
 // (a preview's host: a field's value from its hosts' object, by path)
@@ -3570,9 +3774,11 @@ static JSValue kuijs__n_preview(JSContext * ctx, JSValueConst self, int argc, JS
         return JS_ThrowOutOfMemory(ctx);
     }
     p->doc = at;
+    p->root = c >= 0 ? doc->components[c]->root : KUILAYOUT_NONE;
     p->selected = kuijs__edit_u32(ctx, KUIJS__ARG(3));
     p->built_n = 0;
-    kuijs__preview_env e = { .base = { .ctx = ctx, .env = JS_UNDEFINED, .js = js, .doc = doc }, .p = p, .doc = doc };
+    kuijs__preview_env e = { .base = { .ctx = ctx, .env = JS_UNDEFINED, .js = js, .doc = doc }, .p = p, .doc = doc,
+        .root = c >= 0 ? doc->components[c]->root : KUILAYOUT_NONE };
     const kuilayout_env env = { .userdata = &e, .host = kuijs__preview_host, .import = kuijs__layout_import, .built = kuijs__preview_built };
     kuilayout_value samples;
     memset(&samples, 0, sizeof(samples));
@@ -3688,6 +3894,9 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("editWriteFile", 2, kuijs__n_edit_write_file),
     JS_CFUNC_DEF("preview", 6, kuijs__n_preview),
     JS_CFUNC_DEF("previewClicked", 1, kuijs__n_preview_clicked),
+    JS_CFUNC_DEF("previewDrag", 1, kuijs__n_preview_drag),
+    JS_CFUNC_DEF("previewBox", 2, kuijs__n_preview_box),
+    JS_CFUNC_DEF("previewDrop", 5, kuijs__n_preview_drop),
 };
 
 static int kuijs__native_init(JSContext * ctx, JSModuleDef * m)

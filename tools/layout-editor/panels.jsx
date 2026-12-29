@@ -113,6 +113,11 @@ export function Inspector({ doc, node, path, steps, can, onBind, setError, error
           </Field>
         ))
         : null}
+      {node.kind === "element" && path.length > 1 ? (
+        <Field label="anchors (in an anchor parent: pin, or stretch)">
+          <Anchors node={node} set={set} />
+        </Field>
+      ) : null}
       {node.kind === "element" ? (
         <Field label="new attribute (name: value)">
           <Edit id={"new:" + node.id} value="" steps={steps} placeholder="gap: 8"
@@ -134,6 +139,40 @@ export function Inspector({ doc, node, path, steps, can, onBind, setError, error
             onSet={(expr) => attempt(setError, () => N.editSetText(doc, node.id, expr))} />
         </Field>
       ) : null}
+    </box>
+  );
+}
+
+// a node's style with members set ({ width: "120" }: their expressions; a
+// member "" taken out): its new style's expression
+export function styleWith(node, set) {
+  const style = node.attrs.find((a) => a[0] === "style");
+  const members = style && style[2] === "object" ? style[4].map((m) => [m[0], m[1]]) : [];
+  for (const k of Object.keys(set)) {
+    const at = members.findIndex((m) => m[0] === k);
+    if (set[k] === "") { if (at >= 0) members.splice(at, 1); }
+    else if (at >= 0) members[at][1] = set[k];
+    else members.push([k, set[k]]);
+  }
+  return membersExpr(members);
+}
+
+// anchor presets (in an anchor parent): pinned to one of its nine points
+// (its anchors and pivot there), or stretched over it
+const PINS = [[0, 0], [0.5, 0], [1, 0], [0, 0.5], [0.5, 0.5], [1, 0.5], [0, 1], [0.5, 1], [1, 1]];
+
+function Anchors({ node, set }) {
+  const pin = (x, y) => set("style", styleWith(node, { anchorMin: JSON.stringify(x + " " + y), anchorMax: JSON.stringify(x + " " + y),
+    pivot: JSON.stringify(x + " " + y), offsetMax: "" }));
+  return (
+    <box class="pins">
+      {[0, 1, 2].map((r) => (
+        <box key={r} class="row">
+          {PINS.slice(r * 3, r * 3 + 3).map(([x, y]) => <button key={x + "," + y} class="tool pin" onClick={() => pin(x, y)}>{"+"}</button>)}
+        </box>
+      ))}
+      <button class="tool small" onClick={() => set("style", styleWith(node, { anchorMin: "\"0 0\"", anchorMax: "\"1 1\"", pivot: "\"0.5 0.5\"",
+        offsetMin: "\"0 0\"", offsetMax: "\"0 0\"" }))}>stretch</button>
     </box>
   );
 }

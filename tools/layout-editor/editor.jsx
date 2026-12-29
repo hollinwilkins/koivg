@@ -7,9 +7,9 @@
 // component's props, events, slots, variants, hosts, breakpoints, css),
 // Data (its hosts' fields and samples: name.host.json); undo, redo, save.
 //   kuiapp tools/layout-editor/editor.jsx      (editor.json: the file)
-import { mount, useState, useData, addRules } from "kui";
+import { mount, useState, useRef, useData, addRules } from "kui";
 import * as N from "kui:native";
-import { Inspector, Interface, Data, attempt } from "./panels.jsx";
+import { Inspector, Interface, Data, attempt, styleWith } from "./panels.jsx";
 
 addRules(`
 :root { background: #f4f5f8; color: #1d2330; font-family: "Open Sans"; font-size: 13px; }
@@ -53,6 +53,8 @@ addRules(`
 .tool.small { padding: 1px 6px; font-size: 11px; }
 .variants { flex-direction: column; gap: 6px; width: grow; }
 .strip { gap: 12px; flex-wrap: wrap; }
+.pins { flex-direction: column; gap: 2px; }
+.tool.pin { width: 22px; height: 18px; padding: 0; justify-content: center; font-size: 10px; }
 `);
 
 const SIZES = [[640, 360], [360, 560]];
@@ -88,14 +90,16 @@ function Layer({ node, depth, picked, onPick }) {
   );
 }
 
-function Preview({ id, doc, component, size, picked, props, hosts, title, onPick }) {
+function Preview({ id, doc, component, size, picked, props, hosts, title, onPick, onDrag }) {
   N.preview(id, doc, component, picked || 0, props, hosts);
   const hit = N.previewClicked(id);
   if (hit !== 0 && hit !== picked) onPick(hit);
+  const drag = N.previewDrag(id);
+  if (drag !== null) onDrag(id, drag);
   return (
     <box class="frame">
       <text class="label">{title}</text>
-      <canvas class="canvas" paint="kuilayout-preview" data={String(id)} style={{ width: size[0], height: size[1] }} />
+      <canvas class="canvas" paint="kuilayout-preview" data={String(id)} draggable style={{ width: size[0], height: size[1] }} />
     </box>
   );
 }
@@ -183,6 +187,37 @@ function Editor() {
     if (at >= 0 && at < parent.children.length) N.editMove(doc, picked, parent.id, at);
   });
   const variants = variantsOf(N.editPartValue(doc, c, "variants"), propTypes, samples);
+  // a drag in a preview: on the selection's handle, its size (its style's
+  // width and height); else the node under where it began moved where it's
+  // dropped (into the element under the pointer, or beside it; a line shows
+  // where)
+  const dragging = useRef(null);
+  const onDrag = (id, drag) => attempt(setError, () => {
+    if (drag.phase === "start") {
+      const moved = drag.handle ? picked : drag.node || picked;
+      dragging.current = { node: moved, handle: drag.handle, box: N.previewBox(id, moved) };
+      if (moved && moved !== picked) setPicked(moved);
+      return;
+    }
+    const d = dragging.current;
+    if (d === null || !d.node) return;
+    if (drag.phase === "move") {
+      if (!d.handle) N.previewDrop(id, drag.x, drag.y, d.node, true);
+      return;
+    }
+    dragging.current = null;
+    const found = pathTo(tree, d.node);
+    const target = found ? found[found.length - 1] : null;
+    if (!target || target.kind !== "element") return;
+    if (d.handle && d.box) {
+      const w = Math.max(0, Math.round(d.box.width + drag.x - drag.fromX)), h = Math.max(0, Math.round(d.box.height + drag.y - drag.fromY));
+      N.editSetAttr(doc, d.node, "style", styleWith(target, { width: String(w), height: String(h) }));
+      return;
+    }
+    if (Math.abs(drag.x - drag.fromX) + Math.abs(drag.y - drag.fromY) < 4) return;
+    const drop = N.previewDrop(id, drag.x, drag.y, d.node, false);
+    if (drop && drop.parent !== d.node) N.editMove(doc, d.node, drop.parent, drop.index);
+  });
   return (
     <box class="editor">
       <box class="toolbar">
@@ -219,7 +254,7 @@ function Editor() {
         <box class="previews">
           {[SIZES[0]].map((size) => (
             <Preview key={0} id={0} doc={doc} component={component} size={size} picked={picked} props={samples} hosts={hostValues}
-              title={size[0] + " x " + size[1]} onPick={setPicked} />
+              title={size[0] + " x " + size[1]} onPick={setPicked} onDrag={onDrag} />
           ))}
           {variants.length > 0 ? (
             <box class="variants">
@@ -227,13 +262,13 @@ function Editor() {
               <box class="strip">
                 {variants.slice(0, 24).map((v, i) => (
                   <Preview key={v.title} id={2 + i} doc={doc} component={component} size={SMALL} picked={picked} props={v.props} hosts={hostValues}
-                    title={v.title} onPick={setPicked} />
+                    title={v.title} onPick={setPicked} onDrag={onDrag} />
                 ))}
               </box>
             </box>
           ) : null}
           <Preview key={1} id={1} doc={doc} component={component} size={SIZES[1]} picked={picked} props={samples} hosts={hostValues}
-            title={SIZES[1][0] + " x " + SIZES[1][1]} onPick={setPicked} />
+            title={SIZES[1][0] + " x " + SIZES[1][1]} onPick={setPicked} onDrag={onDrag} />
         </box>
         <box class="side right">
           <box class="tabs">
