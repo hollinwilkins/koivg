@@ -3,3 +3,4 @@ scripts/**
 node_modules/**
 .gitignore
 *.vsix
+CMakeLists.txt

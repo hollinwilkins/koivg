@@ -8,16 +8,20 @@ another app opens in it in a few milliseconds.
 ## Install
 
 ```sh
-cd integrations/vscode
-npm run package        # media built, then koivg-preview-0.1.0.vsix
-code --install-extension koivg-preview-0.1.0.vsix
+cmake --preset wasm
+cmake --build build-wasm --target koivg-preview-vsix   # koivg-preview-0.1.0.vsix here
+code --install-extension integrations/vscode/koivg-preview-0.1.0.vsix
 ```
+
+`npm run package` (in `integrations/vscode`) does the same. The wasm build
+(`cmake --build build-wasm`) copies kuiapp into `media/` as it's built
+(`koivg-preview-media`); packaging needs `npx` (vsce).
 
 ## Try it from the source
 
 ```sh
 cd integrations/vscode
-npm run build-media     # kuiapp's wasm build (build-wasm) into media/
+npm run build-media     # cmake's koivg-preview-media: kuiapp's wasm build into media/
 code --extensionDevelopmentPath="$PWD" ../../examples/apps
 ```
 

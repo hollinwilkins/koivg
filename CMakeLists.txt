@@ -85,6 +85,12 @@ if (KOIVG_INCLUDE_ALL_EXAMPLES)
   add_subdirectory("examples/kuiapp")
 endif()
 
+# the VS Code preview (integrations/vscode): kuiapp's wasm build its webview's
+option(KOIVG_VSCODE "Build the VS Code preview's media (wasm builds; koivg-preview-vsix packages it)" ON)
+if (KOIVG_VSCODE AND KOIVG_INCLUDE_ALL_EXAMPLES AND EMSCRIPTEN)
+  add_subdirectory("integrations/vscode")
+endif()
+
 # Lumen Swarm, a twin-stick shooter (examples/neon), in a window or a page
 if (KOIVG_INCLUDE_ALL_EXAMPLES)
   add_subdirectory("examples/neon")
