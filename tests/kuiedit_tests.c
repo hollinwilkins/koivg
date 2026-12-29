@@ -767,6 +767,83 @@ static void test_conditions(void)
     kui_deinit(u);
 }
 
+static void has_text(kuiedit_doc * const d, const char * const text)
+{
+    TEST_ASSERT_NOT_NULL_MESSAGE(strstr(kuiedit_doc_source(d), text), kuiedit_doc_source(d));
+}
+
+// dragging: in a row past its last, before one by its left half, into an
+// empty box (opened up), where it is (nothing), never into itself
+static void test_drag(void)
+{
+    kui * u;
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_init(&u, NULL));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(u, "box { flex-direction: column; } text { width: 60px; height: 20px; }"));
+    static const char src[] =
+        "import { mount } from 'kui';\n"
+        "function App() {\n"
+        "  return (\n"
+        "    <box id='root'>\n"
+        "      <box id='row' style={{ flexDirection: \"row\" }}>\n"
+        "        <text id='a'>a</text>\n"
+        "        <text id='b'>b</text>\n"
+        "        <text id='c'>c</text>\n"
+        "      </box>\n"
+        "      <box id='other' style={{ height: 40, width: 200 }}/>\n"
+        "    </box>\n"
+        "  );\n"
+        "}\n"
+        "mount(<App />);\n";
+    kuiedit_doc * d;
+    const kuiedit_doc_options o = { .name = "drag.jsx", .text = src, .len = strlen(src), .ui = u };
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_init(&d, &o));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kuiedit_ok, kuiedit_doc_run(d), kuiedit_doc_error(d));
+    step(d, u);
+    layz_bounds c = kui_bounds(u, kui_find(u, "c"));
+    // a past c: the row's end
+    select_text(d, "<text id='a'");
+    kuiedit_drop drop;
+    TEST_ASSERT_TRUE(kuiedit_drop_at(d, c.max.x - 2, (c.min.y + c.max.y) / 2, &drop));
+    TEST_ASSERT_EQUAL_INT(0, strncmp(src + d->syntax.nodes[drop.parent].start, "<box id='row'", 13));
+    TEST_ASSERT_EQUAL_UINT32(KUIJS_NO_NODE, drop.before);
+    TEST_ASSERT_TRUE(drop.line.min.x >= c.max.x - 0.5f);
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_move_to(d, &drop));
+    has_text(d, "        <text id='b'>b</text>\n        <text id='c'>c</text>\n        <text id='a'>a</text>\n      </box>");
+    selected_is(d, "<text id='a'");
+    step(d, u);
+    // a back before c, by c's left half
+    c = kui_bounds(u, kui_find(u, "c"));
+    TEST_ASSERT_TRUE(kuiedit_drop_at(d, c.min.x + 2, (c.min.y + c.max.y) / 2, &drop));
+    TEST_ASSERT_EQUAL_INT(0, strncmp(kuiedit_doc_source(d) + d->syntax.nodes[drop.before].start, "<text id='c'", 12));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_move_to(d, &drop));
+    has_text(d, "        <text id='b'>b</text>\n        <text id='a'>a</text>\n        <text id='c'>c</text>\n");
+    step(d, u);
+    // where it is: nothing
+    const layz_bounds a = kui_bounds(u, kui_find(u, "a"));
+    TEST_ASSERT_TRUE(kuiedit_drop_at(d, a.min.x + 2, (a.min.y + a.max.y) / 2, &drop));
+    const uint64_t rev = kuiedit_doc_revision(d);
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_move_to(d, &drop));
+    TEST_ASSERT_EQUAL_UINT64(rev, kuiedit_doc_revision(d));
+    // into the empty box: opened up, a step in
+    const layz_bounds other = kui_bounds(u, kui_find(u, "other"));
+    TEST_ASSERT_TRUE(kuiedit_drop_at(d, (other.min.x + other.max.x) / 2, (other.min.y + other.max.y) / 2, &drop));
+    TEST_ASSERT_EQUAL_INT(0, strncmp(kuiedit_doc_source(d) + d->syntax.nodes[drop.parent].start, "<box id='other'", 15));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_move_to(d, &drop));
+    has_text(d, "        <text id='b'>b</text>\n        <text id='c'>c</text>\n      </box>\n      <box id='other' style={{ height: 40, width: 200 }}>\n        <text id='a'>a</text>\n      </box>\n");
+    step(d, u);
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(u, "a"));
+    // the row: not into itself (its children are inside it)
+    select_text(d, "<box id='row'");
+    const layz_bounds b = kui_bounds(u, kui_find(u, "b"));
+    TEST_ASSERT_TRUE(kuiedit_drop_at(d, b.min.x + 2, (b.min.y + b.max.y) / 2, &drop));
+    TEST_ASSERT_EQUAL_INT(0, strncmp(kuiedit_doc_source(d) + d->syntax.nodes[drop.parent].start, "<box id='root'", 14));
+    // undone: as it was
+    while (kuiedit_can_undo(d)) TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_undo(d));
+    TEST_ASSERT_EQUAL_STRING(src, kuiedit_doc_source(d));
+    kuiedit_doc_deinit(d);
+    kui_deinit(u);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -783,5 +860,6 @@ int main(void)
     RUN_TEST(test_insert_wrap_unwrap);
     RUN_TEST(test_selection_kept);
     RUN_TEST(test_conditions);
+    RUN_TEST(test_drag);
     return UNITY_END();
 }

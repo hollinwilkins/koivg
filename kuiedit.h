@@ -22,6 +22,13 @@ WHAT DOES THIS LIBRARY DO?
     It's a library: the host gives it a kui for the canvas (and draws it),
     and places the parts it wants. The document model needs no UI.
 
+    Edits are splices on the file: attributes, style properties and text set;
+    elements inserted, wrapped, unwrapped, removed, moved and dragged (each
+    indented as its neighbours, the rest of the file as written), undone and
+    done again. A component's call site leads to its own file, edited while
+    the page using it runs (an entry). Conditions in JSX can be forced either
+    way in the editor's run, to design what they show.
+
     The file stays the source of truth, and other editors can change it: a
     host watching the files (kuiedit_doc_file lists them) gives the
     document's new text to kuiedit_doc_set_text (one edit in its history;
@@ -264,6 +271,29 @@ KUIEDIT_EXPORT size_t kuiedit_conditions(const kuiedit_doc * doc, kuiedit_condit
 // its condition's there
 KUIEDIT_EXPORT kuiedit_result kuiedit_force_condition(kuiedit_doc * doc, unsigned node, int value);
 
+/* ---- dragging ---- */
+
+// where a drag of the selection would drop it: into an element of the file
+// (parent), before one of its children (before; KUIJS_NO_NODE: at its end),
+// and a line to show it at
+typedef struct kuiedit_drop
+{
+    unsigned parent;
+    unsigned before;
+    layz_bounds line;
+    // the parent's place on the canvas (its repeat under the pointer)
+    layz_bounds into;
+} kuiedit_drop;
+
+// the drop for a point on the canvas: into the nearest element of the file
+// there that holds others (not a text's own, nor the selection or inside
+// it), between its children by the pointer along their axis (a row's or a
+// column's, as they're laid out); 0: none (the selection not a JSX child)
+KUIEDIT_EXPORT int kuiedit_drop_at(const kuiedit_doc * doc, float x, float y, kuiedit_drop * drop);
+// the selection moved there (out of its place, with its line where it's
+// alone on it; in, indented as its new neighbours), selected
+KUIEDIT_EXPORT kuiedit_result kuiedit_move_to(kuiedit_doc * doc, const kuiedit_drop * drop);
+
 // the editor's own edits undone and done again (edits taken in from outside
 // are the other editor's to undo)
 KUIEDIT_EXPORT int kuiedit_can_undo(const kuiedit_doc * doc);
@@ -277,6 +307,7 @@ KUIEDIT_EXPORT kuiedit_result kuiedit_redo(kuiedit_doc * doc);
 #ifndef KUIEDIT_IMPLEMENTATION_DONE
 #define KUIEDIT_IMPLEMENTATION_DONE
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1510,12 +1541,12 @@ static void kuiedit__indented(kuiedit__str * const b, const char * const text, c
     }
 }
 
-KUIEDIT_EXPORT kuiedit_result kuiedit_insert(kuiedit_doc * const d, const char * const jsx, const int where)
+// (jsx put before, inside or after n: the splice (its text in b) and where
+// it starts after)
+static void kuiedit__insertion(const kuiedit_doc * const d, const kuijs_node * const n, const int where, const char * const jsx, const size_t jsx_n,
+    kuiedit__str * const out, kuiedit__splice * const out_sp, size_t * const out_at)
 {
-    const kuijs_node * const n = where == kuiedit_inside ? kuiedit__element(d) : kuiedit__child(d);
-    if (n == NULL || jsx == NULL || jsx[0] == '\0') return kuiedit_error;
     const char * const s = d->source;
-    const size_t jsx_n = strlen(jsx);
     kuiedit__str b = { 0 };
     size_t ls, in, at, select_at;
     kuiedit__splice sp;
@@ -1594,6 +1625,17 @@ KUIEDIT_EXPORT kuiedit_result kuiedit_insert(kuiedit_doc * const d, const char *
         }
         free(child.s);
     }
+    *out = b, *out_sp = sp, *out_at = select_at;
+}
+
+KUIEDIT_EXPORT kuiedit_result kuiedit_insert(kuiedit_doc * const d, const char * const jsx, const int where)
+{
+    const kuijs_node * const n = where == kuiedit_inside ? kuiedit__element(d) : kuiedit__child(d);
+    if (n == NULL || jsx == NULL || jsx[0] == '\0') return kuiedit_error;
+    kuiedit__str b;
+    kuiedit__splice sp;
+    size_t select_at;
+    kuiedit__insertion(d, n, where, jsx, strlen(jsx), &b, &sp, &select_at);
     if (b.failed) return free(b.s), kuiedit_alloc;
     sp.text = b.s, sp.len = b.n;
     const kuiedit_result r = kuiedit__edit(d, &sp, 1, kuiedit__at, select_at);
@@ -1679,6 +1721,164 @@ KUIEDIT_EXPORT kuiedit_result kuiedit_unwrap(kuiedit_doc * const d)
     const kuiedit__splice sp = { from, to, b.s != NULL ? b.s : "", b.n };
     const int any = first < b.n;
     const kuiedit_result r = kuiedit__edit(d, &sp, 1, any ? kuiedit__at : kuiedit__none, from + first);
+    free(b.s);
+    return r;
+}
+
+/* ---- dragging ---- */
+
+// (tags that hold text, not other elements: a drop goes to their parent)
+static int kuiedit__holds_text(const char * const name, const size_t n)
+{
+    static const char * const tags[] = { "text", "button", "input", "textarea", "option", "select", "span", "b", "strong", "i", "em", "u", "s" };
+    for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) if (strlen(tags[i]) == n && strncmp(tags[i], name, n) == 0) return 1;
+    return 0;
+}
+
+// (a node inside another, or it)
+static int kuiedit__within(const kuiedit_doc * const d, unsigned node, const unsigned in)
+{
+    for (; node != KUIJS_NO_NODE; node = d->syntax.nodes[node].parent) if (node == in) return 1;
+    return 0;
+}
+
+// (the direct JSX child of parent holding node: an element or expression)
+static unsigned kuiedit__child_of(const kuiedit_doc * const d, unsigned node, const unsigned parent)
+{
+    while (node != KUIJS_NO_NODE && d->syntax.nodes[node].parent != parent) node = d->syntax.nodes[node].parent;
+    return node;
+}
+
+KUIEDIT_EXPORT int kuiedit_drop_at(const kuiedit_doc * const d, const float x, const float y, kuiedit_drop * const drop)
+{
+    const kuijs_node * const sel = kuiedit__child(d);
+    const unsigned file = kuiedit__file(d);
+    if (sel == NULL || file == KUIJS_NO_NODE) return 0;
+    const unsigned dragged = d->selection.node;
+    // the container: out from what's under the pointer, to an element of the
+    // file that holds others and isn't the dragged one's
+    kui_el box = 0u;
+    kuijs_source bs;
+    for (kui_el el = kui_hit(d->ui, x, y); el != 0u; el = kui_parent(d->ui, el))
+    {
+        kuijs_source s;
+        if (!kuijs_source_of(d->js, el, &s) || s.file != file || s.node >= d->syntax.n) continue;
+        const kuijs_node * const n = &d->syntax.nodes[s.node];
+        if (n->kind != kuijs_node_element || kuiedit__within(d, s.node, dragged)) continue;
+        if (kuiedit__holds_text(d->source + n->name_start, n->name_end - n->name_start)) continue;
+        // (a component's call site: its children are its own business)
+        if (d->source[n->name_start] >= 'A' && d->source[n->name_start] <= 'Z') continue;
+        box = el, bs = s;
+        break;
+    }
+    if (box == 0u) return 0;
+    const layz_bounds into = kui_bounds(d->ui, box);
+    // its children on the canvas, and their axis: a row where the first two
+    // sit side by side
+    kui_el kids[256];
+    unsigned owners[256];
+    size_t n = 0;
+    for (kui_el c = kui_first_child(d->ui, box); c != 0u; c = kui_next_sibling(d->ui, c))
+    {
+        // (kui's children of box, in order, with a source in this file)
+        kuijs_source s;
+        if (n < 256 && kuijs_source_of(d->js, c, &s) && s.file == file && s.node < d->syntax.n)
+        {
+            const unsigned owner = kuiedit__child_of(d, s.node, bs.node);
+            if (owner != KUIJS_NO_NODE) kids[n] = c, owners[n++] = owner;
+        }
+    }
+    int row = 0;
+    if (n >= 2)
+    {
+        const layz_bounds a = kui_bounds(d->ui, kids[0]), b = kui_bounds(d->ui, kids[1]);
+        row = fabsf((a.min.x + a.max.x) - (b.min.x + b.max.x)) > fabsf((a.min.y + a.max.y) - (b.min.y + b.max.y));
+    }
+    // before the first whose middle is past the pointer
+    drop->parent = bs.node;
+    drop->before = KUIJS_NO_NODE;
+    drop->into = into;
+    size_t i = 0;
+    for (; i < n; i++)
+    {
+        const layz_bounds b = kui_bounds(d->ui, kids[i]);
+        if ((row ? x < (b.min.x + b.max.x) / 2 : y < (b.min.y + b.max.y) / 2)) break;
+    }
+    // (the line: at that child's leading edge, or past the last, or inside
+    // an empty one's top)
+    const float w = 2.0f;
+    if (i < n)
+    {
+        drop->before = owners[i];
+        const layz_bounds b = kui_bounds(d->ui, kids[i]);
+        drop->line = row ? (layz_bounds){ { b.min.x - w, b.min.y }, { b.min.x, b.max.y } } : (layz_bounds){ { b.min.x, b.min.y - w }, { b.max.x, b.min.y } };
+    }
+    else if (n > 0)
+    {
+        const layz_bounds b = kui_bounds(d->ui, kids[n - 1]);
+        drop->line = row ? (layz_bounds){ { b.max.x, b.min.y }, { b.max.x + w, b.max.y } } : (layz_bounds){ { b.min.x, b.max.y }, { b.max.x, b.max.y + w } };
+    }
+    else drop->line = (layz_bounds){ { into.min.x + 4.0f, into.min.y + 4.0f }, { into.max.x - 4.0f, into.min.y + 4.0f + w } };
+    return 1;
+}
+
+KUIEDIT_EXPORT kuiedit_result kuiedit_move_to(kuiedit_doc * const d, const kuiedit_drop * const drop)
+{
+    const kuijs_node * const n = kuiedit__child(d);
+    if (n == NULL || drop == NULL || drop->parent >= d->syntax.n) return kuiedit_error;
+    const unsigned node = d->selection.node;
+    if (kuiedit__within(d, drop->parent, node)) return kuiedit_error;
+    // (where it is: before itself or the sibling after it, or at the end
+    // when it's last: nothing to do)
+    if (drop->parent == n->parent)
+    {
+        unsigned next = n->next;
+        while (next != KUIJS_NO_NODE && d->syntax.nodes[next].kind == kuijs_node_text && kuiedit__blank(d, &d->syntax.nodes[next])) next = d->syntax.nodes[next].next;
+        if (drop->before == node || drop->before == next) return kuiedit_ok;
+    }
+    const char * const s = d->source;
+    // its text, its later lines less its indent
+    size_t ls, in;
+    const int alone = kuiedit__alone(d, n->start, n->end, &ls, &in);
+    kuiedit__str text = { 0 };
+    for (size_t i = n->start; i < n->end; i++)
+    {
+        kuiedit__put(&text, s + i, 1);
+        if (s[i] == '\n' && alone)
+        {
+            size_t k = 0;
+            while (k < in && i + 1u + k < n->end && (s[i + 1u + k] == ' ' || s[i + 1u + k] == '\t')) k++;
+            i += k;
+        }
+    }
+    // out: with its line, where it's alone on it
+    size_t rs = n->start, re = n->end;
+    {
+        size_t le = re;
+        while (le < d->source_len && (s[le] == ' ' || s[le] == '\t' || s[le] == '\r')) le++;
+        if (alone && le < d->source_len && s[le] == '\n') rs = ls, re = le + 1u;
+    }
+    // in: before its new sibling, or inside its new parent at its end
+    kuiedit__str b;
+    kuiedit__splice in_sp;
+    size_t at;
+    const kuijs_node * const anchor = &d->syntax.nodes[drop->before != KUIJS_NO_NODE ? drop->before : drop->parent];
+    kuiedit__insertion(d, anchor, drop->before != KUIJS_NO_NODE ? kuiedit_before : kuiedit_inside, text.s, text.n, &b, &in_sp, &at);
+    free(text.s);
+    if (b.failed || text.failed) return free(b.s), kuiedit_alloc;
+    in_sp.text = b.s, in_sp.len = b.n;
+    // (the two splices in order; where it starts after, less what's removed
+    // before it)
+    if (in_sp.start >= rs && in_sp.start < re) in_sp.start = in_sp.end = re;
+    const kuiedit__splice out_sp = { rs, re, "", 0 };
+    kuiedit__splice sp[2];
+    if (in_sp.end <= rs) sp[0] = in_sp, sp[1] = out_sp;
+    else
+    {
+        sp[0] = out_sp, sp[1] = in_sp;
+        at -= re - rs;
+    }
+    const kuiedit_result r = kuiedit__edit(d, sp, 2, kuiedit__at, at);
     free(b.s);
     return r;
 }

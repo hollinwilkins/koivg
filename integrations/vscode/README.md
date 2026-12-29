@@ -31,6 +31,16 @@ menu, or the command palette.
 - **The inspector** shows the selection's text, attributes (a component's
   props) and style. Change a value and press Enter; an empty value removes
   it; the empty row at the bottom adds one. A value that's code stays code.
+- **Insert and wrap**: put JSX before, inside or after the selection (it's
+  indented like its neighbours), wrap the selection in a new element, or
+  unwrap it.
+- **Drag** the selection to move it among its siblings or into another
+  element. Where it will go shows as you drag.
+- **Edit component**: on a component's call site (`<Card .../>`), open the
+  component's own file at its element, with the page still running it.
+- **Conditions**: `{cond && <X/>}` and `{cond ? <X/> : <Y/>}` can be forced
+  to Show or Hide in the editor (the file isn't changed), so you can design
+  what they show when they're off.
 - **Keys**, with no field focused: Delete removes, Alt+Up and Alt+Down move
   among siblings, Cmd/Ctrl+Z undoes the canvas's edits (Shift redoes), and
   Escape selects nothing. Double-click goes to the text.

@@ -293,7 +293,9 @@ static int kuiapp_host_cursor(void) { return -1; }
 // the editor's edits are written to the file). A click selects what made it
 // (its place printed: file:line:col-line:col); keys, with no field focused:
 // Delete removes, Alt+Up and Down move, Cmd (or Ctrl)+Z undoes and with
-// Shift redoes, Escape selects nothing; a double click goes to its text.
+// Shift redoes, Escape selects nothing; a double click goes to its text;
+// dragging it moves it (among its siblings, or into another element: where
+// it'll go shown as it's dragged).
 
 #define EDITOR_ROWS 64
 
@@ -342,6 +344,10 @@ typedef struct editor
     // the last press (a double click)
     double press_at;
     layz_point press;
+    // dragging the selection: held since a press on the canvas, moved past
+    // a few points, and where it would drop
+    int held, dragging, drop_ok;
+    kuiedit_drop drop;
     // (--host) posting to the page, and the revision last told it
     int host;
     uint64_t told_rev;
@@ -938,10 +944,25 @@ static void editor_frame(editor * const e, const layz_input * const in, const la
     else if (e->back != 0u && kui_clicked(e->ui, e->back)) editor_back(e);
     editor_keys(e, in);
 
-    // a click on the canvas: what made it (twice: its text to edit)
+    // a drag of the selection: where it would drop, shown; let go, moved
     const layz_bounds c = e->canvas_at;
+    if (e->held)
+    {
+        if ((in->buttons & 1u) == 0u)
+        {
+            if (e->dragging && e->drop_ok) editor_report(kuiedit_move_to(e->doc, &e->drop));
+            e->held = e->dragging = e->drop_ok = 0;
+        }
+        else
+        {
+            if (!e->dragging && fabsf(in->mouse.x - e->press.x) + fabsf(in->mouse.y - e->press.y) > 4.0f) e->dragging = 1;
+            if (e->dragging) e->drop_ok = kuiedit_drop_at(e->doc, in->mouse.x - c.min.x, in->mouse.y - c.min.y, &e->drop);
+        }
+    }
+    // a click on the canvas: what made it (twice: its text to edit)
     if (press != NULL && press->x >= c.min.x && press->x < c.max.x && press->y >= c.min.y && press->y < c.max.y)
     {
+        e->held = (in->buttons & 1u) != 0u, e->dragging = e->drop_ok = 0;
         const double now = glfwGetTime();
         const int twice = now - e->press_at < 0.4 && fabsf(press->x - e->press.x) < 4.0f && fabsf(press->y - e->press.y) < 4.0f;
         e->press_at = now, e->press = *press;
@@ -984,6 +1005,14 @@ static void editor_draw(editor * const e)
     for (size_t i = n < 64 ? n : 64; i-- > 0;)
     {
         outline(b[i], i == 0 ? 2.0f : 1.0f, i == 0 ? (kvg_color){ .c = { 0.05f, 0.4f, 1.0f, 1.0f } } : (kvg_color){ .c = { 0.45f, 0.65f, 1.0f, 0.8f } });
+    }
+    // a drag's drop: where it goes in, and the line it goes at
+    if (e->dragging && e->drop_ok)
+    {
+        outline(e->drop.into, 1.5f, (kvg_color){ .c = { 0.1f, 0.65f, 0.35f, 1.0f } });
+        const layz_bounds l = e->drop.line;
+        kvg_set_fill_color((kvg_color){ .c = { 0.05f, 0.4f, 1.0f, 1.0f } });
+        kvg_draw_rect(l.min.x - 1.0f, l.min.y - 1.0f, l.max.x - l.min.x + 2.0f, l.max.y - l.min.y + 2.0f);
     }
     kvg_pop_clip();
     kvg_pop_scope();
