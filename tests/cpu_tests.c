@@ -1619,6 +1619,62 @@ static void text_scene(const kvg_u32 frame)
     free(text_buffer);
 }
 
+// pixel fonts on scripz's pixel grid: MxPlus's strikes and 5by7 in pixel
+// mode at 1x to 3x, and under a 2x transform
+static void pixel_text_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    const char * const files[2] = { "fonts/mxplus-ibm-bios/MxPlus_IBM_BIOS.ttf", "fonts/5by7/5by7.ttf" };
+    const char * const families[2] = { "MxPlus IBM BIOS", "5by7" };
+    // (once an api: the second frame draws from the cached bitmaps)
+    static kvg_api * added[8];
+    kvg_bool seen = kvg_false;
+    for (int i = 0; i < 8; i++) seen |= added[i] == kvg_get_api();
+    for (int i = 0; i < 8 && !seen; i++)
+    {
+        if (added[i] == KVG_NULL) { added[i] = kvg_get_api(); break; }
+    }
+    for (int f = 0; f < 2 && !seen; f++)
+    {
+        kvg_size len;
+        void * const ttf = read_asset(files[f], &len);
+        ok(kvg_add_font(ttf, len));
+        free(ttf);
+    }
+    scripz_size required = 0;
+    scripz_text * text = KVG_NULL;
+    TEST_ASSERT_EQUAL(scripz_alloc, scripz_text_init(&text, 64 * 1024, 0, KVG_NULL, &required));
+    void * const text_buffer = malloc(required);
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_init(&text, 64 * 1024, required, text_buffer, &required));
+    scripz_api * const sz = kvg_get_text_builder();
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_pixel_grid(sz, scripz_true));
+    for (int k = 1; k <= 3; k++)
+    {
+        for (int f = 0; f < 2; f++)
+        {
+            TEST_ASSERT_EQUAL(scripz_ok, scripz_push_scope(sz));
+            TEST_ASSERT_EQUAL(scripz_ok, scripz_set_family(sz, families[f]));
+            TEST_ASSERT_EQUAL(scripz_ok, scripz_set_size(sz, (f == 0 ? 8.0f : 10.0f) * (float)k));
+            TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, "Pixel fonts, AVA 1x2x3x! "));
+            TEST_ASSERT_EQUAL(scripz_ok, scripz_pop_scope(sz));
+        }
+        TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, "\n"));
+    }
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_end(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_flow(text, 500.0f));
+    fill_color(0.1f, 0.1f, 0.2f, 1);
+    ok(kvg_draw_rect(0, 0, 512, 512));
+    fill_color(1, 0.9f, 0.3f, 1);
+    ok(kvg_draw_text(text, 6.0f, 4.0f, kvg_anchor_top_left, scripz_align_left));
+    ok(kvg_push_scope());
+    ok(kvg_translate(3.0f, 300.0f));
+    ok(kvg_scale(2.0f, 2.0f));
+    ok(kvg_draw_text(text, 0.0f, 0.0f, kvg_anchor_top_left, scripz_align_center));
+    ok(kvg_pop_scope());
+    free(text_buffer);
+}
+
 // filtered layers: a blur, a drop shadow over color filters, nested
 static void filters_scene(const kvg_u32 frame)
 {
@@ -2365,6 +2421,7 @@ static void compare_with_gpu(void (* const scene)(kvg_u32), const kvg_u32 frames
 void test_cpu_targets(void) { compare_with_gpu(targets_scene, 1u, 0.02); }
 void test_cpu_caches(void) { compare_with_gpu(cache_scene, 3u, 0.02); }
 void test_cpu_text(void) { compare_with_gpu(text_scene, 1u, 0.05); }
+void test_cpu_pixel_text(void) { compare_with_gpu(pixel_text_scene, 2u, 0.001); }
 void test_cpu_filters(void) { compare_with_gpu(filters_scene, 1u, 0.02); }
 void test_cpu_filter_effects(void) { compare_with_gpu(effects_scene, 1u, 0.02); }
 void test_cpu_textures(void) { compare_with_gpu(textures_scene, 1u, 0.02); }
@@ -3532,6 +3589,7 @@ int main(void)
     RUN_TEST(test_cpu_color_glyph_scenes);
     RUN_TEST(test_cpu_color_scenes_maintained);
     RUN_TEST(test_cpu_text);
+    RUN_TEST(test_cpu_pixel_text);
     RUN_TEST(test_cpu_filters);
     RUN_TEST(test_cpu_filter_effects);
     RUN_TEST(test_cpu_textures);

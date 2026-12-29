@@ -3460,6 +3460,10 @@ typedef struct kvg__glyph_entry
 
 // a color glyph's bitmap, as a cache state's kind (its id a color cache slot's)
 #define KVG__CACHE_COLOR 16u
+// a bitmap glyph's coverage at its native size (a strike's, or pixel
+// mode's), as a cache state's kind (its id a mask cache slot's; x and y its
+// bearings in its pixels, y up)
+#define KVG__CACHE_BITMAP 17u
 
 // a color glyph's scene: in the color scenes' buffer at offset, size bytes,
 // last drawn at epoch
@@ -17722,7 +17726,7 @@ static kvg_bool kvg__api_cache_valid(
 
 static void kvg__api_cache_free(kvg_api * const api, kvg_cache_state * const state)
 {
-    if (state->kind == kvg_cache_mask) kvg__mask_cache_free(api, state->id);
+    if (state->kind == kvg_cache_mask || state->kind == KVG__CACHE_BITMAP) kvg__mask_cache_free(api, state->id);
     if (state->kind == KVG__CACHE_COLOR) kvg__color_cache_free(api, state->id);
     *state = (kvg_cache_state){0};
 }
@@ -17987,6 +17991,15 @@ typedef struct kvg__text_font
         kvg_transform transform;
         kvg_transform brush_transform;
     } winds;
+    // its segment's glyphs as bitmaps (kvg__text_bitmaps_prepare): a
+    // strike's (strike its index), or its outlines in pixel mode (strike -1,
+    // on a grid of unit font units), each of their pixels k text pixels
+    struct
+    {
+        kvg_bool ok;
+        kvg_i32 strike;
+        kvg_u32 unit, k;
+    } bitmaps;
 } kvg__text_font;
 
 // a glyph's key from its font's: key (seed and glyph_id 0) sealed, or its
@@ -18730,6 +18743,130 @@ static kvg_bool kvg__text_wind_fast(
     return kvg_true;
 }
 
+// A segment's glyphs as bitmaps when its font has a strike (not a color
+// one) its size is a whole multiple of, or its run is on scripz's pixel
+// grid with a native size (its outlines in pixel mode at scripz's unit)
+static void kvg__text_bitmaps_prepare(kvg__text_font * const font, const scripz_display_segment * const segment)
+{
+    font->bitmaps.ok = kvg_false;
+    const float em = (float)font->otf->units_per_em;
+    const float size = segment->scale * em;
+    if (!(size > 0.0f) || !(em > 0.0f)) return;
+    const float whole = floorf(size + 0.5f);
+    if (hwotf_strike_count(font->otf) > 0u && fabsf(size - whole) < 0.01f)
+    {
+        hwotf_u32 k = 0;
+        const hwotf_i32 s = hwotf_find_strike(font->otf, (hwotf_u32)whole, &k);
+        hwotf_strike strike;
+        if (s >= 0 && hwotf_get_strike(font->otf, (hwotf_u32)s, &strike) == hwotf_ok && strike.kind != hwotf_strike_color && k > 0u)
+        {
+            font->bitmaps.ok = kvg_true, font->bitmaps.strike = s, font->bitmaps.unit = 0u, font->bitmaps.k = k;
+            return;
+        }
+    }
+    if ((segment->flags & scripz_run_flag_pixel_grid) != 0u && segment->pixel_scale > 0u)
+    {
+        // (scripz's native size: its em over its unit)
+        const float unit = floorf((float)segment->pixel_scale / segment->scale + 0.5f);
+        if (unit >= 1.0f && unit <= em)
+        {
+            font->bitmaps.ok = kvg_true, font->bitmaps.strike = -1, font->bitmaps.unit = (kvg_u32)unit, font->bitmaps.k = segment->pixel_scale;
+        }
+    }
+}
+
+// A bitmap glyph at pen (x, y): its coverage at its native size in the mask
+// atlas (made once, kept while it's drawn), drawn with the fill brush, each
+// of its pixels k text pixels, sampled nearest, its corner on a whole target
+// pixel where the transform's upright
+static kvg_result kvg__text_bitmap_glyph(kvg_api * const api, kvg__text_font * const font, const kvg_u32 glyph_id, const float x, const float y)
+{
+    const kvg__scope * const scope = kvg__api_get_current_scope();
+    if (scope->fill == kvg_fill_none) return kvg_ok;
+    const kvg__glyph_key key = kvg__glyph_key_seal((kvg__glyph_key){
+        .glyph_id = glyph_id, .font_id = font->font_id, .instance = { font->instance[0], font->instance[1] },
+        .style = KVG__CACHE_BITMAP, .strike = font->bitmaps.strike >= 0 ? (float)font->bitmaps.strike : -(float)font->bitmaps.unit,
+    });
+    kvg_cache_state * const state = kvg__glyph_cache(api, key);
+    if (state == KVG_NULL) return kvg_alloc;
+    struct kvg__mask_cache_entry * entry = state->kind == KVG__CACHE_BITMAP ? kvg__mask_cache_get(api, state->id) : KVG_NULL;
+    if (state->kind != KVG__CACHE_BITMAP || (state->id != KVG__CACHE_EMPTY && entry == KVG_NULL))
+    {
+        kvg__api_cache_free(api, state);
+        // its coverage, 8 bits a pixel
+        hwotf_glyph_bitmap bitmap = {0};
+        const kvg_u8 * coverage = KVG_NULL;
+        if (font->bitmaps.strike >= 0)
+        {
+            const hwotf_result got = hwotf_get_glyph_bitmap(font->otf, (hwotf_u32)font->bitmaps.strike, glyph_id, &bitmap);
+            if (got == hwotf_ok && bitmap.width > 0u && bitmap.height > 0u)
+            {
+                const kvg_size n = (kvg_size)bitmap.width * bitmap.height;
+                kvg_u8 * const pixels = (kvg_u8 *)mems_allocator_alloc(&api->frame_allocator, 1u, n);
+                if (pixels == KVG_NULL) return kvg_alloc;
+                if (hwotf_unpack_glyph_bitmap(font->otf, (hwotf_u32)font->bitmaps.strike, glyph_id, pixels, n, KVG_NULL) != hwotf_ok) return kvg_error;
+                coverage = pixels;
+            }
+            else if (got != hwotf_ok && got != hwotf_unsupported) return kvg_error;
+        }
+        else
+        {
+            hwotf_size need = 0;
+            hwotf_u8 * pixels = KVG_NULL;
+            hwotf_result r = hwotf_rasterize_pixels(font->otf, font->coords, glyph_id, font->bitmaps.unit, 1u, 0u, KVG_NULL, &need, &bitmap, &pixels);
+            for (int tries = 0; r == hwotf_alloc && tries < 3; tries++)
+            {
+                void * const buffer = mems_allocator_alloc(&api->frame_allocator, 16u, need);
+                if (buffer == KVG_NULL) return kvg_alloc;
+                r = hwotf_rasterize_pixels(font->otf, font->coords, glyph_id, font->bitmaps.unit, 1u, need, buffer, &need, &bitmap, &pixels);
+            }
+            if (r != hwotf_ok) return r == hwotf_alloc ? kvg_alloc : kvg_error;
+            if (bitmap.width > 0u && bitmap.height > 0u) coverage = pixels;
+        }
+        if (coverage == KVG_NULL)
+        {
+            // nothing to draw, known
+            *state = (kvg_cache_state){ .kind = KVG__CACHE_BITMAP, .id = KVG__CACHE_EMPTY };
+            return kvg_ok;
+        }
+        kvg_u32 mask;
+        if (kvg__mask_atlas_allocate(api, bitmap.width, bitmap.height, &mask) != kvg_ok) return kvg_alloc;
+        kvg_u64 slot = kvg__mask_cache_add(api, mask);
+        if (slot == KVG__CACHE_EMPTY)
+        {
+            kvg__mask_cache_maintain(api, KVG__CACHE_EVICT_EPOCHS);
+            slot = kvg__mask_cache_add(api, mask);
+        }
+        if (slot == KVG__CACHE_EMPTY)
+        {
+            kvg__atlas_free(&api->masks, mask);
+            return kvg_alloc;
+        }
+        const kvg_result uploaded = kvg_upload_mask(mask, coverage);
+        if (uploaded != kvg_ok)
+        {
+            kvg__mask_cache_free(api, slot);
+            return uploaded;
+        }
+        *state = (kvg_cache_state){ .kind = KVG__CACHE_BITMAP, .id = slot, .x = (float)bitmap.bearing_x, .y = (float)bitmap.bearing_y };
+        entry = kvg__mask_cache_get(api, slot);
+    }
+    if (state->id == KVG__CACHE_EMPTY) return kvg_ok;
+    entry->epoch = api->epoch;
+    const float k = (float)font->bitmaps.k;
+    float ox = x + state->x * k, oy = y - state->y * k;
+    // (upright: its corner on a whole target pixel)
+    kvg_transform to_target = scope->transform;
+    kvg__api_to_target(api, &to_target);
+    if (kvg__transform_bitmap_allowed(&to_target) && !kvg__api_projected(api))
+    {
+        ox = (floorf(to_target.c[0] * ox + to_target.c[4] + 0.5f) - to_target.c[4]) / to_target.c[0];
+        oy = (floorf(to_target.c[3] * oy + to_target.c[5] + 0.5f) - to_target.c[5]) / to_target.c[3];
+    }
+    const kvg_transform texels = { { k, 0.0f, 0.0f, k, ox, oy } };
+    return kvg_draw_mask(&(kvg_mask){ .transform = &texels, .mask_id = entry->mask_id, .quality = kvg_quality_low });
+}
+
 static kvg_result kvg__text_glyph(
     kvg_api * const api,
     kvg__text_font * const font,
@@ -18738,6 +18875,8 @@ static kvg_result kvg__text_glyph(
     const float x, const float y
 )
 {
+    // a bitmap font's (or a pixel font's on its grid)
+    if (font->bitmaps.ok) return kvg__text_bitmap_glyph(api, font, glyph_id, x, y);
     // its fill mask resolved (not a color glyph): straight from it
     if (font->masks.ok && (font->otf->colr.length == 0u || !hwotf_glyph_has_color(font->otf, glyph_id)))
     {
@@ -18957,6 +19096,7 @@ KVG_EXPORT kvg_result kvg_draw_text(
                 kvg__text_part_scope(kvg__api_get_current_scope(), kvg__text_style_brushes(api, segment.tag), 0u);
                 kvg__text_masks_prepare(api, &font, segment.scale);
                 kvg__text_winds_prepare(api, &font);
+                kvg__text_bitmaps_prepare(&font, &segment);
                 break;
             case scripz_display_kind_glyph:
             {

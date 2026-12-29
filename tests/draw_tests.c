@@ -3742,6 +3742,141 @@ void test_text(void)
     TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
 }
 
+// Pixel fonts: MxPlus (its strikes) and 5by7 (outlines in pixel mode) on
+// scripz's pixel grid at 1x to 4x, and under a 2x transform, pixel for
+// pixel: each glyph pixel a k-by-k block of its fill, nothing else touched
+// (the expected image from the fonts' own bitmaps, at scripz's pens)
+static void pixel_text_case(const char * family, const float size, const float zoom, const int ox, const int oy)
+{
+    scripz_size required = 0;
+    scripz_text * text = KVG_NULL;
+    TEST_ASSERT_EQUAL(scripz_alloc, scripz_text_init(&text, 64 * 1024, 0, KVG_NULL, &required));
+    void * const text_buffer = malloc(required);
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_init(&text, 64 * 1024, required, text_buffer, &required));
+    scripz_api * const sz = kvg_get_text_builder();
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_family(sz, family));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_size(sz, size));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_pixel_grid(sz, scripz_true));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, "Ag!{8"));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_end(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_flow(text, 0.0f));
+
+    // expected: each glyph's native pixels (MxPlus's 8 ppem strike, 5by7's
+    // pixel mode) at its pen, k by k, times the zoom
+    float * const expected = calloc((size_t)target_w * target_h, sizeof(float));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_display_iter_begin(api->display_iter, text, scripz_align_left));
+    scripz_display d;
+    hwotf_font * otf = KVG_NULL;
+    scripz_u32 k = 0, font_id = 0;
+    int glyphs = 0;
+    static hwotf_u8 buffer[1 << 20];
+    while (scripz_display_iter_next(api->display_iter, &d))
+    {
+        if (d.kind == scripz_display_kind_segment)
+        {
+            TEST_ASSERT_EQUAL(scripz_ok, scripz_fonts_get_font_otf(api->fonts, d.data.segment.font_id, &otf));
+            k = d.data.segment.pixel_scale, font_id = d.data.segment.font_id;
+            TEST_ASSERT_TRUE(k > 0);
+        }
+        if (d.kind != scripz_display_kind_glyph) continue;
+        hwotf_glyph_bitmap b;
+        hwotf_u8 px[64 * 64];
+        const hwotf_u8 * pixels = px;
+        if (hwotf_strike_count(otf) > 0)
+        {
+            if (hwotf_get_glyph_bitmap(otf, 0, d.data.glyph.id, &b) != hwotf_ok) continue;
+            TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(otf, 0, d.data.glyph.id, px, sizeof(px), KVG_NULL));
+        }
+        else
+        {
+            hwotf_u8 * out;
+            hwotf_size need;
+            TEST_ASSERT_EQUAL(hwotf_ok, hwotf_rasterize_pixels(otf, KVG_NULL, d.data.glyph.id, 100, 1, sizeof(buffer), buffer, &need, &b, &out));
+            pixels = out;
+        }
+        const float pen_x = (float)ox + d.data.glyph.x + d.data.glyph.offset_x, pen_y = (float)oy + d.data.glyph.y + d.data.glyph.offset_y;
+        for (int j = 0; j < b.height; j++)
+        {
+            for (int i = 0; i < b.width; i++)
+            {
+                if (pixels[j * b.width + i] < 128) continue;
+                const float x0 = (pen_x + (float)((b.bearing_x + i) * (int)k)) * zoom, y0 = (pen_y + (float)((j - b.bearing_y) * (int)k)) * zoom;
+                const int side = (int)((float)k * zoom);
+                for (int y = 0; y < side; y++)
+                {
+                    for (int x = 0; x < side; x++)
+                    {
+                        const int tx = (int)x0 + x, ty = (int)y0 + y;
+                        TEST_ASSERT_TRUE(tx >= 0 && ty >= 0 && tx < target_w && ty < target_h);
+                        expected[(size_t)ty * target_w + tx] = 1.0f;
+                    }
+                }
+            }
+        }
+        glyphs++;
+    }
+    TEST_ASSERT_TRUE(glyphs >= 4);
+
+    no_stroke();
+    fill_with(rgba(1.0f, 1.0f, 1.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_scale(zoom, zoom));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_text(text, (float)ox, (float)oy, kvg_anchor_top_left, scripz_align_left));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    // (drawn as bitmaps: their entries cached)
+    kvg__glyph_cache_map_iter iter;
+    kvg__glyph_cache_map_entry_ptr e;
+    kvg__glyph_cache_map_iter_init(&iter, &api->glyphs);
+    kvg_u32 bitmaps = 0;
+    while (kvg__glyph_cache_map_iter_next(&iter, &e)) bitmaps += e.value->state.kind == KVG__CACHE_BITMAP && e.key->font_id == font_id;
+    TEST_ASSERT_TRUE(bitmaps >= 4u);
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
+    float * const got = read_target();
+    kvg_u32 off = 0;
+    for (int y = 0; y < target_h; y++)
+    {
+        for (int x = 0; x < target_w; x++)
+        {
+            const float * const p = &got[((size_t)y * target_w + x) * 4];
+            const float e = expected[(size_t)y * target_w + x];
+            if (fabsf(p[3] - e) > 0.01f || fabsf(p[0] - e) > 0.01f)
+            {
+                if (off < 6) printf("%s %s %g x%g: pixel %d, %d is %g (expected %g)\n", backend_name, family, size, zoom, x, y, p[3], e);
+                off++;
+            }
+        }
+    }
+    char message[160];
+    snprintf(message, sizeof(message), "%s: %s at %g, x%g: %u pixels off", backend_name, family, size, zoom, off);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, off, message);
+    free(got);
+    free(expected);
+    free(text_buffer);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+void test_pixel_text(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    const char * const files[2] = { "fonts/mxplus-ibm-bios/MxPlus_IBM_BIOS.ttf", "fonts/5by7/5by7.ttf" };
+    for (int f = 0; f < 2; f++)
+    {
+        kvg_size len;
+        void * const ttf = read_asset(files[f], &len);
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_add_font(ttf, len));
+        free(ttf);
+    }
+    for (int k = 1; k <= 4; k++)
+    {
+        pixel_text_case("MxPlus IBM BIOS", 8.0f * (float)k, 1.0f, 3, 5);
+        pixel_text_case("5by7", 10.0f * (float)k + 3.0f, 1.0f, 7, 2);
+    }
+    pixel_text_case("MxPlus IBM BIOS", 16.0f, 2.0f, 4, 3);
+    pixel_text_case("5by7", 10.0f, 3.0f, 2, 1);
+}
+
 // every glyph entry resolved now has its mask: live, where it says
 static void check_resolved_entries(void)
 {
@@ -4422,6 +4557,7 @@ static void run_coarse_tests(void)
     RUN_TEST(test_coarse_bins);
     RUN_TEST(test_perspective);
     RUN_TEST(test_wind_runs);
+    RUN_TEST(test_pixel_text);
 }
 
 int main(void)
@@ -4495,6 +4631,7 @@ int main(void)
         RUN_TEST(test_text);
         RUN_TEST(test_text_resolved_masks);
         RUN_TEST(test_text_glyph_fallbacks);
+        RUN_TEST(test_pixel_text);
         RUN_TEST(test_coarse_textures);
         RUN_TEST(test_end_frame_coarse_reruns);
         RUN_TEST(test_analytic_takes_no_alphas);
