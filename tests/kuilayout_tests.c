@@ -519,6 +519,60 @@ static void test_edits_out_of_memory(void)
     kuilayout_value_free(doc, &slots);
 }
 
+// a document as plain JSX: function components (props, events as on...
+// props, children for slots), hosts by useHost, variants as classes,
+// repeats as maps, conditions as ternaries, conversions as JS, handlers as
+// functions (an event by name on a use forwarding what it's raised with),
+// a layout import as its export's, breakpoints noted
+static void test_export(void)
+{
+    parse(
+        "import { layout, props, events, slots, variants, hosts, breakpoints } from \"kui/layout\";\n"
+        "import { Badge } from \"./badge.kui.jsx\";\n"
+        "\n"
+        "export const Card = layout({\n"
+        "  props: props({ title: \"string\", items: \"list<string>\", size: \"enum<small|large>\" }),\n"
+        "  events: events({ pick: [\"number\"] }),\n"
+        "  slots: slots([\"footer\"]),\n"
+        "  variants: variants({ size: \"size\" }),\n"
+        "  hosts: hosts([\"player\"]),\n"
+        "  breakpoints: breakpoints({ narrow: \"width < 300\" }),\n"
+        "  css: `.card { gap: 4px; }`,\n"
+        "  render: ({ title, items, size }) => (\n"
+        "    <box class=\"card\">\n"
+        "      <text>{format(player.hp, \"{0:0.0} HP\")}</text>\n"
+        "      <button each={items} key=\"id\" onClick={pick(index)} disabled={not(eq(index, 0))}>{item.name}</button>\n"
+        "      <Badge if={player.on} label={title} onTap=\"pick\" />\n"
+        "      <box style={{ width: percent(player.hp), height: px(4) }} onClick={set(player.on, false)} />\n"
+        "      <slot name=\"footer\" />\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n");
+    char * text = NULL;
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_export_jsx(doc, &text, NULL));
+    static const char * const want[] = {
+        "import { addRules, useHost } from \"kui\";",
+        "import { Badge } from \"./badge.jsx\";",
+        "addRules(`.card { gap: 4px; }`);",
+        "// breakpoint narrow (width < 300): not exported",
+        "export function Card({ title, items, size, onPick, children }) {",
+        "const player = useHost(\"player\");",
+        "<box class={[\"card\", __variant(\"size\", size)]}>",
+        "<text>{__format(player.hp, \"{0:0.0} HP\")}</text>",
+        "{(items || []).map((item, index, all) => { const last = index === all.length - 1; return <button key={item.id} "
+            "onClick={() => onPick && onPick(index)} disabled={!((index) === (0))}>{item.name}</button>; })}",
+        "{(player.on) ? <Badge label={title} onTap={(...args) => onPick && onPick(...args)} /> : null}",
+        "style={{ width: (player.hp) * 100 + \"%\", height: (4) + \"px\" }} onClick={() => player.set({ on: false })}",
+        "{__slot(children, \"footer\")}",
+    };
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++)
+    {
+        if (strstr(text, want[i]) == NULL) printf("%s\n---\n%s\n", text, want[i]);
+        TEST_ASSERT_NOT_NULL(strstr(text, want[i]));
+    }
+    kuilayout_free_text(doc, text);
+}
+
 // an empty file, a header alone, a file of one import
 static void test_small_files(void)
 {
@@ -544,6 +598,7 @@ int main(void)
     RUN_TEST(test_check);
     RUN_TEST(test_out_of_memory);
     RUN_TEST(test_edits_out_of_memory);
+    RUN_TEST(test_export);
     RUN_TEST(test_small_files);
     return UNITY_END();
 }

@@ -266,6 +266,12 @@ function Editor() {
         <button class="tool" disabled={!N.editHistory(doc, "canUndo")} onClick={() => N.editHistory(doc, "undo")}>Undo</button>
         <button class="tool" disabled={!N.editHistory(doc, "canRedo")} onClick={() => N.editHistory(doc, "redo")}>Redo</button>
         <button class="tool" onClick={() => attempt(setError, () => {
+          // (plain JSX beside it: name.jsx, no longer the layout editor's)
+          const out = file.replace(/\.kui\.jsx$/, "") + ".jsx";
+          N.editWriteFile(out, N.editExport(doc));
+          setError("exported " + out.split("/").pop());
+        })}>Export JSX</button>
+        <button class="tool" onClick={() => attempt(setError, () => {
           N.editSave(doc, file);
           if (Object.keys(hosts).length > 0) N.editWriteFile(hostFile, JSON.stringify(hosts, null, 2) + "\n");
           setSaved(N.editText(doc) + JSON.stringify(hosts));

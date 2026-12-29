@@ -3331,6 +3331,20 @@ static JSValue kuijs__n_edit_check(JSContext * ctx, JSValueConst self, int argc,
     return a;
 }
 
+// N.editExport(doc): it as plain JSX (kuilayout_export_jsx)
+static JSValue kuijs__n_edit_export(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    const kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
+    if (doc == NULL) return JS_EXCEPTION;
+    char * text = NULL;
+    size_t len = 0;
+    if (kuilayout_export_jsx(doc, &text, &len) != kuilayout_ok) return JS_ThrowOutOfMemory(ctx);
+    JSValue s = JS_NewStringLen(ctx, text, len);
+    kuilayout_free_text(doc, text);
+    return s;
+}
+
 // N.editText(doc): its file's text; N.editSave(doc, path): written there
 static JSValue kuijs__n_edit_text(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
@@ -3887,6 +3901,7 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("editHistory", 2, kuijs__n_edit_history),
     JS_CFUNC_DEF("editCheck", 1, kuijs__n_edit_check),
     JS_CFUNC_DEF("editText", 1, kuijs__n_edit_text),
+    JS_CFUNC_DEF("editExport", 1, kuijs__n_edit_export),
     JS_CFUNC_DEF("editSave", 2, kuijs__n_edit_save),
     JS_CFUNC_DEF("editSamples", 2, kuijs__n_edit_samples),
     JS_CFUNC_DEF("editPartValue", 3, kuijs__n_edit_part_value),
