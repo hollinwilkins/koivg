@@ -14,6 +14,7 @@ build-*/
 *.old
 .cache/
 .clangd
+*.editor.json
 
 __pycache__/
 
