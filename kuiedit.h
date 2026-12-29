@@ -241,6 +241,29 @@ KUIEDIT_EXPORT kuiedit_result kuiedit_wrap(kuiedit_doc * doc, const char * tag);
 // attributes gone), the first selected
 KUIEDIT_EXPORT kuiedit_result kuiedit_unwrap(kuiedit_doc * doc);
 
+/* ---- conditions ---- */
+
+// A JSX child shown on a condition ({cond && <X/>}, {cond ? <X/> : <Y/>}),
+// forced either way in the editor's run (to design what it shows when it
+// isn't): the file's left as it is.
+typedef struct kuiedit_condition
+{
+    // its expression node, and its condition's text (into the source)
+    unsigned node;
+    const char * text;
+    size_t len;
+    // what it was in the last frame (-1: not run; 2: both, as a map's items
+    // had it), and what it's forced to (-1: not)
+    int value;
+    int forced;
+} kuiedit_condition;
+
+// the document's conditions, in order: up to cap into out, all counted
+KUIEDIT_EXPORT size_t kuiedit_conditions(const kuiedit_doc * doc, kuiedit_condition * out, size_t cap);
+// one forced true (1) or false (0), or not (-1); kept through edits while
+// its condition's there
+KUIEDIT_EXPORT kuiedit_result kuiedit_force_condition(kuiedit_doc * doc, unsigned node, int value);
+
 // the editor's own edits undone and done again (edits taken in from outside
 // are the other editor's to undo)
 KUIEDIT_EXPORT int kuiedit_can_undo(const kuiedit_doc * doc);
@@ -282,6 +305,9 @@ struct kuiedit_doc
     int (*write)(void * userdata, const char * name, const char * text, size_t len);
     void * write_userdata;
     char * entry;
+    // conditions forced: where each's condition starts, and its value
+    struct kuiedit__forced { size_t at; int value; } * forced;
+    size_t forced_n, forced_cap;
     // the editor's own edits' undo groups: done (in order), undone (undo's
     // stack), and every group undone (the engine's set: redo's, and those a
     // new edit left behind)
@@ -368,6 +394,7 @@ KUIEDIT_EXPORT void kuiedit_doc_deinit(kuiedit_doc * const d)
     free(d->error);
     free(d->name);
     free(d->entry);
+    free(d->forced);
     free(d->done);
     free(d->redo);
     free(d->undone);
@@ -557,6 +584,29 @@ enum
     kuiedit__none = 2,
 };
 
+static unsigned kuiedit__file(const kuiedit_doc * d);
+
+// (the forced conditions given to its run again, by where they are now;
+// those gone dropped)
+static void kuiedit__force_again(kuiedit_doc * const d)
+{
+    const unsigned file = kuiedit__file(d);
+    kuijs_unforce_conditions(d->js);
+    size_t kept = 0;
+    for (size_t i = 0; i < d->forced_n; i++)
+    {
+        unsigned node = KUIJS_NO_NODE, s, e;
+        for (unsigned k = 0; d->parsed && k < d->syntax.n && node == KUIJS_NO_NODE; k++)
+        {
+            if (kuijs_syntax_condition(&d->syntax, k, &s, &e) && s == d->forced[i].at) node = k;
+        }
+        if (node == KUIJS_NO_NODE) continue;
+        if (file != KUIJS_NO_NODE) kuijs_force_condition(d->js, file, node, d->forced[i].value);
+        d->forced[kept++] = d->forced[i];
+    }
+    d->forced_n = kept;
+}
+
 static kuiedit_result kuiedit__changed(kuiedit_doc * const d, const ropez_rev old, const int select, const size_t select_at, const int write)
 {
     const int had = select != kuiedit__none && d->parsed && d->selection.node < d->syntax.n;
@@ -576,8 +626,17 @@ static kuiedit_result kuiedit__changed(kuiedit_doc * const d, const ropez_rev ol
         else at = at_end = 0;
         ropez_delta_deinit(d->pool, &delta);
     }
+    // (conditions forced: where theirs went)
+    if (d->forced_n > 0)
+    {
+        ropez_delta delta;
+        const int mapped = ropez_engine_delta_since(&d->engine, old, &delta) == ropez_ok;
+        for (size_t i = 0; i < d->forced_n; i++) d->forced[i].at = mapped ? ropez_delta_map(&delta, d->forced[i].at, ropez_bias_after) : (size_t)-1;
+        ropez_delta_deinit(d->pool, &delta);
+    }
     const kuiedit_result r = kuiedit__parse(d);
     if (r != kuiedit_ok) return r;
+    kuiedit__force_again(d);
     if (!d->parsed || !had) d->selection.node = KUIJS_NO_NODE;
     else
     {
@@ -1275,6 +1334,57 @@ KUIEDIT_EXPORT kuiedit_result kuiedit_move(kuiedit_doc * const d, const int dire
     free(ta);
     free(tb);
     return r;
+}
+
+/* ---- conditions ---- */
+
+KUIEDIT_EXPORT size_t kuiedit_conditions(const kuiedit_doc * const d, kuiedit_condition * const out, const size_t cap)
+{
+    if (!d->parsed) return 0;
+    const unsigned file = kuiedit__file(d);
+    size_t n = 0;
+    for (unsigned i = 0; i < d->syntax.n; i++)
+    {
+        unsigned s, e;
+        if (!kuijs_syntax_condition(&d->syntax, i, &s, &e)) continue;
+        if (n < cap)
+        {
+            int forced = -1;
+            for (size_t k = 0; k < d->forced_n; k++) if (d->forced[k].at == s) forced = d->forced[k].value;
+            out[n] = (kuiedit_condition){ i, d->source + s, e - s, file != KUIJS_NO_NODE ? kuijs_condition(d->js, file, i) : -1, forced };
+        }
+        n++;
+    }
+    return n;
+}
+
+KUIEDIT_EXPORT kuiedit_result kuiedit_force_condition(kuiedit_doc * const d, const unsigned node, const int value)
+{
+    unsigned s, e;
+    if (!d->parsed || !kuijs_syntax_condition(&d->syntax, node, &s, &e)) return kuiedit_error;
+    size_t i = 0;
+    while (i < d->forced_n && d->forced[i].at != s) i++;
+    if (value < 0)
+    {
+        if (i < d->forced_n) d->forced[i] = d->forced[--d->forced_n];
+    }
+    else
+    {
+        if (i == d->forced_n)
+        {
+            if (d->forced_n == d->forced_cap)
+            {
+                const size_t cap = d->forced_cap > 0 ? d->forced_cap * 2u : 8u;
+                struct kuiedit__forced * const grown = (struct kuiedit__forced *)realloc(d->forced, cap * sizeof(*grown));
+                if (grown == NULL) return kuiedit_alloc;
+                d->forced = grown, d->forced_cap = cap;
+            }
+            d->forced_n++;
+        }
+        d->forced[i] = (struct kuiedit__forced){ s, value != 0 };
+    }
+    kuiedit__force_again(d);
+    return kuiedit_ok;
 }
 
 /* ---- components ---- */

@@ -287,7 +287,9 @@ static int kuiapp_host_cursor(void) { return -1; }
 // attributes (a component's props) and style, each applied on Enter (an
 // empty value removes it), new ones added below; undo, redo, moving and
 // removing; inserting JSX before, inside or after it, wrapping it in a new
-// element and unwrapping it. The code's edited in another editor (saved, it's taken in;
+// element and unwrapping it; the document's conditions ({cond && <X/>}),
+// each forced to show or hide what it shows in the editor (the file left as
+// it is). The code's edited in another editor (saved, it's taken in;
 // the editor's edits are written to the file). A click selects what made it
 // (its place printed: file:line:col-line:col); keys, with no field focused:
 // Delete removes, Alt+Up and Down move, Cmd (or Ctrl)+Z undoes and with
@@ -351,6 +353,9 @@ typedef struct editor
     size_t component_at;
     unsigned component_instance;
     kui_el edit_component, back;
+    // the document's conditions' buttons this frame: auto, show, hide
+    struct editor_condition { unsigned node; kui_el buttons[3]; } conditions[16];
+    int conditions_n;
     struct editor_place { char * path, * entry; size_t at; kuiedit_selection selection; } trail[16];
     int trail_n;
     const char * data;
@@ -376,6 +381,8 @@ static const char editor_css[] =
     ".name { width: 96px; height: 24px; padding: 3px 6px; background-color: #ffffff; border: 1px solid #cfd3da; border-radius: 4px; }\n"
     ".buttons { flex-direction: row; gap: 4px; }\n"
     "button { padding: 4px 8px; background-color: #e3e6eb; border-radius: 4px; }\n"
+    "button.on { background-color: #2f6fd9; color: #ffffff; }\n"
+    ".condition { color: #7a3e9d; }\n"
     ".hint { color: #777; }\n";
 
 static int editor_write(void * const userdata, const char * const name, const char * const text, const size_t len)
@@ -614,6 +621,39 @@ static void editor_props(editor * const e, const kuiedit_prop * const props, con
     kui_close(e->ui);
 }
 
+// the document's conditions: each forced to show or hide what it shows, or
+// left to its code
+static void editor_conditions(editor * const e)
+{
+    kui * const ui = e->ui;
+    kuiedit_condition cs[16];
+    const size_t n = kuiedit_conditions(e->doc, cs, 16);
+    e->conditions_n = 0;
+    if (n == 0) return;
+    editor_label(ui, "conditions-head", "section", "Conditions");
+    for (size_t i = 0; i < n && i < 16; i++)
+    {
+        char key[48], text[160];
+        snprintf(key, sizeof(key), "c%u", cs[i].node);
+        kui_open(ui, "box", key, "row");
+        static const char * const now[] = { "false", "true", "both" };
+        snprintf(text, sizeof(text), "%.*s%s (%s)", cs[i].len > 40 ? 40 : (int)cs[i].len, cs[i].text, cs[i].len > 40 ? "..." : "",
+            cs[i].value >= 0 && cs[i].value <= 2 ? now[cs[i].value] : "not run");
+        editor_label(ui, "text", "label condition", text);
+        struct editor_condition * const c = &e->conditions[e->conditions_n++];
+        c->node = cs[i].node;
+        static const char * const names[] = { "Auto", "Show", "Hide" };
+        for (int b = 0; b < 3; b++)
+        {
+            // (the one it's at: auto, forced true, forced false)
+            const int on = b == 0 ? cs[i].forced < 0 : b == 1 ? cs[i].forced == 1 : cs[i].forced == 0;
+            c->buttons[b] = kui_leaf(ui, "button", names[b], on ? "on" : NULL);
+            kui_set_text(ui, c->buttons[b], names[b]);
+        }
+        kui_close(ui);
+    }
+}
+
 static void editor_inspector(editor * const e)
 {
     kui * const ui = e->ui;
@@ -646,6 +686,7 @@ static void editor_inspector(editor * const e)
     if (sel.node == KUIJS_NO_NODE || tree == NULL)
     {
         editor_label(ui, "hint", "hint", "Click something on the canvas to select it.");
+        editor_conditions(e);
         kui_close(ui);
         return;
     }
@@ -714,6 +755,7 @@ static void editor_inspector(editor * const e)
         if (editable) editor_props(e, props, count < EDITOR_ROWS ? count : EDITOR_ROWS, editor_field_style, "s");
         else editor_label(ui, "style-code", "hint", "Its style is code: edit it in the file.");
     }
+    editor_conditions(e);
     kui_close(ui);
 }
 
@@ -885,6 +927,13 @@ static void editor_frame(editor * const e, const layz_input * const in, const la
         editor_report(kuiedit_wrap(e->doc, tag != NULL && tag[0] != '\0' ? tag : "box"));
     }
     if (e->unwrap != 0u && kui_clicked(e->ui, e->unwrap)) editor_report(kuiedit_unwrap(e->doc));
+    for (int i = 0; i < e->conditions_n; i++)
+    {
+        for (int b = 0; b < 3; b++)
+        {
+            if (kui_clicked(e->ui, e->conditions[i].buttons[b])) kuiedit_force_condition(e->doc, e->conditions[i].node, b == 0 ? -1 : b == 1 ? 1 : 0);
+        }
+    }
     if (e->edit_component != 0u && kui_clicked(e->ui, e->edit_component)) editor_edit_component(e);
     else if (e->back != 0u && kui_clicked(e->ui, e->back)) editor_back(e);
     editor_keys(e, in);

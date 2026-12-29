@@ -704,6 +704,69 @@ static void test_selection_kept(void)
     kui_deinit(u);
 }
 
+// conditions forced: shown, the other branch, kept through an edit; a
+// map's items' mixed
+static void test_conditions(void)
+{
+    kui * u;
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_init(&u, NULL));
+    static const char src[] =
+        "import { mount } from 'kui';\n"
+        "function App() {\n"
+        "  const flag = false;\n"
+        "  return (\n"
+        "    <box id='root'>\n"
+        "      {flag && <text id='opt'>opt</text>}\n"
+        "      {flag ? <text id='yes'>y</text> : <text id='no'>n</text>}\n"
+        "      {[1, 2].map((i) => <box key={i}>{i === 1 && <text id='one'>1</text>}</box>)}\n"
+        "    </box>\n"
+        "  );\n"
+        "}\n"
+        "mount(<App />);\n";
+    kuiedit_doc * d;
+    const kuiedit_doc_options o = { .name = "cond.jsx", .text = src, .len = strlen(src), .ui = u };
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_init(&d, &o));
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kuiedit_ok, kuiedit_doc_run(d), kuiedit_doc_error(d));
+    step(d, u);
+    kuiedit_condition c[8];
+    TEST_ASSERT_EQUAL_UINT64(3, kuiedit_conditions(d, c, 8));
+    TEST_ASSERT_EQUAL_INT(0, strncmp(c[0].text, "flag", c[0].len));
+    TEST_ASSERT_EQUAL_INT(0, c[0].value);
+    TEST_ASSERT_EQUAL_INT(-1, c[0].forced);
+    TEST_ASSERT_EQUAL_INT(0, strncmp(c[2].text, "i === 1", c[2].len));
+    TEST_ASSERT_EQUAL_INT(2, c[2].value);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_find(u, "opt"));
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(u, "no"));
+    // forced: shown, the other branch
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_force_condition(d, c[0].node, 1));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_force_condition(d, c[1].node, 1));
+    step(d, u);
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(u, "opt"));
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(u, "yes"));
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_find(u, "no"));
+    TEST_ASSERT_EQUAL_UINT64(3, kuiedit_conditions(d, c, 8));
+    TEST_ASSERT_EQUAL_INT(1, c[0].forced);
+    // (its value still its own)
+    TEST_ASSERT_EQUAL_INT(0, c[0].value);
+    // kept through an edit before them
+    char changed[1024];
+    snprintf(changed, sizeof(changed), "// a comment\n%s", src);
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_doc_set_text(d, changed, strlen(changed)));
+    step(d, u);
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(u, "opt"));
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(u, "yes"));
+    // not forced
+    TEST_ASSERT_EQUAL_UINT64(3, kuiedit_conditions(d, c, 8));
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_ok, kuiedit_force_condition(d, c[0].node, -1));
+    step(d, u);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_find(u, "opt"));
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(u, "yes"));
+    // not a condition
+    TEST_ASSERT_EQUAL_UINT32(kuiedit_error, kuiedit_force_condition(d, 0, 1));
+    kuiedit_doc_deinit(d);
+    kui_deinit(u);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -719,5 +782,6 @@ int main(void)
     RUN_TEST(test_undo_redo);
     RUN_TEST(test_insert_wrap_unwrap);
     RUN_TEST(test_selection_kept);
+    RUN_TEST(test_conditions);
     return UNITY_END();
 }

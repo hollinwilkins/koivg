@@ -19,6 +19,11 @@ globalThis.__jsx = h;
 globalThis.__jsxFragment = Fragment;
 // (with kuijs's sources on: the JSX node it's from, file * 2^20 + node, and
 // the component instance whose code made it, 0 at the top)
+// (with sources: a condition for JSX, its value told; forced, the editor's)
+globalThis.__kuiCond = (id, value) => {
+  const forced = N.condition(id, value);
+  return forced === undefined ? value : forced;
+};
 globalThis.__jsxAt = (src, type, props, ...children) => {
   const node = h(type, props, ...children);
   node.src = src;
