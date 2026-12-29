@@ -532,6 +532,8 @@ KUI_EXPORT void kui_on_laid_out(kui * ui, kui_laid_out * laid_out, void * userda
 KUI_EXPORT kvg_bool kui_parse_color(const kui * ui, const char * css, kvg_color * color);
 // kui_options.colors
 KUI_EXPORT kvg_u32 kui_colors(const kui * ui);
+// the options it was made with (another kui made like it: a preview's)
+KUI_EXPORT const kui_options * kui_get_options(const kui * ui);
 // its data attribute (the painter's to read; NULL: none): a new one repaints it
 KUI_EXPORT kui_result kui_set_data(kui * ui, kui_el el, const char * data);
 KUI_EXPORT const char * kui_get_data(const kui * ui, kui_el el);
@@ -5747,6 +5749,11 @@ KUI_EXPORT kui_result kui_add_sprites(kui * const ui, const char * const name, c
     // (what's drawn from it: drawn again)
     for (kvg_u32 j = 0; j < ui->options.max_elements; j++) if (ui->elements[j].alive) ui->elements[j].dirty = kvg_true;
     return kui_ok;
+}
+
+KUI_EXPORT const kui_options * kui_get_options(const kui * const ui)
+{
+    return ui != NULL ? &ui->options : NULL;
 }
 
 KUI_EXPORT void kui_view(const kui * const ui, float * const x, float * const y, float * const scale)

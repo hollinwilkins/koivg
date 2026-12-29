@@ -28,6 +28,8 @@ if (EMSCRIPTEN)
     "--shell-file=${CMAKE_CURRENT_SOURCE_DIR}/shell.html"
     "--preload-file=${PROJECT_SOURCE_DIR}/tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf@/fonts/OpenSans.ttf"
     "--preload-file=${PROJECT_SOURCE_DIR}/examples/apps@/apps"
+    # (the layout editor: ?app=/tools/layout-editor/editor.jsx)
+    "--preload-file=${PROJECT_SOURCE_DIR}/tools/layout-editor@/tools/layout-editor"
     # (pixel.jsx's @font-face files, where its relative urls lead)
     "--preload-file=${PROJECT_SOURCE_DIR}/tests/assets/fonts/mxplus-ibm-bios/MxPlus_IBM_BIOS.ttf@/tests/assets/fonts/mxplus-ibm-bios/MxPlus_IBM_BIOS.ttf"
     "--preload-file=${PROJECT_SOURCE_DIR}/tests/assets/fonts/5by7/5by7.ttf@/tests/assets/fonts/5by7/5by7.ttf"
@@ -35,7 +37,7 @@ if (EMSCRIPTEN)
     "--preload-file=${PROJECT_SOURCE_DIR}/tests/assets/texture-ui/UI.json@/tests/assets/texture-ui/UI.json")
   set_property(TARGET kuiapp APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shell.html")
   # (the files it packs: a change repacks them)
-  file(GLOB kuiapp_packed CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/examples/apps/*")
+  file(GLOB kuiapp_packed CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/examples/apps/*" "${PROJECT_SOURCE_DIR}/tools/layout-editor/*")
   set_property(TARGET kuiapp APPEND PROPERTY LINK_DEPENDS ${kuiapp_packed}
     "${PROJECT_SOURCE_DIR}/tests/assets/texture-ui/UI.png"
     "${PROJECT_SOURCE_DIR}/tests/assets/texture-ui/UI.json"

@@ -892,6 +892,73 @@ static void test_layouts(void)
     rmdir(dir);
 }
 
+// a layout edited from JS (the layout editor's natives): its tree, an
+// attribute set (an expression; a bad one's error), undone, a part, its
+// problems, its text, saved; a preview built (its nodes' elements)
+static void test_layout_editing(void)
+{
+    char dir[] = "/tmp/kuilayout-edit-XXXXXX";
+    TEST_ASSERT_NOT_NULL(mkdtemp(dir));
+    char file[256], out[256], app[4096];
+    snprintf(file, sizeof(file), "%s/card.kui.jsx", dir);
+    snprintf(out, sizeof(out), "%s/saved.kui.jsx", dir);
+    write_text(file,
+        "import { layout, props } from \"kui/layout\";\n"
+        "\n"
+        "export const Card = layout({\n"
+        "  props: props({ title: \"string\" }, { title: \"Hello\" }),\n"
+        "  render: ({ title }) => (\n"
+        "    <box class=\"card\">\n"
+        "      <text id=\"t\">{title}</text>\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n");
+    snprintf(app, sizeof(app),
+        "import { mount } from 'kui';\n"
+        "import * as N from 'kui:native';\n"
+        "const doc = N.editOpen('%s');\n"
+        "const r = [];\n"
+        "const tree = N.editTree(doc, 'Card');\n"
+        "r.push(N.editComponents(doc).join(','), tree.tag, tree.attrs[0].join('='), tree.children[0].children[0].text);\n"
+        "N.editSetAttr(doc, tree.id, 'gap', '8');\n"
+        "N.editSetAttr(doc, tree.id, 'style', '{ padding: 4 }');\n"
+        "r.push(N.editTree(doc, 'Card').attrs.map((a) => a.join('=')).join(' '));\n"
+        "try { N.editSetAttr(doc, tree.id, 'gap', 'a +'); } catch (e) { r.push('bad:' + e.message); }\n"
+        "N.editHistory(doc, 'undo');\n"
+        "r.push(N.editTree(doc, 'Card').attrs.length, N.editHistory(doc, 'canRedo'));\n"
+        "const id = N.editInsert(doc, tree.id, 1, 'element', 'Nope');\n"
+        "r.push(N.editCheck(doc).length, N.editCheck(doc)[0].message);\n"
+        "N.editRemove(doc, id);\n"
+        "N.editSetPart(doc, 0, 'css', '.card { gap: 2px; }');\n"
+        "r.push(N.editPart(doc, 0, 'css'), N.editPart(doc, 0, 'props'));\n"
+        "try { N.editSetPart(doc, 0, 'slots', '[1]'); } catch (e) { r.push('part:' + e.message); }\n"
+        "N.editSave(doc, '%s');\n"
+        "N.preview(0, doc, 'Card', tree.id);\n"
+        "mount(<text id='r'>{r.join('|')}</text>);\n", file, out);
+    load(app);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING(
+        "Card|box|class=\"card\"|title|class=\"card\" gap=8 style={ padding: 4 }|bad:1:3: one expression expected|2|true|1|<Nope>: no such component (in this file or imported)|.card { gap: 2px; }|"
+        "{ title: { type: \"string\", sample: \"Hello\" } }|part:slots isn't as the format has it", text_of("r"));
+    // saved as written: the edits in, read back the same
+    FILE * const f = fopen(out, "rb");
+    TEST_ASSERT_NOT_NULL(f);
+    char saved[1024] = { 0 };
+    TEST_ASSERT_TRUE(fread(saved, 1, sizeof(saved) - 1, f) > 0);
+    fclose(f);
+    TEST_ASSERT_NOT_NULL(strstr(saved, "<box class=\"card\" gap={8}>"));
+    TEST_ASSERT_NOT_NULL(strstr(saved, "css: `.card { gap: 2px; }`"));
+    TEST_ASSERT_NULL(strstr(saved, "style="));
+    // its preview built: its root and text, in its own kui
+    TEST_ASSERT_NOT_NULL(js->previews);
+    TEST_ASSERT_EQUAL_UINT(2, js->previews[0].built_n);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_find(ui, "t"));
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(js->previews[0].ui, "t"));
+    unlink(file);
+    unlink(out);
+    rmdir(dir);
+}
+
 static void test_textarea(void)
 {
     load(
@@ -1157,6 +1224,7 @@ int main(void)
     RUN_TEST(test_select);
     RUN_TEST(test_host_state);
     RUN_TEST(test_layouts);
+    RUN_TEST(test_layout_editing);
     RUN_TEST(test_textarea);
     RUN_TEST(test_rich_text);
     RUN_TEST(test_canvas);

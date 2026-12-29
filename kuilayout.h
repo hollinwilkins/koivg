@@ -278,6 +278,11 @@ KUILAYOUT_EXPORT kuilayout_value kuilayout_bool_value(int b);
 // an expression's text into *out ("eq(index, picked)", "{ fontSize: 11 }")
 KUILAYOUT_EXPORT kuilayout_result kuilayout_parse_value(kuilayout_doc * doc, const char * text, kuilayout_value * out, kuilayout_problem * problem);
 KUILAYOUT_EXPORT void kuilayout_value_free(kuilayout_doc * doc, kuilayout_value * value);
+// a value as it's written ("eq(index, picked)"; none: ""), freed with
+// kuilayout_free_text
+KUILAYOUT_EXPORT kuilayout_result kuilayout_value_text(const kuilayout_doc * doc, const kuilayout_value * value, char ** text);
+// a component's props' samples, as an object (those without none)
+KUILAYOUT_EXPORT kuilayout_result kuilayout_samples(const kuilayout_doc * doc, unsigned component, kuilayout_value * out);
 KUILAYOUT_EXPORT int kuilayout_value_equal(const kuilayout_value * a, const kuilayout_value * b);
 
 // nodes made out of any tree (for kuilayout_insert): their ids (NONE: no memory)
@@ -2676,6 +2681,43 @@ KUILAYOUT_EXPORT kuilayout_result kuilayout_write(const kuilayout_doc * const do
     return kuilayout_ok;
 }
 
+KUILAYOUT_EXPORT kuilayout_result kuilayout_value_text(const kuilayout_doc * const doc, const kuilayout_value * const value, char ** const text)
+{
+    if (doc == NULL || text == NULL) return kuilayout_error;
+    kuilayout__buf b = { .doc = doc };
+    kuilayout__put(&b, "", 0);
+    if (value != NULL && value->kind != kuilayout_none) kuilayout__put_value(&b, value);
+    if (b.failed)
+    {
+        kuilayout__free(doc, b.s);
+        return kuilayout_alloc;
+    }
+    *text = b.s;
+    return kuilayout_ok;
+}
+
+KUILAYOUT_EXPORT kuilayout_result kuilayout_samples(const kuilayout_doc * const doc, const unsigned component, kuilayout_value * const out)
+{
+    if (doc == NULL || out == NULL || component >= doc->components_n) return kuilayout_error;
+    memset(out, 0, sizeof(*out));
+    out->kind = kuilayout_object;
+    const kuilayout_value * const props = &doc->components[component]->parts[kuilayout_props];
+    for (unsigned i = 0; props->kind == kuilayout_object && i < props->n; i++)
+    {
+        const kuilayout_value * const sample = kuilayout__member(&props->items[i], "sample");
+        if (sample == NULL) continue;
+        kuilayout_value v;
+        char * const key = kuilayout__strdup(doc, props->keys[i]);
+        if (key == NULL || !kuilayout__copy(doc, sample, &v) || !kuilayout__push(doc, out, key, &v))
+        {
+            kuilayout__free(doc, key);
+            kuilayout_value_free((kuilayout_doc *)doc, out);
+            return kuilayout_alloc;
+        }
+    }
+    return kuilayout_ok;
+}
+
 /* ---- checking ---- */
 
 typedef struct kuilayout__checker
@@ -2866,6 +2908,9 @@ typedef struct kuilayout_env
     // a document another imports from (from as it's written: "./x.kui.jsx";
     // NULL: none)
     kuilayout_doc * (*import)(void * userdata, const kuilayout_doc * doc, const char * from);
+    // each kui element built, and the node it's built from (in doc: a
+    // component's of an import's its own document's)
+    void (*built)(void * userdata, const kuilayout_doc * doc, unsigned node, kui_el el);
 } kuilayout_env;
 
 // component (by its name) built into kui's tree with kui's immediate API
@@ -3415,6 +3460,7 @@ static void kuilayout__build_element(const kuilayout__scope * const s, const uns
     if (open) el = kui_open(s->ui, n->tag, key, class_text);
     else el = kui_leaf(s->ui, n->tag, key, class_text);
     kuilayout__free(s->doc, classes.s);
+    if (s->env->built != NULL) s->env->built(s->env->userdata, s->doc, id, el);
     if (leaf_text)
     {
         kuilayout__buf text = { .doc = s->doc };
