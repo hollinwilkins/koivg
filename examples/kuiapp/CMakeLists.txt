@@ -30,12 +30,14 @@ if (EMSCRIPTEN)
     # (pixel.jsx's @font-face files, where its relative urls lead)
     "--preload-file=${PROJECT_SOURCE_DIR}/tests/assets/fonts/mxplus-ibm-bios/MxPlus_IBM_BIOS.ttf@/tests/assets/fonts/mxplus-ibm-bios/MxPlus_IBM_BIOS.ttf"
     "--preload-file=${PROJECT_SOURCE_DIR}/tests/assets/fonts/5by7/5by7.ttf@/tests/assets/fonts/5by7/5by7.ttf"
-    "--preload-file=${PROJECT_SOURCE_DIR}/tests/assets/texture-ui/UI.png@/tests/assets/texture-ui/UI.png")
+    "--preload-file=${PROJECT_SOURCE_DIR}/tests/assets/texture-ui/UI.png@/tests/assets/texture-ui/UI.png"
+    "--preload-file=${PROJECT_SOURCE_DIR}/tests/assets/texture-ui/UI.json@/tests/assets/texture-ui/UI.json")
   set_property(TARGET kuiapp APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shell.html")
   # (the files it packs: a change repacks them)
   file(GLOB kuiapp_packed CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/examples/apps/*")
   set_property(TARGET kuiapp APPEND PROPERTY LINK_DEPENDS ${kuiapp_packed}
     "${PROJECT_SOURCE_DIR}/tests/assets/texture-ui/UI.png"
+    "${PROJECT_SOURCE_DIR}/tests/assets/texture-ui/UI.json"
     "${PROJECT_SOURCE_DIR}/tests/assets/fonts/mxplus-ibm-bios/MxPlus_IBM_BIOS.ttf"
     "${PROJECT_SOURCE_DIR}/tests/assets/fonts/5by7/5by7.ttf")
   target_compile_definitions(kuiapp PRIVATE KUIAPP_FONT="/fonts/OpenSans.ttf")

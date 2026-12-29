@@ -2,7 +2,9 @@
 // whole-number scale the window holds), from UI.png's pieces in kui alone:
 // the stone bottom bar, a nine-sliced log window, slots, a turning ring,
 // bars bound to state, and arrow buttons that press. UI.png is a sheet's
-// pieces; @sprites names them, @font-face makes its glyph sheet a font.
+// pieces, named in UI.json (an Aseprite export: its frames, the ring's
+// "turn" tag, the window's nine-slice); @sprites loads them, @font-face
+// makes its glyph sheet a font.
 import { mount, addRules, useState } from "kui";
 
 const UI = "../../tests/assets/texture-ui/UI.png";
@@ -16,17 +18,7 @@ addRules(`
 @font-face { font-family: "MxPlus IBM BIOS"; src: url(../../tests/assets/fonts/mxplus-ibm-bios/MxPlus_IBM_BIOS.ttf); }
 @sprites ui {
   src: url(${UI});
-  bottom: 0 288 320 72;
-  window: 11 372 122 93 / 24 21 6 6 tile;
-  slot: 185 293 22 20;
-  ring1: 395 204 22 20; ring2: 418 204 22 20; ring3: 441 204 22 20;
-  ring4: 441 225 22 20; ring5: 418 225 22 20; ring6: 395 225 22 20;
-  turn: ring1 110, ring2 110, ring3 110, ring4 110, ring5 110, ring6 110;
-  scroll: 328 280 16 16; potion: 352 279 13 17; sparkle: 370 277 20 19; blue-ring: 397 282 11 12;
-  horseshoe: 419 282 11 12; disk: 440 282 12 12; gear: 484 280 15 15; speech: 507 279 17 17; sword: 529 278 18 18;
-  track: 236 336 8 4; health: 219 336 14 4; resolve: 219 352 14 4;
-  left-up: 324 228 22 20; up-up: 346 228 22 20; right-up: 368 228 22 20;
-  left-down: 324 248 22 20; down-down: 346 248 22 20; right-down: 368 248 22 20;
+  aseprite: url(../../tests/assets/texture-ui/UI.json);
 }
 :root { -kui-pixel-root: 320px 200px; background: #000000; color: #c8c8c8; font-family: "MxPlus IBM BIOS"; font-size: 8px; }
 .log { position: absolute; left: 2px; top: 2px; width: 206px; height: 124px; border-image: sprite(ui, window) fill;

@@ -1,3 +1,8 @@
 UI.png: a pixel-art game UI atlas (panels, sprites, icons and two glyph
 sheets), used in koivg's tests and examples with its author's permission.
 It isn't under koivg's license: ask its author before using it elsewhere.
+
+UI.json: its pieces named, in Aseprite's JSON export format (array): a frame
+each (the crawler example's), the ring's six frames tagged "turn", and the
+log window's nine-slice as a slice's center. Made by hand from the image's
+measurements, not by Aseprite.

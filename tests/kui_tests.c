@@ -1224,6 +1224,23 @@ static void test_sprite_sheets(void)
     TEST_ASSERT_EQUAL_UINT16(2, anim->repeat);
     TEST_ASSERT_EQUAL_UINT16(120, spritez_get_frame(set, turn, 1)->duration);
     TEST_ASSERT_EQUAL_UINT32(spritez_find_sprite(set, "ring3"), spritez_get_frame(set, turn, 2)->sprite);
+    // UI.json (an Aseprite export of UI.png's pieces) through @sprites: its
+    // frames, its tag, its slice's insets on the window alone
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui, "@sprites sheet { src: url(tests/assets/texture-ui/UI.png); aseprite: url(tests/assets/texture-ui/UI.json); }"));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_load_sprites(ui));
+    const spritez_set * const sheet = kui__sprites_of(ui, kui__atom(ui, "sheet"))->set;
+    const spritez_sprite * const win = spritez_get_sprite(sheet, spritez_find_sprite(sheet, "window"));
+    TEST_ASSERT_NOT_NULL(win);
+    TEST_ASSERT_EQUAL_UINT16(24, win->slice_t);
+    TEST_ASSERT_EQUAL_UINT16(21, win->slice_r);
+    TEST_ASSERT_EQUAL_UINT16(6, win->slice_l);
+    TEST_ASSERT_EQUAL_UINT16(6, win->slice_b);
+    TEST_ASSERT_EQUAL_UINT16(0, spritez_get_sprite(sheet, spritez_find_sprite(sheet, "slot"))->slice_l);
+    TEST_ASSERT_EQUAL_UINT16(293, spritez_get_sprite(sheet, spritez_find_sprite(sheet, "slot"))->rect.y);
+    const spritez_u32 spin = spritez_find_animation(sheet, "turn");
+    TEST_ASSERT_EQUAL_UINT32(6, spritez_get_animation(sheet, spin)->count);
+    TEST_ASSERT_EQUAL_UINT16(110, spritez_get_frame(sheet, spin, 5)->duration);
+    TEST_ASSERT_EQUAL_UINT32(spritez_find_sprite(sheet, "ring6"), spritez_get_frame(sheet, spin, 5)->sprite);
     // a <sprite> of it, sized by its sprite
     const kui_el hero = add(kui_root(ui), "sprite", NULL);
     kui_set_attr(ui, hero, "set", "ui");
