@@ -822,6 +822,7 @@ static void test_layouts(void)
         "    <box id=\"panel\">\n"
         "      <text id=\"title\">{title}</text>\n"
         "      <text id=\"spin\">{format(scene.spin, \"{0:0.0}\")}</text>\n"
+        "      <text id=\"motto\">{data.motto}</text>\n"
         "      <button each={items} id={item} onClick={pick(index)}>{item}</button>\n"
         "      <Badge label={scene.label} />\n"
         "      <button id=\"bump\" onClick={set(scene.on, true)}>bump</button>\n"
@@ -850,10 +851,14 @@ static void test_layouts(void)
         "  </Panel>;\n"
         "}\n"
         "mount(<App />);\n", panel);
+    const char json[] = "{ \"motto\": \"Onward\" }";
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_set_data(js, json, strlen(json)));
     load(app);
     frame(NULL);
     frame(NULL);
     TEST_ASSERT_EQUAL_STRING("Picked -1", text_of("title"));
+    // (data.x: the app's data's)
+    TEST_ASSERT_EQUAL_STRING("Onward", text_of("motto"));
     TEST_ASSERT_EQUAL_STRING("1.5", text_of("spin"));
     TEST_ASSERT_EQUAL_STRING("ab", text_of("badge"));
     TEST_ASSERT_EQUAL_STRING("y", text_of("y"));
@@ -932,6 +937,8 @@ static void test_layout_editing(void)
         "N.editSetPart(doc, 0, 'css', '.card { gap: 2px; }');\n"
         "r.push(N.editPart(doc, 0, 'css'), N.editPart(doc, 0, 'props'));\n"
         "try { N.editSetPart(doc, 0, 'slots', '[1]'); } catch (e) { r.push('part:' + e.message); }\n"
+        "r.push(JSON.stringify(N.editValue('{ a: [1, \\\"b\\\", true], c: -2.5 }')));\n"
+        "try { N.editValue('a +'); } catch (e) { r.push('value:' + e.message); }\n"
         "N.editSave(doc, '%s');\n"
         "N.preview(0, doc, 'Card', tree.id);\n"
         "mount(<text id='r'>{r.join('|')}</text>);\n", file, out);
@@ -939,7 +946,8 @@ static void test_layout_editing(void)
     frame(NULL);
     TEST_ASSERT_EQUAL_STRING(
         "Card|box|class=\"card\"|title|class=\"card\" gap=8 style={ padding: 4 }|bad:1:3: one expression expected|2|true|1|<Nope>: no such component (in this file or imported)|.card { gap: 2px; }|"
-        "{ title: { type: \"string\", sample: \"Hello\" } }|part:slots isn't as the format has it", text_of("r"));
+        "{ title: { type: \"string\", sample: \"Hello\" } }|part:slots isn't as the format has it|"
+        "{\"a\":[1,\"b\",true],\"c\":-2.5}|value:1:3: one expression expected", text_of("r"));
     // saved as written: the edits in, read back the same
     FILE * const f = fopen(out, "rb");
     TEST_ASSERT_NOT_NULL(f);

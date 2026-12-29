@@ -553,11 +553,11 @@ static void test_export(void)
     static const char * const want[] = {
         "import { addRules, useHost } from \"kui\";",
         "import { Badge } from \"./badge.jsx\";",
-        "addRules(`.card { gap: 4px; }`);",
         "// breakpoint narrow (width < 300): not exported",
         "export function Card({ title, items, size, onPick, children }) {",
         "const player = useHost(\"player\");",
-        "<box class={[\"card\", __variant(\"size\", size)]}>",
+        "<box class={[\"card\", \"kl-Card\", __variant(\"size\", size)]}>",
+        "addRules(`.card.kl-Card, .kl-Card .card { gap: 4px; }`);",
         "<text>{__format(player.hp, \"{0:0.0} HP\")}</text>",
         "{(items || []).map((item, index, all) => { const last = index === all.length - 1; return <button key={item.id} "
             "onClick={() => onPick && onPick(index)} disabled={!((index) === (0))}>{item.name}</button>; })}",

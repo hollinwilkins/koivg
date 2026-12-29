@@ -237,6 +237,9 @@ class LayoutEditors {
     const web = webPath(file);
     const hostFile = file.replace(/\.kui\.jsx$/, '') + '.host.json';
     const hostWeb = webPath(hostFile);
+    // (the editor's own settings beside it: its preview sizes)
+    const editorFile = file.replace(/\.kui\.jsx$/, '') + '.editor.json';
+    const editorWeb = webPath(editorFile);
     const state = { running: false, opened: 0, reloads: 0, saves: 0, error: null, edits: 0 };
     this.open.set(file, state);
     let applying = false;
@@ -248,11 +251,12 @@ class LayoutEditors {
         if (m.type === 'ready') {
           const files = [{ path: web, text: document.getText() }];
           try { files.push({ path: hostWeb, text: fs.readFileSync(hostFile, 'utf8') }); } catch { /* none */ }
+          try { files.push({ path: editorWeb, text: fs.readFileSync(editorFile, 'utf8') }); } catch { /* none */ }
           files.push({ path: settings, text: JSON.stringify({ file: web, autosave: true, watch: true }) });
           const backend = vscode.workspace.getConfiguration('koivg').get('backend', 'webgpu');
           panel.webview.postMessage({
             type: 'init', base: panel.webview.asWebviewUri(this.media).toString(), backend,
-            doc: '/tools/layout-editor/editor.jsx', data: settings, files, syncBack: [web, hostWeb],
+            doc: '/tools/layout-editor/editor.jsx', data: settings, files, syncBack: [web, hostWeb, editorWeb],
           });
         } else if (m.type === 'running') state.running = true;
         else if (m.type === 'log') {
@@ -264,6 +268,7 @@ class LayoutEditors {
           if (log) log.appendLine(m.text);
         } else if (m.type === 'edited') {
           if (m.path === hostWeb) fs.writeFile(hostFile, m.text, () => {});
+          else if (m.path === editorWeb) fs.writeFile(editorFile, m.text, () => {});
           else if (m.path === web && m.text !== document.getText()) {
             // (the editor's change: the document's, as one edit)
             const all = new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length));

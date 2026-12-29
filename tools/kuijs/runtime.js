@@ -419,8 +419,10 @@ export function __layout(doc, name) {
       const dot = path.indexOf(".");
       return f(host(path.slice(0, dot)), path.slice(dot + 1));
     };
+    const data = useData();
     N.layout(doc, name, props, {
-      host: (path) => field(path, (h, k) => h[k]),
+      // (data.x: the app's data's (useData); else a host's field)
+      host: (path) => (path.startsWith("data.") ? path.slice(5).split(".").reduce((v, k) => (v == null ? undefined : v[k]), data) : field(path, (h, k) => h[k])),
       set: (path, value) => field(path, (h, k) => h.set({ [k]: value })),
       event: (event, args) => {
         const handler = props["on" + event[0].toUpperCase() + event.slice(1)];

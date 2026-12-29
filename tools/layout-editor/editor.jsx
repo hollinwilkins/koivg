@@ -57,6 +57,7 @@ addRules(`
 .variants { flex-direction: column; gap: 6px; width: grow; }
 .strip { gap: 12px; flex-wrap: wrap; }
 .edit.size { width: 150px; flex-grow: 0; }
+.edit.bad { border-color: #c2410c; }
 .pins { flex-direction: column; gap: 2px; }
 .tool.pin { width: 22px; height: 18px; padding: 0; justify-content: center; font-size: 10px; }
 `);
@@ -157,7 +158,19 @@ function Editor() {
   const [component, setComponent] = useState(names[names.length - 1]);
   const [picked, setPicked] = useState(0);
   // previews' sizes (editable), the selection's state forced in them
-  const [sizes, setSizes] = useState(SIZES);
+  // (sizes kept beside the layout: name.editor.json)
+  const [sizes, setSizesNow] = useState(() => {
+    try {
+      const saved = JSON.parse(N.editReadFile(opened.file.replace(/\.kui\.jsx$/, "") + ".editor.json") || "null");
+      return saved && Array.isArray(saved.sizes) && saved.sizes.length > 0 ? saved.sizes : SIZES;
+    } catch (e) {
+      return SIZES;
+    }
+  });
+  const setSizes = (next) => {
+    setSizesNow(next);
+    try { N.editWriteFile(opened.file.replace(/\.kui\.jsx$/, "") + ".editor.json", JSON.stringify({ sizes: next }) + "\n"); } catch (e) { /* read-only: kept for now */ }
+  };
   const [forced, setForced] = useState("");
   const [sizeText, setSizeText] = useState("");
   const [tab, setTab] = useState("inspector");
@@ -275,8 +288,19 @@ function Editor() {
       // (its tracks as laid out, the one dragged wider or narrower: all in px)
       const columns = d.handle.startsWith("column:");
       const i = Number(d.handle.split(":")[1]);
-      const tracks = (columns ? m.columns : m.rows).map((t, k) => Math.max(0, Math.round(k === i ? t + (columns ? dx : dy) : t)));
-      N.editSetAttr(doc, d.node, "style", styleWith(target, { [columns ? "gridTemplateColumns" : "gridTemplateRows"]: JSON.stringify(tracks.map((t) => t + "px").join(" ")) }));
+      const key = columns ? "gridTemplateColumns" : "gridTemplateRows";
+      const laid = columns ? m.columns : m.rows;
+      const size = Math.max(0, Math.round(laid[i] + (columns ? dx : dy))) + "px";
+      // (its style's own list of tracks, one a track: only the one dragged
+      // changed (1fr, auto kept); else (its css's, a repeat()): all in px)
+      const style = target.attrs.find((a) => a[0] === "style");
+      const member = style && style[2] === "object" ? style[4].find((mm) => mm[0] === key) : null;
+      let tokens = null;
+      try { tokens = member ? N.editValue(member[1]) : null; } catch (e) { tokens = null; }
+      tokens = typeof tokens === "string" && !tokens.includes("(") ? tokens.trim().split(/\s+/) : null;
+      const list = tokens !== null && tokens.length === laid.length ? tokens.map((t, k) => (k === i ? size : t))
+        : laid.map((t, k) => (k === i ? size : Math.max(0, Math.round(t)) + "px"));
+      N.editSetAttr(doc, d.node, "style", styleWith(target, { [key]: JSON.stringify(list.join(" ")) }));
       return;
     }
     if (Math.abs(dx) + Math.abs(dy) < 4) return;

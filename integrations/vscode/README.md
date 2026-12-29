@@ -53,8 +53,9 @@ a webview, on the document's text:
   layout editor opens the file again.
 - The layout editor's changes are the document's, as edits: VS Code's undo
   and save work on them, and the file is written as VS Code saves it.
-- `name.host.json` beside it (the layout editor's host samples) is written
-  to disk as the editor changes it.
+- `name.host.json` beside it (the layout editor's host samples) and
+  `name.editor.json` (its preview sizes) are written to disk as the editor
+  changes them.
 
 ## How it works
 

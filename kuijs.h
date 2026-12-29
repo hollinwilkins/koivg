@@ -1547,8 +1547,10 @@ static const char kuijs__runtime_js[] =
     "      const dot = path.indexOf(\".\");\n"
     "      return f(host(path.slice(0, dot)), path.slice(dot + 1));\n"
     "    };\n"
+    "    const data = useData();\n"
     "    N.layout(doc, name, props, {\n"
-    "      host: (path) => field(path, (h, k) => h[k]),\n"
+    "      // (data.x: the app's data's (useData); else a host's field)\n"
+    "      host: (path) => (path.startsWith(\"data.\") ? path.slice(5).split(\".\").reduce((v, k) => (v == null ? undefined : v[k]), data) : field(path, (h, k) => h[k])),\n"
     "      set: (path, value) => field(path, (h, k) => h.set({ [k]: value })),\n"
     "      event: (event, args) => {\n"
     "        const handler = props[\"on\" + event[0].toUpperCase() + event.slice(1)];\n"
@@ -3331,6 +3333,31 @@ static JSValue kuijs__n_edit_check(JSContext * ctx, JSValueConst self, int argc,
     return a;
 }
 
+// N.editValue(text): an expression of the layout format's as JS's value
+// (bindings undefined; an error thrown with its place)
+static JSValue kuijs__n_edit_value(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kuijs * const js = kuijs__of(ctx);
+    // (a document to read it with: any, else one made for it)
+    kuilayout_doc * doc = js->layouts_n > 0u ? js->layouts[0].doc : NULL;
+    kuilayout_doc * own = NULL;
+    if (doc == NULL)
+    {
+        if (kuilayout_doc_init_alloc(&own, &mems_system_allocator) != kuilayout_ok) return JS_ThrowOutOfMemory(ctx);
+        doc = own;
+    }
+    kuilayout_value v;
+    JSValue out = JS_EXCEPTION;
+    if (kuijs__edit_value(ctx, doc, KUIJS__ARG(0), &v))
+    {
+        out = kuijs__from_layout(ctx, &v);
+        kuilayout_value_free(doc, &v);
+    }
+    if (own != NULL) kuilayout_doc_deinit_alloc(own, &mems_system_allocator);
+    return out;
+}
+
 // N.editExport(doc): it as plain JSX (kuilayout_export_jsx)
 static JSValue kuijs__n_edit_export(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
@@ -4073,6 +4100,7 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("editCheck", 1, kuijs__n_edit_check),
     JS_CFUNC_DEF("editText", 1, kuijs__n_edit_text),
     JS_CFUNC_DEF("editExport", 1, kuijs__n_edit_export),
+    JS_CFUNC_DEF("editValue", 1, kuijs__n_edit_value),
     JS_CFUNC_DEF("editSave", 2, kuijs__n_edit_save),
     JS_CFUNC_DEF("editSamples", 2, kuijs__n_edit_samples),
     JS_CFUNC_DEF("editPartValue", 3, kuijs__n_edit_part_value),

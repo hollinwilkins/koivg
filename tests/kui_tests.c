@@ -3276,6 +3276,62 @@ static void test_layout_runtime(void)
     kuilayout_doc_deinit_alloc(doc, &mems_system_allocator);
 }
 
+// a layout's components' css scoped to each: the same class in two
+// components styled by each one's own rules, their :hover too; :root's
+// global
+static void test_layout_scoped_css(void)
+{
+    static const char text[] =
+        "import { layout } from \"kui/layout\";\n"
+        "\n"
+        "export const A = layout({\n"
+        "  css: `.x { width: 10px; height: 5px; } .x:hover { width: 15px; }`,\n"
+        "  render: () => (\n"
+        "    <box class=\"x\" id=\"a\" />\n"
+        "  ),\n"
+        "});\n"
+        "\n"
+        "export const B = layout({\n"
+        "  css: `:root { --w: 7px; } .x { width: 20px; height: 5px; } .y .x { width: 30px; }`,\n"
+        "  render: () => (\n"
+        "    <box class=\"y\" id=\"b\">\n"
+        "      <box class=\"x\" id=\"bx\" />\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n"
+        "\n"
+        "export const Both = layout({\n"
+        "  render: () => (\n"
+        "    <box style={{ flexDirection: \"column\" }}>\n"
+        "      <A />\n"
+        "      <B />\n"
+        "      <box class=\"x\" id=\"outside\" />\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n";
+    kuilayout_doc * doc = NULL;
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_doc_init_alloc(&doc, &mems_system_allocator));
+    kuilayout_problem problem;
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_parse(doc, text, strlen(text), &problem));
+    for (int i = 0; i < 2; i++)
+    {
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_begin(ui, 0));
+        TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_build(doc, ui, "Both", NULL, NULL, NULL));
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_end(ui));
+        update(NULL);
+    }
+    // (A's .x on its root; B's .y .x inside B; an element outside both: neither's)
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, width_of(kui_find(ui, "a")));
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, width_of(kui_find(ui, "bx")));
+    TEST_ASSERT_TRUE(width_of(kui_find(ui, "outside")) != 10.0f && width_of(kui_find(ui, "outside")) != 20.0f);
+    TEST_ASSERT_TRUE(kui_has_class(ui, kui_find(ui, "a"), "kl-A"));
+    // (A's :hover scoped too)
+    kui_force_state(ui, kui_find(ui, "a"), kvg_true, kvg_false);
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(15.0f, width_of(kui_find(ui, "a")));
+    kuilayout_doc_deinit_alloc(doc, &mems_system_allocator);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -3285,6 +3341,7 @@ int main(void)
     RUN_TEST(test_part_pools);
     RUN_TEST(test_layout_runtime);
     RUN_TEST(test_box_model_and_forced_states);
+    RUN_TEST(test_layout_scoped_css);
     RUN_TEST(test_transform_transitions);
     RUN_TEST(test_transformed_text_hit);
     RUN_TEST(test_cascade);

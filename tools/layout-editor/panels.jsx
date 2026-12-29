@@ -6,21 +6,37 @@ import { useState } from "kui";
 import * as N from "kui:native";
 import { toExpr, membersExpr, namesOf, namesText, COLOR, TYPES } from "./expr.js";
 
-// (an edit: done, else its error shown)
-export function attempt(setError, f) {
+// (the last edit that failed at a field: its id and why, shown under it)
+let failed = null;
+
+// (an edit: done, else its error shown: under its field when it has one
+// (id), else at the panel's top)
+export function attempt(setError, f, id) {
   try {
     f();
     setError(null);
+    if (!id || (failed !== null && failed.id === id)) failed = null;
   } catch (e) {
-    setError(String(e.message || e));
+    const message = String(e.message || e);
+    if (id) {
+      failed = { id, message };
+      setError(null);
+    } else setError(message);
   }
 }
 
 // an input applying its value on Enter (Ctrl+Enter in a textarea); reset
 // to the model's value after each edit (its key's steps)
 export function Edit({ id, value, steps, long, onApply, placeholder }) {
-  const props = { key: id + ":" + steps, class: long ? "edit long" : "edit", defaultValue: value, placeholder, onSubmit: (e) => onApply(e.value) };
-  return long ? <textarea {...props} /> : <input {...props} />;
+  const bad = failed !== null && failed.id === id;
+  const props = { key: id + ":" + steps, class: (long ? "edit long" : "edit") + (bad ? " bad" : ""), defaultValue: value, placeholder,
+    onSubmit: (e) => onApply(e.value) };
+  return (
+    <box class="members">
+      {long ? <textarea {...props} /> : <input {...props} />}
+      {bad ? <text class="error">{failed.message}</text> : null}
+    </box>
+  );
 }
 
 function Field({ label, children }) {
@@ -80,7 +96,8 @@ function repeats(path) {
 export function Inspector({ doc, node, path, steps, can, onBind, setError, error }) {
   const [member, setMember] = useState("");
   if (node === null) return <text class="label">Pick a node in Layers or a preview.</text>;
-  const set = (name, expr) => attempt(setError, () => N.editSetAttr(doc, node.id, name, expr));
+  // (an attribute set; its error under its field)
+  const set = (name, expr, id) => attempt(setError, () => N.editSetAttr(doc, node.id, name, expr), id || node.id + ":" + name);
   const canHere = can(repeats(path));
   return (
     <box class="section">
@@ -96,7 +113,7 @@ export function Inspector({ doc, node, path, steps, can, onBind, setError, error
                     <text class="key">{k}</text>
                     <Edit id={node.id + ":" + name + ":" + k} value={t} steps={steps}
                       onApply={(v) => set(name, membersExpr(v.trim() === "" ? members.filter((_, j) => j !== i).map((m) => [m[0], m[1]])
-                        : members.map((m, j) => [m[0], j === i ? v : m[1]])))} />
+                        : members.map((m, j) => [m[0], j === i ? v : m[1]])), node.id + ":" + name + ":" + k)} />
                   </box>
                 ))}
                 <Edit id={node.id + ":" + name + ":+"} value="" steps={steps} placeholder="key: value (Enter)"
@@ -124,19 +141,19 @@ export function Inspector({ doc, node, path, steps, can, onBind, setError, error
             onApply={(v) => {
               const at = v.indexOf(":");
               const name = (at > 0 ? v.slice(0, at) : v).trim();
-              if (name !== "") set(name, at > 0 && v.slice(at + 1).trim() !== "" ? v.slice(at + 1).trim() : "\"\"");
+              if (name !== "") set(name, at > 0 && v.slice(at + 1).trim() !== "" ? v.slice(at + 1).trim() : "\"\"", "new:" + node.id);
             }} />
         </Field>
       ) : null}
       {node.kind === "text" ? (
         <Field label="text">
-          <Edit id={"text:" + node.id} value={node.text} steps={steps} onApply={(v) => attempt(setError, () => N.editSetText(doc, node.id, v))} />
+          <Edit id={"text:" + node.id} value={node.text} steps={steps} onApply={(v) => attempt(setError, () => N.editSetText(doc, node.id, v), "text:" + node.id)} />
         </Field>
       ) : null}
       {node.kind === "expr" ? (
         <Field label="expression">
           <Value id={"expr:" + node.id} text={node.text} kind={/^"/.test(node.text) ? "string" : "call"} value={node.text} steps={steps} can={canHere}
-            onSet={(expr) => attempt(setError, () => N.editSetText(doc, node.id, expr))} />
+            onSet={(expr) => attempt(setError, () => N.editSetText(doc, node.id, expr), "expr:" + node.id)} />
         </Field>
       ) : null}
     </box>
@@ -253,8 +270,9 @@ export function Data({ hosts, setHosts, steps }) {
             onChange={(rows) => {
               const fields = {};
               for (const r of rows) {
+                // (a sample as the layout's expressions read it; else text)
                 let sample = null;
-                try { sample = JSON.parse(r[2]); } catch (e) { sample = r[2]; }
+                try { sample = N.editValue(r[2]); } catch (e) { sample = r[2]; }
                 fields[r[0]] = { type: r[1], sample };
               }
               setHosts({ ...hosts, [b]: fields });
