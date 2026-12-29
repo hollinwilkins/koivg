@@ -70,6 +70,13 @@ static void update(const layz_input * const input)
     TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, input, 1.0f / 60.0f, 400.0f, 300.0f));
 }
 
+// (a node's transform part, or one all 0 when it has none)
+static const layz_transform * tf_of(const layz_node * const n)
+{
+    static const layz_transform none;
+    return n->transform != NULL ? n->transform : &none;
+}
+
 // (an element's box from its parent's top left)
 static void check_in(const kui_el parent, const kui_el el, const float x, const float y, const float w, const float h)
 {
@@ -254,7 +261,7 @@ static void test_absolute(void)
     const layz_bounds b = kui_bounds(ui, pin);
     TEST_ASSERT_EQUAL_FLOAT(70.0f, b.min.x);
     TEST_ASSERT_EQUAL_FLOAT(75.0f, b.min.y);
-    TEST_ASSERT_EQUAL_INT(2, kui__get(ui, pin)->node.order);
+    TEST_ASSERT_EQUAL_INT(2, kui__get(ui, pin)->node.floating->order);
 }
 
 typedef struct clicks
@@ -1894,35 +1901,35 @@ static void test_transforms(void)
     const kui_el wrong = add(stage, "box", "wrong");
     update(NULL);
     const layz_node * const t = &kui__get(ui, turned)->node;
-    TEST_ASSERT_TRUE(t->transformed);
-    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, t->transform[0]);
-    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 1.0f, t->transform[1]);
-    TEST_ASSERT_FLOAT_WITHIN(1e-5f, -1.0f, t->transform[4]);
-    TEST_ASSERT_TRUE(t->origin_set);
-    TEST_ASSERT_EQUAL_FLOAT(0.5f, t->origin.x);
+    TEST_ASSERT_TRUE(tf_of(t)->transformed);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, tf_of(t)->matrix[0]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 1.0f, tf_of(t)->matrix[1]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, -1.0f, tf_of(t)->matrix[4]);
+    TEST_ASSERT_TRUE(tf_of(t)->origin_set);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, tf_of(t)->origin.x);
     const layz_node * const m = &kui__get(ui, moved)->node;
-    TEST_ASSERT_EQUAL_FLOAT(2.0f, m->transform[0]);
-    TEST_ASSERT_EQUAL_FLOAT(2.0f, m->transform[5]);
-    TEST_ASSERT_EQUAL_FLOAT(10.0f, m->transform[12]);
-    TEST_ASSERT_EQUAL_FLOAT(0.0f, m->origin.x);
-    TEST_ASSERT_EQUAL_FLOAT(0.0f, m->origin.y);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, tf_of(m)->matrix[0]);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, tf_of(m)->matrix[5]);
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, tf_of(m)->matrix[12]);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, tf_of(m)->origin.x);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, tf_of(m)->origin.y);
     const layz_node * const f = &kui__get(ui, flipped)->node;
-    TEST_ASSERT_EQUAL_FLOAT(0.5f, f->origin.x);
-    TEST_ASSERT_EQUAL_FLOAT(1.0f, f->origin.y);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, tf_of(f)->origin.x);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, tf_of(f)->origin.y);
     TEST_ASSERT_TRUE(kui__get(ui, flipped)->backface_hidden);
     float h[9];
     TEST_ASSERT_TRUE(layz_world(f, h));
     TEST_ASSERT_TRUE(h[0] * (h[4] * h[8] - h[5] * h[7]) - h[1] * (h[3] * h[8] - h[5] * h[6]) + h[2] * (h[3] * h[7] - h[4] * h[6]) < 0.0f);
     const layz_node * const ti = &kui__get(ui, tilted)->node;
-    TEST_ASSERT_EQUAL_FLOAT(1.0f, ti->transform[12]);
-    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 2.0f * cosf(0.5235988f) - 3.0f * sinf(0.5235988f), ti->transform[13]);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, tf_of(ti)->matrix[12]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 2.0f * cosf(0.5235988f) - 3.0f * sinf(0.5235988f), tf_of(ti)->matrix[13]);
     const layz_node * const st = &kui__get(ui, stage)->node;
-    TEST_ASSERT_EQUAL_FLOAT(500.0f, st->perspective);
-    TEST_ASSERT_TRUE(st->perspective_origin_set);
-    TEST_ASSERT_EQUAL_FLOAT(1.0f, st->perspective_origin.x);
-    TEST_ASSERT_EQUAL_FLOAT(0.5f, st->perspective_origin.y);
-    TEST_ASSERT_FALSE(kui__get(ui, plain)->node.transformed);
-    TEST_ASSERT_FALSE(kui__get(ui, wrong)->node.transformed);
+    TEST_ASSERT_EQUAL_FLOAT(500.0f, tf_of(st)->perspective);
+    TEST_ASSERT_TRUE(tf_of(st)->perspective_origin_set);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, tf_of(st)->perspective_origin.x);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, tf_of(st)->perspective_origin.y);
+    TEST_ASSERT_FALSE(tf_of(&kui__get(ui, plain)->node)->transformed);
+    TEST_ASSERT_FALSE(tf_of(&kui__get(ui, wrong)->node)->transformed);
     // (turned about its center: a point above its laid-out box is on it)
     const layz_bounds b = kui_bounds(ui, turned);
     const float cx = 0.5f * (b.min.x + b.max.x), cy = 0.5f * (b.min.y + b.max.y);
@@ -1960,57 +1967,57 @@ static void test_transform_transitions(void)
     const kui_el a = add(kui_root(ui), "box", "t");
     const layz_node * const n = &kui__get(ui, a)->node;
     update(NULL);
-    TEST_ASSERT_FALSE(n->transformed);
+    TEST_ASSERT_FALSE(tf_of(n)->transformed);
     kui_set_attr(ui, a, "class", "t quarter");
     run_for(0.5f);
-    TEST_ASSERT_FLOAT_WITHIN(0.03f, cosf(0.785398f), n->transform[0]);
-    TEST_ASSERT_FLOAT_WITHIN(0.03f, sinf(0.785398f), n->transform[1]);
+    TEST_ASSERT_FLOAT_WITHIN(0.03f, cosf(0.785398f), tf_of(n)->matrix[0]);
+    TEST_ASSERT_FLOAT_WITHIN(0.03f, sinf(0.785398f), tf_of(n)->matrix[1]);
     run_for(0.6f);
-    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.0f, n->transform[0]);
-    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 1.0f, n->transform[1]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.0f, tf_of(n)->matrix[0]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 1.0f, tf_of(n)->matrix[1]);
     // a whole turn: half a turn halfway
     kui_set_attr(ui, a, "class", "t none");
     run_for(1.1f);
     kui_set_attr(ui, a, "class", "t turn");
     run_for(0.5f);
-    TEST_ASSERT_FLOAT_WITHIN(0.05f, -1.0f, n->transform[0]);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, -1.0f, tf_of(n)->matrix[0]);
     run_for(0.6f);
     // by parts: scale(2) to rotate(90deg), halfway 1.5 at 45 degrees
     kui_set_attr(ui, a, "class", "t big");
     run_for(1.1f);
-    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 2.0f, n->transform[0]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 2.0f, tf_of(n)->matrix[0]);
     kui_set_attr(ui, a, "class", "t quarter");
     run_for(0.5f);
-    TEST_ASSERT_FLOAT_WITHIN(0.05f, 1.5f * cosf(0.785398f), n->transform[0]);
-    TEST_ASSERT_FLOAT_WITHIN(0.05f, 1.5f * sinf(0.785398f), n->transform[1]);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 1.5f * cosf(0.785398f), tf_of(n)->matrix[0]);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 1.5f * sinf(0.785398f), tf_of(n)->matrix[1]);
     // cut short: from where it was
     float was[16];
     memcpy(was, n->transform, sizeof(was));
     kui_set_attr(ui, a, "class", "t moved");
     update(NULL);
-    TEST_ASSERT_FLOAT_WITHIN(0.05f, was[0], n->transform[0]);
-    TEST_ASSERT_FLOAT_WITHIN(0.05f, was[1], n->transform[1]);
-    TEST_ASSERT_FLOAT_WITHIN(2.0f, 0.0f, n->transform[12]);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, was[0], tf_of(n)->matrix[0]);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, was[1], tf_of(n)->matrix[1]);
+    TEST_ASSERT_FLOAT_WITHIN(2.0f, 0.0f, tf_of(n)->matrix[12]);
     run_for(1.1f);
-    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 1.0f, n->transform[0]);
-    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 100.0f, n->transform[12]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 1.0f, tf_of(n)->matrix[0]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 100.0f, tf_of(n)->matrix[12]);
 
     // percents of its box, an origin's pixels: again as it changes
     kui_set_attr(ui, a, "class", "t pct");
     kui_set_style(ui, a, "transition: none");
     update(NULL);
-    TEST_ASSERT_EQUAL_FLOAT(20.0f, n->transform[12]);
-    TEST_ASSERT_EQUAL_FLOAT(-20.0f, n->transform[13]);
-    TEST_ASSERT_EQUAL_FLOAT(0.25f, n->origin.x);
-    TEST_ASSERT_EQUAL_FLOAT(0.25f, n->origin.y);
+    TEST_ASSERT_EQUAL_FLOAT(20.0f, tf_of(n)->matrix[12]);
+    TEST_ASSERT_EQUAL_FLOAT(-20.0f, tf_of(n)->matrix[13]);
+    TEST_ASSERT_EQUAL_FLOAT(0.25f, tf_of(n)->origin.x);
+    TEST_ASSERT_EQUAL_FLOAT(0.25f, tf_of(n)->origin.y);
     kui_set_style(ui, a, "transition: none; width: 80px");
     update(NULL);
-    TEST_ASSERT_EQUAL_FLOAT(40.0f, n->transform[12]);
-    TEST_ASSERT_EQUAL_FLOAT(0.125f, n->origin.x);
+    TEST_ASSERT_EQUAL_FLOAT(40.0f, tf_of(n)->matrix[12]);
+    TEST_ASSERT_EQUAL_FLOAT(0.125f, tf_of(n)->origin.x);
     // (a mirror isn't seen from behind)
     kui_set_attr(ui, a, "class", "t mirror");
     update(NULL);
-    TEST_ASSERT_TRUE(n->transformed);
+    TEST_ASSERT_TRUE(tf_of(n)->transformed);
     TEST_ASSERT_FALSE(layz_backface(n));
 
     // a matrix's parts and back (turned in 3D, skewed, scaled, mirrored,

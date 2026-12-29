@@ -899,6 +899,16 @@ typedef struct kui__element
     float tf_from_matrix[16];
     kvg_bool tf_from_set;
     kui__origin origin, perspective_origin;
+    // its node's optional parts (layz's, kept here: its node points at
+    // those it needs): its grid cell, its anchored rect, its transform and
+    // perspective, its place out of the flow (position: absolute or fixed;
+    // its z-index kept in it either way), and its scrollbar's
+    layz_cell cell;
+    layz_rect rect;
+    layz_transform transform;
+    layz_float floating;
+    layz_float bar_floating;
+    layz_scrollbar bar_scrollbar;
     // an input's or textarea's: its selection (codepoints: anchor to
     // caret), its text scrolled, its placeholder (shaped, or " ": its line's
     // height), its caret's places (each codepoint's, then the end's) and
@@ -3526,14 +3536,20 @@ static kvg_bool kui__resolve_transform(kui__element * const e)
         at[i].x = os[i]->px[0] ? (w > 0.0f ? os[i]->v[0] / w : 0.0f) : os[i]->v[0];
         at[i].y = os[i]->px[1] ? (h > 0.0f ? os[i]->v[1] / h : 0.0f) : os[i]->v[1];
     }
-    kvg_bool changed = on != n->transformed || e->origin.set != n->origin_set || e->perspective_origin.set != n->perspective_origin_set;
-    if (on) changed = changed || KVG_MEMCMP(m, n->transform, sizeof(m)) != 0;
-    if (e->origin.set) changed = changed || at[0].x != n->origin.x || at[0].y != n->origin.y;
-    if (e->perspective_origin.set) changed = changed || at[1].x != n->perspective_origin.x || at[1].y != n->perspective_origin.y;
-    n->transformed = on;
-    if (on) KVG_MEMCPY(n->transform, m, sizeof(m));
-    n->origin_set = e->origin.set, n->origin = at[0];
-    n->perspective_origin_set = e->perspective_origin.set, n->perspective_origin = at[1];
+    layz_transform * const t = &e->transform;
+    // (its node pointed at its transform when it's needed: turned, a
+    // perspective for its children)
+    layz_transform * const part = on || t->perspective > 0.0f ? t : NULL;
+    kvg_bool changed = part != n->transform || on != t->transformed || e->origin.set != t->origin_set ||
+        e->perspective_origin.set != t->perspective_origin_set;
+    if (on) changed = changed || KVG_MEMCMP(m, t->matrix, sizeof(m)) != 0;
+    if (e->origin.set) changed = changed || at[0].x != t->origin.x || at[0].y != t->origin.y;
+    if (e->perspective_origin.set) changed = changed || at[1].x != t->perspective_origin.x || at[1].y != t->perspective_origin.y;
+    t->transformed = on;
+    if (on) KVG_MEMCPY(t->matrix, m, sizeof(m));
+    t->origin_set = e->origin.set, t->origin = at[0];
+    t->perspective_origin_set = e->perspective_origin.set, t->perspective_origin = at[1];
+    n->transform = part;
     return changed;
 }
 
@@ -3771,8 +3787,7 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     // own size)
     {
         const kui_prop props[5] = { kui_prop_anchor_min, kui_prop_anchor_max, kui_prop_pivot, kui_prop_offset_min, kui_prop_offset_max };
-        layz_point * const points[5] = { &node->rect.anchor_min, &node->rect.anchor_max, &node->rect.pivot, &node->rect.offset_min,
-            &node->rect.offset_max };
+        layz_point * const points[5] = { &e->rect.anchor_min, &e->rect.anchor_max, &e->rect.pivot, &e->rect.offset_min, &e->rect.offset_max };
         for (int i = 0; i < 5; i++)
         {
             float xy[2] = { 0.0f, 0.0f };
@@ -3795,7 +3810,7 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
             e->tfs = t, e->tfs_cap = cap, e->tfs_n = 0;
             // (one cut short: from the matrix it's shown at)
             e->tf_from_set = (e->animating & 1u << kui__group_transform) != 0u;
-            if (e->tf_from_set) KVG_MEMCPY(e->tf_from_matrix, node->transform, sizeof(e->tf_from_matrix));
+            if (e->tf_from_set) KVG_MEMCPY(e->tf_from_matrix, e->transform.matrix, sizeof(e->tf_from_matrix));
             if (text != NULL && !kui__transform_list(ui, text, &e->tfs, &e->tfs_n, &e->tfs_cap)) e->tfs_n = 0;
         }
         e->style.transform = e->tfs_n > 0u ? text : NULL;
@@ -3803,21 +3818,24 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     }
     if (v[kui_prop_transform_origin].unit != kui_unit_string || !kui__origin_parse(v[kui_prop_transform_origin].string, &e->origin))
         e->origin.set = kvg_false;
-    node->perspective = v[kui_prop_perspective].unit == kui_unit_px || v[kui_prop_perspective].unit == kui_unit_number ?
+    e->transform.perspective = v[kui_prop_perspective].unit == kui_unit_px || v[kui_prop_perspective].unit == kui_unit_number ?
         (v[kui_prop_perspective].number > 0.0f ? v[kui_prop_perspective].number : 0.0f) : 0.0f;
     if (v[kui_prop_perspective_origin].unit != kui_unit_string || !kui__origin_parse(v[kui_prop_perspective_origin].string, &e->perspective_origin))
         e->perspective_origin.set = kvg_false;
     e->backface_hidden = v[kui_prop_backface_visibility].unit == kui_unit_keyword && v[kui_prop_backface_visibility].keyword == kui_keyword_hidden;
     kui__grid_lines(v[kui_prop_grid_column].unit == kui_unit_string ? v[kui_prop_grid_column].string : NULL,
-        &node->column, &node->column_end, &node->column_span);
+        &e->cell.column, &e->cell.column_end, &e->cell.column_span);
     kui__grid_lines(v[kui_prop_grid_row].unit == kui_unit_string ? v[kui_prop_grid_row].string : NULL,
-        &node->row, &node->row_end, &node->row_span);
+        &e->cell.row, &e->cell.row_end, &e->cell.row_span);
+    // (its cell and rect: read only in a grid and an anchor parent)
+    node->cell = &e->cell;
+    node->rect = &e->rect;
     // justify-self (in a grid's cells), order (among its siblings: kept
     // in its style), flex-basis (auto: its width's or height's)
     {
         const kui_value * const self = &v[kui_prop_justify_self];
         const layz_align a = kui__align(self);
-        node->justify_self = self->unit != kui_unit_keyword || self->keyword == kui_keyword_auto || a > layz_align_end ?
+        e->cell.justify_self = self->unit != kui_unit_keyword || self->keyword == kui_keyword_auto || a > layz_align_end ?
             (layz_self)layz_self_auto : (layz_self)(a + 1u);
         e->style.order = v[kui_prop_order].unit == kui_unit_number ? (int)v[kui_prop_order].number : 0;
         e->style.area = v[kui_prop_grid_area].unit == kui_unit_string ? v[kui_prop_grid_area].string : NULL;
@@ -3856,19 +3874,21 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
             a == layz_align_baseline ? (layz_self)layz_self_baseline : a > layz_align_end ? (layz_self)layz_self_auto : (layz_self)(a + 1u);
     }
     node->aspect = v[kui_prop_aspect_ratio].unit == kui_unit_number && v[kui_prop_aspect_ratio].number > 0.0f ? v[kui_prop_aspect_ratio].number : 0.0f;
-    node->order = (int)kui__px(&v[kui_prop_z_index], 0);
-    node->floating = layz_floating_none;
+    e->floating.order = (int)kui__px(&v[kui_prop_z_index], 0);
+    node->floating = NULL;
     const kvg_bool absolute = v[kui_prop_position].unit == kui_unit_keyword && v[kui_prop_position].keyword == kui_keyword_absolute;
     const kvg_bool fixed = v[kui_prop_position].unit == kui_unit_keyword && v[kui_prop_position].keyword == kui_keyword_fixed;
     if (absolute || fixed)
     {
         // anchored to its parent's (fixed: the root's) points, layz's way
         kvg_u32 self_x, self_y, target_x, target_y;
-        kui__position_axis(&v[kui_prop_left], &v[kui_prop_right], &v[kui_prop_translate_x], &self_x, &target_x, &node->offset.x);
-        kui__position_axis(&v[kui_prop_top], &v[kui_prop_bottom], &v[kui_prop_translate_y], &self_y, &target_y, &node->offset.y);
-        node->floating = fixed ? (layz_floating)layz_floating_root : (layz_floating)layz_floating_parent;
-        node->anchor = self_x + 3u * self_y;
-        node->target_anchor = target_x + 3u * target_y;
+        layz_float * const f = &e->floating;
+        kui__position_axis(&v[kui_prop_left], &v[kui_prop_right], &v[kui_prop_translate_x], &self_x, &target_x, &f->offset.x);
+        kui__position_axis(&v[kui_prop_top], &v[kui_prop_bottom], &v[kui_prop_translate_y], &self_y, &target_y, &f->offset.y);
+        f->kind = fixed ? (layz_floating)layz_floating_root : (layz_floating)layz_floating_parent;
+        f->anchor = self_x + 3u * self_y;
+        f->target_anchor = target_x + 3u * target_y;
+        node->floating = f;
     }
 
     // paint, inherited where it does
@@ -7429,13 +7449,12 @@ static void kui__attach_bar(kui__element * const e)
     layz_node * const bar = &e->bar;
     bar->width = (layz_sizing){ .kind = layz_sizing_fixed, .value = 8.0f };
     bar->height = (layz_sizing){ .kind = layz_sizing_percent, .value = 1.0f };
-    bar->floating = layz_floating_parent;
     // (painted with its scroller's layer: floating ones are painted by order)
-    bar->order = node->order;
-    bar->anchor = bar->target_anchor = layz_anchor_top_right;
-    bar->scrollbar_of = node;
-    bar->scrollbar_axis = layz_direction_column;
-    bar->thumb_min = 24.0f;
+    e->bar_floating = (layz_float){ .kind = layz_floating_parent, .anchor = layz_anchor_top_right, .target_anchor = layz_anchor_top_right,
+        .order = e->floating.order };
+    e->bar_scrollbar = (layz_scrollbar){ .of = node, .axis = layz_direction_column, .thumb_min = 24.0f };
+    bar->floating = &e->bar_floating;
+    bar->scrollbar = &e->bar_scrollbar;
     bar->first_child = bar->last_child = NULL;
     bar->parent = node;
     bar->next = NULL;
@@ -7620,15 +7639,15 @@ static kui_result kui__prepare(kui * const ui)
                     if (after != NULL) lines[i] = (int)v;
                     q = *e == '/' ? e + 1 : e;
                 }
-                c->row = lines[0], c->column = lines[1], c->row_end = lines[2], c->column_end = lines[3];
+                c->cell->row = lines[0], c->cell->column = lines[1], c->cell->row_end = lines[2], c->cell->column_end = lines[3];
                 continue;
             }
             for (kvg_u32 i = 0; i < p->grid->areas_n; i++)
             {
                 const struct kui__area * const a = &p->grid->areas[i];
                 if (a->name != area && kui__strcmp(a->name, area) != 0) continue;
-                c->column = a->column + 1, c->column_end = a->column_end + 1;
-                c->row = a->row + 1, c->row_end = a->row_end + 1;
+                c->cell->column = a->column + 1, c->cell->column_end = a->column_end + 1;
+                c->cell->row = a->row + 1, c->cell->row_end = a->row_end + 1;
                 break;
             }
         }
@@ -7636,9 +7655,11 @@ static kui_result kui__prepare(kui * const ui)
             g->row_repeat_n * (g->row_repeat_max > 0u ? g->row_repeat_max : 1u);
         for (const layz_node * c = p->node.first_child; c != NULL; c = c->next)
         {
-            need += (c->row_span > 1u ? c->row_span : 1u) + (c->column_span > 1u ? c->column_span : 1u);
-            need += (kvg_u32)(c->row > 0 ? c->row : 0) + (kvg_u32)(c->row_end > 0 ? c->row_end : 0);
-            need += (kvg_u32)(c->column > 0 ? c->column : 0) + (kvg_u32)(c->column_end > 0 ? c->column_end : 0);
+            static const layz_cell none = { 0, 0, 0, 0, 0, 0, 0 };
+            const layz_cell * const k = c->cell != NULL ? c->cell : &none;
+            need += (k->row_span > 1u ? k->row_span : 1u) + (k->column_span > 1u ? k->column_span : 1u);
+            need += (kvg_u32)(k->row > 0 ? k->row : 0) + (kvg_u32)(k->row_end > 0 ? k->row_end : 0);
+            need += (kvg_u32)(k->column > 0 ? k->column : 0) + (kvg_u32)(k->column_end > 0 ? k->column_end : 0);
         }
         if (!kui__grow(ui, (void **)&g->sizes, &p->grid->sizes_cap, need, sizeof(layz_track_size))) return kui_alloc;
         g->sizes_cap = p->grid->sizes_cap;
@@ -7803,7 +7824,7 @@ static void kui__place_drawn(kui * const ui)
             const float y = moving ? e->layout_shown[1] : b.min.y - p->node.bounds.min.y - p->node.scroll.y;
             at = (layz_point){ p->drawn.min.x + p->node.scroll.x + x, p->drawn.min.y + p->node.scroll.y + y };
             // (floating ones escape their parents' clips, unless kept in)
-            if (e->node.floating == layz_floating_none || e->node.floating_clipped)
+            if (e->node.floating == NULL || e->node.floating->kind == layz_floating_none || e->node.floating->clipped)
             {
                 // its parent's clip: what's seen of its parent, cut to it where it clips
                 clip = p == ui->root ? all : p->drawn_clip;
@@ -7939,7 +7960,8 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
         kvg_bool moved = kvg_false;
         for (kui__element * e = ui->root; e != NULL; e = kui__next(ui->root, e, kvg_true))
         {
-            if (e->tfs_n > 0u || e->node.transformed || e->origin.set || e->perspective_origin.set) moved = kui__resolve_transform(e) || moved;
+            if (e->tfs_n > 0u || e->node.transform != NULL || e->transform.perspective > 0.0f || e->origin.set || e->perspective_origin.set)
+                moved = kui__resolve_transform(e) || moved;
         }
         if (moved && layz_place_transforms(&ui->root->node, lw, lh) != layz_ok) return kui_error;
     }
@@ -8468,7 +8490,8 @@ KUI_EXPORT kvg_u64 kui_draw_hash(const kui * const ui)
         KUI__MIX(h, n->vtable);
         KUI__MIX(h, e->shaped);
         KUI__MIX(h, e->shape_gen);
-        KUI__MIX(h, n->layz__.world);
+        // (its world's values: it points at a transform's)
+        if (n->layz__.world != NULL) h = kui__mix(h, n->layz__.world, 9u * sizeof(float));
         KUI__MIX(h, n->layz__.flags);
         KUI__MIX(h, s->background_image);
         KUI__MIX(h, s->border_image);
@@ -8602,7 +8625,7 @@ static void kui__draw_transformed(kui * const ui, const kui__element * const e, 
     for (const layz_node * a = n->parent; a != NULL && clips_n < 32; a = a->parent)
     {
         if ((a->clip & (layz_clip_x | layz_clip_y)) != 0u) clips[clips_n++] = a;
-        if (a->floating != layz_floating_none && !a->floating_clipped) break;
+        if (a->floating != NULL && a->floating->kind != layz_floating_none && !a->floating->clipped) break;
     }
     kvg_push_scope();
     for (int i = clips_n - 1; i >= 0; i--)

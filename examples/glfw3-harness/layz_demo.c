@@ -202,11 +202,11 @@ static kvg_bool build(void)
     menu->node.direction = layz_direction_column;
     menu->node.padding = (layz_padding){ 6, 6, 6, 6 };
     menu->node.gap = 4;
-    menu->node.floating = layz_floating_parent;
-    menu->node.anchor = layz_anchor_top_right;
-    menu->node.target_anchor = layz_anchor_bottom_right;
-    menu->node.offset = (layz_point){ 0, 8 };
-    menu->node.order = 1;
+    // (its floating part: kept here, as layz's parts are its user's)
+    static layz_float menu_floating;
+    menu_floating = (layz_float){ .kind = layz_floating_parent, .anchor = layz_anchor_top_right, .target_anchor = layz_anchor_bottom_right,
+        .offset = { 0, 8 }, .order = 1 };
+    menu->node.floating = &menu_floating;
     // (the menu stops clicks: its items' don't reach its button)
     menu->node.events = layz_events_click_stop;
     static const char * const items[] = { "Open", "Duplicate", "Delete" };
@@ -240,9 +240,9 @@ static kvg_bool build(void)
     demo_widget * const bar = widget(demo_bar, rgba(0.9f, 0.91f, 0.93f, 1));
     bar->node.width = fixed(12);
     bar->node.height = grow();
-    bar->node.scrollbar_of = &list->node;
-    bar->node.scrollbar_axis = layz_direction_column;
-    bar->node.thumb_min = 32;
+    static layz_scrollbar list_scrollbar;
+    list_scrollbar = (layz_scrollbar){ .of = &list->node, .axis = layz_direction_column, .thumb_min = 32 };
+    bar->node.scrollbar = &list_scrollbar;
     add(list_box, bar);
 
     demo_widget * const side = widget(demo_box, panel);
@@ -269,9 +269,9 @@ static kvg_bool build(void)
     add(side, track);
     knob = widget(demo_knob, rgba(0.2f, 0.45f, 0.85f, 1));
     knob->node.width = knob->node.height = fixed(32);
-    knob->node.floating = layz_floating_parent;
-    knob->node.anchor = layz_anchor_left;
-    knob->node.target_anchor = layz_anchor_left;
+    static layz_float knob_floating;
+    knob_floating = (layz_float){ .kind = layz_floating_parent, .anchor = layz_anchor_left, .target_anchor = layz_anchor_left };
+    knob->node.floating = &knob_floating;
     knob->node.events = layz_events_drag | layz_events_hover;
     add(track, knob);
     value_label = label(18.0f, "Value: 35%", rgba(0.25f, 0.27f, 0.32f, 1));
@@ -456,7 +456,7 @@ void scene_layz_demo(const float t)
     // rows changed) and drawn
     const float size = (float)HARNESS_SIZE;
     layz_layout(&root->node, size, size, NULL);
-    knob->node.offset.x = slider * ((track->node.bounds.max.x - track->node.bounds.min.x) - 32.0f);
+    knob->node.floating->offset.x = slider * ((track->node.bounds.max.x - track->node.bounds.min.x) - 32.0f);
     layz_key keys[32];
     for (int i = 0; i < harness_now.keys_n && i < 32; i++)
     {
@@ -477,7 +477,7 @@ void scene_layz_demo(const float t)
         status_changed = kvg_false;
     }
     layz_layout(&root->node, size, size, NULL);
-    knob->node.offset.x = slider * ((track->node.bounds.max.x - track->node.bounds.min.x) - 32.0f);
+    knob->node.floating->offset.x = slider * ((track->node.bounds.max.x - track->node.bounds.min.x) - 32.0f);
     layz_layout(&root->node, size, size, NULL);
     draw();
 }
