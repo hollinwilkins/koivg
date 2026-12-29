@@ -967,6 +967,61 @@ static void test_layout_editing(void)
     rmdir(dir);
 }
 
+// a component's use in a preview: its root's element its use's (picked and
+// boxed as one, its insides its use's)
+static void test_layout_preview_use(void)
+{
+    char dir[] = "/tmp/kuilayout-use-XXXXXX";
+    TEST_ASSERT_NOT_NULL(mkdtemp(dir));
+    char file[256], app[4096];
+    snprintf(file, sizeof(file), "%s/use.kui.jsx", dir);
+    write_text(file,
+        "import { layout } from \"kui/layout\";\n"
+        "\n"
+        "export const Inner = layout({\n"
+        "  render: () => (\n"
+        "    <box style={{ width: 60, height: 30, padding: 5 }}>\n"
+        "      <box id=\"deep\" style={{ width: 10, height: 10 }} />\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n"
+        "\n"
+        "export const Outer = layout({\n"
+        "  render: () => (\n"
+        "    <box style={{ padding: 20 }}>\n"
+        "      <Inner />\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n");
+    snprintf(app, sizeof(app),
+        "import { mount } from 'kui';\n"
+        "import * as N from 'kui:native';\n"
+        "const doc = N.editOpen('%s');\n"
+        "function App() {\n"
+        "  N.preview(0, doc, 'Outer', 0);\n"
+        "  const use = N.editTree(doc, 'Outer').children[0].id;\n"
+        "  globalThis.box = () => JSON.stringify(N.previewBox(0, use));\n"
+        "  return <canvas id='pv' paint='kuilayout-preview' data='0' style={{ width: 400, height: 300 }} />;\n"
+        "}\n"
+        "mount(<App />);\n", file);
+    load(app);
+    frame(NULL);
+    frame(NULL);
+    JSValue box = JS_Eval(js->ctx, "box()", 5, "<test>", JS_EVAL_TYPE_GLOBAL);
+    const char * const text = JS_ToCString(js->ctx, box);
+    TEST_ASSERT_EQUAL_STRING("{\"x\":20,\"y\":20,\"width\":60,\"height\":30}", text);
+    JS_FreeCString(js->ctx, text);
+    JS_FreeValue(js->ctx, box);
+    // (an element inside it: its use's node)
+    kuijs__preview * const p = &js->previews[0];
+    const kui_el deep = kui_find(p->ui, "deep");
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, deep);
+    TEST_ASSERT_EQUAL_UINT32(kuijs__preview_node(p, kui_parent(p->ui, deep)), kuijs__preview_node(p, deep));
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kuijs__preview_node(p, deep));
+    unlink(file);
+    rmdir(dir);
+}
+
 // direct manipulation in a preview (the layout editor's): a drag from a
 // node moving it where it's dropped (after the last of its siblings); a
 // drag on the selection's resize handle (its width and height); driven by
@@ -1472,6 +1527,7 @@ int main(void)
     RUN_TEST(test_host_state);
     RUN_TEST(test_layouts);
     RUN_TEST(test_layout_editing);
+    RUN_TEST(test_layout_preview_use);
     RUN_TEST(test_layout_dragging);
     RUN_TEST(test_layout_anchor_drag);
     RUN_TEST(test_textarea);

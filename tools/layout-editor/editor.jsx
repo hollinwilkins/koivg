@@ -20,6 +20,9 @@ addRules(`
 .toolbar { width: grow; height: 44px; padding: 0 12px; gap: 8px; align-items: center; background: #ffffff; border-color: #dde1e8; border-width: 0 0 1px 0; }
 .title { font-weight: 700; }
 .spacer { width: grow; }
+/* (what's clicked: the pointer; buttons' text isn't selectable, kui's sheet's) */
+button, select, .layer { cursor: pointer; }
+button:disabled { cursor: default; }
 .tool { padding: 4px 10px; border-radius: 5px; background: #e9ecf2; }
 .tool:hover { background: #dde2ea; }
 .tool.on { background: #3b82f6; color: #ffffff; }
@@ -30,7 +33,7 @@ addRules(`
 .side.right { width: 380px; }
 .heading { font-size: 11px; font-weight: 700; color: #6b7385; }
 .row { gap: 6px; align-items: center; }
-.layer { padding: 2px 6px; border-radius: 4px; }
+.layer { padding: 2px 6px; border-radius: 4px; user-select: none; }
 .layer:hover { background: #eef1f6; }
 .layer.picked { background: #dbe7fd; }
 .layer-text { font-size: 12px; }

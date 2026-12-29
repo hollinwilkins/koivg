@@ -566,7 +566,8 @@ static void test_edits_out_of_memory(void)
 // props, children for slots), hosts by useHost, variants as classes,
 // repeats as maps, conditions as ternaries, conversions as JS, handlers as
 // functions (an event by name on a use forwarding what it's raised with),
-// a layout import as its export's, breakpoints noted
+// a layout import as its export's, breakpoints as size classes, a use's
+// class and style its root's
 static void test_export(void)
 {
     parse(
@@ -582,7 +583,7 @@ static void test_export(void)
         "  breakpoints: breakpoints({ narrow: \"width < 300\" }),\n"
         "  css: `.card { gap: 4px; }`,\n"
         "  render: ({ title, items, size }) => (\n"
-        "    <box class=\"card\">\n"
+        "    <box class=\"card\" style={{ gap: 2 }}>\n"
         "      <text>{format(player.hp, \"{0:0.0} HP\")}</text>\n"
         "      <button each={items} key=\"id\" onClick={pick(index)} disabled={not(eq(index, 0))}>{item.name}</button>\n"
         "      <Badge if={player.on} label={title} onTap=\"pick\" />\n"
@@ -596,9 +597,10 @@ static void test_export(void)
     static const char * const want[] = {
         "import { addRules, useHost } from \"kui\";",
         "import { Badge } from \"./badge.jsx\";",
-        "export function Card({ title, items, size, onPick, children, __scope }) {",
+        "export function Card({ title, items, size, onPick, children, __scope, class: __class, style: __style }) {",
         "const player = useHost(\"player\");",
-        "<box class={[\"card\", \"kl-Card\", __scope, __variant(\"size\", size)]} sizeClasses=\"narrow: width < 300\">",
+        "<box class={[\"card\", \"kl-Card\", __scope, __class, __variant(\"size\", size)]} style={__styled({ gap: 2 }, __style)} sizeClasses=\"narrow: width < 300\">",
+        "function __styled(own, use) {",
         "addRules(`.card.kl-Card { gap: 4px; }`);",
         "<text class={[null, \"kl-Card\"]}>",
         "{__format(player.hp, \"{0:0.0} HP\")}</text>",

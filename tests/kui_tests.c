@@ -3338,6 +3338,66 @@ static void test_layout_scoped_css(void)
     kuilayout_doc_deinit_alloc(doc, &mems_system_allocator);
 }
 
+// a use's class and style its component's root's (its own style first, the
+// use's after it), unless the component has a prop of that name; a removed
+// style gone from the element kept from the last build
+static void test_layout_use_forwards(void)
+{
+    static const char text[] =
+        "import { layout, props } from \"kui/layout\";\n"
+        "\n"
+        "export const Pill = layout({\n"
+        "  render: () => (\n"
+        "    <box id=\"pill\" style={{ width: 10, height: 5 }} />\n"
+        "  ),\n"
+        "});\n"
+        "\n"
+        "export const Own = layout({\n"
+        "  props: props({ style: \"string\" }),\n"
+        "  render: ({ style }) => (\n"
+        "    <box id=\"own\" style={{ width: 10, height: 5 }} />\n"
+        "  ),\n"
+        "});\n"
+        "\n"
+        "export const Uses = layout({\n"
+        "  css: `.tall { min-height: 9px; }`,\n"
+        "  render: () => (\n"
+        "    <box style={{ flexDirection: \"column\", alignItems: \"start\" }}>\n"
+        "      <Pill class=\"tall\" style={{ width: 40 }} />\n"
+        "      <Own class=\"tall\" style=\"width: 40px\" />\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n";
+    kuilayout_doc * doc = NULL;
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_doc_init_alloc(&doc, &mems_system_allocator));
+    kuilayout_problem problem;
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_parse(doc, text, strlen(text), &problem));
+    for (int i = 0; i < 2; i++)
+    {
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_begin(ui, 0));
+        TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_build(doc, ui, "Uses", NULL, NULL, NULL));
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_end(ui));
+        update(NULL);
+    }
+    const kui_el pill = kui_find(ui, "pill"), own = kui_find(ui, "own");
+    TEST_ASSERT_EQUAL_FLOAT(40.0f, width_of(pill));
+    TEST_ASSERT_EQUAL_FLOAT(9.0f, kui_bounds(ui, pill).max.y - kui_bounds(ui, pill).min.y);
+    TEST_ASSERT_TRUE(kui_has_class(ui, pill, "tall"));
+    // (Own's style a prop: its root's own; its class still forwarded)
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, width_of(own));
+    TEST_ASSERT_TRUE(kui_has_class(ui, own, "tall"));
+    // (the use's style removed: the root's own again)
+    const unsigned uses_root = doc->components[kuilayout_find_component(doc, "Uses")]->root;
+    const unsigned use = kuilayout_node_of(doc, uses_root)->children[0];
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_set_attr(doc, use, "style", NULL));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_begin(ui, 0));
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_build(doc, ui, "Uses", NULL, NULL, NULL));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_end(ui));
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, width_of(kui_find(ui, "pill")));
+    kuilayout_doc_deinit_alloc(doc, &mems_system_allocator);
+}
+
 // size classes (kui_set_size_classes): worked out as it's laid out, and
 // styled in the same update (the first one too); by its parent's box and
 // the area; gone as the size goes
@@ -3374,6 +3434,7 @@ int main(void)
     RUN_TEST(test_layout_runtime);
     RUN_TEST(test_box_model_and_forced_states);
     RUN_TEST(test_layout_scoped_css);
+    RUN_TEST(test_layout_use_forwards);
     RUN_TEST(test_size_classes);
     RUN_TEST(test_transform_transitions);
     RUN_TEST(test_transformed_text_hit);
