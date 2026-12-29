@@ -264,6 +264,77 @@ static void test_absolute(void)
     TEST_ASSERT_EQUAL_INT(2, kui__get(ui, pin)->node.floating->order);
 }
 
+// an element's optional parts taken from kui's pools only as it needs them
+// (and its node pointed at them), kept as its style changes, given back as
+// it's destroyed: the next to need one gets it
+static void test_part_pools(void)
+{
+    const kui_el plain = add(kui_root(ui), "box", NULL);
+    const kui_el parts = add(kui_root(ui), "box", NULL);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, parts, "display: grid; anchor-min: 0.5; grid-column: 2; transform: rotate(10deg); "
+        "position: absolute; z-index: 3; overflow-y: scroll; height: 20px"));
+    update(NULL);
+    const kui__element * const p = kui__get(ui, plain), * const e = kui__get(ui, parts);
+    TEST_ASSERT_NULL(p->cell);
+    TEST_ASSERT_NULL(p->rect);
+    TEST_ASSERT_NULL(p->transform);
+    TEST_ASSERT_NULL(p->floating);
+    TEST_ASSERT_NULL(p->bar);
+    TEST_ASSERT_NULL(p->grid);
+    TEST_ASSERT_NULL(p->node.cell);
+    TEST_ASSERT_NULL(p->node.rect);
+    TEST_ASSERT_NULL(p->node.transform);
+    TEST_ASSERT_NULL(p->node.floating);
+    TEST_ASSERT_TRUE(e->node.cell == e->cell && e->cell != NULL && e->cell->column == 2);
+    TEST_ASSERT_TRUE(e->node.rect == e->rect && e->rect != NULL && e->rect->anchor_min.x == 0.5f);
+    TEST_ASSERT_TRUE(e->node.transform == e->transform && e->transform != NULL && e->transform->transformed);
+    TEST_ASSERT_TRUE(e->node.floating == e->floating && e->floating != NULL && e->floating->order == 3);
+    TEST_ASSERT_TRUE(e->bar != NULL && e->bar->node.parent == &e->node && e->bar->floating.order == 3);
+    TEST_ASSERT_TRUE(e->node.grid == &e->grid->g);
+    // (its style gone: its node off them, its parts kept)
+    const layz_cell * const cell = e->cell;
+    const layz_rect * const rect = e->rect;
+    const layz_transform * const transform = e->transform;
+    const layz_float * const floating = e->floating;
+    const kui__bar * const bar = e->bar;
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, parts, ""));
+    update(NULL);
+    TEST_ASSERT_TRUE(e->cell == cell && e->rect == rect && e->transform == transform && e->floating == floating && e->bar == bar);
+    TEST_ASSERT_NULL(e->node.transform);
+    TEST_ASSERT_NULL(e->node.floating);
+    TEST_ASSERT_NULL(e->node.grid);
+    TEST_ASSERT_EQUAL_INT(0, e->cell->column);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, e->rect->anchor_min.x);
+    // destroyed: the next one's its parts
+    kui_destroy(ui, parts);
+    const kui_el again = add(kui_root(ui), "box", NULL);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, again, "anchor-min: 1; grid-row: 1; perspective: 300px; position: fixed"));
+    update(NULL);
+    const kui__element * const a = kui__get(ui, again);
+    TEST_ASSERT_TRUE(a->cell == cell && a->rect == rect && a->transform == transform && a->floating == floating);
+    TEST_ASSERT_EQUAL_INT(0, a->cell->column);
+    TEST_ASSERT_EQUAL_INT(1, a->cell->row);
+    TEST_ASSERT_EQUAL_FLOAT(300.0f, a->transform->perspective);
+    TEST_ASSERT_FALSE(a->transform->transformed);
+    TEST_ASSERT_TRUE(a->node.transform == a->transform);
+    // (many of each: past a chunk's)
+    kui_el many[300];
+    for (int i = 0; i < 300; i++)
+    {
+        many[i] = add(kui_root(ui), "box", NULL);
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, many[i], "anchor-min: 0.25; grid-column: 1; transform: scale(2); position: absolute"));
+    }
+    update(NULL);
+    for (int i = 0; i < 300; i++)
+    {
+        const kui__element * const m = kui__get(ui, many[i]);
+        TEST_ASSERT_TRUE(m->rect != NULL && m->rect->anchor_min.x == 0.25f && m->cell != NULL && m->cell->column == 1);
+        TEST_ASSERT_TRUE(m->transform != NULL && m->transform->matrix[0] == 2.0f && m->floating != NULL);
+        for (int k = 0; k < i; k += 37) TEST_ASSERT_TRUE(kui__get(ui, many[k])->transform != m->transform);
+    }
+    TEST_ASSERT_TRUE(ui->part_chunks.len > 4u);
+}
+
 typedef struct clicks
 {
     int clicks;
@@ -2158,9 +2229,9 @@ static void test_select_scrolls(void)
     TEST_ASSERT_EQUAL_FLOAT(100.0f, pb.max.y - pb.min.y);
     TEST_ASSERT_TRUE(picker->node.scroll.y < 0.0f);
     // its scrollbar
-    TEST_ASSERT_TRUE(picker->bar.parent == &picker->node);
+    TEST_ASSERT_TRUE(picker->bar != NULL && picker->bar->node.parent == &picker->node);
     TEST_ASSERT_TRUE(layz_scroll_min(&picker->node).y < 0.0f);
-    TEST_ASSERT_TRUE(picker->bar.visible.max.y > picker->bar.visible.min.y);
+    TEST_ASSERT_TRUE(picker->bar->node.visible.max.y > picker->bar->node.visible.min.y);
     const layz_bounds ob = kui_bounds(ui, options[15]);
     TEST_ASSERT_TRUE(ob.min.y >= pb.min.y && ob.max.y <= pb.max.y);
     // Down past the bottom: scrolled along
@@ -2933,6 +3004,7 @@ int main(void)
     RUN_TEST(test_layout_properties);
     RUN_TEST(test_anchor_layout);
     RUN_TEST(test_transforms);
+    RUN_TEST(test_part_pools);
     RUN_TEST(test_transform_transitions);
     RUN_TEST(test_transformed_text_hit);
     RUN_TEST(test_cascade);
