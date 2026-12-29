@@ -385,6 +385,49 @@ static void test_edits(void)
     kuilayout_free_text(doc, after);
 }
 
+// a drag's edits: the same attribute set again and again in a group, one
+// step (its value replaced, what it was before kept); outside one, each a step
+static void test_drag_edits(void)
+{
+    parse(hud);
+    char * const before = written();
+    const unsigned status = node_at("Hud", 1, -1);
+    const unsigned changes = kuilayout_changes(doc);
+    kuilayout_begin(doc);
+    for (int i = 1; i <= 5; i++)
+    {
+        const kuilayout_value gap = kuilayout_number_value(i);
+        TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_set_attr(doc, status, "gap", &gap));
+    }
+    kuilayout_end(doc);
+    TEST_ASSERT_EQUAL_UINT(1, doc->ops_n);
+    TEST_ASSERT_EQUAL_UINT(changes + 5u, kuilayout_changes(doc));
+    TEST_ASSERT_TRUE(kuilayout_attr_of(doc, status, "gap")->number == 5.0);
+    char * const after = written();
+    TEST_ASSERT_NOT_NULL(strstr(after, "gap={5}"));
+    // (undone: as it was, gap gone; redone: the last value)
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_undo(doc));
+    TEST_ASSERT_FALSE(kuilayout_can_undo(doc));
+    assert_writes(before);
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_redo(doc));
+    assert_writes(after);
+    // (a group after it: its own step, the value it had kept)
+    kuilayout_begin(doc);
+    const kuilayout_value seven = kuilayout_number_value(7), nine = kuilayout_number_value(9);
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_set_attr(doc, status, "gap", &seven));
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_set_attr(doc, status, "gap", &nine));
+    kuilayout_end(doc);
+    TEST_ASSERT_EQUAL_UINT(2, doc->ops_n);
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_undo(doc));
+    assert_writes(after);
+    // (outside a group: each a step)
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_set_attr(doc, status, "gap", &seven));
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_set_attr(doc, status, "gap", &nine));
+    TEST_ASSERT_EQUAL_UINT(3, doc->ops_n);
+    kuilayout_free_text(doc, before);
+    kuilayout_free_text(doc, after);
+}
+
 // a removed component's edits undone after it's back
 static void test_component_undo(void)
 {
@@ -594,6 +637,7 @@ int main(void)
     RUN_TEST(test_values);
     RUN_TEST(test_errors);
     RUN_TEST(test_edits);
+    RUN_TEST(test_drag_edits);
     RUN_TEST(test_component_undo);
     RUN_TEST(test_check);
     RUN_TEST(test_out_of_memory);

@@ -1124,7 +1124,8 @@ static void test_layout_dragging(void)
 }
 
 // a drag on a child of an anchor parent: moved by its offsets (its rect's,
-// N.previewAnchor), not in the tree
+// N.previewAnchor), not in the tree; applied as it's dragged (seen in its
+// preview before it's let go), the drag one undo
 static void test_layout_anchor_drag(void)
 {
     char dir[] = "/tmp/kuilayout-anchor-XXXXXX";
@@ -1152,11 +1153,13 @@ static void test_layout_anchor_drag(void)
         "  N.preview(0, doc, 'Hud', 0);\n"
         "  const drag = N.previewDrag(0);\n"
         "  if (drag && drag.phase === 'start') { d.current = { node: drag.node, anchor: N.previewAnchor(0, drag.node) }; log.push(drag.handle + ':' + JSON.stringify(d.current.anchor.offsetMin)); }\n"
-        "  if (drag && drag.phase === 'end' && d.current) {\n"
+        "  if (drag && drag.phase !== 'start' && d.current) {\n"
         "    const dx = drag.x - drag.fromX, dy = drag.y - drag.fromY, o = d.current.anchor.offsetMin;\n"
+        "    if (!d.current.group) { N.editHistory(doc, 'begin'); d.current.group = true; }\n"
         "    N.editSetAttr(doc, d.current.node, 'style', '{ offsetMin: \"' + Math.round(o[0] + dx) + 'px ' + Math.round(o[1] + dy) + 'px\" }');\n"
-        "    log.push('end');\n"
+        "    if (drag.phase === 'end') { N.editHistory(doc, 'end'); log.push('end'); }\n"
         "  }\n"
+        "  globalThis.undoAll = () => { let n = 0; while (N.editHistory(doc, 'canUndo')) { N.editHistory(doc, 'undo'); n++; } return n; };\n"
         "  return <box><canvas id='pv' paint='kuilayout-preview' data='0' draggable style={{ width: 400, height: 300 }} /><text id='r'>{log.join(',')}</text></box>;\n"
         "}\n"
         "mount(<App />);\n", file);
@@ -1178,6 +1181,9 @@ static void test_layout_anchor_drag(void)
         in.mouse.x += 4.0f, in.mouse.y += 1.0f;
         frame(&in);
     }
+    // (held: its preview's p moved already)
+    frame(&in);
+    TEST_ASSERT_TRUE(kui_bounds(p->ui, kui_find(p->ui, "p")).min.x > 20.0f);
     in.buttons = 0;
     for (int i = 0; i < 3; i++) frame(&in);
     TEST_ASSERT_EQUAL_STRING("anchor:[10,10],end", text_of("r"));
@@ -1186,6 +1192,16 @@ static void test_layout_anchor_drag(void)
     const layz_bounds b = kui_bounds(p->ui, kui_find(p->ui, "p"));
     TEST_ASSERT_EQUAL_FLOAT(30.0f, b.min.x);
     TEST_ASSERT_EQUAL_FLOAT(15.0f, b.min.y);
+    // (the drag one step: undone, back where it began)
+    JSValue undos = JS_Eval(js->ctx, "undoAll()", 9, "<test>", JS_EVAL_TYPE_GLOBAL);
+    int32_t n = -1;
+    JS_ToInt32(js->ctx, &n, undos);
+    JS_FreeValue(js->ctx, undos);
+    TEST_ASSERT_EQUAL_INT(1, n);
+    // (rendered again: the pointer moved, as an Undo's click would)
+    in.mouse.x += 1.0f;
+    for (int i = 0; i < 2; i++) frame(&in);
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, kui_bounds(p->ui, kui_find(p->ui, "p")).min.x);
     unlink(file);
     rmdir(dir);
 }

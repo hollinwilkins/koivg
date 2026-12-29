@@ -3320,7 +3320,7 @@ static JSValue kuijs__n_edit_history(JSContext * ctx, JSValueConst self, int arg
     else if (strcmp(op, "end") == 0) kuilayout_end(doc);
     else if (strcmp(op, "canUndo") == 0) out = JS_NewBool(ctx, kuilayout_can_undo(doc));
     else if (strcmp(op, "canRedo") == 0) out = JS_NewBool(ctx, kuilayout_can_redo(doc));
-    else if (strcmp(op, "steps") == 0) out = JS_NewFloat64(ctx, (double)doc->ops_n * 65536.0 + (double)doc->ops_done);
+    else if (strcmp(op, "steps") == 0) out = JS_NewFloat64(ctx, (double)kuilayout_changes(doc));
     JS_FreeCString(ctx, op);
     return out;
 }

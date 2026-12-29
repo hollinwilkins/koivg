@@ -234,12 +234,15 @@ function Editor() {
   // when it's not what it wrote
   const known = useRef(null);
   const frames = useRef(0);
+  // (a drag in a preview, while it's held)
+  const dragging = useRef(null);
   const text = N.editText(doc);
   if (known.current === null) {
     known.current = text;
     console.log("kuilayout: opened " + file);
   }
-  if (hosted.autosave && text !== known.current) {
+  // (a drag's edits saved when it's let go)
+  if (hosted.autosave && dragging.current === null && text !== known.current) {
     N.editSave(doc, file);
     if (Object.keys(hosts).length > 0) N.editWriteFile(hostFile, JSON.stringify(hosts, null, 2) + "\n");
     known.current = text;
@@ -261,31 +264,48 @@ function Editor() {
     }
   }
   // a drag in a preview: on the selection's handle, its size (its style's
-  // width and height); else the node under where it began moved where it's
+  // width and height), padding, gap or a grid track, or (in an anchor
+  // parent) its offsets: each applied as it's dragged, the drag one step of
+  // the history; else the node under where it began moved where it's
   // dropped (into the element under the pointer, or beside it; a line shows
   // where)
-  const dragging = useRef(null);
   const onDrag = (id, drag) => attempt(setError, () => {
     if (drag.phase === "start") {
       const moved = drag.handle ? picked : drag.node || picked;
       dragging.current = { node: moved, handle: drag.handle, box: N.previewBox(id, moved), model: N.previewBoxModel(id, moved),
-        anchor: N.previewAnchor(id, moved) };
+        anchor: N.previewAnchor(id, moved), moved: false, group: false };
       if (moved && moved !== picked) setPicked(moved);
       return;
     }
     const d = dragging.current;
     if (d === null || !d.node) return;
+    const dx = drag.x - drag.fromX, dy = drag.y - drag.fromY;
+    // (a click on a handle no edit: a drag once it's gone a pixel or two)
+    d.moved = d.moved || Math.abs(dx) + Math.abs(dy) >= (d.handle === "anchor" ? 2 : d.handle ? 1 : 4);
     if (drag.phase === "move") {
       if (!d.handle) N.previewDrop(id, drag.x, drag.y, d.node, true);
+      else if (d.moved) {
+        if (!d.group) { N.editHistory(doc, "begin"); d.group = true; }
+        // (its edits so far one, the next a step of their own, if this throws)
+        try { dragEdit(d, dx, dy); } catch (e) { N.editHistory(doc, "end"); d.group = false; dragging.current = null; throw e; }
+      }
       return;
     }
-    // (in an anchor parent: moved by its offsets (both, so a stretched one
-    // keeps its size), not in the tree)
     dragging.current = null;
+    if (d.handle) {
+      try { if (d.moved) dragEdit(d, dx, dy); } finally { if (d.group) N.editHistory(doc, "end"); }
+      return;
+    }
+    if (!d.moved) return;
+    const drop = N.previewDrop(id, drag.x, drag.y, d.node, false);
+    if (drop && drop.parent !== d.node) N.editMove(doc, d.node, drop.parent, drop.index);
+  });
+  // (a handle's drag dx, dy from where it began: its edit, from what the
+  // node was then)
+  const dragEdit = (d, dx, dy) => {
     const found = pathTo(tree, d.node);
     const target = found ? found[found.length - 1] : null;
     if (!target || target.kind !== "element") return;
-    const dx = drag.x - drag.fromX, dy = drag.y - drag.fromY;
     const px = (v) => String(Math.max(0, Math.round(v)));
     const m = d.model;
     if (d.handle === "size" && d.box) {
@@ -303,7 +323,8 @@ function Editor() {
       return;
     }
     if ((d.handle.startsWith("column:") || d.handle.startsWith("row:")) && m) {
-      // (its tracks as laid out, the one dragged wider or narrower: all in px)
+      // (its tracks as laid out when it began, the one dragged wider or
+      // narrower)
       const columns = d.handle.startsWith("column:");
       const i = Number(d.handle.split(":")[1]);
       const key = columns ? "gridTemplateColumns" : "gridTemplateRows";
@@ -322,17 +343,12 @@ function Editor() {
       return;
     }
     if (d.handle === "anchor" && d.anchor) {
-      if (Math.abs(dx) + Math.abs(dy) < 2) return;
       const pair = (v) => JSON.stringify(Math.round(v[0] + dx) + "px " + Math.round(v[1] + dy) + "px");
       // (offset-max only where it's stretched: else it's its size's)
       const a = d.anchor, stretched = a.anchorMin[0] !== a.anchorMax[0] || a.anchorMin[1] !== a.anchorMax[1];
       N.editSetAttr(doc, d.node, "style", styleWith(target, stretched ? { offsetMin: pair(a.offsetMin), offsetMax: pair(a.offsetMax) } : { offsetMin: pair(a.offsetMin) }));
-      return;
     }
-    if (Math.abs(dx) + Math.abs(dy) < 4) return;
-    const drop = N.previewDrop(id, drag.x, drag.y, d.node, false);
-    if (drop && drop.parent !== d.node) N.editMove(doc, d.node, drop.parent, drop.index);
-  });
+  };
   return (
     <box class="editor">
       <box class="toolbar">

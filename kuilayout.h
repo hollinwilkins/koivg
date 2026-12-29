@@ -245,6 +245,8 @@ typedef struct kuilayout_doc
     unsigned ops_n, ops_cap, ops_done;
     // groups: the one being made (kuilayout_begin's depth), the next's
     unsigned group_depth, group, next_group;
+    // edits, undos and redos made (kuilayout_changes)
+    unsigned changes;
 } kuilayout_doc;
 
 // what's wrong, and where (1-based)
@@ -329,6 +331,10 @@ KUILAYOUT_EXPORT kuilayout_result kuilayout_remove_import(kuilayout_doc * doc, c
 
 KUILAYOUT_EXPORT int kuilayout_can_undo(const kuilayout_doc * doc);
 KUILAYOUT_EXPORT int kuilayout_can_redo(const kuilayout_doc * doc);
+// a number that changes with each edit, undo and redo (an attribute set
+// again in the same group as the edit before it changes the document but
+// not the log: a drag's edits are one step)
+KUILAYOUT_EXPORT unsigned kuilayout_changes(const kuilayout_doc * doc);
 // the last group of edits undone, or the next redone
 KUILAYOUT_EXPORT kuilayout_result kuilayout_undo(kuilayout_doc * doc);
 KUILAYOUT_EXPORT kuilayout_result kuilayout_redo(kuilayout_doc * doc);
@@ -720,6 +726,7 @@ static void kuilayout__op_push(kuilayout_doc * const doc)
 {
     doc->ops_n++;
     doc->ops_done = doc->ops_n;
+    doc->changes++;
 }
 
 // (an op applied forward or back; never fails: what it needs is kept in it)
@@ -858,6 +865,7 @@ KUILAYOUT_EXPORT kuilayout_result kuilayout_undo(kuilayout_doc * const doc)
         kuilayout__op_apply(doc, &doc->ops[doc->ops_done - 1u], 0);
         doc->ops_done--;
     }
+    doc->changes++;
     return kuilayout_ok;
 }
 
@@ -870,7 +878,13 @@ KUILAYOUT_EXPORT kuilayout_result kuilayout_redo(kuilayout_doc * const doc)
         kuilayout__op_apply(doc, &doc->ops[doc->ops_done], 1);
         doc->ops_done++;
     }
+    doc->changes++;
     return kuilayout_ok;
+}
+
+KUILAYOUT_EXPORT unsigned kuilayout_changes(const kuilayout_doc * const doc)
+{
+    return doc != NULL ? doc->changes : 0u;
 }
 
 /* ---- edits ---- */
@@ -907,6 +921,22 @@ KUILAYOUT_EXPORT kuilayout_result kuilayout_set_attr(kuilayout_doc * const doc, 
     const int has = value != NULL && value->kind != kuilayout_none;
     if (was == NULL && !has) return kuilayout_ok;
     if (was != NULL && has && kuilayout_value_equal(was, value)) return kuilayout_ok;
+    // (set again right after its last edit, in the same open group: that
+    // edit's value replaced, its before kept (a drag's edits one step))
+    if (was != NULL && has && doc->group_depth > 0u && doc->ops_n > 0u && doc->ops_done == doc->ops_n)
+    {
+        const kuilayout__op * const last = &doc->ops[doc->ops_n - 1u];
+        if (last->kind == kuilayout__op_attr && last->group == doc->group && last->node == node && last->had_after &&
+            strcmp(last->name, name) == 0)
+        {
+            kuilayout_value v;
+            if (!kuilayout__copy(doc, value, &v)) return kuilayout_alloc;
+            kuilayout_value_free(doc, (kuilayout_value *)was);
+            *(kuilayout_value *)was = v;
+            doc->changes++;
+            return kuilayout_ok;
+        }
+    }
     kuilayout_node * const n = kuilayout__node(doc, node);
     // (room for one more, so applying it never fails)
     if (!kuilayout__grow(doc, (void **)&n->attrs, &n->attrs_cap, n->attrs_n + 1u, sizeof(kuilayout_attr))) return kuilayout_alloc;
@@ -4027,11 +4057,16 @@ static void kuilayout__build_element(const kuilayout__scope * const s, const uns
         if (!text.failed) (void)kui_set_text(s->ui, el, text.s);
         kuilayout__free(s->doc, text.s);
     }
-    // its attributes
+    // its attributes (kui's element kept from the last build: those it
+    // hasn't now cleared after)
+    int had_style = 0, had_id = 0, had_disabled = 0, had_draggable = 0, had_placeholder = 0;
     for (unsigned i = 0; i < n->attrs_n; i++)
     {
         const kuilayout_attr * const a = &n->attrs[i];
         if (kuilayout__special(a->name) || kuilayout__handler(a->name) || strcmp(a->name, "class") == 0) continue;
+        had_style |= strcmp(a->name, "style") == 0, had_id |= strcmp(a->name, "id") == 0;
+        had_disabled |= strcmp(a->name, "disabled") == 0, had_draggable |= strcmp(a->name, "draggable") == 0;
+        had_placeholder |= strcmp(a->name, "placeholder") == 0;
         kuilayout__buf v = { .doc = s->doc };
         kuilayout__put(&v, "", 0);
         if (strcmp(a->name, "style") == 0) kuilayout__style(s, &a->value, &v);
@@ -4053,6 +4088,11 @@ static void kuilayout__build_element(const kuilayout__scope * const s, const uns
         }
         kuilayout__free(s->doc, v.s);
     }
+    if (!had_style) (void)kui_set_style(s->ui, el, NULL);
+    if (!had_id) (void)kui_set_id(s->ui, el, NULL);
+    if (!had_disabled) (void)kui_set_disabled(s->ui, el, kvg_false);
+    if (!had_draggable) (void)kui_set_draggable(s->ui, el, kvg_false);
+    if (!had_placeholder) (void)kui_set_placeholder(s->ui, el, NULL);
     kuilayout__events(s, n, el);
     if (!open) return;
     const int rich = holds && !leaf_text;
