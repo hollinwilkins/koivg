@@ -17,19 +17,6 @@ export function h(type, props, ...children) {
 // (the JSX transform's names for them)
 globalThis.__jsx = h;
 globalThis.__jsxFragment = Fragment;
-// (with kuijs's sources on: the JSX node it's from, file * 2^20 + node, and
-// the component instance whose code made it, 0 at the top)
-// (with sources: a condition for JSX, its value told; forced, the editor's)
-globalThis.__kuiCond = (id, value) => {
-  const forced = N.condition(id, value);
-  return forced === undefined ? value : forced;
-};
-globalThis.__jsxAt = (src, type, props, ...children) => {
-  const node = h(type, props, ...children);
-  node.src = src;
-  node.owner = current !== null ? current.id : 0;
-  return node;
-};
 
 /* ---- hooks ---- */
 
@@ -212,20 +199,11 @@ function input(el, props) {
   if (N.submitted(el) && props.onSubmit !== undefined) props.onSubmit({ type: "submit", target: el, value: N.getValue(el) });
 }
 
+// <sprite>'s and <bar>'s attributes (kui_set_attr's)
+const SPRITE_ATTRS = ["set", "name", "animation", "speed", "playing", "track", "fill", "value"];
+
 // spans: parts of a text's text in their own styles (rich text)
 const SPANS = new Set(["span", "b", "strong", "i", "em", "u", "s"]);
-
-// (sources: which of its node's repeats in the frame each element or
-// instance is, by node and owner: a map's items 0, 1, ..., nested maps' in
-// the order they render)
-let repeats = new Map();
-
-function repeat(node) {
-  const k = node.src + ":" + node.owner;
-  const i = repeats.get(k) || 0;
-  repeats.set(k, i + 1);
-  return i;
-}
 
 function element(node) {
   const { type, props } = node;
@@ -256,6 +234,10 @@ function element(node) {
     const d = props.data;
     N.setData(el, d == null ? null : typeof d === "string" ? d : JSON.stringify(d));
   }
+  // (a sprite's and a bar's attributes: kui's)
+  if (type === "sprite" || type === "bar") {
+    for (const a of SPRITE_ATTRS) if (props[a] !== undefined && props[a] !== null) N.setAttr(el, a, String(props[a]));
+  }
   if (props.disabled !== undefined) N.setDisabled(el, !!props.disabled);
   if (props.draggable !== undefined || props.onDrag !== undefined) N.setDraggable(el, props.draggable !== undefined ? !!props.draggable : true);
   else if (tag !== undefined && tag.draggable) N.setDraggable(el, true);
@@ -269,7 +251,6 @@ function element(node) {
     if (typeof props.ref === "function") props.ref(el);
     else props.ref.current = el;
   }
-  if (node.src !== undefined) N.source(el, node.src, node.owner, repeat(node));
   events(el, props);
   if (!text && children.length > 0) {
     for (const child of children) {
@@ -301,7 +282,6 @@ function component(node) {
   if (instance === undefined) instances.set(id, (instance = { hooks: [] }));
   seen.add(id);
   const outer = current;
-  if (node.src !== undefined) N.instanceSource(id, node.src, node.owner, repeat(node));
   current = { hooks: instance.hooks, index: 0, id };
   try {
     const out = type(all);
@@ -358,7 +338,6 @@ globalThis.__kuiFrame = function frame() {
   if (root === null) return;
   seen = new Set();
   effects = [];
-  repeats = new Map();
   N.begin();
   try {
     render(root);

@@ -22,8 +22,9 @@ if (EMSCRIPTEN)
     "-sALLOW_MEMORY_GROWTH=1"
     "-sSTACK_SIZE=16MB"
     "-sENVIRONMENT=web"
-    # (the page's file system, for a host's files: --host)
-    "-sEXPORTED_RUNTIME_METHODS=FS"
+    # (the page's file system: a host puts the app's files in it, the VS Code
+    # extension's preview; ccall: its kuiapp_open, another app)
+    "-sEXPORTED_RUNTIME_METHODS=FS,ccall"
     "--shell-file=${CMAKE_CURRENT_SOURCE_DIR}/shell.html"
     "--preload-file=${PROJECT_SOURCE_DIR}/tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf@/fonts/OpenSans.ttf"
     "--preload-file=${PROJECT_SOURCE_DIR}/examples/apps@/apps"

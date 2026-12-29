@@ -1,205 +1,217 @@
-// The koivg WYSIWYG editor in VS Code: a custom editor for .jsx, opened
-// beside the text editor, running kuiapp's editor (its wasm build) in a
-// webview. VS Code's text is the source of truth: each change to it goes to
-// the canvas as it's typed, and the canvas's edits come back as edits to it
-// (VS Code's undo and saving as ever). A click on the canvas selects its code
-// (revealed beside it); the code's cursor selects what it's in.
+// The koivg preview in VS Code: one panel beside the code running kuiapp
+// (its wasm build) in a webview, koivg started once for every app it shows.
+// It follows the active .jsx editor (unless locked to its app): another
+// app's opened in the same kuiapp, not a new one. VS Code's text is the
+// source: each change to it goes to the preview as it's typed (saved or
+// not), and files beside it changed on disk too; the app runs again on each.
 'use strict';
 
 const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
-const { byteOffset, charIndex, diff, sourceFiles, webPath, fsPath } = require('./protocol');
-
-// components' files opened from a page (Edit component): each's page, run
-// while it's edited, and where its element is
-const components = new Map();
+const { sourceFiles, webPath } = require('./protocol');
 
 let log;
 
+const isApp = (document) => document && document.uri.scheme === 'file' && /\.jsx$/.test(document.uri.fsPath);
+
 function activate(context) {
   log = vscode.window.createOutputChannel('koivg');
-  const provider = new Provider(context);
+  const preview = new Preview(context);
   context.subscriptions.push(
     log,
-    vscode.window.registerCustomEditorProvider('koivg.jsx', provider, {
-      webviewOptions: { retainContextWhenHidden: true },
-      supportsMultipleEditorsPerDocument: true,
-    }),
+    { dispose: () => preview.close() },
     vscode.commands.registerCommand('koivg.openToSide', async (uri) => {
-      uri = uri || (vscode.window.activeTextEditor && vscode.window.activeTextEditor.document.uri);
-      if (!uri) return;
-      await vscode.commands.executeCommand('vscode.openWith', uri, 'koivg.jsx', vscode.ViewColumn.Beside);
+      const document = uri ? await vscode.workspace.openTextDocument(uri) : vscode.window.activeTextEditor && vscode.window.activeTextEditor.document;
+      if (isApp(document)) preview.show(document, true);
+    }),
+    vscode.commands.registerCommand('koivg.toggleLock', () => preview.lock(!preview.locked)),
+    vscode.window.onDidChangeActiveTextEditor((editor) => {
+      if (preview.panel && !preview.locked && editor && isApp(editor.document)) preview.show(editor.document, false);
+    }),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('koivg.backend')) preview.restart();
     }),
   );
-  // (for tests: the open editors' states)
-  return { editors: provider.editors };
+  // (for tests: the preview, its state)
+  return { preview };
 }
 
 function deactivate() {}
 
-class Provider {
+class Preview {
   constructor(context) {
-    this.context = context;
-    this.editors = new Set();
+    this.media = vscode.Uri.joinPath(context.extensionUri, 'media');
+    this.panel = null;
+    this.document = null;
+    this.locked = false;
+    this.reset();
   }
 
-  resolveCustomTextEditor(document, panel) {
-    const editor = new Editor(this.context, document, panel);
-    this.editors.add(editor);
-    panel.onDidDispose(() => {
-      editor.dispose();
-      this.editors.delete(editor);
-    });
+  // (as a new page: nothing run, nothing given)
+  reset() {
+    // running; the app watched (kuiapp takes in its changes from then on:
+    // its webview path); the app's loads since it opened (each change taken
+    // in); its last error (cleared by a load); the renderer it started, and
+    // its starts (koivg made: one a page)
+    this.state = { running: false, watching: null, reloads: 0, error: null, backend: null, starts: 0 };
+    // (the files given: their text, by path)
+    this.sent = new Map();
   }
-}
 
-class Editor {
-  constructor(context, document, panel) {
+  // the panel beside the code, showing document's app (opened in the
+  // running kuiapp, or kuiapp started for it)
+  show(document, reveal) {
+    const changed = document !== this.document;
     this.document = document;
-    this.panel = panel;
-    this.state = { ready: false, rev: null, error: null, edits: 0, selects: 0, backend: null };
-    this.disposables = [];
-    // (a selection this editor set in the code: not sent back)
-    this.revealing = null;
-    const media = vscode.Uri.joinPath(context.extensionUri, 'media');
-    panel.webview.options = { enableScripts: true, localResourceRoots: [media] };
-    panel.webview.html = html(panel.webview, media);
-    this.media = panel.webview.asWebviewUri(media).toString();
+    this.typed = false;
+    if (!this.panel) this.create();
+    else if (reveal) this.panel.reveal(vscode.ViewColumn.Beside, true);
+    this.title();
+    this.watch(path.dirname(document.uri.fsPath));
+    if (changed && this.state.running) this.open();
+  }
 
-    this.disposables.push(
-      panel.webview.onDidReceiveMessage((m) => this.received(m)),
+  lock(locked) {
+    this.locked = locked;
+    if (this.panel) this.title();
+  }
+
+  title() {
+    this.panel.title = 'Preview ' + path.basename(this.document.uri.fsPath) + (this.locked ? ' (locked)' : '');
+  }
+
+  create() {
+    this.panel = vscode.window.createWebviewPanel('koivg.preview', 'Preview', { viewColumn: vscode.ViewColumn.Beside, preserveFocus: true }, {
+      enableScripts: true,
+      retainContextWhenHidden: true,
+      localResourceRoots: [this.media],
+    });
+    this.panel.webview.html = html(this.panel.webview, this.media);
+    this.disposables = [
+      this.panel.webview.onDidReceiveMessage((m) => this.received(m)),
       vscode.workspace.onDidChangeTextDocument((e) => {
-        if (e.document === document && e.contentChanges.length > 0) this.sendText();
+        if (e.document === this.document && e.contentChanges.length > 0) this.typed = true, this.sendText();
       }),
-      vscode.window.onDidChangeTextEditorSelection((e) => {
-        if (e.textEditor.document !== document) return;
-        const s = e.selections[0];
-        if (this.revealing !== null && s.isEqual(this.revealing)) return;
-        this.revealing = null;
-        const text = document.getText();
-        this.post({ type: 'cursor', offset: byteOffset(text, document.offsetAt(s.active)) });
-      }),
-    );
-    // files beside it changed on disk (not this one: its text is VS Code's)
-    const dir = path.dirname(document.uri.fsPath);
-    const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(dir, '**/*.{jsx,js,json}'));
+    ];
+    this.panel.onDidDispose(() => this.close(true));
+  }
+
+  // (the page again, koivg started again: another renderer)
+  restart() {
+    if (!this.panel) return;
+    this.reset();
+    this.panel.webview.html = html(this.panel.webview, this.media) + `<!-- ${Date.now()} -->`;
+  }
+
+  close(disposed) {
+    clearTimeout(this.timer);
+    for (const d of this.disposables || []) d.dispose();
+    if (this.watcher) this.watcher.dispose();
+    this.disposables = [], this.watcher = null, this.folder = null;
+    if (!disposed && this.panel) this.panel.dispose();
+    this.panel = null, this.document = null, this.locked = false;
+    this.reset();
+  }
+
+  // files in dir changed on disk (not the document: its text is VS Code's)
+  watch(dir) {
+    if (dir === this.folder) return;
+    if (this.watcher) this.watcher.dispose();
+    this.folder = dir;
+    this.watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(dir, '**/*.{jsx,js,json}'));
     const changed = (uri) => {
-      if (uri.fsPath === document.uri.fsPath) return;
-      fs.readFile(uri.fsPath, 'utf8', (err, text) => { if (!err) this.post({ type: 'file', path: webPath(uri.fsPath), text }); });
+      // (as sourceFiles: not in dot folders or node_modules)
+      const rel = path.relative(dir, uri.fsPath).split(path.sep);
+      if (uri.fsPath === this.document.uri.fsPath || rel.some((p) => p.startsWith('.') || p === 'node_modules')) return;
+      fs.readFile(uri.fsPath, 'utf8', (err, text) => { if (!err) this.give(uri.fsPath, text); });
     };
-    watcher.onDidChange(changed);
-    watcher.onDidCreate(changed);
-    this.disposables.push(watcher);
+    this.watcher.onDidChange(changed);
+    this.watcher.onDidCreate(changed);
   }
 
   post(message) {
-    if (this.state.ready || message.type === 'init') this.panel.webview.postMessage(message);
+    if (this.panel && (this.state.running || message.type === 'init')) this.panel.webview.postMessage(message);
   }
 
-  // (the document's text to the canvas, a beat after the last keystroke)
+  // (a file to the page, if it hasn't its text; before it runs, init's
+  // files have it)
+  give(file, text) {
+    const p = webPath(file);
+    if (!this.state.running || this.sent.get(p) === text) return;
+    this.sent.set(p, text);
+    this.post({ type: 'file', path: p, text });
+  }
+
+  // (the document's text to the preview, a beat after the last keystroke)
   sendText() {
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.post({ type: 'file', path: webPath(this.document.uri.fsPath), text: this.document.getText() }), 60);
+    const document = this.document;
+    this.timer = setTimeout(() => { if (document === this.document) this.give(document.uri.fsPath, document.getText()); }, 60);
+  }
+
+  // the document's files the page hasn't (those beside it, and its own
+  // text), its webview path and its data's (name.json beside it, as
+  // kuiapp's)
+  files() {
+    const file = this.document.uri.fsPath;
+    const files = [];
+    const add = (f, text) => {
+      const p = webPath(f);
+      if (this.sent.get(p) !== text) this.sent.set(p, text), files.push({ path: p, text });
+    };
+    for (const f of sourceFiles(path.dirname(file))) {
+      if (f === file) continue;
+      try { add(f, fs.readFileSync(f, 'utf8')); } catch { /* gone since */ }
+    }
+    add(file, this.document.getText());
+    const json = file.replace(/\.jsx$/, '.json');
+    this.opened = webPath(file);
+    return { doc: webPath(file), files, data: fs.existsSync(json) ? webPath(json) : null };
   }
 
   init() {
-    const file = this.document.uri.fsPath;
-    // (a component's file: its page runs, the page's files given too)
-    const component = components.get(file);
-    const entry = component ? component.entry : null;
-    const dirs = [...new Set([path.dirname(file), ...(entry ? [path.dirname(entry)] : [])])];
-    const files = [...new Set(dirs.flatMap((d) => sourceFiles(d)))]
-      .filter((f) => f !== file)
-      .map((f) => { try { return { path: webPath(f), text: fs.readFileSync(f, 'utf8') }; } catch { return null; } })
-      .filter((f) => f !== null);
-    files.push({ path: webPath(file), text: this.document.getText() });
-    // (its data: name.json beside it, as kuiapp's; its page's)
-    const json = (entry || file).replace(/\.jsx$/, '.json');
     const backend = vscode.workspace.getConfiguration('koivg').get('backend', 'webgpu');
-    this.post({
-      type: 'init', base: this.media, doc: webPath(file), files, backend,
-      data: fs.existsSync(json) ? webPath(json) : null,
-      entry: entry ? webPath(entry) : null,
-    });
+    this.post({ type: 'init', base: this.panel.webview.asWebviewUri(this.media).toString(), backend, ...this.files() });
   }
 
-  async received(m) {
+  // (another app in the running kuiapp)
+  open() {
+    this.state.watching = null, this.state.reloads = 0, this.state.error = null;
+    this.post({ type: 'open', ...this.files() });
+  }
+
+  received(m) {
     switch (m.type) {
       case 'ready':
         this.init();
         break;
-      case 'running': {
-        this.state.ready = true;
-        // (a component's file: its element selected)
-        const component = components.get(this.document.uri.fsPath);
-        if (component) this.post({ type: 'cursor', offset: component.offset });
+      case 'running':
+        this.state.running = true;
+        // (another document shown while it started)
+        if (this.opened !== webPath(this.document.uri.fsPath)) this.open();
         break;
-      }
-      case 'open': {
-        // Edit component: its file, at its element, the page running it
-        const [offset, file, entry] = m.text.split('\t');
-        await this.openComponent(fsPath(file), Number(offset), fsPath(entry));
-        break;
-      }
-      case 'edit':
-        await this.applyEdit(m.text);
-        break;
-      case 'select':
-        this.reveal(m.text);
-        break;
-      case 'state': {
-        // (its revision, then its error or nothing)
-        const space = m.text.indexOf(' ');
-        this.state.rev = Number(m.text.slice(0, space));
-        this.state.error = m.text.slice(space + 1) || null;
-        if (this.state.error) log.appendLine(this.state.error);
-        break;
-      }
       case 'log': {
-        // (kuiapp names the renderer it started: the one it uses)
+        // (kuiapp names the renderer it started, tells each load again, and
+        // the app it watches)
         const started = /^kuiapp: (webgpu|gl|cpu)$/.exec(m.text);
-        if (started) this.state.backend = started[1] === 'gl' ? 'webgl' : started[1];
+        if (started) this.state.backend = started[1] === 'gl' ? 'webgl' : started[1], this.state.starts++;
+        if (m.text === 'kuiapp: reloaded') this.state.reloads++, this.state.error = null;
+        const watching = /^kuiapp: watching (.*)$/.exec(m.text);
+        if (watching) {
+          this.state.watching = watching[1];
+          // (typed before it watched: sent again, taken in now)
+          if (this.typed && watching[1] === webPath(this.document.uri.fsPath)) this.sent.delete(watching[1]), this.sendText();
+          break;
+        }
         log.appendLine(started ? 'koivg: rendering with ' + this.state.backend : m.text);
         break;
       }
+      case 'error':
+        this.state.error = m.text;
+        log.appendLine(m.text);
+        break;
     }
-  }
-
-  // the canvas's edit (its whole text): the one change to VS Code's
-  async applyEdit(text) {
-    const d = diff(this.document.getText(), text);
-    if (d === null) return;
-    const edit = new vscode.WorkspaceEdit();
-    edit.replace(this.document.uri, new vscode.Range(this.document.positionAt(d.start), this.document.positionAt(d.end)), d.text);
-    this.state.edits++;
-    await vscode.workspace.applyEdit(edit);
-  }
-
-  async openComponent(file, offset, entry) {
-    components.set(file, { entry, offset });
-    const doc = await vscode.workspace.openTextDocument(file);
-    const at = doc.positionAt(charIndex(doc.getText(), offset));
-    await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.One, selection: new vscode.Selection(at, at), preserveFocus: true });
-    await vscode.commands.executeCommand('vscode.openWith', doc.uri, 'koivg.jsx', vscode.ViewColumn.Beside);
-  }
-
-  // a canvas selection (its byte range): selected and shown in the code
-  async reveal(range) {
-    const [s, e] = range.split(' ').map(Number);
-    const text = this.document.getText();
-    const sel = new vscode.Selection(this.document.positionAt(charIndex(text, s)), this.document.positionAt(charIndex(text, e)));
-    this.state.selects++;
-    this.revealing = sel;
-    let shown = vscode.window.visibleTextEditors.find((t) => t.document === this.document);
-    if (!shown) shown = await vscode.window.showTextDocument(this.document, { viewColumn: vscode.ViewColumn.One, preserveFocus: true });
-    shown.selection = sel;
-    shown.revealRange(sel, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
-  }
-
-  dispose() {
-    clearTimeout(this.timer);
-    for (const d of this.disposables) d.dispose();
   }
 }
 

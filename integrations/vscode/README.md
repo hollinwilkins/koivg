@@ -1,16 +1,16 @@
-# koivg WYSIWYG editor for VS Code
+# koivg preview for VS Code
 
-Edit kuijs components (`.jsx`) on a canvas beside their code. The file stays
-the source of truth: what you type shows on the canvas as you type, and
-edits on the canvas become edits in the code, with VS Code's undo and saving
-as usual.
+A live preview of kuijs apps (`.jsx`) beside their code. The app runs as you
+type (saved or not), and again when a file it imports changes on disk. It's
+one panel, following the active `.jsx` editor: koivg starts once, and
+another app opens in it in a few milliseconds.
 
 ## Install
 
 ```sh
 cd integrations/vscode
-npm run package        # media built, then koivg-editor-0.1.0.vsix
-code --install-extension koivg-editor-0.1.0.vsix
+npm run package        # media built, then koivg-preview-0.1.0.vsix
+code --install-extension koivg-preview-0.1.0.vsix
 ```
 
 ## Try it from the source
@@ -21,51 +21,38 @@ npm run build-media     # kuiapp's wasm build (build-wasm) into media/
 code --extensionDevelopmentPath="$PWD" ../../examples/apps
 ```
 
-Open a `.jsx` file (`kanban.jsx`, for one) and run **koivg: Open WYSIWYG
-Editor to the Side**, from the editor's title bar, the explorer's context
-menu, or the command palette.
+Open a `.jsx` file (`kanban.jsx`, for one) and run **koivg: Open Preview to
+the Side**, from the editor's title bar, the explorer's context menu, or the
+command palette.
 
-- **Click** something on the canvas: what made it is selected and outlined,
-  and its code is selected beside it. Moving the cursor in the code selects
-  on the canvas.
-- **The inspector** shows the selection's text, attributes (a component's
-  props) and style. Change a value and press Enter; an empty value removes
-  it; the empty row at the bottom adds one. A value that's code stays code.
-- **Insert and wrap**: put JSX before, inside or after the selection (it's
-  indented like its neighbours), wrap the selection in a new element, or
-  unwrap it.
-- **Drag** the selection to move it among its siblings or into another
-  element. Where it will go shows as you drag.
-- **Edit component**: on a component's call site (`<Card .../>`), open the
-  component's own file at its element, with the page still running it.
-- **Conditions**: `{cond && <X/>}` and `{cond ? <X/> : <Y/>}` can be forced
-  to Show or Hide in the editor (the file isn't changed), so you can design
-  what they show when they're off.
-- **Keys**, with no field focused: Delete removes, Alt+Up and Alt+Down move
-  among siblings, Cmd/Ctrl+Z undoes the canvas's edits (Shift redoes), and
-  Escape selects nothing. Double-click goes to the text.
+- **Following**: the preview shows the active `.jsx` editor's app. **koivg:
+  Toggle Preview Lock** keeps it on its app.
 - **Imports**: files beside the document (`.jsx`, `.js`, `.json`) are given
-  to the canvas; when one changes on disk, it runs again. `name.json` beside
-  `name.jsx` is its data (`useData()`).
+  to the preview; when one changes on disk, the app runs again. `name.json`
+  beside `name.jsx` is its data (`useData()`).
+- **Errors** (a parse error as you type, a throw) go to the koivg output
+  channel; the app runs again once it's fixed.
 - `koivg.backend` picks the renderer: `webgpu` (the default; WebGL where
-  the webview has no WebGPU), `webgl` or `cpu`. It applies to editors opened
-  after it changes. The one in use is in the koivg output channel.
+  the webview has no WebGPU), `webgl` or `cpu`. Changed, the preview starts
+  again with it. The one in use is in the koivg output channel.
+- A hidden preview draws nothing (the webview gets no frames); shown again,
+  it catches up.
 
 ## How it works
 
-- `extension.js`: a custom editor (`koivg.jsx`) whose webview runs kuiapp's
-  editor (`kuiapp --edit --host`, the wasm build).
-- `protocol.js`: byte ↔ UTF-16 offsets, the one edit between two texts, and
-  the files given.
-- `media/main.js`: the webview. It puts the files in the wasm file system
-  (kuiapp takes them in as saved files) and passes messages both ways.
+- `extension.js`: the preview panel, a webview running kuiapp (the wasm
+  build), started once; another app opened with `kuiapp_open` (kuiapp
+  closes the last app's kui and kuijs and keeps koivg).
+- `protocol.js`: the files given (those beside the document) and their paths
+  in the wasm file system.
+- `media/main.js`: the webview. It puts the files in the wasm file system;
+  kuiapp watches the app's files and runs it again when one changes.
 
 | Extension → webview | Webview → extension |
 |---|---|
 | `init` (files, document, data, backend) | `ready`, `running` |
-| `file` (a file's text: the document's as it's typed) | `edit` (the document's whole new text) |
-| `cursor` (the code's cursor, a byte offset) | `select` (a byte range) |
-| | `state` (its revision, and its error), `log` |
+| `file` (a file's text: the document's as it's typed) | `log`, `error` (kuiapp's output: `kuiapp: watching <path>` once an app's loaded) |
+| `open` (another app: its files, document, data) | |
 
 ## Tests
 
@@ -76,4 +63,6 @@ EXTENSION=dir sh test/vscode.sh   # a packaged one (the .vsix unzipped: dir/exte
 ```
 
 `test/webview.html` runs the webview in a browser, standing in for VS Code
-(serve koivg's root and open `/integrations/vscode/test/webview.html`).
+(serve koivg's root and open `/integrations/vscode/test/webview.html`;
+`?backend=webgl` or `?backend=cpu` for the other renderers, which the VS
+Code test leaves to it).

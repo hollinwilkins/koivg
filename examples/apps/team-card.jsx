@@ -1,6 +1,4 @@
 // A person's card for team.jsx: their name, role and, for a lead, a badge.
-// In the editor, select a card on team.jsx's canvas and Edit component to
-// edit it here while the team page runs.
 export function MemberCard({ name, role, lead }) {
   return (
     <box style={{ flexDirection: "column", gap: 4, padding: 12, borderRadius: 8, background: "#ffffff", width: 140 }}>

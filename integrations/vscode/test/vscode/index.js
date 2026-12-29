@@ -1,11 +1,15 @@
-// The extension in VS Code (code --extensionTestsPath): a copy of kanban
-// opened, its editor beside it; the webview's run told back (its state),
-// a change typed taken in, the canvas's edit and selection made in the code.
+// The extension in VS Code (code --extensionTestsPath), kuiapp started once:
+// kanban's preview beside it; a change typed (not saved) run, an error typed
+// told and fixed; team.jsx made the active editor, the preview following it
+// (the same kuiapp) and running it again as the card it imports changes on
+// disk; locked, it stays. (The renderers: test/webview.html, in a browser.)
 'use strict';
 
 const vscode = require('vscode');
 const assert = require('node:assert');
+const fs = require('fs');
 const path = require('path');
+const { webPath } = require('../../protocol');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -22,72 +26,64 @@ async function until(what, test, ms = 30000) {
 async function run() {
   const folder = vscode.workspace.workspaceFolders[0].uri.fsPath;
   const uri = vscode.Uri.file(path.join(folder, 'kanban.jsx'));
-  const ext = vscode.extensions.all.find((e) => e.packageJSON.name === 'koivg-editor');
+  const ext = vscode.extensions.all.find((e) => e.packageJSON.name === 'koivg-preview');
   const doc = await vscode.workspace.openTextDocument(uri);
   await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
-  const api = await ext.activate();
-  // (the editor opened beside it again, with backend set: its first run,
-  // no error, and the renderer it started)
-  const open = async (backend) => {
-    await vscode.workspace.getConfiguration('koivg').update('backend', backend, vscode.ConfigurationTarget.Global);
-    for (const e of [...api.editors]) e.panel.dispose();
-    await vscode.commands.executeCommand('koivg.openToSide', uri);
-    const editor = await until('the editor', () => [...api.editors][0]);
-    await until('its first run with ' + backend, () => editor.state.rev !== null && editor.state.backend !== null, 60000);
-    assert.strictEqual(editor.state.error, null);
-    console.log('koivg: asked for', backend + ', rendering with', editor.state.backend);
-    return editor;
-  };
-  const gpu = await open('webgpu');
-  const webgpu = gpu.state.backend;
-  assert.ok(webgpu === 'webgpu' || webgpu === 'webgl');
-  assert.strictEqual((await open('webgl')).state.backend, 'webgl');
-  assert.strictEqual((await open('cpu')).state.backend, 'cpu');
-  const editor = await open('webgpu');
-  assert.strictEqual(editor.state.backend, webgpu);
-  const first = editor.state.rev;
-  console.log('koivg: running, revision', first);
+  await vscode.workspace.getConfiguration('koivg').update('backend', 'webgpu', vscode.ConfigurationTarget.Global);
+  const { preview } = await ext.activate();
+  const started = Date.now();
+  await vscode.commands.executeCommand('koivg.openToSide', uri);
+  await until('kanban run', () => preview.state.watching === webPath(uri.fsPath), 90000);
+  assert.strictEqual(preview.state.error, null);
+  console.log('koivg: kanban run with', preview.state.backend, 'in', Date.now() - started, 'ms');
 
-  // typed in the code: taken in
+  // typed in the code (not saved): run again
   const at = doc.getText().indexOf('gap: 4 }');
   const typed = new vscode.WorkspaceEdit();
   typed.replace(uri, new vscode.Range(doc.positionAt(at + 5), doc.positionAt(at + 6)), '12');
   await vscode.workspace.applyEdit(typed);
-  await until('the change taken in', () => editor.state.rev > first);
-  assert.strictEqual(editor.state.error, null);
-  console.log('koivg: a typed change taken in, revision', editor.state.rev);
+  await until('the change run', () => preview.state.reloads > 0);
+  assert.strictEqual(preview.state.error, null);
+  console.log('koivg: a typed change run');
 
-  // the canvas's edit (as the webview posts it): one edit to the code
-  const before = doc.getText();
-  await editor.received({ type: 'edit', text: before.replace('gap: 12 }', 'gap: 20 }') });
-  assert.ok(doc.getText().includes('gap: 20 }'));
-  assert.strictEqual(doc.getText().length, before.length);
-  // (and back from the code to the canvas: its same text, nothing new)
-  const rev = editor.state.rev;
-  await until('the edit taken in', () => editor.state.rev > rev);
+  // an error typed: told; fixed: run again, no error
+  const broken = new vscode.WorkspaceEdit();
+  broken.insert(uri, doc.positionAt(doc.getText().indexOf('<box')), '<<');
+  await vscode.workspace.applyEdit(broken);
+  await until('the error told', () => preview.state.error !== null);
+  const reloads = preview.state.reloads;
+  const fixed = new vscode.WorkspaceEdit();
+  const bad = doc.getText().indexOf('<<');
+  fixed.delete(uri, new vscode.Range(doc.positionAt(bad), doc.positionAt(bad + 2)));
+  await vscode.workspace.applyEdit(fixed);
+  await until('the fix run', () => preview.state.reloads > reloads);
+  assert.strictEqual(preview.state.error, null);
+  console.log('koivg: an error told, and its fix run');
 
-  // the canvas's selection (bytes): selected in the code
-  const s = Buffer.byteLength(doc.getText().slice(0, doc.getText().indexOf('<box style={{ width: "grow", flexWrap')));
-  await editor.received({ type: 'select', text: s + ' ' + (s + 4) });
-  const shown = vscode.window.visibleTextEditors.find((t) => t.document === doc);
-  assert.ok(shown);
-  assert.strictEqual(doc.getText(shown.selection), '<box');
-  console.log('koivg: an edit and a selection from the canvas made in the code');
-  await vscode.commands.executeCommand('workbench.action.files.revert');
+  // team.jsx the active editor: the preview follows it, in the same kuiapp
+  const team = vscode.Uri.file(path.join(folder, 'team.jsx'));
+  const switched = Date.now();
+  await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(team), vscode.ViewColumn.One);
+  await until('team.jsx run', () => preview.state.watching === webPath(team.fsPath));
+  assert.strictEqual(preview.state.error, null);
+  assert.strictEqual(preview.state.starts, 1);
+  console.log('koivg: the preview followed to team.jsx in', Date.now() - switched, 'ms, koivg started once');
 
-  // Edit component (as the webview posts it, from team.jsx's MemberCard):
-  // team-card.jsx in the code at its element, its canvas running team.jsx
-  const team = path.join(folder, 'team.jsx'), card = path.join(folder, 'team-card.jsx');
-  const cardText = require('fs').readFileSync(card, 'utf8');
-  const cardAt = Buffer.byteLength(cardText.slice(0, cardText.indexOf('<box style')));
-  await editor.received({ type: 'open', text: cardAt + '\t' + card + '\t' + team });
-  const cardEditor = await until('its editor', () => [...api.editors].find((e) => e.document.uri.fsPath === card));
-  await until('its run', () => cardEditor.state.rev !== null && cardEditor.state.ready, 60000);
-  assert.strictEqual(cardEditor.state.error, null);
-  const shownCard = vscode.window.visibleTextEditors.find((t) => t.document.uri.fsPath === card);
-  assert.ok(shownCard);
-  assert.strictEqual(shownCard.document.offsetAt(shownCard.selection.active), cardText.indexOf('<box style'));
-  console.log('koivg: Edit component: team-card.jsx open at its element, team.jsx running it');
+  // team-card.jsx (its import) changed on disk: run again
+  const card = path.join(folder, 'team-card.jsx');
+  fs.writeFileSync(card, fs.readFileSync(card, 'utf8').replace('gap: 4', 'gap: 6'));
+  await until('its import run', () => preview.state.reloads > 0);
+  assert.strictEqual(preview.state.error, null);
+  console.log('koivg: team.jsx run again as team-card.jsx changed');
+
+  // locked: kanban made active, the preview stays on team.jsx
+  await vscode.commands.executeCommand('koivg.toggleLock');
+  await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+  await sleep(1000);
+  assert.strictEqual(preview.state.watching, webPath(team.fsPath));
+  assert.ok(preview.panel.title.includes('locked'));
+  await vscode.commands.executeCommand('koivg.toggleLock');
+  console.log('koivg: locked, the preview stayed on team.jsx');
 }
 
 module.exports = { run };

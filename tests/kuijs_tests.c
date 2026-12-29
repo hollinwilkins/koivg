@@ -182,9 +182,6 @@ static void test_syntax_tree(void)
     TEST_ASSERT_EQUAL_UINT32(KUIJS_NO_NODE, c);
     TEST_ASSERT_EQUAL_STRING_LEN("</Row>", src + nodes[row].close_start, nodes[row].end - nodes[row].close_start);
     TEST_ASSERT_EQUAL_UINT32(6, nodes[row].end - nodes[row].close_start);
-    char * const printed = kuijs_syntax_print(&t);
-    TEST_ASSERT_EQUAL_STRING(src, printed);
-    free(printed);
     kuijs_syntax_free(&t);
 
     // a fragment, and an error (the tree freed all the same)
@@ -197,8 +194,8 @@ static void test_syntax_tree(void)
     kuijs_syntax_free(&t);
 }
 
-// every app's file parsed and printed back byte for byte
-static void test_syntax_round_trip(void)
+// every app's file parsed (a sound tree) and transformed
+static void test_syntax_apps(void)
 {
     static const char * const files[] = { "examples/apps/chart.jsx", "examples/apps/gallery.jsx", "examples/apps/invoice.jsx",
         "examples/apps/kanban.jsx", "examples/apps/sample.jsx", "examples/apps/settings.jsx", "examples/apps/team.jsx", "examples/apps/team-card.jsx",
@@ -218,9 +215,9 @@ static void test_syntax_round_trip(void)
         char * error = NULL;
         TEST_ASSERT_EQUAL_UINT32_MESSAGE(kuijs_ok, kuijs_parse(src, (size_t)n, files[i], &t, &error), error);
         check_tree(&t);
-        char * const printed = kuijs_syntax_print(&t);
-        TEST_ASSERT_EQUAL_STRING_MESSAGE(src, printed, files[i]);
-        free(printed);
+        char * const out = kuijs_syntax_js(&t);
+        TEST_ASSERT_NOT_NULL_MESSAGE(out, files[i]);
+        free(out);
         kuijs_syntax_free(&t);
         free(src);
     }
@@ -261,84 +258,17 @@ static void click(const char * const id)
     frame(&in);
 }
 
-/* ---- sources ---- */
-
-// the first element node whose text starts with prefix
-static unsigned find_node(const kuijs_syntax * const t, const char * const prefix)
+// the files a script loaded: its own, then its imports' (a host watches them)
+static void test_files(void)
 {
-    for (unsigned i = 0; i < t->n; i++)
-    {
-        if (t->nodes[i].kind == kuijs_node_element && strncmp(t->source + t->nodes[i].start, prefix, strlen(prefix)) == 0) return i;
-    }
-    TEST_FAIL_MESSAGE(prefix);
-    return KUIJS_NO_NODE;
-}
-
-static kuijs_source source_of(const char * const id)
-{
-    kuijs_source s;
-    TEST_ASSERT_TRUE_MESSAGE(kuijs_source_of(js, kui_find(ui, id), &s), id);
-    return s;
-}
-
-static void test_sources(void)
-{
-    // (an editor's run: sources on)
     kuijs_deinit(js);
-    const kuijs_options options = { .print = print, .sources = 1 };
+    const kuijs_options options = { .print = print };
     TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_init(&js, ui, &options));
-    const char * const src =
-        "import { mount } from 'kui';\n"
-        "function Card({ title, children }) {\n"
-        "  return <box id={'card-' + title}><text id={'t-' + title}>{title}</text>{children}</box>;\n"
-        "}\n"
-        "function Page() {\n"
-        "  const items = ['a', 'b'];\n"
-        "  return <box id='page'>{items.map((t) => <Card key={t} title={t}><text id={'in-' + t}>in</text></Card>)}<text id='end'>end</text></box>;\n"
-        "}\n"
-        "mount(<Page />);\n";
-    load(src);
-    frame(NULL);
-    kuijs_syntax t;
-    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_parse(src, strlen(src), "app.jsx", &t, NULL));
-
-    const kuijs_source page = source_of("page");
-    TEST_ASSERT_EQUAL_STRING("app.jsx", kuijs_source_file(js, page.file));
-    TEST_ASSERT_EQUAL_UINT32(find_node(&t, "<box id='page'"), page.node);
-    TEST_ASSERT_EQUAL_UINT32(0, page.index);
-    // (Page's instance: called at the top)
-    kuijs_source call;
-    TEST_ASSERT_TRUE(kuijs_instance_source(js, page.owner, &call));
-    TEST_ASSERT_EQUAL_UINT32(find_node(&t, "<Page"), call.node);
-    TEST_ASSERT_EQUAL_UINT32(0, call.owner);
-
-    // Card's elements: one node, an instance each; the instances one call
-    // site in Page, repeats 0 and 1 (the map's items)
-    const kuijs_source ta = source_of("t-a"), tb = source_of("t-b");
-    TEST_ASSERT_EQUAL_UINT32(find_node(&t, "<text id={'t-'"), ta.node);
-    TEST_ASSERT_EQUAL_UINT32(ta.node, tb.node);
-    TEST_ASSERT_NOT_EQUAL_UINT32(ta.owner, tb.owner);
-    TEST_ASSERT_EQUAL_UINT32(source_of("card-a").owner, ta.owner);
-    kuijs_source ca, cb;
-    TEST_ASSERT_TRUE(kuijs_instance_source(js, ta.owner, &ca));
-    TEST_ASSERT_TRUE(kuijs_instance_source(js, tb.owner, &cb));
-    TEST_ASSERT_EQUAL_UINT32(find_node(&t, "<Card"), ca.node);
-    TEST_ASSERT_EQUAL_UINT32(ca.node, cb.node);
-    TEST_ASSERT_EQUAL_UINT32(page.owner, ca.owner);
-    TEST_ASSERT_EQUAL_UINT32(0, ca.index);
-    TEST_ASSERT_EQUAL_UINT32(1, cb.index);
-
-    // children Page passed in: Page's, though Card rendered them
-    const kuijs_source ia = source_of("in-a");
-    TEST_ASSERT_EQUAL_UINT32(find_node(&t, "<text id={'in-'"), ia.node);
-    TEST_ASSERT_EQUAL_UINT32(page.owner, ia.owner);
-    TEST_ASSERT_EQUAL_UINT32(1, source_of("in-b").index);
-    TEST_ASSERT_EQUAL_UINT32(find_node(&t, "<text id='end'"), source_of("end").node);
-
-    // the same next frame
-    frame(NULL);
-    TEST_ASSERT_EQUAL_UINT32(ta.node, source_of("t-a").node);
-    kuijs_syntax_free(&t);
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_load(js, "examples/apps/team.jsx"));
+    TEST_ASSERT_EQUAL_STRING("examples/apps/team.jsx", kuijs_file(js, 0));
+    TEST_ASSERT_NOT_NULL(kuijs_file(js, 1));
+    TEST_ASSERT_NOT_NULL(strstr(kuijs_file(js, 1), "team-card.jsx"));
+    TEST_ASSERT_NULL(kuijs_file(js, 2));
 }
 
 static void test_counter(void)
@@ -1115,9 +1045,9 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(test_jsx_transform);
     RUN_TEST(test_syntax_tree);
-    RUN_TEST(test_syntax_round_trip);
+    RUN_TEST(test_syntax_apps);
     RUN_TEST(test_counter);
-    RUN_TEST(test_sources);
+    RUN_TEST(test_files);
     RUN_TEST(test_hooks_and_lists);
     RUN_TEST(test_errors);
     RUN_TEST(test_reload);

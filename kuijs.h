@@ -141,12 +141,10 @@ KUIJS_EXPORT char * kuijs_jsx(const char * source, size_t len, const char * file
 /* ---- the syntax tree ---- */
 
 // A .jsx file as a lossless tree: every node is a range of the source, its
-// children ranges inside it in order, so the text between them and the
-// children's own text are the file byte for byte. JSX is typed (elements,
-// fragments, attributes, text, expressions); JavaScript is kept as its text
-// (code nodes), the JSX inside it its children. The transform runs from it
-// (kuijs_jsx parses, then kuijs_syntax_js), and an editor edits by splicing
-// the source at its nodes' ranges.
+// children ranges inside it in order. JSX is typed (elements, fragments,
+// attributes, text, expressions); JavaScript is kept as its text (code
+// nodes), the JSX inside it its children. The transform runs from it
+// (kuijs_jsx parses, then kuijs_syntax_js).
 
 #define KUIJS_NO_NODE 0xffffffffu
 
@@ -214,14 +212,6 @@ KUIJS_EXPORT kuijs_result kuijs_parse(const char * source, size_t len, const cha
 KUIJS_EXPORT void kuijs_syntax_free(kuijs_syntax * tree);
 // its JS (malloc'd): the transform
 KUIJS_EXPORT char * kuijs_syntax_js(const kuijs_syntax * tree);
-// its JS, each element made with its node: __jsxAt(file * 2^20 + node, ...)
-// for kuijs's sources (files of at most 2^20 nodes)
-KUIJS_EXPORT char * kuijs_syntax_js_at(const kuijs_syntax * tree, unsigned file);
-// its text from its nodes (malloc'd): the source again, byte for byte
-KUIJS_EXPORT char * kuijs_syntax_print(const kuijs_syntax * tree);
-// a child expression that's a condition for JSX ({cond && <X/>} or
-// {cond ? <X/> : ...}): its condition's bytes [start, end) (0: it's not)
-KUIJS_EXPORT int kuijs_syntax_condition(const kuijs_syntax * tree, unsigned node, unsigned * start, unsigned * end);
 
 #ifndef KUIJS_JSX_ONLY
 
@@ -238,9 +228,6 @@ typedef struct kuijs_options
     // console.log's and errors' text (NULL: stdout and stderr)
     void (*print)(void * userdata, const char * text, int is_error);
     void * userdata;
-    // record where each element comes from (an editor's): .jsx compiled with
-    // their nodes' ids, and kuijs_source_of finds them
-    int sources;
 } kuijs_options;
 
 KUIJS_EXPORT kuijs_result kuijs_init(kuijs ** js, kui * ui, const kuijs_options * options);
@@ -261,48 +248,10 @@ KUIJS_EXPORT kuijs_result kuijs_reload_source(kuijs * js, const char * source);
 // effects and promises run; before kui_update
 KUIJS_EXPORT kuijs_result kuijs_frame(kuijs * js);
 
-// Where an element (or a component instance) comes from, with the sources
-// option: the JSX node that made it (kuijs_parse's numbering of its file),
-// the component instance whose code made it (0: none, the top), and which
-// of that node's repeats in the frame it is (a map's items: 0, 1, ...).
-// As of the last frame.
-typedef struct kuijs_source
-{
-    unsigned file;
-    unsigned node;
-    unsigned owner;
-    unsigned index;
-} kuijs_source;
-
-// el's source (0: none, not from JSX or no sources)
-KUIJS_EXPORT int kuijs_source_of(const kuijs * js, kui_el el, kuijs_source * out);
-// a component instance's call site (instance: a source's owner)
-KUIJS_EXPORT int kuijs_instance_source(const kuijs * js, unsigned instance, kuijs_source * out);
-// a source's file's name (NULL: none such)
-KUIJS_EXPORT const char * kuijs_source_file(const kuijs * js, unsigned file);
-
-// Conditions (kuijs_syntax_condition's, with sources): what one was in the
-// last frame (-1: not run; 2: both, as a map's items had it), and one forced
-// true or false for designing what it shows (value -1: not forced)
-KUIJS_EXPORT int kuijs_condition(const kuijs * js, unsigned file, unsigned node);
-KUIJS_EXPORT void kuijs_force_condition(kuijs * js, unsigned file, unsigned node, int value);
-KUIJS_EXPORT void kuijs_unforce_conditions(kuijs * js);
-
-// what a node made in the last frame: its elements (el), or for a
-// component's call site its instances (el 0), with their sources
-typedef struct kuijs_made
-{
-    kui_el el;
-    unsigned instance;
-    kuijs_source source;
-} kuijs_made;
-
-// file's node's elements or instances, by repeat (then owner): up to cap
-// into out, all of them counted
-KUIJS_EXPORT size_t kuijs_sources_find(const kuijs * js, unsigned file, unsigned node, kuijs_made * out, size_t cap);
-// the elements an instance's code made (whose owner it is): up to cap, all
-// counted
-KUIJS_EXPORT size_t kuijs_owned(const kuijs * js, unsigned instance, kui_el * out, size_t cap);
+// the files its script loaded, in the order they were (0: its own; its
+// imports' after): a name, NULL past the last (a host watching them for
+// changes)
+KUIJS_EXPORT const char * kuijs_file(const kuijs * js, unsigned i);
 
 // a C function or value the ffi module finds by name (before the app's
 // symbols)
@@ -518,8 +467,6 @@ typedef struct kuijs__jsx
     char * error;
     // (the tree parsed into, or emitted from)
     kuijs_syntax * tree;
-    // (emitting __jsxAt with this file's ids: KUIJS_NO_NODE, not)
-    unsigned ids_file;
 } kuijs__jsx;
 
 static void kuijs__put(kuijs__jsx * const x, const char * const s, const size_t n)
@@ -977,7 +924,7 @@ KUIJS_EXPORT kuijs_result kuijs_parse(const char * const source, const size_t le
 {
     if (error != NULL) *error = NULL;
     *out = (kuijs_syntax){ source, len, NULL, 0, 0 };
-    kuijs__jsx x = { source, file != NULL ? file : "<source>", NULL, 0, 0, 0, NULL, out, KUIJS_NO_NODE };
+    kuijs__jsx x = { source, file != NULL ? file : "<source>", NULL, 0, 0, 0, NULL, out };
     const unsigned root = kuijs__node_add(&x, kuijs_node_code, source, KUIJS_NO_NODE);
     out->nodes[root].end = (unsigned)len;
     const char * const end = kuijs__parse_js(&x, source, source + len, '\0', root);
@@ -1006,43 +953,6 @@ static void kuijs__newlines_in(kuijs__jsx * const x, unsigned from, const unsign
 
 static void kuijs__emit(kuijs__jsx * x, unsigned node);
 
-KUIJS_EXPORT int kuijs_syntax_condition(const kuijs_syntax * const tree, const unsigned node, unsigned * const start, unsigned * const end)
-{
-    if (tree == NULL || node >= tree->n || tree->nodes[node].kind != kuijs_node_expression) return 0;
-    const kuijs_node * const code = &tree->nodes[tree->nodes[node].first_child];
-    const char * const s = tree->source;
-    // (its first && or ? at its depth: past strings, brackets and its JSX)
-    unsigned child = code->first_child, op = KUIJS_NO_NODE;
-    int depth = 0;
-    for (unsigned p = code->start; p < code->end && op == KUIJS_NO_NODE; p++)
-    {
-        if (child != KUIJS_NO_NODE && p == tree->nodes[child].start)
-        {
-            p = tree->nodes[child].end - 1u;
-            child = tree->nodes[child].next;
-            continue;
-        }
-        const char c = s[p];
-        if (c == '"' || c == '\'' || c == '`')
-        {
-            for (p++; p < code->end && s[p] != c; p++) if (s[p] == '\\') p++;
-            continue;
-        }
-        if (c == '(' || c == '[' || c == '{') depth++;
-        else if (c == ')' || c == ']' || c == '}') depth--;
-        else if (depth == 0 && c == '&' && p + 1u < code->end && s[p + 1u] == '&') op = p;
-        else if (depth == 0 && c == '?' && (p + 1u >= code->end || (s[p + 1u] != '.' && s[p + 1u] != '?')) && (p == code->start || s[p - 1u] != '?')) op = p;
-    }
-    if (op == KUIJS_NO_NODE || child == KUIJS_NO_NODE) return 0;
-    // (JSX after it, none before: what it shows)
-    unsigned a = code->start, e = op;
-    while (a < e && (s[a] == ' ' || s[a] == '\t' || s[a] == '\n' || s[a] == '\r')) a++;
-    while (e > a && (s[e - 1u] == ' ' || s[e - 1u] == '\t' || s[e - 1u] == '\n' || s[e - 1u] == '\r')) e--;
-    if (e == a || tree->nodes[code->first_child].start < op) return 0;
-    *start = a, *end = e;
-    return 1;
-}
-
 // code: its text, its JSX turned to calls
 static void kuijs__emit_code(kuijs__jsx * const x, const unsigned node)
 {
@@ -1067,13 +977,7 @@ static void kuijs__emit(kuijs__jsx * const x, const unsigned node)
     kuijs__newlines_in(x, n->start + 1u, n->name_start);
     const char * const name = src + n->name_start;
     const size_t name_n = n->name_end - n->name_start;
-    if (x->ids_file != KUIJS_NO_NODE)
-    {
-        char at[48];
-        snprintf(at, sizeof(at), "__jsxAt(%lu, ", (unsigned long)x->ids_file * 1048576ul + node);
-        kuijs__puts(x, at);
-    }
-    else kuijs__puts(x, "__jsx(");
+    kuijs__puts(x, "__jsx(");
     if (name_n == 0) kuijs__puts(x, "__jsxFragment");
     else if ((name[0] >= 'a' && name[0] <= 'z') && memchr(name, '.', name_n) == NULL) kuijs__literal(x, name, name_n, 0);
     else kuijs__put(x, name, name_n);
@@ -1136,28 +1040,7 @@ static void kuijs__emit(kuijs__jsx * const x, const unsigned node)
             {
                 kuijs__puts(x, ", ");
                 kuijs__flush_newlines(x);
-                // (with sources: a condition for JSX told, and forced as asked)
-                unsigned cs, ce;
-                if (x->ids_file != KUIJS_NO_NODE && kuijs_syntax_condition(x->tree, c, &cs, &ce))
-                {
-                    char at[64];
-                    const unsigned code = k->first_child;
-                    kuijs__put(x, src + nodes[code].start, cs - nodes[code].start);
-                    snprintf(at, sizeof(at), "__kuiCond(%lu, (", (unsigned long)x->ids_file * 1048576ul + c);
-                    kuijs__puts(x, at);
-                    kuijs__put(x, src + cs, ce - cs);
-                    kuijs__puts(x, "))");
-                    // (the rest, its JSX made)
-                    unsigned from = ce;
-                    for (unsigned j = nodes[code].first_child; j != KUIJS_NO_NODE; j = nodes[j].next)
-                    {
-                        kuijs__put(x, src + from, nodes[j].start - from);
-                        kuijs__emit(x, j);
-                        from = nodes[j].end;
-                    }
-                    kuijs__put(x, src + from, nodes[code].end - from);
-                }
-                else kuijs__emit_code(x, k->first_child);
+                kuijs__emit_code(x, k->first_child);
             }
         }
         else
@@ -1172,37 +1055,11 @@ static void kuijs__emit(kuijs__jsx * const x, const unsigned node)
     kuijs__flush_newlines(x);
 }
 
-static char * kuijs__syntax_js(const kuijs_syntax * const tree, const unsigned file)
+KUIJS_EXPORT char * kuijs_syntax_js(const kuijs_syntax * const tree)
 {
-    kuijs__jsx x = { tree->source, "<source>", NULL, 0, 0, 0, NULL, (kuijs_syntax *)tree, file };
+    kuijs__jsx x = { tree->source, "<source>", NULL, 0, 0, 0, NULL, (kuijs_syntax *)tree };
     kuijs__put(&x, "", 0);
     kuijs__emit_code(&x, 0);
-    return x.out;
-}
-
-KUIJS_EXPORT char * kuijs_syntax_js(const kuijs_syntax * const tree) { return kuijs__syntax_js(tree, KUIJS_NO_NODE); }
-KUIJS_EXPORT char * kuijs_syntax_js_at(const kuijs_syntax * const tree, const unsigned file) { return kuijs__syntax_js(tree, file); }
-
-static void kuijs__print_node(kuijs__jsx * const x, const unsigned node)
-{
-    const kuijs_node * const nodes = x->tree->nodes;
-    unsigned at = nodes[node].start;
-    for (unsigned c = nodes[node].first_child; c != KUIJS_NO_NODE; c = nodes[c].next)
-    {
-        // (a child out of order or outside its parent: nothing more)
-        if (nodes[c].start < at || nodes[c].end > nodes[node].end || nodes[c].parent != node) return;
-        kuijs__put(x, x->src + at, nodes[c].start - at);
-        kuijs__print_node(x, c);
-        at = nodes[c].end;
-    }
-    kuijs__put(x, x->src + at, nodes[node].end - at);
-}
-
-KUIJS_EXPORT char * kuijs_syntax_print(const kuijs_syntax * const tree)
-{
-    kuijs__jsx x = { tree->source, "<source>", NULL, 0, 0, 0, NULL, (kuijs_syntax *)tree, KUIJS_NO_NODE };
-    kuijs__put(&x, "", 0);
-    if (tree->n > 0) kuijs__print_node(&x, 0);
     return x.out;
 }
 
@@ -1271,19 +1128,6 @@ static const char kuijs__runtime_js[] =
     "// (the JSX transform's names for them)\n"
     "globalThis.__jsx = h;\n"
     "globalThis.__jsxFragment = Fragment;\n"
-    "// (with kuijs's sources on: the JSX node it's from, file * 2^20 + node, and\n"
-    "// the component instance whose code made it, 0 at the top)\n"
-    "// (with sources: a condition for JSX, its value told; forced, the editor's)\n"
-    "globalThis.__kuiCond = (id, value) => {\n"
-    "  const forced = N.condition(id, value);\n"
-    "  return forced === undefined ? value : forced;\n"
-    "};\n"
-    "globalThis.__jsxAt = (src, type, props, ...children) => {\n"
-    "  const node = h(type, props, ...children);\n"
-    "  node.src = src;\n"
-    "  node.owner = current !== null ? current.id : 0;\n"
-    "  return node;\n"
-    "};\n"
     "\n"
     "/* ---- hooks ---- */\n"
     "\n"
@@ -1472,18 +1316,6 @@ static const char kuijs__runtime_js[] =
     "// spans: parts of a text's text in their own styles (rich text)\n"
     "const SPANS = new Set([\"span\", \"b\", \"strong\", \"i\", \"em\", \"u\", \"s\"]);\n"
     "\n"
-    "// (sources: which of its node's repeats in the frame each element or\n"
-    "// instance is, by node and owner: a map's items 0, 1, ..., nested maps' in\n"
-    "// the order they render)\n"
-    "let repeats = new Map();\n"
-    "\n"
-    "function repeat(node) {\n"
-    "  const k = node.src + \":\" + node.owner;\n"
-    "  const i = repeats.get(k) || 0;\n"
-    "  repeats.set(k, i + 1);\n"
-    "  return i;\n"
-    "}\n"
-    "\n"
     "function element(node) {\n"
     "  const { type, props } = node;\n"
     "  const children = flatten(node.children.length > 0 ? node.children : props.children !== undefined ? [props.children] : [], []);\n"
@@ -1530,7 +1362,6 @@ static const char kuijs__runtime_js[] =
     "    if (typeof props.ref === \"function\") props.ref(el);\n"
     "    else props.ref.current = el;\n"
     "  }\n"
-    "  if (node.src !== undefined) N.source(el, node.src, node.owner, repeat(node));\n"
     "  events(el, props);\n"
     "  if (!text && children.length > 0) {\n"
     "    for (const child of children) {\n"
@@ -1562,7 +1393,6 @@ static const char kuijs__runtime_js[] =
     "  if (instance === undefined) instances.set(id, (instance = { hooks: [] }));\n"
     "  seen.add(id);\n"
     "  const outer = current;\n"
-    "  if (node.src !== undefined) N.instanceSource(id, node.src, node.owner, repeat(node));\n"
     "  current = { hooks: instance.hooks, index: 0, id };\n"
     "  try {\n"
     "    const out = type(all);\n"
@@ -1619,7 +1449,6 @@ static const char kuijs__runtime_js[] =
     "  if (root === null) return;\n"
     "  seen = new Set();\n"
     "  effects = [];\n"
-    "  repeats = new Map();\n"
     "  N.begin();\n"
     "  try {\n"
     "    render(root);\n"
@@ -1982,16 +1811,9 @@ struct kuijs
     struct kuijs__probe { kvg_hit_probe probe; kui_el el; struct kuijs__event { int kind; float x, y, dx, dy; int button, clicks; } event; unsigned age; } probes[KVG_MAX_HIT_PROBES];
     size_t probes_n;
     kvg_u32 probe_ids, hit_bases;
-    // (the sources option) files compiled with ids, by their number; the
-    // last frame's sources of elements and of component instances, hashed
-    // by element and instance (key 0: empty)
+    // the files loaded (kuijs_file), by their number
     char ** files;
     unsigned files_n, files_cap;
-    struct kuijs__sources { struct kuijs__source_slot { unsigned key; kuijs_source source; } * slots; unsigned n, cap; } el_sources, instance_sources;
-    // conditions: those seen in the last frame (their values), and those
-    // forced
-    struct kuijs__condition { unsigned id; int value; } * conditions, * forced;
-    unsigned conditions_n, conditions_cap, forced_n, forced_cap;
 };
 
 typedef struct kuijs__event kuijs__event;
@@ -2591,85 +2413,10 @@ static JSValue kuijs__n_component_begin(JSContext * ctx, JSValueConst self, int 
     return JS_NewUint32(ctx, *id);
 }
 
-/* ---- sources ---- */
+/* ---- files ---- */
 
-static void kuijs__sources_put(struct kuijs__sources * const s, const unsigned key, const kuijs_source source)
-{
-    if (key == 0u) return;
-    if ((s->n + 1u) * 2u > s->cap)
-    {
-        // (grown and rehashed: at most half full)
-        const unsigned cap = s->cap > 0 ? s->cap * 2u : 256u;
-        struct kuijs__source_slot * const slots = (struct kuijs__source_slot *)calloc(cap, sizeof(*slots));
-        if (slots == NULL) return;
-        for (unsigned i = 0; i < s->cap; i++)
-        {
-            if (s->slots[i].key == 0u) continue;
-            unsigned h = (s->slots[i].key * 2654435761u) & (cap - 1u);
-            while (slots[h].key != 0u) h = (h + 1u) & (cap - 1u);
-            slots[h] = s->slots[i];
-        }
-        free(s->slots);
-        s->slots = slots;
-        s->cap = cap;
-    }
-    unsigned h = (key * 2654435761u) & (s->cap - 1u);
-    while (s->slots[h].key != 0u && s->slots[h].key != key) h = (h + 1u) & (s->cap - 1u);
-    if (s->slots[h].key == 0u) s->n++;
-    s->slots[h].key = key;
-    s->slots[h].source = source;
-}
-
-static int kuijs__sources_get(const struct kuijs__sources * const s, const unsigned key, kuijs_source * const out)
-{
-    if (key == 0u || s->cap == 0) return 0;
-    unsigned h = (key * 2654435761u) & (s->cap - 1u);
-    while (s->slots[h].key != 0u)
-    {
-        if (s->slots[h].key == key)
-        {
-            if (out != NULL) *out = s->slots[h].source;
-            return 1;
-        }
-        h = (h + 1u) & (s->cap - 1u);
-    }
-    return 0;
-}
-
-static void kuijs__sources_clear(struct kuijs__sources * const s)
-{
-    if (s->slots != NULL) memset(s->slots, 0, s->cap * sizeof(*s->slots));
-    s->n = 0;
-}
-
-// N.source(el, src, owner, index) and N.instanceSource(id, src, owner, index)
-static JSValue kuijs__n_source_put(JSContext * ctx, int argc, JSValueConst * argv, const int instance)
-{
-    kuijs * const js = kuijs__of(ctx);
-    uint32_t key = 0, src = 0, owner = 0, index = 0;
-    JS_ToUint32(ctx, &key, KUIJS__ARG(0));
-    JS_ToUint32(ctx, &src, KUIJS__ARG(1));
-    JS_ToUint32(ctx, &owner, KUIJS__ARG(2));
-    JS_ToUint32(ctx, &index, KUIJS__ARG(3));
-    const kuijs_source s = { src >> 20, src & 0xfffffu, owner, index };
-    kuijs__sources_put(instance ? &js->instance_sources : &js->el_sources, key, s);
-    return JS_UNDEFINED;
-}
-
-static JSValue kuijs__n_source(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
-{
-    (void)self;
-    return kuijs__n_source_put(ctx, argc, argv, 0);
-}
-
-static JSValue kuijs__n_instance_source(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
-{
-    (void)self;
-    return kuijs__n_source_put(ctx, argc, argv, 1);
-}
-
-// a file's number for sources (its name's, kept)
-static unsigned kuijs__source_file_id(kuijs * const js, const char * const name)
+// a file loaded: its number (its name kept, once)
+static unsigned kuijs__file_id(kuijs * const js, const char * const name)
 {
     for (unsigned i = 0; i < js->files_n; i++) if (strcmp(js->files[i], name) == 0) return i;
     if (js->files_n == js->files_cap)
@@ -2688,115 +2435,11 @@ static unsigned kuijs__source_file_id(kuijs * const js, const char * const name)
     return js->files_n++;
 }
 
-// (a list of conditions: id's entry, made when make)
-static struct kuijs__condition * kuijs__condition_at(struct kuijs__condition ** const list, unsigned * const n, unsigned * const cap, const unsigned id, const int make)
+KUIJS_EXPORT const char * kuijs_file(const kuijs * const js, const unsigned i)
 {
-    for (unsigned i = 0; i < *n; i++) if ((*list)[i].id == id) return &(*list)[i];
-    if (!make) return NULL;
-    if (*n == *cap)
-    {
-        const unsigned grown = *cap > 0 ? *cap * 2u : 16u;
-        struct kuijs__condition * const l = (struct kuijs__condition *)realloc(*list, grown * sizeof(**list));
-        if (l == NULL) return NULL;
-        *list = l, *cap = grown;
-    }
-    (*list)[*n] = (struct kuijs__condition){ id, -1 };
-    return &(*list)[(*n)++];
+    return js != NULL && i < js->files_n ? js->files[i] : NULL;
 }
 
-// N.condition(id, value): told (2 where it's been the other this frame);
-// the value it shows (a forced one's)
-static JSValue kuijs__n_condition(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
-{
-    (void)self;
-    kuijs * const js = kuijs__of(ctx);
-    uint32_t id = 0;
-    JS_ToUint32(ctx, &id, KUIJS__ARG(0));
-    const int value = JS_ToBool(ctx, KUIJS__ARG(1)) ? 1 : 0;
-    struct kuijs__condition * const c = kuijs__condition_at(&js->conditions, &js->conditions_n, &js->conditions_cap, id, 1);
-    if (c != NULL) c->value = c->value < 0 || c->value == value ? value : 2;
-    const struct kuijs__condition * const f = kuijs__condition_at(&js->forced, &js->forced_n, &js->forced_cap, id, 0);
-    if (f == NULL || f->value < 0) return JS_UNDEFINED;
-    return JS_NewBool(ctx, f->value != 0);
-}
-
-KUIJS_EXPORT int kuijs_condition(const kuijs * const js, const unsigned file, const unsigned node)
-{
-    if (js == NULL) return -1;
-    const unsigned id = file * 1048576u + node;
-    for (unsigned i = 0; i < js->conditions_n; i++) if (js->conditions[i].id == id) return js->conditions[i].value;
-    return -1;
-}
-
-KUIJS_EXPORT void kuijs_force_condition(kuijs * const js, const unsigned file, const unsigned node, const int value)
-{
-    if (js == NULL) return;
-    struct kuijs__condition * const f = kuijs__condition_at(&js->forced, &js->forced_n, &js->forced_cap, file * 1048576u + node, value >= 0);
-    if (f != NULL) f->value = value < 0 ? -1 : value != 0;
-}
-
-KUIJS_EXPORT void kuijs_unforce_conditions(kuijs * const js)
-{
-    if (js != NULL) js->forced_n = 0;
-}
-
-KUIJS_EXPORT int kuijs_source_of(const kuijs * const js, const kui_el el, kuijs_source * const out)
-{
-    return js != NULL && kuijs__sources_get(&js->el_sources, el, out);
-}
-
-KUIJS_EXPORT int kuijs_instance_source(const kuijs * const js, const unsigned instance, kuijs_source * const out)
-{
-    return js != NULL && kuijs__sources_get(&js->instance_sources, instance, out);
-}
-
-KUIJS_EXPORT const char * kuijs_source_file(const kuijs * const js, const unsigned file)
-{
-    return js != NULL && file < js->files_n ? js->files[file] : NULL;
-}
-
-static int kuijs__made_order(const void * const a, const void * const b)
-{
-    const kuijs_source * const x = &((const kuijs_made *)a)->source, * const y = &((const kuijs_made *)b)->source;
-    if (x->index != y->index) return x->index < y->index ? -1 : 1;
-    return x->owner < y->owner ? -1 : x->owner > y->owner ? 1 : 0;
-}
-
-KUIJS_EXPORT size_t kuijs_sources_find(const kuijs * const js, const unsigned file, const unsigned node, kuijs_made * const out, const size_t cap)
-{
-    if (js == NULL) return 0;
-    kuijs_made * const all = (kuijs_made *)malloc((js->el_sources.n + js->instance_sources.n + 1u) * sizeof(kuijs_made));
-    if (all == NULL) return 0;
-    size_t n = 0;
-    for (int instances = 0; instances < 2; instances++)
-    {
-        const struct kuijs__sources * const s = instances ? &js->instance_sources : &js->el_sources;
-        for (unsigned i = 0; i < s->cap; i++)
-        {
-            const struct kuijs__source_slot * const slot = &s->slots[i];
-            if (slot->key == 0u || slot->source.file != file || slot->source.node != node) continue;
-            all[n++] = (kuijs_made){ instances ? 0u : slot->key, instances ? slot->key : 0u, slot->source };
-        }
-    }
-    qsort(all, n, sizeof(kuijs_made), kuijs__made_order);
-    if (out != NULL) memcpy(out, all, (n < cap ? n : cap) * sizeof(kuijs_made));
-    free(all);
-    return n;
-}
-
-KUIJS_EXPORT size_t kuijs_owned(const kuijs * const js, const unsigned instance, kui_el * const out, const size_t cap)
-{
-    if (js == NULL || instance == 0u) return 0;
-    size_t n = 0;
-    for (unsigned i = 0; i < js->el_sources.cap; i++)
-    {
-        const struct kuijs__source_slot * const slot = &js->el_sources.slots[i];
-        if (slot->key == 0u || slot->source.owner != instance) continue;
-        if (out != NULL && n < cap) out[n] = slot->key;
-        n++;
-    }
-    return n;
-}
 
 static JSValue kuijs__n_component_end(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
@@ -2997,9 +2640,6 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("dragged", 1, kuijs__n_dragged),
     JS_CFUNC_DEF("bounds", 1, kuijs__n_bounds),
     JS_CFUNC_DEF("componentBegin", 2, kuijs__n_component_begin),
-    JS_CFUNC_DEF("source", 4, kuijs__n_source),
-    JS_CFUNC_DEF("instanceSource", 4, kuijs__n_instance_source),
-    JS_CFUNC_DEF("condition", 2, kuijs__n_condition),
     JS_CFUNC_DEF("componentEnd", 0, kuijs__n_component_end),
     JS_CFUNC_DEF("addRules", 1, kuijs__n_add_rules),
     JS_CFUNC_DEF("animating", 0, kuijs__n_animating),
@@ -3937,14 +3577,7 @@ static JSValue kuijs__compile_value(JSContext * const ctx, const char * const na
     if (n > 4 && strcmp(name + n - 4, ".jsx") == 0)
     {
         char * error = NULL;
-        kuijs * const js = kuijs__of(ctx);
-        if (js->options.sources)
-        {
-            kuijs_syntax tree;
-            if (kuijs_parse(source, len, name, &tree, &error) == kuijs_ok) js_text = kuijs_syntax_js_at(&tree, kuijs__source_file_id(js, name));
-            kuijs_syntax_free(&tree);
-        }
-        else js_text = kuijs_jsx(source, len, name, &error);
+        js_text = kuijs_jsx(source, len, name, &error);
         if (js_text == NULL)
         {
             JS_ThrowSyntaxError(ctx, "%s", error != NULL ? error : "JSX");
@@ -3998,6 +3631,8 @@ static JSModuleDef * kuijs__load_module(JSContext * ctx, const char * name, void
         JS_ThrowReferenceError(ctx, "can't load module '%s'", name);
         return NULL;
     }
+    // (a file it imports: kept for kuijs_file)
+    (void)kuijs__file_id(kuijs__of(ctx), name);
     JSModuleDef * const m = kuijs__compile(ctx, name, source, len);
     free(source);
     return m;
@@ -4259,10 +3894,6 @@ KUIJS_EXPORT void kuijs_deinit(kuijs * const js)
     free(js->error);
     for (unsigned i = 0; i < js->files_n; i++) free(js->files[i]);
     free(js->files);
-    free(js->el_sources.slots);
-    free(js->instance_sources.slots);
-    free(js->conditions);
-    free(js->forced);
     free(js);
 }
 
@@ -4303,6 +3934,8 @@ KUIJS_EXPORT kuijs_result kuijs_load(kuijs * const js, const char * const path)
     if (js == NULL || path == NULL) return kuijs_error;
     size_t len = 0;
     char * const source = kuijs__read(path, &len);
+    // (its own file first, for kuijs_file)
+    if (source != NULL) (void)kuijs__file_id(js, path);
     if (source == NULL)
     {
         free(js->error);
@@ -4456,9 +4089,6 @@ KUIJS_EXPORT kuijs_result kuijs_frame(kuijs * const js)
     if (js == NULL || js->ctx == NULL) return kuijs_error;
     for (size_t i = 0; i < js->bindings_n; i++) js->bindings[i].changed = 0u;
     js->frames++;
-    kuijs__sources_clear(&js->el_sources);
-    kuijs__sources_clear(&js->instance_sources);
-    js->conditions_n = 0;
     kuijs_result r = kuijs__call_global(js, "__kuiFrame");
     kuijs__prune_canvases(js, kvg_false);
     if (kuijs__jobs(js) != 0) r = kuijs_error;

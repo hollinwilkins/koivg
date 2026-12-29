@@ -2323,6 +2323,8 @@ static kui_result kui__load_sheet(kui * const ui, struct kui__sheet * const shee
         if (r != kui_ok) return r;
         char * const kept = kui__strndup(ui, src, KVG_STRLEN(src));
         if (kept == NULL) return kui_alloc;
+        // (its last image, of another src: koivg's no more)
+        if (sheet->src != NULL) (void)kvg_delete_images(1u, &sheet->image);
         kui__free(ui, sheet->src);
         sheet->src = kept, sheet->image = image;
     }
@@ -3417,6 +3419,8 @@ KUI_EXPORT void kui_deinit(kui * const ui)
     kui__free(ui, ui->faces);
     for (kvg_u32 i = 0; i < ui->sprite_sets_n; i++) kui__free(ui, ui->sprite_sets[i].images);
     kui__free(ui, ui->sprite_sets);
+    // (its @sprites' images, as its text styles: koivg's, while its api is current)
+    for (kvg_u32 i = 0; i < ui->sheets_n; i++) if (ui->sheets[i].src != NULL && kvg_get_api() != NULL) (void)kvg_delete_images(1u, &ui->sheets[i].image);
     for (kvg_u32 i = 0; i < ui->sheets_n; i++) kui__free(ui, ui->sheets[i].body), kui__free(ui, ui->sheets[i].set), kui__free(ui, ui->sheets[i].src);
     kui__free(ui, ui->sheets);
     kui__free(ui, ui->painters);

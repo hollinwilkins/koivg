@@ -1,6 +1,6 @@
 #!/bin/sh
 # kuiapp's wasm build (the wasm preset's build-wasm) into media/: the
-# webview's editor.
+# webview's preview.
 set -e
 here="$(cd "$(dirname "$0")/.." && pwd)"
 root="$here/../.."

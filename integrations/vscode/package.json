@@ -1,7 +1,7 @@
 {
-  "name": "koivg-editor",
-  "displayName": "koivg WYSIWYG editor",
-  "description": "Edit kuijs (.jsx) components on a canvas, beside their code: the file stays the source of truth.",
+  "name": "koivg-preview",
+  "displayName": "koivg preview",
+  "description": "A live preview of kuijs (.jsx) apps beside their code: one panel, following the editor, running the app as it's typed.",
   "version": "0.1.0",
   "publisher": "koivg",
   "license": "Zlib",
@@ -15,35 +15,35 @@
   "main": "./extension.js",
   "activationEvents": [],
   "contributes": {
-    "customEditors": [
-      {
-        "viewType": "koivg.jsx",
-        "displayName": "koivg WYSIWYG",
-        "selector": [
-          {
-            "filenamePattern": "*.jsx"
-          }
-        ],
-        "priority": "option"
-      }
-    ],
     "commands": [
       {
         "command": "koivg.openToSide",
-        "title": "Open WYSIWYG Editor to the Side",
+        "title": "Open Preview to the Side",
         "category": "koivg",
         "icon": "$(preview)"
+      },
+      {
+        "command": "koivg.toggleLock",
+        "title": "Toggle Preview Lock",
+        "category": "koivg",
+        "icon": "$(lock)"
       }
     ],
     "menus": {
       "editor/title": [
         {
           "command": "koivg.openToSide",
-          "when": "resourceExtname == .jsx && activeCustomEditorId != koivg.jsx",
+          "when": "resourceExtname == .jsx",
           "group": "navigation"
         }
       ],
       "explorer/context": [
+        {
+          "command": "koivg.openToSide",
+          "when": "resourceExtname == .jsx"
+        }
+      ],
+      "commandPalette": [
         {
           "command": "koivg.openToSide",
           "when": "resourceExtname == .jsx"
@@ -66,7 +66,7 @@
             "WebGL 2",
             "koivg's CPU renderer"
           ],
-          "description": "The canvas's renderer (applies to editors opened after it changes)."
+          "description": "The preview's renderer (changed: the preview starts again with it)."
         }
       }
     }
