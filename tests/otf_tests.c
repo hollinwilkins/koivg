@@ -2,6 +2,7 @@
 #include "unity_internals.h"
 
 #define HWOTF_IMPLEMENTATION
+#define HWOTF_WRITER
 #include "hw_otf.h"
 #define STB_TRUETYPE_IMPLEMENTATION
 #include "stb_truetype.h"
@@ -9,6 +10,7 @@
 #include "kb_text_shape.h"
 
 #include <math.h>
+#include <png.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -684,9 +686,8 @@ static void sink_cubic_nothing(void * user, float a, float b, float c, float d, 
 static void sink_close_nothing(void * user) { (void)user; }
 
 // malformed fonts must fail cleanly, not crash or read out of bounds
-static void corrupt(const char * path, int runs)
+static void corrupt_bytes(file f, int runs)
 {
-    file f = load(path);
     unsigned char * copy = malloc((size_t)f.size);
     const hwotf_sink sink = {
         .move_to = sink_nothing, .line_to = sink_nothing, .quad_to = sink_quad_nothing,
@@ -706,6 +707,14 @@ static void corrupt(const char * path, int runs)
         const long size = (rand() % 8 == 0) ? rand() % f.size : f.size;
         hwotf_font font;
         if (hwotf_font_init(&font, copy, (hwotf_size)size, 0) != hwotf_ok) continue;
+        // (its kern as GPOS)
+        hwotf_size gpos_size = 0;
+        if (hwotf_add_gpos_kerning(copy, (hwotf_size)size, 0, NULL, 0, &gpos_size) == hwotf_alloc && gpos_size < (16u << 20))
+        {
+            void * const gpos = malloc(gpos_size);
+            hwotf_add_gpos_kerning(copy, (hwotf_size)size, 0, gpos, gpos_size, &gpos_size);
+            free(gpos);
+        }
         float user[HWOTF_MAX_AXES] = { 0 }, coords[HWOTF_MAX_AXES];
         for (hwotf_u32 a = 0; a < hwotf_axis_count(&font); a++) user[a] = (float)(rand() % 1000);
         hwotf_normalize(&font, user, coords);
@@ -752,6 +761,12 @@ static void corrupt(const char * path, int runs)
         free(buffer);
     }
     free(copy);
+}
+
+static void corrupt(const char * path, int runs)
+{
+    file f = load(path);
+    corrupt_bytes(f, runs);
     free(f.data);
 }
 
@@ -1234,6 +1249,571 @@ static void test_pixel_mode_dots(void)
     free(f.data);
 }
 
+/* ---- building fonts ---- */
+
+#define UI_PNG "tests/assets/texture-ui/UI.png"
+
+// a font built, its buffer sized as it asks
+static file build(const hwotf_bitmap_font_in * in)
+{
+    hwotf_size need = 0;
+    TEST_ASSERT_EQUAL(hwotf_alloc, hwotf_build_bitmap_font(in, NULL, 0, &need));
+    file f = { .data = malloc(need) };
+    hwotf_size size = 0;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_build_bitmap_font(in, f.data, need, &size));
+    TEST_ASSERT_TRUE(size > 0 && size <= need);
+    // (a byte short: asks again)
+    hwotf_size again = 0;
+    TEST_ASSERT_EQUAL(hwotf_alloc, hwotf_build_bitmap_font(in, f.data, need - 1, &again));
+    f.size = (long)size;
+    return f;
+}
+
+// text shaped by kbts: each glyph's id and advance (font units)
+static int shape(file f, const char * text, int * ids, int * advances, int cap)
+{
+    kbts_shape_context * ctx = kbts_CreateShapeContext(0, 0);
+    TEST_ASSERT_NOT_NULL(kbts_ShapePushFontFromMemory(ctx, f.data, (int)f.size, 0));
+    kbts_ShapeBegin(ctx, KBTS_DIRECTION_DONT_KNOW, KBTS_LANGUAGE_DONT_KNOW);
+    kbts_ShapeUtf8(ctx, text, (int)strlen(text), KBTS_USER_ID_GENERATION_MODE_CODEPOINT_INDEX);
+    kbts_ShapeEnd(ctx);
+    kbts_run run;
+    int n = 0;
+    while (kbts_ShapeRun(ctx, &run))
+    {
+        kbts_glyph * g;
+        while (kbts_GlyphIteratorNext(&run.Glyphs, &g))
+        {
+            if (n < cap) ids[n] = g->Id, advances[n] = g->AdvanceX;
+            n++;
+        }
+    }
+    kbts_DestroyShapeContext(ctx);
+    return n;
+}
+
+// a page of three glyphs: A (3x4), B (2x5, a pixel below the baseline),
+// a space; A then B kerned in a pixel
+static const hwotf_u8 page[8 * 16] = {
+    10, 20, 30, 0, 200, 201, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    40, 50, 60, 0, 202, 203, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    70, 80, 90, 0, 204, 205, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    100, 110, 120, 0, 206, 207, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 208, 209, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
+static const hwotf_bitmap_glyph_in small_glyphs[3] = {
+    { .codepoint = 'B', .x = 4, .y = 0, .width = 2, .height = 5, .offset_x = 1, .offset_y = 2, .advance = 4 },
+    { .codepoint = 'A', .x = 0, .y = 0, .width = 3, .height = 4, .offset_x = 0, .offset_y = 2, .advance = 4 },
+    { .codepoint = ' ', .advance = 3 },
+};
+static const hwotf_kerning_pair small_kerning[2] = { { 'A', 'B', -1 }, { 'B', 'Z', 2 } };
+
+static hwotf_bitmap_font_in small_font(const hwotf_u8 * const * pages, hwotf_u8 channels)
+{
+    return (hwotf_bitmap_font_in){
+        .family = "Tiny Pix", .line_height = 8, .base = 6,
+        .glyphs = small_glyphs, .glyph_count = 3, .kerning = small_kerning, .kerning_count = 2,
+        .pages = pages, .page_count = 1, .page_width = 16, .page_height = 8, .page_channels = channels,
+    };
+}
+
+static void test_build_bitmap_font(void)
+{
+    const hwotf_u8 * const pages[1] = { page };
+    const hwotf_bitmap_font_in in = small_font(pages, 1);
+    file f = build(&in);
+    hwotf_font font = init(f);
+    // glyphs by code point from 1; its units 100 a pixel
+    TEST_ASSERT_EQUAL_UINT32(4, font.glyph_count);
+    TEST_ASSERT_EQUAL_UINT32(1, hwotf_glyph_index(&font, ' '));
+    TEST_ASSERT_EQUAL_UINT32(2, hwotf_glyph_index(&font, 'A'));
+    TEST_ASSERT_EQUAL_UINT32(3, hwotf_glyph_index(&font, 'B'));
+    TEST_ASSERT_EQUAL_UINT32(0, hwotf_glyph_index(&font, 'C'));
+    const hwotf_metrics m = hwotf_font_metrics(&font);
+    TEST_ASSERT_EQUAL_UINT32(800, m.units_per_em);
+    TEST_ASSERT_EQUAL_UINT32(100, hwotf_pixel_unit(&font));
+    const hwotf_u8 * name;
+    hwotf_u32 name_len = 0;
+    static const hwotf_u8 utf16[] = { 0, 'T', 0, 'i', 0, 'n', 0, 'y', 0, ' ', 0, 'P', 0, 'i', 0, 'x' };
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_font_name(&font, 1, 3, 1, 0x409, &name, &name_len));
+    TEST_ASSERT_EQUAL_UINT32(sizeof(utf16), name_len);
+    TEST_ASSERT_EQUAL_MEMORY(utf16, name, sizeof(utf16));
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_font_name(&font, 6, 3, 1, 0x409, &name, &name_len));
+    TEST_ASSERT_EQUAL_UINT32(14, name_len);
+    void * buf = buffer_for(&font);
+    float advance;
+    hwotf_size need;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_glyph_advance(&font, NULL, 3, hwotf_font_buffer_size(&font), buf, &need, &advance));
+    TEST_ASSERT_EQUAL_FLOAT(400.0f, advance);
+    // its strike: the page's pixels, where they were
+    TEST_ASSERT_EQUAL_UINT32(1, hwotf_strike_count(&font));
+    hwotf_strike s;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_strike(&font, 0, &s));
+    TEST_ASSERT_EQUAL_UINT16(8, s.ppem_y);
+    TEST_ASSERT_EQUAL_UINT8(8, s.bit_depth);
+    TEST_ASSERT_EQUAL_INT8(6, s.ascender);
+    TEST_ASSERT_EQUAL_INT8(-2, s.descender);
+    hwotf_glyph_bitmap b;
+    hwotf_u8 px[64];
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_glyph_bitmap(&font, 0, 3, &b));
+    TEST_ASSERT_EQUAL_UINT16(2, b.width);
+    TEST_ASSERT_EQUAL_UINT16(5, b.height);
+    TEST_ASSERT_EQUAL_INT16(1, b.bearing_x);
+    TEST_ASSERT_EQUAL_INT16(4, b.bearing_y);
+    TEST_ASSERT_EQUAL_UINT16(4, b.advance);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(&font, 0, 3, px, sizeof(px), NULL));
+    for (int i = 0; i < 10; i++) TEST_ASSERT_EQUAL_UINT8(200 + i, px[i]);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(&font, 0, 2, px, sizeof(px), NULL));
+    for (int i = 0; i < 12; i++) TEST_ASSERT_EQUAL_UINT8(10 * (i + 1), px[i]);
+    TEST_ASSERT_EQUAL(hwotf_unsupported, hwotf_get_glyph_bitmap(&font, 0, 1, &b));
+    // shaped by kbts: A's advance kerned before B
+    int ids[8], adv[8];
+    TEST_ASSERT_EQUAL_INT(3, shape(f, "AB ", ids, adv, 8));
+    TEST_ASSERT_EQUAL_INT(2, ids[0]);
+    TEST_ASSERT_EQUAL_INT(300, adv[0]);
+    TEST_ASSERT_EQUAL_INT(400, adv[1]);
+    TEST_ASSERT_EQUAL_INT(300, adv[2]);
+    TEST_ASSERT_EQUAL_INT(2, shape(f, "BA", ids, adv, 8));
+    TEST_ASSERT_EQUAL_INT(400, adv[0]);
+    // stb_truetype reads it too
+    stbtt_fontinfo info;
+    TEST_ASSERT_TRUE(stbtt_InitFont(&info, f.data, 0));
+    TEST_ASSERT_EQUAL_INT(2, stbtt_FindGlyphIndex(&info, 'A'));
+    free(f.data);
+}
+
+static void test_build_refuses(void)
+{
+    const hwotf_u8 * const pages[1] = { page };
+    hwotf_bitmap_font_in in = small_font(pages, 1);
+    hwotf_size need;
+    hwotf_bitmap_glyph_in g[2] = { small_glyphs[0], small_glyphs[0] };
+    in.glyphs = g, in.glyph_count = 2;
+    // a code point twice
+    hwotf_u8 * out = malloc(1 << 16);
+    TEST_ASSERT_EQUAL(hwotf_error, hwotf_build_bitmap_font(&in, out, 1 << 16, &need));
+    // off its page; its bearing past a byte; no glyphs
+    g[1].codepoint = 'C', g[1].x = 15;
+    TEST_ASSERT_EQUAL(hwotf_error, hwotf_build_bitmap_font(&in, out, 1 << 16, &need));
+    g[1].x = 0, g[1].offset_y = -200;
+    TEST_ASSERT_EQUAL(hwotf_unsupported, hwotf_build_bitmap_font(&in, out, 1 << 16, &need));
+    in.glyph_count = 0;
+    TEST_ASSERT_EQUAL(hwotf_unsupported, hwotf_build_bitmap_font(&in, out, 1 << 16, &need));
+    free(out);
+}
+
+// an RGBA image from PNG bytes (libpng)
+static hwotf_u8 * png_rgba(const void * data, size_t size, unsigned * w, unsigned * h)
+{
+    png_image img = { .version = PNG_IMAGE_VERSION };
+    TEST_ASSERT_TRUE(png_image_begin_read_from_memory(&img, data, size));
+    img.format = PNG_FORMAT_RGBA;
+    hwotf_u8 * px = malloc(PNG_IMAGE_SIZE(img));
+    TEST_ASSERT_TRUE(png_image_finish_read(&img, NULL, px, 0, NULL));
+    *w = img.width, *h = img.height;
+    return px;
+}
+
+static void test_build_color_font(void)
+{
+    hwotf_u8 rgba[8 * 16 * 4];
+    for (int i = 0; i < 8 * 16; i++)
+    {
+        rgba[4 * i] = (hwotf_u8)i, rgba[4 * i + 1] = (hwotf_u8)(255 - i), rgba[4 * i + 2] = (hwotf_u8)(i * 3), rgba[4 * i + 3] = page[i];
+    }
+    const hwotf_u8 * const pages[1] = { rgba };
+    const hwotf_bitmap_font_in in = small_font(pages, 4);
+    file f = build(&in);
+    hwotf_font font = init(f);
+    hwotf_strike s;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_strike(&font, 0, &s));
+    TEST_ASSERT_EQUAL(hwotf_strike_color, s.kind);
+    hwotf_glyph_bitmap b;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_glyph_bitmap(&font, 0, 2, &b));
+    TEST_ASSERT_EQUAL(hwotf_bitmap_png, b.format);
+    TEST_ASSERT_EQUAL_INT16(4, b.bearing_y);
+    unsigned w, h;
+    hwotf_u8 * const px = png_rgba(b.data, b.data_len, &w, &h);
+    TEST_ASSERT_EQUAL_UINT(3, w);
+    TEST_ASSERT_EQUAL_UINT(4, h);
+    for (unsigned y = 0; y < h; y++)
+    {
+        TEST_ASSERT_EQUAL_MEMORY(rgba + (y * 16) * 4, px + y * w * 4, w * 4);
+    }
+    free(px);
+    free(f.data);
+}
+
+// one font in BMFont's three forms
+static const char bm_text[] =
+    "info face=\"Tiny Pix\" size=-8 bold=0 italic=0 charset=\"\" unicode=1 stretchH=100 smooth=0 aa=1 padding=0,0,0,0 spacing=1,1\n"
+    "common lineHeight=8 base=6 scaleW=16 scaleH=8 pages=1 packed=0\n"
+    "page id=0 file=\"tiny_0.png\"\n"
+    "chars count=3\n"
+    "char id=66   x=4  y=0  width=2  height=5  xoffset=1  yoffset=2  xadvance=4  page=0 chnl=15\n"
+    "char id=65   x=0  y=0  width=3  height=4  xoffset=0  yoffset=2  xadvance=4  page=0 chnl=15\n"
+    "char id=32   x=0  y=0  width=0  height=0  xoffset=0  yoffset=0  xadvance=3  page=0 chnl=15\n"
+    "kernings count=2\n"
+    "kerning first=65 second=66 amount=-1\n"
+    "kerning first=66 second=90 amount=2\n";
+
+static const char bm_xml[] =
+    "<?xml version=\"1.0\"?>\n<font>\n"
+    "  <info face=\"Tiny Pix\" size=\"-8\" bold=\"0\" padding=\"0,0,0,0\"/>\n"
+    "  <common lineHeight=\"8\" base=\"6\"\n          scaleW=\"16\" scaleH=\"8\" pages=\"1\" packed=\"0\"/>\n"
+    "  <pages>\n    <page id=\"0\" file=\"tiny_0.png\" />\n  </pages>\n"
+    "  <chars count=\"3\">\n"
+    "    <char id=\"66\" x=\"4\" y=\"0\" width=\"2\" height=\"5\" xoffset=\"1\" yoffset=\"2\" xadvance=\"4\" page=\"0\" chnl=\"15\" />\n"
+    "    <char id=\"65\" x=\"0\" y=\"0\" width=\"3\" height=\"4\" xoffset=\"0\" yoffset=\"2\" xadvance=\"4\" page=\"0\" chnl=\"15\" />\n"
+    "    <char id=\"32\" x=\"0\" y=\"0\" width=\"0\" height=\"0\" xoffset=\"0\" yoffset=\"0\" xadvance=\"3\" page=\"0\" chnl=\"15\" />\n"
+    "  </chars>\n  <kernings count=\"2\">\n"
+    "    <kerning first=\"65\" second=\"66\" amount=\"-1\" />\n    <kerning first=\"66\" second=\"90\" amount=\"2\" />\n"
+    "  </kernings>\n</font>\n";
+
+static void le16(bytes * b, unsigned v) { put8(b, v), put8(b, v >> 8); }
+static void le32(bytes * b, unsigned v) { le16(b, v), le16(b, v >> 16); }
+
+static bytes bm_binary(void)
+{
+    bytes b = { .n = 0 };
+    putn(&b, "BMF\3", 4);
+    put8(&b, 1), le32(&b, 14 + 9);
+    le16(&b, (unsigned)-8), put8(&b, 0), put8(&b, 0), le16(&b, 100), put8(&b, 1), putn(&b, "\0\0\0\0\1\1\0", 7), putn(&b, "Tiny Pix", 9);
+    put8(&b, 2), le32(&b, 15);
+    le16(&b, 8), le16(&b, 6), le16(&b, 16), le16(&b, 8), le16(&b, 1), put8(&b, 0), putn(&b, "\0\0\0\0", 4);
+    put8(&b, 3), le32(&b, 11), putn(&b, "tiny_0.png", 11);
+    put8(&b, 4), le32(&b, 60);
+    const int c[3][8] = { { 66, 4, 0, 2, 5, 1, 2, 4 }, { 65, 0, 0, 3, 4, 0, 2, 4 }, { 32, 0, 0, 0, 0, 0, 0, 3 } };
+    for (int i = 0; i < 3; i++)
+    {
+        le32(&b, (unsigned)c[i][0]);
+        for (int k = 1; k < 8; k++) le16(&b, (unsigned)c[i][k]);
+        put8(&b, 0), put8(&b, 15);
+    }
+    put8(&b, 5), le32(&b, 20);
+    le32(&b, 65), le32(&b, 66), le16(&b, (unsigned)-1);
+    le32(&b, 66), le32(&b, 90), le16(&b, 2);
+    return b;
+}
+
+static void parse_bm(const void * data, size_t len, hwotf_bitmap_font_in * out, void ** arena)
+{
+    hwotf_size need = 0;
+    TEST_ASSERT_EQUAL(hwotf_alloc, hwotf_parse_bmfont(data, len, out, NULL, 0, &need));
+    *arena = malloc(need);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_parse_bmfont(data, len, out, *arena, need, &need));
+}
+
+static void test_parse_bmfont(void)
+{
+    const bytes bin = bm_binary();
+    const void * const data[3] = { bm_text, bm_xml, bin.d };
+    const size_t len[3] = { sizeof(bm_text) - 1, sizeof(bm_xml) - 1, bin.n };
+    for (int k = 0; k < 3; k++)
+    {
+        hwotf_bitmap_font_in in;
+        void * arena;
+        parse_bm(data[k], len[k], &in, &arena);
+        TEST_ASSERT_EQUAL_STRING("Tiny Pix", in.family);
+        TEST_ASSERT_EQUAL_UINT16(8, in.size);
+        TEST_ASSERT_EQUAL_UINT16(8, in.line_height);
+        TEST_ASSERT_EQUAL_UINT16(6, in.base);
+        TEST_ASSERT_EQUAL_UINT16(16, in.page_width);
+        TEST_ASSERT_EQUAL_UINT16(8, in.page_height);
+        TEST_ASSERT_EQUAL_UINT16(1, in.page_count);
+        TEST_ASSERT_EQUAL_STRING("tiny_0.png", in.page_files[0]);
+        TEST_ASSERT_EQUAL_UINT32(3, in.glyph_count);
+        TEST_ASSERT_EQUAL_MEMORY(small_glyphs, in.glyphs, sizeof(small_glyphs));
+        TEST_ASSERT_EQUAL_UINT32(2, in.kerning_count);
+        for (int i = 0; i < 2; i++)
+        {
+            TEST_ASSERT_EQUAL_UINT32(small_kerning[i].first, in.kerning[i].first);
+            TEST_ASSERT_EQUAL_UINT32(small_kerning[i].second, in.kerning[i].second);
+            TEST_ASSERT_EQUAL_INT16(small_kerning[i].amount, in.kerning[i].amount);
+        }
+        // its page loaded: the font
+        const hwotf_u8 * const pages[1] = { page };
+        in.pages = pages;
+        file f = build(&in);
+        hwotf_font font = init(f);
+        TEST_ASSERT_EQUAL_UINT32(4, font.glyph_count);
+        free(f.data);
+        free(arena);
+    }
+    // packed (glyphs in channels): refused
+    char packed[sizeof(bm_text)];
+    memcpy(packed, bm_text, sizeof(bm_text));
+    char * at = strstr(packed, "packed=0");
+    at[7] = '1';
+    hwotf_bitmap_font_in in;
+    hwotf_size need;
+    TEST_ASSERT_EQUAL(hwotf_unsupported, hwotf_parse_bmfont(packed, sizeof(packed) - 1, &in, NULL, 0, &need));
+}
+
+// UI.png
+static hwotf_u8 * load_png(const char * path, unsigned * w, unsigned * h)
+{
+    file f = load(path);
+    hwotf_u8 * const px = png_rgba(f.data, (size_t)f.size, w, h);
+    free(f.data);
+    return px;
+}
+
+// UI.png's sheet of 10x13 cells: 29 to 126, then Latin-1 (no soft hyphen),
+// light glyphs with their shadows, 6 rows high with 1 more for the shadow
+static hwotf_u32 ui_codepoints(hwotf_u32 * c)
+{
+    hwotf_u32 n = 0;
+    for (hwotf_u32 i = 29; i <= 126; i++) c[n++] = i;
+    for (hwotf_u32 i = 160; i <= 255; i++)
+    {
+        if (i != 0xAD) c[n++] = i;
+    }
+    return n;
+}
+
+static void test_grid_sheet(void)
+{
+    unsigned w, h;
+    hwotf_u8 * const rgba = load_png(UI_PNG, &w, &h);
+    TEST_ASSERT_EQUAL_UINT(1024, w);
+    hwotf_u32 cps[256];
+    hwotf_grid_sheet sheet = {
+        .pixels = rgba, .width = (hwotf_u16)w, .height = (hwotf_u16)h, .channels = 4,
+        .x = 770, .y = 2, .cell_width = 10, .cell_height = 13, .columns = 25, .baseline = 9,
+        .codepoints = cps, .codepoint_count = ui_codepoints(cps), .spacing = 1,
+    };
+    hwotf_bitmap_glyph_in glyphs[256];
+    hwotf_u32 count = 0;
+    TEST_ASSERT_EQUAL(hwotf_alloc, hwotf_grid_sheet_glyphs(&sheet, glyphs, 10, &count));
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_grid_sheet_glyphs(&sheet, glyphs, 256, &count));
+    // ! to ~ and ¡ to ÿ (the soft hyphen not in it), and a space
+    TEST_ASSERT_EQUAL_UINT32(94 + 94 + 1, count);
+    const hwotf_bitmap_glyph_in * a = NULL, * space = NULL, * bar = NULL;
+    for (hwotf_u32 i = 0; i < count; i++)
+    {
+        if (glyphs[i].codepoint == 'A') a = &glyphs[i];
+        if (glyphs[i].codepoint == ' ') space = &glyphs[i];
+        if (glyphs[i].codepoint == '|') bar = &glyphs[i];
+    }
+    TEST_ASSERT_NOT_NULL(a);
+    TEST_ASSERT_EQUAL_UINT16(5, a->width);
+    TEST_ASSERT_EQUAL_UINT16(7, a->height);
+    TEST_ASSERT_EQUAL_INT16(2, a->offset_y);
+    TEST_ASSERT_EQUAL_UINT16(17, a->y);
+    TEST_ASSERT_EQUAL_UINT16(6, a->advance);
+    TEST_ASSERT_EQUAL_UINT16(880, a->x);
+    TEST_ASSERT_EQUAL_UINT16(1, bar->width);
+    TEST_ASSERT_EQUAL_UINT16(2, bar->advance);
+    TEST_ASSERT_EQUAL_UINT16(0, space->width);
+    TEST_ASSERT_EQUAL_UINT16(6, space->advance);
+    // a font of its alpha, and one of its colours: A as the sheet has it
+    hwotf_u8 * const alpha = malloc((size_t)w * h);
+    for (size_t i = 0; i < (size_t)w * h; i++) alpha[i] = rgba[4 * i + 3];
+    for (int color = 0; color < 2; color++)
+    {
+        const hwotf_u8 * const pages[1] = { color ? rgba : alpha };
+        const hwotf_bitmap_font_in in = {
+            .family = "UI", .line_height = 13, .base = 9, .glyphs = glyphs, .glyph_count = count,
+            .pages = pages, .page_count = 1, .page_width = (hwotf_u16)w, .page_height = (hwotf_u16)h, .page_channels = color ? 4 : 1,
+        };
+        file f = build(&in);
+        hwotf_font font = init(f);
+        const hwotf_u32 g = hwotf_glyph_index(&font, 'A');
+        TEST_ASSERT_TRUE(g > 0);
+        TEST_ASSERT_TRUE(hwotf_glyph_index(&font, 0xFF) > 0);
+        hwotf_glyph_bitmap b;
+        TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_glyph_bitmap(&font, 0, g, &b));
+        TEST_ASSERT_EQUAL_INT16(7, b.bearing_y);
+        TEST_ASSERT_EQUAL_UINT16(6, b.advance);
+        if (color)
+        {
+            unsigned pw, ph;
+            hwotf_u8 * const px = png_rgba(b.data, b.data_len, &pw, &ph);
+            for (unsigned y = 0; y < 7; y++) TEST_ASSERT_EQUAL_MEMORY(rgba + ((size_t)(17 + y) * w + 880) * 4, px + y * 5 * 4, 5 * 4);
+            free(px);
+        }
+        else
+        {
+            hwotf_u8 px[35];
+            TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(&font, 0, g, px, sizeof(px), NULL));
+            for (unsigned y = 0; y < 7; y++) TEST_ASSERT_EQUAL_MEMORY(alpha + (size_t)(17 + y) * w + 880, px + y * 5, 5);
+        }
+        int ids[4], adv[4];
+        TEST_ASSERT_EQUAL_INT(3, shape(f, "A A", ids, adv, 4));
+        TEST_ASSERT_EQUAL_INT(600, adv[0]);
+        TEST_ASSERT_EQUAL_INT(600, adv[1]);
+        free(f.data);
+    }
+    free(alpha);
+    free(rgba);
+}
+
+// a font's copy with a table added (in tag order)
+static file add_table(file f, const char * tag, const bytes * t)
+{
+    const unsigned n = (unsigned)f.data[4] << 8 | f.data[5];
+    const char * tags[32];
+    bytes * tables = malloc(sizeof(bytes) * 32);
+    int m = 0;
+    for (unsigned i = 0; i < n; i++)
+    {
+        const unsigned char * e = f.data + 12 + 16 * i;
+        const unsigned off = (unsigned)e[8] << 24 | (unsigned)e[9] << 16 | (unsigned)e[10] << 8 | e[11];
+        const unsigned len = (unsigned)e[12] << 24 | (unsigned)e[13] << 16 | (unsigned)e[14] << 8 | e[15];
+        if (memcmp(e, tag, 4) > 0 && (m == 0 || memcmp(tags[m - 1], tag, 4) < 0))
+        {
+            tags[m] = tag, tables[m++] = *t;
+        }
+        tags[m] = (const char *)e, tables[m].n = 0;
+        putn(&tables[m++], f.data + off, len);
+    }
+    if (memcmp(tags[m - 1], tag, 4) < 0) tags[m] = tag, tables[m++] = *t;
+    file o = { .data = calloc(1, 65536) };
+    size_t at = 12u + 16u * (size_t)m;
+    o.data[4] = 0, o.data[5] = (unsigned char)m, o.data[1] = 1;
+    for (int i = 0; i < m; i++)
+    {
+        unsigned char * const e = o.data + 12 + 16 * i;
+        memcpy(e, tags[i], 4);
+        e[8] = (unsigned char)(at >> 24), e[9] = (unsigned char)(at >> 16), e[10] = (unsigned char)(at >> 8), e[11] = (unsigned char)at;
+        e[12] = (unsigned char)(tables[i].n >> 24), e[13] = (unsigned char)(tables[i].n >> 16), e[14] = (unsigned char)(tables[i].n >> 8), e[15] = (unsigned char)tables[i].n;
+        memcpy(o.data + at, tables[i].d, tables[i].n);
+        at += (tables[i].n + 3u) & ~3u;
+    }
+    o.size = (long)at;
+    free(tables);
+    return o;
+}
+
+static file add_gpos(file f)
+{
+    hwotf_size need = 0;
+    TEST_ASSERT_EQUAL(hwotf_alloc, hwotf_add_gpos_kerning(f.data, (hwotf_size)f.size, 0, NULL, 0, &need));
+    file o = { .data = malloc(need) };
+    hwotf_size size;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_add_gpos_kerning(f.data, (hwotf_size)f.size, 0, o.data, need, &size));
+    o.size = (long)size;
+    return o;
+}
+
+static void test_kern_to_gpos(void)
+{
+    const hwotf_u8 * const pages[1] = { page };
+    hwotf_bitmap_font_in in = small_font(pages, 1);
+    in.kerning_count = 0;
+    file plain = build(&in);
+    // Microsoft's kern: A B -100 (and a pair twice: added up), B A +50
+    bytes ms = { .n = 0 };
+    put16(&ms, 0), put16(&ms, 2);
+    put16(&ms, 0), put16(&ms, 14 + 6 * 2), put16(&ms, 0x0001);
+    put16(&ms, 2), put16(&ms, 12), put16(&ms, 1), put16(&ms, 0);
+    put16(&ms, 2), put16(&ms, 3), put16(&ms, (unsigned)-60 & 0xFFFF);
+    put16(&ms, 3), put16(&ms, 2), put16(&ms, 50);
+    put16(&ms, 0), put16(&ms, 14 + 6), put16(&ms, 0x0001);
+    put16(&ms, 1), put16(&ms, 6), put16(&ms, 0), put16(&ms, 0);
+    put16(&ms, 2), put16(&ms, 3), put16(&ms, (unsigned)-40 & 0xFFFF);
+    // Apple's: the same pairs, one subtable (and a vertical one, ignored)
+    bytes apple = { .n = 0 };
+    put32(&apple, 0x00010000), put32(&apple, 2);
+    put32(&apple, 16 + 6 * 2), put16(&apple, 0x0000), put16(&apple, 0);
+    put16(&apple, 2), put16(&apple, 12), put16(&apple, 1), put16(&apple, 0);
+    put16(&apple, 2), put16(&apple, 3), put16(&apple, (unsigned)-100 & 0xFFFF);
+    put16(&apple, 3), put16(&apple, 2), put16(&apple, 50);
+    put32(&apple, 16 + 6), put16(&apple, 0x8000), put16(&apple, 0);
+    put16(&apple, 1), put16(&apple, 6), put16(&apple, 0), put16(&apple, 0);
+    put16(&apple, 2), put16(&apple, 3), put16(&apple, 999);
+    const bytes * const kerns[2] = { &ms, &apple };
+    for (int k = 0; k < 2; k++)
+    {
+        file with_kern = add_table(plain, "kern", kerns[k]);
+        hwotf_font check = init(with_kern);
+        TEST_ASSERT_EQUAL_UINT32(4, check.glyph_count);
+        int ids[4], adv[4];
+        TEST_ASSERT_EQUAL_INT(2, shape(with_kern, "AB", ids, adv, 4));
+        TEST_ASSERT_EQUAL_INT(400, adv[0]); // (kbts: no GPOS, no kerning)
+        file converted = add_gpos(with_kern);
+        hwotf_font font = init(converted);
+        TEST_ASSERT_EQUAL_UINT32(1, hwotf_strike_count(&font));
+        TEST_ASSERT_EQUAL_INT(2, shape(converted, "AB", ids, adv, 4));
+        TEST_ASSERT_EQUAL_INT(300, adv[0]);
+        TEST_ASSERT_EQUAL_INT(2, shape(converted, "BA", ids, adv, 4));
+        TEST_ASSERT_EQUAL_INT(450, adv[0]);
+        // once is enough: it has GPOS now
+        hwotf_size need;
+        TEST_ASSERT_EQUAL(hwotf_unsupported, hwotf_add_gpos_kerning(converted.data, (hwotf_size)converted.size, 0, NULL, 0, &need));
+        free(converted.data), free(with_kern.data);
+    }
+    // no kern: nothing to do
+    hwotf_size need;
+    TEST_ASSERT_EQUAL(hwotf_unsupported, hwotf_add_gpos_kerning(plain.data, (hwotf_size)plain.size, 0, NULL, 0, &need));
+    free(plain.data);
+}
+
+// built fonts corrupted (an EBDT strike with kern and GPOS; a CBDT one);
+// BMFont's three forms corrupted, parsed and built
+static void test_corrupted_built_fonts(void)
+{
+    const hwotf_u8 * const pages[1] = { page };
+    hwotf_bitmap_font_in in = small_font(pages, 1);
+    file f = build(&in);
+    bytes ms = { .n = 0 };
+    put16(&ms, 0), put16(&ms, 1), put16(&ms, 0), put16(&ms, 14 + 6 * 2), put16(&ms, 0x0001);
+    put16(&ms, 2), put16(&ms, 12), put16(&ms, 1), put16(&ms, 0);
+    put16(&ms, 2), put16(&ms, 3), put16(&ms, 0xFF00), put16(&ms, 3), put16(&ms, 2), put16(&ms, 50);
+    in.kerning_count = 0;
+    file plain = build(&in);
+    file kerned = add_table(plain, "kern", &ms);
+    corrupt_bytes(f, 300);
+    corrupt_bytes(kerned, 300);
+    hwotf_u8 rgba[8 * 16 * 4];
+    for (int i = 0; i < 8 * 16 * 4; i++) rgba[i] = (hwotf_u8)(i * 7);
+    const hwotf_u8 * const color_pages[1] = { rgba };
+    const hwotf_bitmap_font_in color_in = small_font(color_pages, 4);
+    file color = build(&color_in);
+    corrupt_bytes(color, 300);
+    free(f.data), free(plain.data), free(kerned.data), free(color.data);
+    // BMFont
+    const bytes bin = bm_binary();
+    const void * const data[3] = { bm_text, bm_xml, bin.d };
+    const size_t len[3] = { sizeof(bm_text) - 1, sizeof(bm_xml) - 1, bin.n };
+    static hwotf_u8 blank[1 << 20];
+    srand(5);
+    for (int k = 0; k < 3; k++)
+    {
+        unsigned char copy[1024];
+        for (int run = 0; run < 2000; run++)
+        {
+            memcpy(copy, data[k], len[k]);
+            const int flips = 1 + rand() % 8;
+            for (int i = 0; i < flips; i++) copy[rand() % (int)len[k]] = (unsigned char)(rand() % 4 == 0 ? rand() : "0123456789=\" <>-\n"[rand() % 16]);
+            const size_t n = rand() % 8 == 0 ? (size_t)rand() % len[k] : len[k];
+            hwotf_bitmap_font_in parsed;
+            hwotf_size need = 0;
+            if (hwotf_parse_bmfont(copy, n, &parsed, NULL, 0, &need) != hwotf_alloc || need > (1u << 20)) continue;
+            void * arena = malloc(need);
+            if (hwotf_parse_bmfont(copy, n, &parsed, arena, need, &need) == hwotf_ok && (size_t)parsed.page_width * parsed.page_height <= sizeof(blank))
+            {
+                const hwotf_u8 * pg[256];
+                for (int i = 0; i < 256; i++) pg[i] = blank;
+                parsed.pages = pg;
+                hwotf_size size = 0;
+                if (hwotf_build_bitmap_font(&parsed, NULL, 0, &size) == hwotf_alloc && size < (16u << 20))
+                {
+                    void * const font_data = malloc(size);
+                    if (hwotf_build_bitmap_font(&parsed, font_data, size, &size) == hwotf_ok)
+                    {
+                        hwotf_font font;
+                        TEST_ASSERT_EQUAL(hwotf_ok, hwotf_font_init(&font, font_data, size, 0));
+                    }
+                    free(font_data);
+                }
+            }
+            free(arena);
+        }
+    }
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1259,6 +1839,13 @@ int main(void)
     RUN_TEST(test_pixel_unit);
     RUN_TEST(test_pixel_mode_matches_strike);
     RUN_TEST(test_pixel_mode_dots);
+    RUN_TEST(test_build_bitmap_font);
+    RUN_TEST(test_build_refuses);
+    RUN_TEST(test_build_color_font);
+    RUN_TEST(test_parse_bmfont);
+    RUN_TEST(test_grid_sheet);
+    RUN_TEST(test_kern_to_gpos);
+    RUN_TEST(test_corrupted_built_fonts);
     free(glyph_buffer);
     return UNITY_END();
 }
