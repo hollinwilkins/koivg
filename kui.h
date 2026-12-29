@@ -218,6 +218,12 @@ typedef struct kui_options
     const char * (*get_clipboard)(void * userdata);
     void (*set_clipboard)(void * userdata, const char * text);
     void * clipboard_userdata;
+    // files (@font-face's src: fonts, BMFont's .fnt and its pages, glyph
+    // sheets): one's bytes (NULL: none) and their length, freed with
+    // free_file when they're used (NULL: no files, no @font-face)
+    void * (*load_file)(void * userdata, const char * path, kvg_size * len);
+    void (*free_file)(void * userdata, void * data);
+    void * file_userdata;
     kvg_bool is_initialized;
 } kui_options;
 
@@ -281,6 +287,7 @@ typedef enum kui_prop_enum
     kui_prop_order, kui_prop_flex_basis, kui_prop_justify_self, kui_prop_grid_auto_flow, kui_prop_grid_auto_columns,
     kui_prop_grid_template_areas, kui_prop_grid_area,
     kui_prop_user_select, kui_prop_cursor,
+    kui_prop_image_rendering, kui_prop_pixel_unit,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -313,6 +320,7 @@ typedef enum kui_keyword_enum
     kui_keyword_text,
     kui_keyword_default, kui_keyword_pointer, kui_keyword_move, kui_keyword_grab, kui_keyword_grabbing, kui_keyword_not_allowed,
     kui_keyword_crosshair, kui_keyword_ew_resize, kui_keyword_ns_resize, kui_keyword_nwse_resize, kui_keyword_nesw_resize,
+    kui_keyword_pixelated, kui_keyword_crisp_edges, kui_keyword_smooth,
 } kui_keyword_enum;
 typedef kvg_u32 kui_keyword;
 
@@ -473,6 +481,15 @@ KUI_EXPORT kui_el kui_find(const kui * ui, const char * id);
 // rules: parsed ("selector, selector { prop: value; ... } ..."), or one
 // selector's declarations from C
 KUI_EXPORT kui_result kui_add_rules(kui * ui, const char * css);
+// @font-face rules' fonts loaded (kui_options.load_file) and added to
+// koivg (its api current): OpenType as it is; BMFont (src a .fnt, its pages
+// beside it) and grid sheets (src an image: -kui-glyph-grid: W H; and
+// -kui-glyph-origin: X Y, -kui-glyph-baseline, -kui-glyph-columns,
+// -kui-glyph-spacing, -kui-glyph-codes as a unicode-range) built as
+// bitmap fonts of font-family's name, coverage where their ink is one
+// color (tinted by the text's), else color (HWOTF_WRITER: else refused).
+// kui_update loads those not loaded; the first failure, else kui_ok.
+KUI_EXPORT kui_result kui_load_fonts(kui * ui);
 KUI_EXPORT kui_result kui_add_rule(kui * ui, const char * selector, const kui_decl * decls, kvg_u32 decls_n);
 
 // A frame: styles, layout in width by height, input (listeners called),
@@ -677,6 +694,10 @@ typedef struct kui__style
     // cursor (inherited): a kui_cursor's + 1 (0: auto)
     kvg_u32 user_select;
     kvg_u32 cursor;
+    // image-rendering: pixelated (or crisp-edges), inherited: pixel fonts on
+    // their grid, images nearest; -kui-pixel-unit, inherited (0: found)
+    kvg_bool pixelated;
+    float pixel_unit;
     kvg_bool hidden;
     kvg_bool scrolls;
     int order;
@@ -720,8 +741,9 @@ typedef struct kui__element
     float natural;
     const char * shaped_family;
     float shaped_size, shaped_weight;
-    kvg_bool shaped_italic;
+    kvg_bool shaped_italic, shaped_pixelated;
     kvg_u32 shaped_decoration;
+    float shaped_pixel_unit;
     // its text shaped or flowed again (kui_draw_hash's)
     kvg_u32 shape_gen;
     kui_decl * inline_decls;
@@ -853,6 +875,10 @@ typedef struct kui__chunk
     kvg_size size, used;
 } kui__chunk;
 
+// an @font-face's descriptors (font-family, src, -kui-glyph-grid, -origin,
+// -baseline, -columns, -codes, -spacing), as text
+struct kui__font_face { char * values[8]; };
+
 struct kui
 {
     mems_allocator allocator;
@@ -944,6 +970,9 @@ struct kui
     layz_point sel_point;
     // (texts' sel_lo and sel_hi set by the last kui_draw)
     kvg_bool sel_marked;
+    // @font-face rules, and how many are loaded
+    struct kui__font_face * faces;
+    kvg_u32 faces_n, faces_cap, faces_loaded;
 };
 
 static int kui__strncmp(const char * a, const char * b, kvg_size n)
@@ -1214,6 +1243,7 @@ static kvg_bool kui__keyword(const char * const s, const kvg_size n, kui_keyword
         "text",
         "default", "pointer", "move", "grab", "grabbing", "not-allowed",
         "crosshair", "ew-resize", "ns-resize", "nwse-resize", "nesw-resize",
+        "pixelated", "crisp-edges", "smooth",
     };
     // (CSS's start and end: flex-start's and flex-end's)
     if (kui__word_is(s, n, "start")) { *out = kui_keyword_start; return kvg_true; }
@@ -1347,6 +1377,9 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
     { "scrollbar-color", kui_prop_scrollbar_color }, { "caret-color", kui_prop_caret_color },
     { "selection-color", kui_prop_selection_color }, { "placeholder-color", kui_prop_placeholder_color },
     { "user-select", kui_prop_user_select }, { "cursor", kui_prop_cursor },
+    // pixel art: text on its pixel grid (and images sampled nearest), and
+    // an outline pixel font's grid where it isn't found (font units)
+    { "image-rendering", kui_prop_image_rendering }, { "-kui-pixel-unit", kui_prop_pixel_unit },
     { "font-style", kui_prop_font_style }, { "text-decoration", kui_prop_text_decoration },
     { "flex-grow", kui_prop_flex_grow }, { "flex-shrink", kui_prop_flex_shrink }, { "align-self", kui_prop_align_self },
     { "flex-wrap", kui_prop_flex_wrap }, { "align-content", kui_prop_align_content },
@@ -1717,6 +1750,310 @@ static kui_result kui__add_rule_decls(kui * const ui, const char * sel, const ch
     return kui_ok;
 }
 
+/* ---- @font-face ---- */
+
+// a face's descriptor's value: its text, quotes and url() off, trimmed
+static char * kui__face_value(kui * const ui, const char * v, kvg_size n)
+{
+    while (n > 0u && kui__space(*v)) v++, n--;
+    while (n > 0u && kui__space(v[n - 1u])) n--;
+    if (n > 5u && kui__strncmp(v, "url(", 4) == 0 && v[n - 1u] == ')') v += 4, n -= 5u;
+    while (n > 0u && kui__space(*v)) v++, n--;
+    while (n > 0u && kui__space(v[n - 1u])) n--;
+    if (n >= 2u && (v[0] == '"' || v[0] == '\'') && v[n - 1u] == v[0]) v++, n -= 2u;
+    return kui__strndup(ui, v, n);
+}
+
+// an @font-face's body kept (its descriptors as text), to load once
+// there's a koivg api (kui_load_fonts)
+static kvg_bool kui__add_font_face(kui * const ui, const char * s, const char * const end)
+{
+    struct kui__font_face face = {0};
+    while (s < end)
+    {
+        s = kui__skip(s, end);
+        const char * const name = s;
+        while (s < end && *s != ':' && *s != ';') s++;
+        if (s >= end || *s == ';') { if (s < end) s++; continue; }
+        kvg_size name_n = (kvg_size)(s - name);
+        while (name_n > 0u && kui__space(name[name_n - 1u])) name_n--;
+        const char * const value = ++s;
+        int depth = 0;
+        while (s < end && (depth > 0 || *s != ';')) { if (*s == '(') depth++; if (*s == ')') depth--; s++; }
+        const kvg_size value_n = (kvg_size)(s - value);
+        if (s < end) s++;
+        static const char * const names[] = {
+            "font-family", "src", "-kui-glyph-grid", "-kui-glyph-origin", "-kui-glyph-baseline",
+            "-kui-glyph-columns", "-kui-glyph-codes", "-kui-glyph-spacing",
+        };
+        for (int i = 0; i < 8; i++)
+        {
+            if (!kui__word_is(name, name_n, names[i])) continue;
+            kui__free(ui, face.values[i]);
+            face.values[i] = kui__face_value(ui, value, value_n);
+            if (face.values[i] == NULL) return kvg_false;
+        }
+    }
+    if (!kui__grow(ui, (void **)&ui->faces, &ui->faces_cap, ui->faces_n + 1u, sizeof(ui->faces[0])))
+    {
+        for (int i = 0; i < 8; i++) kui__free(ui, face.values[i]);
+        return kvg_false;
+    }
+    ui->faces[ui->faces_n++] = face;
+    return kvg_true;
+}
+
+// numbers in a descriptor ("10px 13px": 10, 13), up to n of them; how many
+static int kui__face_numbers(const char * s, float * const out, const int n)
+{
+    int k = 0;
+    while (s != NULL && *s != '\0' && k < n)
+    {
+        while (*s != '\0' && !(*s >= '0' && *s <= '9') && *s != '-' && *s != '.') s++;
+        if (*s == '\0') break;
+        float sign = 1.0f, v = 0.0f, scale = 0.0f;
+        if (*s == '-') sign = -1.0f, s++;
+        for (; (*s >= '0' && *s <= '9') || *s == '.'; s++)
+        {
+            if (*s == '.') { scale = 1.0f; continue; }
+            v = v * 10.0f + (float)(*s - '0');
+            if (scale > 0.0f) scale *= 10.0f;
+        }
+        out[k++] = sign * (scale > 0.0f ? v / scale : v);
+        while (*s != '\0' && *s != ' ' && *s != ',' && *s != '\t') s++;
+    }
+    return k;
+}
+
+// a unicode-range ("U+1D-7E, U+A0-AC"): its code points into out (up to
+// cap), how many
+static kvg_u32 kui__face_codes(const char * s, kvg_u32 * const out, const kvg_u32 cap)
+{
+    kvg_u32 n = 0;
+    while (s != NULL && *s != '\0')
+    {
+        while (*s != '\0' && *s != 'U' && *s != 'u') s++;
+        if (*s == '\0' || s[1] != '+') break;
+        s += 2;
+        kvg_u32 lo = 0, hi;
+        int digits = 0;
+        for (; digits < 6; s++, digits++)
+        {
+            const char c = *s;
+            const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            if (d < 0) break;
+            lo = lo * 16u + (kvg_u32)d;
+        }
+        hi = lo;
+        if (*s == '-')
+        {
+            s++, hi = 0;
+            for (int k = 0; k < 6; s++, k++)
+            {
+                const char c = *s;
+                const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+                if (d < 0) break;
+                hi = hi * 16u + (kvg_u32)d;
+            }
+        }
+        for (kvg_u32 c = lo; c <= hi && c <= 0x10FFFFu && n < cap; c++) out[n++] = c;
+    }
+    return n;
+}
+
+static kvg_bool kui__ends_with(const char * const s, const char * const tail)
+{
+    const kvg_size a = KVG_STRLEN(s), b = KVG_STRLEN(tail);
+    if (a < b) return kvg_false;
+    for (kvg_size i = 0; i < b; i++)
+    {
+        char c = s[a - b + i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c != tail[i]) return kvg_false;
+    }
+    return kvg_true;
+}
+
+#ifdef HWOTF_WRITER
+// a page (straight RGBA8, its PNG decoded) as a font's: its coverage (alpha)
+// when its inked pixels are one color (tinted by the text's), else its color
+static kvg_bool kui__one_color(const hwotf_u8 * const rgba, const kvg_size pixels)
+{
+    kvg_bool seen = kvg_false;
+    hwotf_u8 c[3] = { 0, 0, 0 };
+    for (kvg_size i = 0; i < pixels; i++)
+    {
+        const hwotf_u8 * const p = rgba + 4u * i;
+        if (p[3] == 0u) continue;
+        if (!seen) c[0] = p[0], c[1] = p[1], c[2] = p[2], seen = kvg_true;
+        else if (p[0] != c[0] || p[1] != c[1] || p[2] != c[2]) return kvg_false;
+    }
+    return kvg_true;
+}
+
+// a PNG loaded and decoded (straight RGBA8, in the ui's memory)
+static kui_result kui__load_png(kui * const ui, const char * const path, hwotf_u8 ** const rgba, void ** const block, hwotf_u32 * const w, hwotf_u32 * const h)
+{
+    kvg_size len = 0;
+    void * const data = ui->options.load_file(ui->options.file_userdata, path, &len);
+    if (data == NULL) return kui_error;
+    hwotf_size need = 0;
+    hwotf_result r = hwotf_decode_png(data, len, NULL, 0, &need, rgba, w, h);
+    void * buffer = r == hwotf_alloc ? kui__alloc(ui, need) : NULL;
+    if (buffer != NULL) r = hwotf_decode_png(data, len, buffer, need, &need, rgba, w, h);
+    if (ui->options.free_file != NULL) ui->options.free_file(ui->options.file_userdata, data);
+    if (r != hwotf_ok) { kui__free(ui, buffer); return r == hwotf_alloc ? kui_alloc : kui_error; }
+    *block = buffer;
+    return kui_ok;
+}
+
+// a font built (hwotf_build_bitmap_font) and added to koivg
+static kui_result kui__add_built(kui * const ui, const hwotf_bitmap_font_in * const in)
+{
+    hwotf_size size = 0;
+    if (hwotf_build_bitmap_font(in, NULL, 0, &size) != hwotf_alloc) return kui_error;
+    void * const font = kui__alloc(ui, size);
+    if (font == NULL) return kui_alloc;
+    const hwotf_result built = hwotf_build_bitmap_font(in, font, size, &size);
+    const kvg_result added = built == hwotf_ok ? kvg_add_font(font, size) : kvg_error;
+    kui__free(ui, font);
+    return added == kvg_ok ? kui_ok : kui_error;
+}
+#endif
+
+// a face loaded: OpenType as it is; BMFont (.fnt, its pages beside it) and
+// grid sheets (an image and -kui-glyph-grid) built (HWOTF_WRITER)
+static kui_result kui__load_face(kui * const ui, struct kui__font_face * const face)
+{
+    const char * const family = face->values[0], * const src = face->values[1];
+    if (src == NULL || ui->options.load_file == NULL) return kui_error;
+    const kvg_bool fnt = kui__ends_with(src, ".fnt"), grid = face->values[2] != NULL;
+    if (!fnt && !grid)
+    {
+        kvg_size len = 0;
+        void * const data = ui->options.load_file(ui->options.file_userdata, src, &len);
+        if (data == NULL) return kui_error;
+        const kvg_result added = kvg_add_font(data, len);
+        if (ui->options.free_file != NULL) ui->options.free_file(ui->options.file_userdata, data);
+        return added == kvg_ok ? kui_ok : kui_error;
+    }
+#ifdef HWOTF_WRITER
+    kui_result result = kui_ok;
+    if (grid)
+    {
+        hwotf_u8 * rgba;
+        void * block = NULL;
+        hwotf_u32 w, h;
+        const kui_result loaded = kui__load_png(ui, src, &rgba, &block, &w, &h);
+        if (loaded != kui_ok) return loaded;
+        float cell[2] = { 0, 0 }, origin[2] = { 0, 0 }, baseline = 0, columns = 0, spacing = 1;
+        kui__face_numbers(face->values[2], cell, 2);
+        if (kui__face_numbers(face->values[3], origin, 2) < 2) origin[1] = 0;
+        if (kui__face_numbers(face->values[4], &baseline, 1) < 1) baseline = cell[1];
+        kui__face_numbers(face->values[5], &columns, 1);
+        kui__face_numbers(face->values[7], &spacing, 1);
+        kvg_u32 * const codes = (kvg_u32 *)kui__alloc(ui, 65536u * sizeof(kvg_u32));
+        hwotf_bitmap_glyph_in * glyphs = NULL;
+        const kvg_u32 n = codes != NULL ? kui__face_codes(face->values[6], codes, 65536u) : 0u;
+        if (codes == NULL) result = kui_alloc;
+        else if (n == 0u || !(cell[0] >= 1.0f) || !(cell[1] >= 1.0f)) result = kui_error;
+        hwotf_grid_sheet sheet = {
+            .pixels = rgba, .width = (hwotf_u16)w, .height = (hwotf_u16)h, .channels = 4,
+            .x = (hwotf_u16)origin[0], .y = (hwotf_u16)origin[1], .cell_width = (hwotf_u16)cell[0], .cell_height = (hwotf_u16)cell[1],
+            .columns = (hwotf_u16)columns, .baseline = (hwotf_u16)baseline, .codepoints = codes, .codepoint_count = n,
+            .spacing = (hwotf_u8)spacing,
+        };
+        hwotf_u32 count = 0;
+        if (result == kui_ok && hwotf_grid_sheet_glyphs(&sheet, NULL, 0, &count) != hwotf_alloc) result = kui_error;
+        if (result == kui_ok && (glyphs = (hwotf_bitmap_glyph_in *)kui__alloc(ui, (kvg_size)count * sizeof(*glyphs))) == NULL) result = kui_alloc;
+        if (result == kui_ok && hwotf_grid_sheet_glyphs(&sheet, glyphs, count, &count) != hwotf_ok) result = kui_error;
+        if (result == kui_ok)
+        {
+            // (one color: a coverage font, tinted by the text's)
+            const kvg_bool mono = kui__one_color(rgba, (kvg_size)w * h);
+            if (mono) for (kvg_size i = 0; i < (kvg_size)w * h; i++) rgba[i] = rgba[4u * i + 3u];
+            const hwotf_u8 * const pages[1] = { rgba };
+            const hwotf_bitmap_font_in in = {
+                .family = family, .line_height = sheet.cell_height, .base = sheet.baseline, .glyphs = glyphs, .glyph_count = count,
+                .pages = pages, .page_count = 1, .page_width = (hwotf_u16)w, .page_height = (hwotf_u16)h, .page_channels = mono ? 1u : 4u,
+            };
+            result = kui__add_built(ui, &in);
+        }
+        kui__free(ui, glyphs);
+        kui__free(ui, codes);
+        kui__free(ui, block);
+        return result;
+    }
+    // BMFont: its description, its pages (beside it) decoded
+    kvg_size len = 0;
+    void * const data = ui->options.load_file(ui->options.file_userdata, src, &len);
+    if (data == NULL) return kui_error;
+    hwotf_bitmap_font_in in;
+    hwotf_size need = 0;
+    void * arena = NULL;
+    if (hwotf_parse_bmfont(data, len, &in, NULL, 0, &need) != hwotf_alloc || (arena = kui__alloc(ui, need)) == NULL ||
+        hwotf_parse_bmfont(data, len, &in, arena, need, &need) != hwotf_ok || in.page_count == 0u || in.page_count > 16u) result = kui_error;
+    hwotf_u8 * pages[16] = {0};
+    void * blocks[16] = {0};
+    kvg_bool mono = kvg_true;
+    kvg_size dir = KVG_STRLEN(src);
+    while (dir > 0u && src[dir - 1u] != '/') dir--;
+    for (kvg_u32 i = 0; result == kui_ok && i < in.page_count; i++)
+    {
+        const kvg_size name_n = KVG_STRLEN(in.page_files[i]);
+        char * const path = (char *)kui__alloc(ui, dir + name_n + 1u);
+        if (path == NULL) { result = kui_alloc; break; }
+        KVG_MEMCPY(path, src, dir);
+        KVG_MEMCPY(path + dir, in.page_files[i], name_n + 1u);
+        hwotf_u32 w, h;
+        result = kui__load_png(ui, path, &pages[i], &blocks[i], &w, &h);
+        kui__free(ui, path);
+        if (result == kui_ok && (w != in.page_width || h != in.page_height)) result = kui_error;
+        if (result == kui_ok) mono = mono && kui__one_color(pages[i], (kvg_size)w * h);
+    }
+    if (result == kui_ok)
+    {
+        if (mono)
+        {
+            for (kvg_u32 i = 0; i < in.page_count; i++)
+            {
+                for (kvg_size k = 0; k < (kvg_size)in.page_width * in.page_height; k++) pages[i][k] = pages[i][4u * k + 3u];
+            }
+        }
+        in.family = family != NULL ? family : in.family;
+        in.pages = (const hwotf_u8 * const *)pages;
+        in.page_channels = mono ? 1u : 4u;
+        result = kui__add_built(ui, &in);
+    }
+    for (int i = 0; i < 16; i++) kui__free(ui, blocks[i]);
+    kui__free(ui, arena);
+    if (ui->options.free_file != NULL) ui->options.free_file(ui->options.file_userdata, data);
+    return result;
+#else
+    (void)family;
+    return kui_error; // (BMFont and grid sheets: build with HWOTF_WRITER)
+#endif
+}
+
+KUI_EXPORT kui_result kui_load_fonts(kui * const ui)
+{
+    if (ui == NULL) return kui_error;
+    if (ui->faces_loaded >= ui->faces_n) return kui_ok;
+    if (kvg_get_api() == NULL) return kui_error;
+    kui_result result = kui_ok;
+    for (; ui->faces_loaded < ui->faces_n; ui->faces_loaded++)
+    {
+        const kui_result r = kui__load_face(ui, &ui->faces[ui->faces_loaded]);
+        if (r != kui_ok && result == kui_ok) result = r;
+    }
+    // (texts shaped before: in the fonts they're to have now)
+    for (kvg_u32 i = 0; i < ui->options.max_elements; i++)
+    {
+        if (ui->elements[i].alive && ui->elements[i].text != NULL) ui->elements[i].text_dirty = kvg_true;
+    }
+    return result;
+}
+
 KUI_EXPORT kui_result kui_add_rules(kui * const ui, const char * const css)
 {
     if (ui == NULL || css == NULL) return kui_error;
@@ -1727,6 +2064,20 @@ KUI_EXPORT kui_result kui_add_rules(kui * const ui, const char * const css)
     {
         s = kui__skip(s, end);
         if (s >= end) break;
+        if (*s == '@')
+        {
+            // an at-rule: @font-face kept; others (@media, ...) skipped whole
+            const char * const at = s;
+            while (s < end && *s != '{' && *s != ';') s++;
+            if (s >= end) return kui_error;
+            if (*s == ';') { s++; continue; }
+            const char * const open = ++s;
+            int depth = 1;
+            while (s < end && depth > 0) { if (*s == '{') depth++; if (*s == '}') depth--; s++; }
+            if (depth > 0) return kui_error;
+            if (kui__strncmp(at, "@font-face", 10) == 0 && !kui__add_font_face(ui, open, s - 1)) return kui_alloc;
+            continue;
+        }
         const char * const sel = s;
         while (s < end && *s != '{') s++;
         if (s >= end) return kui_error;
@@ -2476,6 +2827,10 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     const kui_value * const us = &v[kui_prop_user_select];
     s->user_select = us->unit == kui_unit_keyword && (us->keyword == kui_keyword_none || us->keyword == kui_keyword_text) ?
         (us->keyword == kui_keyword_none ? 1u : 0u) : up != NULL ? up->user_select : 0u;
+    const kui_value * const ir = &v[kui_prop_image_rendering];
+    s->pixelated = ir->unit == kui_unit_keyword ? (ir->keyword == kui_keyword_pixelated || ir->keyword == kui_keyword_crisp_edges) :
+        up != NULL ? up->pixelated : kvg_false;
+    s->pixel_unit = v[kui_prop_pixel_unit].unit == kui_unit_number ? v[kui_prop_pixel_unit].number : up != NULL ? up->pixel_unit : 0.0f;
     const kui_value * const cu = &v[kui_prop_cursor];
     s->cursor = cu->unit != kui_unit_keyword ? (up != NULL ? up->cursor : 0u) : cu->keyword == kui_keyword_auto ? 0u :
         cu->keyword == kui_keyword_text ? 1u + kui_cursor_text :
@@ -2487,7 +2842,8 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     s->hidden = v[kui_prop_display].unit == kui_unit_keyword && v[kui_prop_display].keyword == kui_keyword_none;
     s->scrolls = sx || sy;
     if (e->text != NULL && (e->shaped == NULL || e->shaped_family != s->font_family || e->shaped_size != s->font_size ||
-        e->shaped_weight != s->font_weight || e->shaped_italic != s->italic || e->shaped_decoration != s->decoration)) e->text_dirty = kvg_true;
+        e->shaped_weight != s->font_weight || e->shaped_italic != s->italic || e->shaped_decoration != s->decoration ||
+        e->shaped_pixelated != s->pixelated || e->shaped_pixel_unit != s->pixel_unit)) e->text_dirty = kvg_true;
     kui__start_transitions(ui, e, &old);
     e->styled = kvg_true;
     return kui_ok;
@@ -2650,6 +3006,8 @@ KUI_EXPORT void kui_deinit(kui * const ui)
     // (its text styles: koivg's, while its api is current)
     for (kvg_u32 i = 0; i < ui->text_styles_n; i++) if (kvg_get_api() != NULL) kvg_delete_text_style(ui->text_styles[i].id);
     kui__free(ui, ui->text_styles);
+    for (kvg_u32 i = 0; i < ui->faces_n; i++) for (int k = 0; k < 8; k++) kui__free(ui, ui->faces[i].values[k]);
+    kui__free(ui, ui->faces);
     kui__free(ui, ui->painters);
     for (kvg_u32 i = 0; i < ui->atoms_n; i++) kui__free(ui, ui->atoms[i]);
     for (kvg_u32 i = 0; i < ui->vars_n; i++) kui__free(ui, ui->var_values[i]);
@@ -3771,6 +4129,8 @@ static void kui__set_font(scripz_api * const sz, const kui__style * const s)
     scripz_set_italic(sz, s->italic);
     scripz_set_underline(sz, (s->decoration & 1u) != 0u);
     scripz_set_strike(sz, (s->decoration & 2u) != 0u);
+    scripz_set_pixel_grid(sz, s->pixelated);
+    scripz_set_pixel_unit(sz, s->pixel_unit);
 }
 
 // a span's tag: its text's own color's (0: the text's, drawn as it's shown),
@@ -3930,6 +4290,8 @@ static kui_result kui__shape(kui * const ui, kui__element * const e)
     e->shaped_family = e->style.font_family;
     e->shaped_italic = e->style.italic;
     e->shaped_decoration = e->style.decoration;
+    e->shaped_pixelated = e->style.pixelated;
+    e->shaped_pixel_unit = e->style.pixel_unit;
     e->shaped_size = e->style.font_size;
     e->shaped_weight = e->style.font_weight;
     e->text_dirty = kvg_false;
@@ -5499,6 +5861,8 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
     const kvg_bool resized = width != ui->area[0] || height != ui->area[1];
     ui->area[0] = width;
     ui->area[1] = height;
+    // (@font-face's fonts not loaded yet: their failures kui_load_fonts's to tell)
+    if (ui->faces_loaded < ui->faces_n && kvg_get_api() != NULL) (void)kui_load_fonts(ui);
     {
         kui_result r = kui__prepare(ui);
         if (r != kui_ok) return r;

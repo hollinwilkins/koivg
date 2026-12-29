@@ -39,6 +39,8 @@
 #define SCRIPZ_IMPLEMENTATION
 #define KB_TEXT_SHAPE_IMPLEMENTATION
 #define HWOTF_IMPLEMENTATION
+// (fonts built from BMFont and glyph sheets: @font-face)
+#define HWOTF_WRITER
 #define LAYZ_IMPLEMENTATION
 #define ANIMZ_IMPLEMENTATION
 #define KUI_IMPLEMENTATION
@@ -243,6 +245,32 @@ static char * read_file(const char * const path, size_t * const len)
     if (bytes != NULL) bytes[n] = '\0';
     if (len != NULL) *len = (size_t)n;
     return bytes;
+}
+
+// @font-face's files: relative to the app's folder (as a page's are to
+// it), else to the working one
+static char app_dir[1024];
+
+static void * load_app_file(void * const user, const char * const path, kvg_size * const len)
+{
+    (void)user;
+    size_t n = 0;
+    char * bytes = NULL;
+    if (path[0] != '/' && app_dir[0] != '\0')
+    {
+        char full[2048];
+        snprintf(full, sizeof(full), "%s/%s", app_dir, path);
+        bytes = read_file(full, &n);
+    }
+    if (bytes == NULL) bytes = read_file(path, &n);
+    if (bytes != NULL) *len = (kvg_size)n;
+    return bytes;
+}
+
+static void free_app_file(void * const user, void * const data)
+{
+    (void)user;
+    free(data);
 }
 
 static void load_data(kuijs * const js, const char * const path)
@@ -1105,7 +1133,12 @@ static void * render(void * const arg)
     kui * ui = NULL;
     kuijs * js = NULL;
     static editor ed;
-    if (kui_init(&ui, NULL) != kui_ok) return NULL;
+    {
+        const char * const slash = strrchr(a->path, '/');
+        snprintf(app_dir, sizeof(app_dir), "%.*s", slash != NULL ? (int)(slash - a->path) : 0, a->path);
+    }
+    const kui_options ui_options = { .load_file = load_app_file, .free_file = free_app_file };
+    if (kui_init(&ui, &ui_options) != kui_ok) return NULL;
     if (a->edit)
     {
         ed.host = a->host;
@@ -1124,6 +1157,7 @@ static void * render(void * const arg)
     long long app_at = modified(a->path), data_at = modified(a->data);
     if (a->edit) { }
     else if (kuijs_load(js, a->path) != kuijs_ok) fprintf(stderr, "kuiapp: %s\n", kuijs_last_error(js));
+    if (kui_load_fonts(ui) != kui_ok) fprintf(stderr, "kuiapp: an @font-face's font failed to load\n");
 
     double last = glfwGetTime();
     unsigned char * shot = NULL;

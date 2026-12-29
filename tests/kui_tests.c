@@ -17,6 +17,7 @@
 #define SCRIPZ_IMPLEMENTATION
 #define KB_TEXT_SHAPE_IMPLEMENTATION
 #define HWOTF_IMPLEMENTATION
+#define HWOTF_WRITER
 #define LAYZ_IMPLEMENTATION
 #define KUI_IMPLEMENTATION
 #define ANIMZ_IMPLEMENTATION
@@ -914,6 +915,124 @@ static void stop_shaping(kvg_api * const api)
     kvg_set_api(NULL);
     kvg_api_deinit_alloc(api, &mems_system_allocator);
     shaping = NULL;
+}
+
+// @font-face's files: a tiny BMFont in memory (its .fnt and a white page,
+// encoded here), the rest from disk
+static unsigned char tiny_png[4096];
+static kvg_size tiny_png_n;
+static const char tiny_fnt[] =
+    "info face=\"Tiny\" size=8\ncommon lineHeight=8 base=6 scaleW=16 scaleH=8 pages=1 packed=0\n"
+    "page id=0 file=\"tiny_0.png\"\nchars count=2\n"
+    "char id=65 x=0 y=0 width=3 height=4 xoffset=0 yoffset=2 xadvance=4 page=0 chnl=15\n"
+    "char id=32 x=0 y=0 width=0 height=0 xoffset=0 yoffset=0 xadvance=3 page=0 chnl=15\n";
+
+static void * test_load_file(void * const user, const char * const path, kvg_size * const len)
+{
+    (void)user;
+    const void * mem = NULL;
+    kvg_size n = 0;
+    if (strcmp(path, "fonts/tiny.fnt") == 0) mem = tiny_fnt, n = sizeof(tiny_fnt) - 1;
+    if (strcmp(path, "fonts/tiny_0.png") == 0) mem = tiny_png, n = tiny_png_n;
+    if (mem != NULL)
+    {
+        void * const copy = malloc(n);
+        memcpy(copy, mem, n);
+        *len = n;
+        return copy;
+    }
+    FILE * const f = fopen(path, "rb");
+    if (f == NULL) return NULL;
+    fseek(f, 0, SEEK_END);
+    *len = (kvg_size)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    void * const data = malloc(*len);
+    if (fread(data, 1, *len, f) != *len) { free(data); fclose(f); return NULL; }
+    fclose(f);
+    return data;
+}
+
+static void test_free_file(void * const user, void * const data)
+{
+    (void)user;
+    free(data);
+}
+
+// the first run of a text's shaping
+static const scripz_run * first_run(const kui_el el)
+{
+    const kui__element * const e = kui__get(ui, el);
+    TEST_ASSERT_NOT_NULL(e->shaped);
+    return scripz_text_get_run(e->shaped, 0);
+}
+
+// @font-face (OpenType, a glyph sheet, BMFont), image-rendering: pixelated
+// (inherited, off again with auto) and -kui-pixel-unit: text on its pixel
+// grid at the multiple its font-size picks
+static void test_pixel_fonts(void)
+{
+    kvg_api * const api = start_shaping();
+    // (the BMFont's page: white, its coverage in alpha)
+    {
+        static hwotf_u8 rgba[16 * 8 * 4];
+        for (int i = 0; i < 16 * 8; i++) rgba[4 * i] = rgba[4 * i + 1] = rgba[4 * i + 2] = 255, rgba[4 * i + 3] = (hwotf_u8)(i % 16 < 3 && i / 16 < 4 ? 200 : 0);
+        hwotf__w w = { .d = tiny_png, .cap = sizeof(tiny_png) };
+        hwotf__write_png(&w, rgba, 16, 0, 0, 16, 8);
+        tiny_png_n = w.n;
+    }
+    kui_deinit(ui);
+    kui_options options = { .load_file = test_load_file, .free_file = test_free_file };
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_init(&ui, &options));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        "@font-face { font-family: \"MxPlus IBM BIOS\"; src: url(\"tests/assets/fonts/mxplus-ibm-bios/MxPlus_IBM_BIOS.ttf\"); }\n"
+        "@font-face { font-family: 5by7; src: url(tests/assets/fonts/5by7/5by7.ttf); }\n"
+        "@font-face { font-family: \"UI Sheet\"; src: url(tests/assets/texture-ui/UI.png); -kui-glyph-grid: 10px 13px;\n"
+        "  -kui-glyph-origin: 770px 2px; -kui-glyph-baseline: 9px; -kui-glyph-columns: 25; -kui-glyph-codes: U+1D-7E, U+A0-AC, U+AE-FF; }\n"
+        "@font-face { font-family: Tiny; src: url(fonts/tiny.fnt); }\n"
+        "@media (max-width: 10px) { .never { color: red; } }\n"
+        ".root { image-rendering: pixelated; }\n"
+        ".mx { font-family: \"MxPlus IBM BIOS\"; font-size: 17px; }\n"
+        ".mx3 { font-family: \"MxPlus IBM BIOS\"; font-size: 24px; }\n"
+        ".sheet { font-family: \"UI Sheet\"; font-size: 26px; }\n"
+        ".tiny { font-family: Tiny; font-size: 24px; }\n"
+        ".dots { font-family: \"5by7\"; font-size: 40px; }\n"
+        ".dots-unit { font-family: \"5by7\"; font-size: 40px; -kui-pixel-unit: 50; }\n"
+        ".smooth { image-rendering: auto; font-family: \"MxPlus IBM BIOS\"; font-size: 17px; }\n"));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_load_fonts(ui));
+    const char * const classes[7] = { "mx", "mx3", "sheet", "tiny", "dots", "dots-unit", "smooth" };
+    kui_el texts[7];
+    for (int frame = 0; frame < 2; frame++)
+    {
+        kui_begin(ui, 0);
+        kui_open(ui, "box", "root", "root");
+        for (int i = 0; i < 7; i++) texts[i] = kui_text(ui, classes[i], classes[i], "AA A");
+        kui_close(ui);
+        kui_end(ui);
+        update(NULL);
+    }
+    // the multiple each size holds: MxPlus 8 px (17: 2x), the sheet 13
+    // (26: 2x), Tiny 8 (24: 3x), 5by7 10 (40: 4x; at a unit of 50, 20: 2x)
+    const scripz_u32 scales[6] = { 2, 3, 2, 3, 4, 2 };
+    for (int i = 0; i < 6; i++)
+    {
+        const scripz_run * const run = first_run(texts[i]);
+        TEST_ASSERT_TRUE_MESSAGE((run->flags & scripz_run_flag_pixel_grid) != 0u, classes[i]);
+        TEST_ASSERT_EQUAL_UINT32_MESSAGE(scales[i], run->pixel_scale, classes[i]);
+    }
+    TEST_ASSERT_EQUAL_UINT32(0u, first_run(texts[6])->flags & scripz_run_flag_pixel_grid);
+    // the sheet's two tones: a color font; Tiny's one: coverage (tinted)
+    hwotf_font * otf;
+    hwotf_strike strike;
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_fonts_get_font_otf(api->fonts, first_run(texts[2])->font_id, &otf));
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_strike(otf, 0, &strike));
+    TEST_ASSERT_EQUAL(hwotf_strike_color, strike.kind);
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_fonts_get_font_otf(api->fonts, first_run(texts[3])->font_id, &otf));
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_strike(otf, 0, &strike));
+    TEST_ASSERT_EQUAL(hwotf_strike_gray, strike.kind);
+    // a face that isn't there: the first failure told
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui, "@font-face { font-family: Gone; src: url(nowhere.ttf); }"));
+    TEST_ASSERT_EQUAL_UINT32(kui_error, kui_load_fonts(ui));
+    stop_shaping(api);
 }
 
 // shaped: carets move over graphemes and words as scripz breaks them
@@ -2168,5 +2287,6 @@ int main(void)
     RUN_TEST(test_text_selection_extend_and_touch);
     RUN_TEST(test_text_selection_autoscroll);
     RUN_TEST(test_cursor);
+    RUN_TEST(test_pixel_fonts);
     return UNITY_END();
 }
