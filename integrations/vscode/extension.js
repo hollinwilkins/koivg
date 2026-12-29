@@ -1,4 +1,5 @@
-// The koivg preview in VS Code: one panel beside the code running kuiapp
+// The koivg preview in VS Code, and the layout editor for .kui.jsx files.
+// The preview: one panel beside the code running kuiapp
 // (its wasm build) in a webview, koivg started once for every app it shows.
 // It follows the active .jsx editor (unless locked to its app): another
 // app's opened in the same kuiapp, not a new one. VS Code's text is the
@@ -18,7 +19,9 @@ const isApp = (document) => document && document.uri.scheme === 'file' && /\.jsx
 function activate(context) {
   log = vscode.window.createOutputChannel('koivg');
   const preview = new Preview(context);
+  const layouts = new LayoutEditors(context);
   context.subscriptions.push(
+    vscode.window.registerCustomEditorProvider('koivg.layoutEditor', layouts, { webviewOptions: { retainContextWhenHidden: true } }),
     log,
     { dispose: () => preview.close() },
     vscode.commands.registerCommand('koivg.openToSide', async (uri) => {
@@ -33,8 +36,8 @@ function activate(context) {
       if (e.affectsConfiguration('koivg.backend')) preview.restart();
     }),
   );
-  // (for tests: the preview, its state)
-  return { preview };
+  // (for tests: the preview, its state; the layout editors open)
+  return { preview, layouts };
 }
 
 function deactivate() {}
@@ -212,6 +215,75 @@ class Preview {
         log.appendLine(m.text);
         break;
     }
+  }
+}
+
+// The layout editor (tools/layout-editor, packed in kuiapp's wasm build) on
+// a .kui.jsx document: a custom text editor. The document's text is the
+// editor's file in the webview's file system: VS Code's changes written
+// there (the editor opens it again), the editor's (it writes the file as it
+// edits) sent back and made the document's (an edit, so undo and save are
+// VS Code's). Its host.json beside it written to disk as the editor writes
+// it.
+class LayoutEditors {
+  constructor(context) {
+    this.media = vscode.Uri.joinPath(context.extensionUri, 'media');
+    // (each open: its document's path, and its state, for tests)
+    this.open = new Map();
+  }
+
+  resolveCustomTextEditor(document, panel) {
+    const file = document.uri.fsPath;
+    const web = webPath(file);
+    const hostFile = file.replace(/\.kui\.jsx$/, '') + '.host.json';
+    const hostWeb = webPath(hostFile);
+    const state = { running: false, opened: 0, reloads: 0, saves: 0, error: null, edits: 0 };
+    this.open.set(file, state);
+    let applying = false;
+    panel.webview.options = { enableScripts: true, localResourceRoots: [this.media] };
+    panel.webview.html = html(panel.webview, this.media);
+    const settings = '/kuilayout/' + path.basename(file) + '.json';
+    const subscriptions = [
+      panel.webview.onDidReceiveMessage(async (m) => {
+        if (m.type === 'ready') {
+          const files = [{ path: web, text: document.getText() }];
+          try { files.push({ path: hostWeb, text: fs.readFileSync(hostFile, 'utf8') }); } catch { /* none */ }
+          files.push({ path: settings, text: JSON.stringify({ file: web, autosave: true, watch: true }) });
+          const backend = vscode.workspace.getConfiguration('koivg').get('backend', 'webgpu');
+          panel.webview.postMessage({
+            type: 'init', base: panel.webview.asWebviewUri(this.media).toString(), backend,
+            doc: '/tools/layout-editor/editor.jsx', data: settings, files, syncBack: [web, hostWeb],
+          });
+        } else if (m.type === 'running') state.running = true;
+        else if (m.type === 'log') {
+          if (m.text.startsWith('kuilayout: opened')) state.opened++;
+          if (m.text.startsWith('kuilayout: reloaded')) state.reloads++;
+          if (m.text.startsWith('kuilayout: saved')) state.saves++;
+        } else if (m.type === 'error') {
+          state.error = m.text;
+          if (log) log.appendLine(m.text);
+        } else if (m.type === 'edited') {
+          if (m.path === hostWeb) fs.writeFile(hostFile, m.text, () => {});
+          else if (m.path === web && m.text !== document.getText()) {
+            // (the editor's change: the document's, as one edit)
+            const all = new vscode.Range(document.positionAt(0), document.positionAt(document.getText().length));
+            const edit = new vscode.WorkspaceEdit();
+            edit.replace(document.uri, all, m.text);
+            applying = true;
+            try { await vscode.workspace.applyEdit(edit); } finally { applying = false; }
+            state.edits++;
+          }
+        }
+      }),
+      vscode.workspace.onDidChangeTextDocument((e) => {
+        if (e.document !== document || applying || e.contentChanges.length === 0) return;
+        panel.webview.postMessage({ type: 'file', path: web, text: document.getText() });
+      }),
+    ];
+    panel.onDidDispose(() => {
+      for (const d of subscriptions) d.dispose();
+      this.open.delete(file);
+    });
   }
 }
 

@@ -7,6 +7,7 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 root="$here/../.."
 work="$(cd "$(mktemp -d)" && pwd -P)"
 cp "$root/examples/apps/kanban.jsx" "$root/examples/apps/kanban.json" "$root/examples/apps/team.jsx" "$root/examples/apps/team-card.jsx" "$work/"
+cp "$root/examples/apps/hud.kui.jsx" "$root/examples/apps/hud.host.json" "$work/"
 vscode="${VSCODE:-/Applications/Visual Studio Code.app/Contents/MacOS/Code}"
 # (Chromium's: frames for a window behind others, the preview's
 # requestAnimationFrame, which kuiapp's loop waits on)

@@ -84,6 +84,23 @@ async function run() {
   assert.ok(preview.panel.title.includes('locked'));
   await vscode.commands.executeCommand('koivg.toggleLock');
   console.log('koivg: locked, the preview stayed on team.jsx');
+
+  // the layout editor on hud.kui.jsx (a custom editor): opened in it; the
+  // document changed in VS Code (as typed): the editor opens it again
+  const hud = vscode.Uri.file(path.join(folder, 'hud.kui.jsx'));
+  await vscode.commands.executeCommand('vscode.openWith', hud, 'koivg.layoutEditor', vscode.ViewColumn.Two);
+  const layout = await until('the layout editor', () => ext.exports.layouts.open.get(hud.fsPath), 30000);
+  await until('the layout opened', () => layout.opened > 0, 90000);
+  assert.strictEqual(layout.error, null);
+  console.log('koivg: hud.kui.jsx opened in the layout editor');
+  const hudDoc = await vscode.workspace.openTextDocument(hud);
+  const key = hudDoc.getText().indexOf("Find the miller's key");
+  const change = new vscode.WorkspaceEdit();
+  change.replace(hud, new vscode.Range(hudDoc.positionAt(key), hudDoc.positionAt(key + 21)), 'Find the old key');
+  await vscode.workspace.applyEdit(change);
+  await until('the layout read again', () => layout.reloads > 0);
+  assert.strictEqual(layout.error, null);
+  console.log('koivg: the layout editor took in a change typed in VS Code');
 }
 
 module.exports = { run };

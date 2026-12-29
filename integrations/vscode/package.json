@@ -1,7 +1,7 @@
 {
   "name": "koivg-preview",
   "displayName": "koivg preview",
-  "description": "A live preview of kuijs (.jsx) apps beside their code: one panel, following the editor, running the app as it's typed.",
+  "description": "A live preview of kuijs (.jsx) apps beside their code (one panel, following the editor, running the app as it's typed), and the layout editor for .kui.jsx layout files.",
   "version": "0.1.0",
   "publisher": "koivg",
   "license": "Zlib",
@@ -69,7 +69,19 @@
           "description": "The preview's renderer (changed: the preview starts again with it)."
         }
       }
-    }
+    },
+    "customEditors": [
+      {
+        "viewType": "koivg.layoutEditor",
+        "displayName": "koivg Layout Editor",
+        "selector": [
+          {
+            "filenamePattern": "*.kui.jsx"
+          }
+        ],
+        "priority": "option"
+      }
+    ]
   },
   "scripts": {
     "build-media": "sh scripts/build-media.sh",

@@ -7,6 +7,9 @@
 // component's props, events, slots, variants, hosts, breakpoints, css),
 // Data (its hosts' fields and samples: name.host.json); undo, redo, save.
 //   kuiapp tools/layout-editor/editor.jsx      (editor.json: the file)
+// Its data: { file, autosave, watch }: autosave writes the file (and its
+// host.json) as it's edited (no Save), watch opens it again when its text
+// changes underneath (VS Code's custom editor: the document's text its).
 import { mount, useState, useRef, useData, addRules } from "kui";
 import * as N from "kui:native";
 import { Inspector, Interface, Data, attempt, styleWith } from "./panels.jsx";
@@ -142,6 +145,7 @@ function Editor() {
     throw new Error("no layout file to open (editor.json's file)");
   });
   const { file, doc } = opened;
+  const hosted = { autosave: !!data.autosave, watch: !!data.watch };
   const hostFile = file.replace(/\.kui\.jsx$/, "") + ".host.json";
   const names = N.editComponents(doc);
   const [component, setComponent] = useState(names[names.length - 1]);
@@ -187,6 +191,37 @@ function Editor() {
     if (at >= 0 && at < parent.children.length) N.editMove(doc, picked, parent.id, at);
   });
   const variants = variantsOf(N.editPartValue(doc, c, "variants"), propTypes, samples);
+  // hosted (VS Code): what it last wrote or read (its own writes aren't a
+  // change underneath); written as it changes; read again, now and then,
+  // when it's not what it wrote
+  const known = useRef(null);
+  const frames = useRef(0);
+  const text = N.editText(doc);
+  if (known.current === null) {
+    known.current = text;
+    console.log("kuilayout: opened " + file);
+  }
+  if (hosted.autosave && text !== known.current) {
+    N.editSave(doc, file);
+    if (Object.keys(hosts).length > 0) N.editWriteFile(hostFile, JSON.stringify(hosts, null, 2) + "\n");
+    known.current = text;
+    console.log("kuilayout: saved " + file);
+  }
+  if (hosted.watch && ++frames.current % 15 === 0) {
+    const now = N.editReadFile(file);
+    if (now !== null && now !== known.current) {
+      try {
+        N.editOpen(file);
+        known.current = N.editText(doc);
+        setPicked(0);
+        console.log("kuilayout: reloaded " + file);
+      } catch (e) {
+        // (not a layout now: kept as it was, the error shown, until it is)
+        known.current = now;
+        setError("the file: " + String(e.message || e));
+      }
+    }
+  }
   // a drag in a preview: on the selection's handle, its size (its style's
   // width and height); else the node under where it began moved where it's
   // dropped (into the element under the pointer, or beside it; a line shows

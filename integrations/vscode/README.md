@@ -42,6 +42,20 @@ command palette.
 - A hidden preview draws nothing (the webview gets no frames); shown again,
   it catches up.
 
+## The layout editor
+
+A `.kui.jsx` layout file opens in the koivg Layout Editor with **Open
+With... → koivg Layout Editor** (the text editor stays the default). It's
+the layout editor (`tools/layout-editor`, packed in kuiapp's wasm build) in
+a webview, on the document's text:
+
+- VS Code's changes (typed, or from another editor) are taken in: the
+  layout editor opens the file again.
+- The layout editor's changes are the document's, as edits: VS Code's undo
+  and save work on them, and the file is written as VS Code saves it.
+- `name.host.json` beside it (the layout editor's host samples) is written
+  to disk as the editor changes it.
+
 ## How it works
 
 - `extension.js`: the preview panel, a webview running kuiapp (the wasm
