@@ -790,6 +790,108 @@ static void test_host_state(void)
     TEST_ASSERT_NOT_NULL(strstr(kuijs_last_error(js), "nope"));
 }
 
+// layout files (.kui.jsx) imported: their components rendered by
+// kuilayout.h's runtime, with this app's props, its host's fields (read and
+// set), events to its handlers, a slot filled by its children, a layout
+// importing another; the files watched; a layout's error with its place
+static void write_text(const char * const path, const char * const text)
+{
+    FILE * const f = fopen(path, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    fputs(text, f);
+    fclose(f);
+}
+
+static void test_layouts(void)
+{
+    char dir[] = "/tmp/kuilayout-XXXXXX";
+    TEST_ASSERT_NOT_NULL(mkdtemp(dir));
+    char panel[256], badge[256], app[2048];
+    snprintf(panel, sizeof(panel), "%s/panel.kui.jsx", dir);
+    snprintf(badge, sizeof(badge), "%s/badge.kui.jsx", dir);
+    write_text(panel,
+        "import { layout, props, events, slots, hosts } from \"kui/layout\";\n"
+        "import { Badge } from \"./badge.kui.jsx\";\n"
+        "\n"
+        "export const Panel = layout({\n"
+        "  props: props({ title: \"string\", items: \"list<string>\" }),\n"
+        "  events: events({ pick: [\"number\"] }),\n"
+        "  slots: slots([\"footer\"]),\n"
+        "  hosts: hosts([\"scene\"]),\n"
+        "  render: ({ title, items }) => (\n"
+        "    <box id=\"panel\">\n"
+        "      <text id=\"title\">{title}</text>\n"
+        "      <text id=\"spin\">{format(scene.spin, \"{0:0.0}\")}</text>\n"
+        "      <button each={items} id={item} onClick={pick(index)}>{item}</button>\n"
+        "      <Badge label={scene.label} />\n"
+        "      <button id=\"bump\" onClick={set(scene.on, true)}>bump</button>\n"
+        "      <slot name=\"footer\" />\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n");
+    write_text(badge,
+        "import { layout, props } from \"kui/layout\";\n"
+        "\n"
+        "export const Badge = layout({\n"
+        "  props: props({ label: \"string\" }),\n"
+        "  render: ({ label }) => (\n"
+        "    <text id=\"badge\">{label}</text>\n"
+        "  ),\n"
+        "});\n");
+    host_scene scene = { 1.5f, "ab", 0, 0 };
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_bind(js, "scene", &scene, host_scene_fields, 4));
+    snprintf(app, sizeof(app),
+        "import { useState, mount } from 'kui';\n"
+        "import { Panel } from '%s';\n"
+        "function App() {\n"
+        "  const [picked, setPicked] = useState(-1);\n"
+        "  return <Panel title={'Picked ' + picked} items={['x', 'y']} onPick={(i) => setPicked(i)}>\n"
+        "    <text slot='footer' id='footer'>end</text>\n"
+        "  </Panel>;\n"
+        "}\n"
+        "mount(<App />);\n", panel);
+    load(app);
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("Picked -1", text_of("title"));
+    TEST_ASSERT_EQUAL_STRING("1.5", text_of("spin"));
+    TEST_ASSERT_EQUAL_STRING("ab", text_of("badge"));
+    TEST_ASSERT_EQUAL_STRING("y", text_of("y"));
+    TEST_ASSERT_EQUAL_STRING("end", text_of("footer"));
+    // the layout's event: the app's handler; set: the host's field
+    click("y");
+    TEST_ASSERT_EQUAL_STRING("Picked 1", text_of("title"));
+    click("bump");
+    TEST_ASSERT_EQUAL_INT(1, scene.on);
+    // its files: the app's, the layouts'
+    int found = 0;
+    for (unsigned i = 0; kuijs_file(js, i) != NULL; i++)
+        if (strcmp(kuijs_file(js, i), panel) == 0 || strcmp(kuijs_file(js, i), badge) == 0) found++;
+    TEST_ASSERT_EQUAL_INT(2, found);
+    // changed and loaded again
+    write_text(badge,
+        "import { layout, props } from \"kui/layout\";\n"
+        "\n"
+        "export const Badge = layout({\n"
+        "  props: props({ label: \"string\" }),\n"
+        "  render: ({ label }) => (\n"
+        "    <text id=\"badge\">{format(label, \"[{0}]\")}</text>\n"
+        "  ),\n"
+        "});\n");
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_reload(js));
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("[ab]", text_of("badge"));
+    // an error in a layout: where it is
+    write_text(panel, "import { layout } from \"kui/layout\";\nexport const Panel = layout({ render: () => (<><box /></>) });\n");
+    TEST_ASSERT_EQUAL_UINT32(kuijs_error, kuijs_reload(js));
+    TEST_ASSERT_NOT_NULL(strstr(kuijs_last_error(js), "panel.kui.jsx:2:"));
+    TEST_ASSERT_NOT_NULL(strstr(kuijs_last_error(js), "no fragments"));
+    unlink(panel);
+    unlink(badge);
+    rmdir(dir);
+}
+
 static void test_textarea(void)
 {
     load(
@@ -1054,6 +1156,7 @@ int main(void)
     RUN_TEST(test_input);
     RUN_TEST(test_select);
     RUN_TEST(test_host_state);
+    RUN_TEST(test_layouts);
     RUN_TEST(test_textarea);
     RUN_TEST(test_rich_text);
     RUN_TEST(test_canvas);

@@ -25,6 +25,8 @@
 #include "koivg.h"
 #include "layz.h"
 #include "kui.h"
+#define KUILAYOUT_IMPLEMENTATION
+#include "kuilayout.h"
 
 // kui without a koivg api: elements without text (styles, layout, input)
 
@@ -3088,6 +3090,151 @@ static void test_cursor(void)
     stop_shaping(api);
 }
 
+/* ---- layouts (kuilayout.h's runtime) ---- */
+
+static const char * const layout_text =
+    "import { layout, props, events, slots, variants, hosts, breakpoints } from \"kui/layout\";\n"
+    "\n"
+    "export const Item = layout({\n"
+    "  props: props({ label: \"string\", on: \"bool\" }),\n"
+    "  events: events({ press: [\"number\"] }),\n"
+    "  variants: variants({ on: \"on\" }),\n"
+    "  css: `.item { width: 40px; height: 10px; } .item.on { width: 60px; }`,\n"
+    "  render: ({ label, on }) => (\n"
+    "    <button class=\"item\" id={label} onClick={press(7)}>{label}</button>\n"
+    "  ),\n"
+    "});\n"
+    "\n"
+    "export const List = layout({\n"
+    "  props: props({ items: \"list<string>\", picked: \"number\", open: \"bool\", size: \"enum<small|large>\" }),\n"
+    "  events: events({ pick: [\"number\"], seven: [\"number\"] }),\n"
+    "  slots: slots([\"extra\"]),\n"
+    "  variants: variants({ size: \"size\" }),\n"
+    "  hosts: hosts([\"game\"]),\n"
+    "  breakpoints: breakpoints({ narrow: \"width < 300\", big: \"window.width >= 400\" }),\n"
+    "  css: `.list { width: grow; flex-direction: column; }`,\n"
+    "  render: ({ items, picked, open, size }) => (\n"
+    "    <box class=\"list\" id=\"list\">\n"
+    "      <Item each={items} label={item} on={eq(index, picked)} onPress={pick(index)} />\n"
+    "      <text id=\"score\">{format(game.score, \"{0:0.0} pts\")}</text>\n"
+    "      <box each={items} key=\"index\" id={format(index, \"row{0}\")} class={choose(last, \"last\", \"row\")} />\n"
+    "      <box id=\"shown\" if={open} style={{ width: percent(game.hp), opacity: 0.5 }} />\n"
+    "      <slot name=\"extra\" />\n"
+    "      <Item label=\"seven\" onPress=\"seven\" />\n"
+    "    </box>\n"
+    "  ),\n"
+    "});\n";
+
+typedef struct layout_host
+{
+    char events[8][32];
+    double args[8];
+    int events_n;
+} layout_host;
+
+static int layout_host_read(void * const userdata, const char * const path, kuilayout_value * const out)
+{
+    (void)userdata;
+    if (strcmp(path, "game.score") == 0) { *out = kuilayout_number_value(4.5); return 1; }
+    if (strcmp(path, "game.hp") == 0) { *out = kuilayout_number_value(0.25); return 1; }
+    return 0;
+}
+
+static void layout_event(void * const userdata, const char * const name, const kuilayout_value * const args, const unsigned n)
+{
+    layout_host * const h = (layout_host *)userdata;
+    if (h->events_n >= 8) return;
+    snprintf(h->events[h->events_n], sizeof(h->events[0]), "%s", name);
+    h->args[h->events_n++] = n > 0u && args[0].kind == kuilayout_number ? args[0].number : -1.0;
+}
+
+static void layout_slot(void * const userdata, const char * const name)
+{
+    (void)userdata;
+    if (strcmp(name, "extra") == 0) { kui_leaf(ui, "box", NULL, NULL); kui_id(ui, "extra"); }
+}
+
+static void build_layout(kuilayout_doc * const doc, const kuilayout_value * const props, layout_host * const host)
+{
+    const kuilayout_env env = { .userdata = host, .host = layout_host_read, .event = layout_event, .slot = layout_slot };
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_begin(ui, 0));
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_build(doc, ui, "List", NULL, props, &env));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_end(ui));
+    update(NULL);
+}
+
+static void click_on(const char * const id)
+{
+    const layz_bounds b = kui_bounds(ui, kui_find(ui, id));
+    click_at((b.min.x + b.max.x) * 0.5f, (b.min.y + b.max.y) * 0.5f);
+}
+
+// a layout's component built into kui: its props and host's fields read,
+// repeats, conditions, variants and breakpoints as classes, its css added,
+// slots filled by the host, events raised through a nested component's use
+static void test_layout_runtime(void)
+{
+    kuilayout_doc * doc = NULL;
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_doc_init_alloc(&doc, &mems_system_allocator));
+    kuilayout_problem problem;
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_parse(doc, layout_text, strlen(layout_text), &problem));
+    TEST_ASSERT_EQUAL_UINT(0, kuilayout_check(doc, NULL, 0));
+    kuilayout_value props;
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_parse_value(doc,
+        "{ items: [\"a\", \"b\", \"c\"], picked: 1, open: false, size: \"large\" }", &props, &problem));
+    layout_host host = { 0 };
+    build_layout(doc, &props, &host);
+    build_layout(doc, &props, &host);
+    // repeated, the picked one on (its variant's class: wider)
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(ui, "a"));
+    TEST_ASSERT_TRUE(kui_has_class(ui, kui_find(ui, "b"), "on"));
+    TEST_ASSERT_FALSE(kui_has_class(ui, kui_find(ui, "a"), "on"));
+    TEST_ASSERT_EQUAL_FLOAT(60.0f, width_of(kui_find(ui, "b")));
+    TEST_ASSERT_EQUAL_FLOAT(40.0f, width_of(kui_find(ui, "a")));
+    TEST_ASSERT_EQUAL_STRING("b", kui__get(ui, kui_find(ui, "b"))->text);
+    // a host's field, formatted
+    TEST_ASSERT_EQUAL_STRING("4.5 pts", kui__get(ui, kui_find(ui, "score"))->text);
+    // last in a repeat
+    TEST_ASSERT_TRUE(kui_has_class(ui, kui_find(ui, "row0"), "row"));
+    TEST_ASSERT_TRUE(kui_has_class(ui, kui_find(ui, "row2"), "last"));
+    // its root: an enum variant, a breakpoint by the window (400 wide), not
+    // one by its own box (400 wide too)
+    const kui_el list = kui_find(ui, "list");
+    TEST_ASSERT_TRUE(kui_has_class(ui, list, "size-large"));
+    TEST_ASSERT_TRUE(kui_has_class(ui, list, "big"));
+    TEST_ASSERT_FALSE(kui_has_class(ui, list, "narrow"));
+    // not shown; the host's slot
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_find(ui, "shown"));
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(ui, "extra"));
+    // shown: its style's percent of a host's field
+    kuilayout_value open = kuilayout_bool_value(1);
+    kuilayout_value_free(doc, &props.items[2]);
+    props.items[2] = open;
+    build_layout(doc, &props, &host);
+    TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(ui, "shown"));
+    TEST_ASSERT_EQUAL_FLOAT(100.0f, width_of(kui_find(ui, "shown")));
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, style_of(kui_find(ui, "shown"))->opacity);
+    // a click on c: its press(7) raises List's pick(2) (its use's handler);
+    // on seven: press(7) raises seven (by name, with its args)
+    click_on("c");
+    build_layout(doc, &props, &host);
+    click_on("seven");
+    build_layout(doc, &props, &host);
+    TEST_ASSERT_EQUAL_INT(2, host.events_n);
+    TEST_ASSERT_EQUAL_STRING("pick", host.events[0]);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, (float)host.args[0]);
+    TEST_ASSERT_EQUAL_STRING("seven", host.events[1]);
+    TEST_ASSERT_EQUAL_FLOAT(7.0f, (float)host.args[1]);
+    // the list shorter: the gone item's elements gone
+    kuilayout_value_free(doc, &props.items[0]);
+    TEST_ASSERT_EQUAL_UINT32(kuilayout_ok, kuilayout_parse_value(doc, "[\"a\"]", &props.items[0], &problem));
+    build_layout(doc, &props, &host);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_find(ui, "b"));
+    TEST_ASSERT_TRUE(kui_has_class(ui, kui_find(ui, "row0"), "last"));
+    kuilayout_value_free(doc, &props);
+    kuilayout_doc_deinit_alloc(doc, &mems_system_allocator);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -3095,6 +3242,7 @@ int main(void)
     RUN_TEST(test_anchor_layout);
     RUN_TEST(test_transforms);
     RUN_TEST(test_part_pools);
+    RUN_TEST(test_layout_runtime);
     RUN_TEST(test_transform_transitions);
     RUN_TEST(test_transformed_text_hit);
     RUN_TEST(test_cascade);

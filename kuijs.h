@@ -56,6 +56,16 @@ THE MODULE "kui"
         HostContext's Provider ({ name: "other" }) has what's inside it
         use another binding for name.
 
+LAYOUT FILES
+    A layout file (.kui.jsx, kuilayout.h's: the layout editor's) imported
+    gives its components: import { Hud } from "./hud.kui.jsx". Each renders
+    as any component, built by kuilayout.h's runtime: its props this one's,
+    its hosts' fields read and set through useHost's bindings, its events
+    to the on... handlers among its props (pick: onPick), its slots filled
+    by its children with slot="name". A layout file's own imports are read
+    beside it; all are watched (kuijs_file). Its errors are thrown where
+    it's imported, with its file, line and column.
+
     Elements are kui's tags (box, text, button, scroll; any other a box) with
     key, class (or className: a string, an array, or { name: on }), style (a
     string, or an object: { marginTop: 4 } is "margin-top: 4px"), id,
@@ -216,6 +226,7 @@ KUIJS_EXPORT char * kuijs_syntax_js(const kuijs_syntax * tree);
 #ifndef KUIJS_JSX_ONLY
 
 #include "kui.h"
+#include "kuilayout.h"
 #include "quickjs.h"
 #include "koivg_js.h"
 
@@ -447,6 +458,12 @@ KUIJS_EXPORT JSContext * kuijs_context(kuijs * js);
 #ifdef KUIJS_IMPLEMENTATION
 #ifndef KUIJS_IMPLEMENTED
 #define KUIJS_IMPLEMENTED
+
+// (layout files' (.kui.jsx): kuilayout.h's, here unless the app has it)
+#if !defined(KUIJS_JSX_ONLY) && !defined(KUIJS_NO_KUILAYOUT_IMPLEMENTATION)
+#   define KUILAYOUT_IMPLEMENTATION
+#   include "kuilayout.h"
+#endif
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -1519,6 +1536,35 @@ static const char kuijs__runtime_js[] =
     "  return hostOf(names[name] !== undefined ? names[name] : name);\n"
     "}\n"
     "\n"
+    "// a layout file's (.kui.jsx) component: built by kuilayout.h's runtime as\n"
+    "// it renders; its host bindings this one's (useHost), its events its\n"
+    "// props' on... handlers, its slots its children with slot=\"name\"\n"
+    "export function __layout(doc, name) {\n"
+    "  const f = function (props) {\n"
+    "    const names = useContext(HostContext);\n"
+    "    const host = (n) => hostOf(names[n] !== undefined ? names[n] : n);\n"
+    "    const field = (path, f) => {\n"
+    "      const dot = path.indexOf(\".\");\n"
+    "      return f(host(path.slice(0, dot)), path.slice(dot + 1));\n"
+    "    };\n"
+    "    N.layout(doc, name, props, {\n"
+    "      host: (path) => field(path, (h, k) => h[k]),\n"
+    "      set: (path, value) => field(path, (h, k) => h.set({ [k]: value })),\n"
+    "      event: (event, args) => {\n"
+    "        const handler = props[\"on\" + event[0].toUpperCase() + event.slice(1)];\n"
+    "        if (typeof handler === \"function\") handler(...args);\n"
+    "      },\n"
+    "      slot: (slot) => {\n"
+    "        const children = flatten([props.children], []);\n"
+    "        for (const c of children) if (c !== null && typeof c === \"object\" && c.props && c.props.slot === slot) render(c);\n"
+    "      },\n"
+    "    });\n"
+    "    return null;\n"
+    "  };\n"
+    "  Object.defineProperty(f, \"name\", { value: name });\n"
+    "  return f;\n"
+    "}\n"
+    "\n"
     "globalThis.__kuiHostFlush = function flush() {\n"
     "  const sets = [...pending];\n"
     "  pending.clear();\n"
@@ -1814,6 +1860,9 @@ struct kuijs
     // the files loaded (kuijs_file), by their number
     char ** files;
     unsigned files_n, files_cap;
+    // layout files (.kui.jsx) read: their documents (until it stops)
+    struct kuijs__layout { char * file; kuilayout_doc * doc; } * layouts;
+    size_t layouts_n, layouts_cap;
 };
 
 typedef struct kuijs__event kuijs__event;
@@ -2606,6 +2655,328 @@ static JSValue kuijs__n_host_write(JSContext * ctx, JSValueConst self, int argc,
     return JS_UNDEFINED;
 }
 
+/* ---- layout files (.kui.jsx: kuilayout.h) ---- */
+
+// (a string in a document's memory)
+static char * kuijs__layout_strdup(const kuilayout_doc * const doc, const char * const s, const size_t n)
+{
+    char * const out = (char *)mems_allocator_alloc(&doc->allocator, 1u, n + 1u);
+    if (out == NULL) return NULL;
+    memcpy(out, s, n);
+    out[n] = '\0';
+    return out;
+}
+
+// (a JS value as a layout's value, in doc's memory: functions and
+// undefined none)
+static void kuijs__to_layout(JSContext * const ctx, JSValueConst v, const kuilayout_doc * const doc, kuilayout_value * const out,
+    const int depth)
+{
+    memset(out, 0, sizeof(*out));
+    if (depth > 32 || JS_IsUndefined(v) || JS_IsFunction(ctx, v)) return;
+    if (JS_IsNull(v)) { out->kind = kuilayout_null; return; }
+    if (JS_IsBool(v)) { *out = kuilayout_bool_value(JS_ToBool(ctx, v)); return; }
+    if (JS_IsNumber(v))
+    {
+        double d = 0.0;
+        JS_ToFloat64(ctx, &d, v);
+        *out = kuilayout_number_value(d);
+        return;
+    }
+    if (JS_IsString(v))
+    {
+        size_t n = 0;
+        const char * const s = JS_ToCStringLen(ctx, &n, v);
+        if (s == NULL) return;
+        out->text = kuijs__layout_strdup(doc, s, n);
+        JS_FreeCString(ctx, s);
+        if (out->text != NULL) out->kind = kuilayout_string;
+        return;
+    }
+    if (!JS_IsObject(v)) return;
+    const int array = JS_IsArray(v);
+    uint32_t n = 0, names_n = 0;
+    JSPropertyEnum * names = NULL;
+    if (array)
+    {
+        int64_t len = 0;
+        if (JS_GetLength(ctx, v, &len) < 0) { JS_FreeValue(ctx, JS_GetException(ctx)); return; }
+        n = (uint32_t)(len > 0 ? len : 0);
+    }
+    else if (JS_GetOwnPropertyNames(ctx, &names, &names_n, v, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) < 0)
+    {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        return;
+    }
+    else n = names_n;
+    out->kind = array ? kuilayout_array : kuilayout_object;
+    if (n > 0u)
+    {
+        out->items = (kuilayout_value *)mems_allocator_alloc(&doc->allocator, MEMS_ALIGN_DEFAULT, sizeof(kuilayout_value) * n);
+        if (!array) out->keys = (char **)mems_allocator_alloc(&doc->allocator, MEMS_ALIGN_DEFAULT, sizeof(char *) * n);
+    }
+    if (n > 0u && (out->items == NULL || (!array && out->keys == NULL)))
+    {
+        n = 0;
+        out->kind = kuilayout_none;
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        JSValue item;
+        if (array) item = JS_GetPropertyUint32(ctx, v, i);
+        else
+        {
+            const char * const key = JS_AtomToCString(ctx, names[i].atom);
+            out->keys[out->n] = key != NULL ? kuijs__layout_strdup(doc, key, strlen(key)) : NULL;
+            if (key != NULL) JS_FreeCString(ctx, key);
+            item = JS_GetProperty(ctx, v, names[i].atom);
+        }
+        kuijs__to_layout(ctx, item, doc, &out->items[out->n], depth + 1);
+        JS_FreeValue(ctx, item);
+        // (an object's functions and children left out)
+        if (!array && (out->keys[out->n] == NULL || out->items[out->n].kind == kuilayout_none || strcmp(out->keys[out->n], "children") == 0))
+        {
+            kuilayout_value_free((kuilayout_doc *)doc, &out->items[out->n]);
+            if (out->keys[out->n] != NULL) mems_allocator_free(&doc->allocator, out->keys[out->n]);
+            continue;
+        }
+        out->n++;
+    }
+    if (names != NULL) JS_FreePropertyEnum(ctx, names, names_n);
+}
+
+// (a layout's value as JS's)
+static JSValue kuijs__from_layout(JSContext * const ctx, const kuilayout_value * const v)
+{
+    switch (v->kind)
+    {
+        case kuilayout_null: return JS_NULL;
+        case kuilayout_bool: return JS_NewBool(ctx, v->boolean != 0);
+        case kuilayout_number: return JS_NewFloat64(ctx, v->number);
+        case kuilayout_string: return JS_NewString(ctx, v->text);
+        case kuilayout_array:
+        {
+            JSValue a = JS_NewArray(ctx);
+            for (unsigned i = 0; i < v->n; i++) JS_SetPropertyUint32(ctx, a, i, kuijs__from_layout(ctx, &v->items[i]));
+            return a;
+        }
+        case kuilayout_object:
+        {
+            JSValue o = JS_NewObject(ctx);
+            for (unsigned i = 0; i < v->n; i++) JS_SetPropertyStr(ctx, o, v->keys[i], kuijs__from_layout(ctx, &v->items[i]));
+            return o;
+        }
+        default: return JS_UNDEFINED;
+    }
+}
+
+// (a layout file's document by its path: read and parsed, again when again
+// is set (the module loaded again); its index, or -1 with an error thrown)
+static int kuijs__layout_load(kuijs * const js, JSContext * const ctx, const char * const file, const int again)
+{
+    size_t at = 0;
+    while (at < js->layouts_n && strcmp(js->layouts[at].file, file) != 0) at++;
+    if (at < js->layouts_n && !again) return (int)at;
+    size_t len = 0;
+    char * const text = kuijs__read(file, &len);
+    if (text == NULL)
+    {
+        JS_ThrowReferenceError(ctx, "can't load layout '%s'", file);
+        return -1;
+    }
+    (void)kuijs__file_id(js, file);
+    kuilayout_doc * doc = NULL;
+    kuilayout_problem problem;
+    memset(&problem, 0, sizeof(problem));
+    kuilayout_result r = kuilayout_doc_init_alloc(&doc, &mems_system_allocator);
+    if (r == kuilayout_ok) r = kuilayout_parse(doc, text, len, &problem);
+    free(text);
+    if (r != kuilayout_ok)
+    {
+        kuilayout_doc_deinit_alloc(doc, &mems_system_allocator);
+        if (r == kuilayout_alloc) JS_ThrowOutOfMemory(ctx);
+        else JS_ThrowSyntaxError(ctx, "%s:%u:%u: %s", file, problem.line, problem.column, problem.message);
+        return -1;
+    }
+    if (at < js->layouts_n)
+    {
+        kuilayout_doc_deinit_alloc(js->layouts[at].doc, &mems_system_allocator);
+        js->layouts[at].doc = doc;
+        return (int)at;
+    }
+    char * const name = strdup(file);
+    if (js->layouts_n == js->layouts_cap)
+    {
+        const size_t cap = js->layouts_cap > 0u ? js->layouts_cap * 2u : 4u;
+        struct kuijs__layout * const grown = (struct kuijs__layout *)realloc(js->layouts, cap * sizeof(*grown));
+        if (grown != NULL) js->layouts = grown, js->layouts_cap = cap;
+    }
+    if (name == NULL || js->layouts_n == js->layouts_cap)
+    {
+        free(name);
+        kuilayout_doc_deinit_alloc(doc, &mems_system_allocator);
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    js->layouts[js->layouts_n].file = name;
+    js->layouts[js->layouts_n].doc = doc;
+    return (int)js->layouts_n++;
+}
+
+// (a layout file as a module: each component an export, __layout's)
+static JSModuleDef * kuijs__layout_module(JSContext * const ctx, const char * const name)
+{
+    kuijs * const js = kuijs__of(ctx);
+    const int at = kuijs__layout_load(js, ctx, name, 1);
+    if (at < 0) return NULL;
+    const kuilayout_doc * const doc = js->layouts[at].doc;
+    size_t cap = 64u;
+    for (unsigned i = 0; i < doc->components_n; i++) cap += 2u * strlen(doc->components[i]->name) + 64u;
+    char * const source = (char *)malloc(cap);
+    if (source == NULL)
+    {
+        JS_ThrowOutOfMemory(ctx);
+        return NULL;
+    }
+    size_t n = (size_t)snprintf(source, cap, "import { __layout } from \"kui\";\n");
+    for (unsigned i = 0; i < doc->components_n; i++)
+        n += (size_t)snprintf(source + n, cap - n, "export const %s = __layout(%d, \"%s\");\n", doc->components[i]->name, at,
+            doc->components[i]->name);
+    JSValue v = JS_Eval(ctx, source, n, name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+    free(source);
+    if (JS_IsException(v)) return NULL;
+    JSModuleDef * const m = (JSModuleDef *)JS_VALUE_GET_PTR(v);
+    JS_FreeValue(ctx, v);
+    return m;
+}
+
+// (N.layout's env: the JS object's callbacks, the first exception thrown
+// in one (none called after it), a host's value read last)
+typedef struct kuijs__layout_env
+{
+    JSContext * ctx;
+    JSValueConst env;
+    kuijs * js;
+    kuilayout_doc * doc;
+    int failed;
+    JSValue error;
+    kuilayout_value scratch;
+} kuijs__layout_env;
+
+static JSValue kuijs__layout_call(kuijs__layout_env * const e, const char * const fn, const int argc, JSValueConst * const argv)
+{
+    if (e->failed) return JS_UNDEFINED;
+    JSValue f = JS_GetPropertyStr(e->ctx, e->env, fn);
+    JSValue r = JS_Call(e->ctx, f, e->env, argc, argv);
+    JS_FreeValue(e->ctx, f);
+    if (JS_IsException(r))
+    {
+        e->failed = 1;
+        e->error = JS_GetException(e->ctx);
+        return JS_UNDEFINED;
+    }
+    return r;
+}
+
+static int kuijs__layout_host(void * const userdata, const char * const path, kuilayout_value * const out)
+{
+    kuijs__layout_env * const e = (kuijs__layout_env *)userdata;
+    JSValue arg = JS_NewString(e->ctx, path);
+    JSValue r = kuijs__layout_call(e, "host", 1, &arg);
+    JS_FreeValue(e->ctx, arg);
+    kuilayout_value_free(e->doc, &e->scratch);
+    kuijs__to_layout(e->ctx, r, e->doc, &e->scratch, 0);
+    JS_FreeValue(e->ctx, r);
+    *out = e->scratch;
+    return e->scratch.kind != kuilayout_none;
+}
+
+static void kuijs__layout_set(void * const userdata, const char * const path, const kuilayout_value * const value)
+{
+    kuijs__layout_env * const e = (kuijs__layout_env *)userdata;
+    JSValue args[2] = { JS_NewString(e->ctx, path), kuijs__from_layout(e->ctx, value) };
+    JS_FreeValue(e->ctx, kuijs__layout_call(e, "set", 2, args));
+    JS_FreeValue(e->ctx, args[0]);
+    JS_FreeValue(e->ctx, args[1]);
+}
+
+static void kuijs__layout_event(void * const userdata, const char * const name, const kuilayout_value * const values, const unsigned n)
+{
+    kuijs__layout_env * const e = (kuijs__layout_env *)userdata;
+    JSValue args[2] = { JS_NewString(e->ctx, name), JS_NewArray(e->ctx) };
+    for (unsigned i = 0; i < n; i++) JS_SetPropertyUint32(e->ctx, args[1], i, kuijs__from_layout(e->ctx, &values[i]));
+    JS_FreeValue(e->ctx, kuijs__layout_call(e, "event", 2, args));
+    JS_FreeValue(e->ctx, args[0]);
+    JS_FreeValue(e->ctx, args[1]);
+}
+
+static void kuijs__layout_slot(void * const userdata, const char * const name)
+{
+    kuijs__layout_env * const e = (kuijs__layout_env *)userdata;
+    JSValue arg = JS_NewString(e->ctx, name);
+    JS_FreeValue(e->ctx, kuijs__layout_call(e, "slot", 1, &arg));
+    JS_FreeValue(e->ctx, arg);
+}
+
+// (a document a layout imports from: its path beside the importer's)
+static kuilayout_doc * kuijs__layout_import(void * const userdata, const kuilayout_doc * const doc, const char * const from)
+{
+    kuijs__layout_env * const e = (kuijs__layout_env *)userdata;
+    if (e->failed) return NULL;
+    const char * file = NULL;
+    for (size_t i = 0; i < e->js->layouts_n; i++) if (e->js->layouts[i].doc == doc) file = e->js->layouts[i].file;
+    if (file == NULL) return NULL;
+    char path[1024];
+    const char * const slash = strrchr(file, '/');
+    const size_t dir = slash != NULL ? (size_t)(slash - file) + 1u : 0u;
+    const char * rel = from;
+    while (rel[0] == '.' && rel[1] == '/') rel += 2;
+    if (from[0] == '/') snprintf(path, sizeof(path), "%s", from);
+    else snprintf(path, sizeof(path), "%.*s%s", (int)dir, file, rel);
+    const int at = kuijs__layout_load(e->js, e->ctx, path, 0);
+    if (at < 0)
+    {
+        e->failed = 1;
+        e->error = JS_GetException(e->ctx);
+        return NULL;
+    }
+    return e->js->layouts[at].doc;
+}
+
+// N.layout(doc, name, props, env): a layout's component built here
+static JSValue kuijs__n_layout(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kuijs * const js = kuijs__of(ctx);
+    int32_t at = -1;
+    if (argc < 4 || JS_ToInt32(ctx, &at, argv[0]) < 0 || at < 0 || (size_t)at >= js->layouts_n) return JS_ThrowRangeError(ctx, "no such layout");
+    const char * const name = JS_ToCString(ctx, argv[1]);
+    if (name == NULL) return JS_EXCEPTION;
+    kuijs__layout_env e = { .ctx = ctx, .env = argv[3], .js = js, .doc = js->layouts[at].doc };
+    kuilayout_value props;
+    kuijs__to_layout(ctx, argv[2], e.doc, &props, 0);
+    const kuilayout_env env = {
+        .userdata = &e, .host = kuijs__layout_host, .set = kuijs__layout_set, .event = kuijs__layout_event,
+        .slot = kuijs__layout_slot, .import = kuijs__layout_import,
+    };
+    const kuilayout_result r = kuilayout_build(e.doc, js->ui, name, NULL, &props, &env);
+    kuilayout_value_free(e.doc, &props);
+    kuilayout_value_free(e.doc, &e.scratch);
+    if (e.failed)
+    {
+        JS_FreeCString(ctx, name);
+        return JS_Throw(ctx, e.error);
+    }
+    if (r != kuilayout_ok)
+    {
+        JSValue thrown = JS_ThrowReferenceError(ctx, "no component '%s' in its layout file", name);
+        JS_FreeCString(ctx, name);
+        return thrown;
+    }
+    JS_FreeCString(ctx, name);
+    return JS_UNDEFINED;
+}
+
 static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("begin", 0, kuijs__n_begin),
     JS_CFUNC_DEF("end", 0, kuijs__n_end),
@@ -2647,6 +3018,7 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("hostFields", 1, kuijs__n_host_fields),
     JS_CFUNC_DEF("hostRead", 2, kuijs__n_host_read),
     JS_CFUNC_DEF("hostWrite", 3, kuijs__n_host_write),
+    JS_CFUNC_DEF("layout", 4, kuijs__n_layout),
 };
 
 static int kuijs__native_init(JSContext * ctx, JSModuleDef * m)
@@ -3624,6 +3996,9 @@ static JSModuleDef * kuijs__load_module(JSContext * ctx, const char * name, void
         return m;
     }
 #endif
+    // (a layout file: its components, kuilayout.h's)
+    const size_t name_n = strlen(name);
+    if (name_n > 8u && strcmp(name + name_n - 8u, ".kui.jsx") == 0) return kuijs__layout_module(ctx, name);
     size_t len = 0;
     char * const source = kuijs__read(name, &len);
     if (source == NULL)
@@ -3735,6 +4110,13 @@ static kuijs_result kuijs__start(kuijs * const js)
 
 static void kuijs__stop(kuijs * const js)
 {
+    for (size_t i = 0; i < js->layouts_n; i++)
+    {
+        kuilayout_doc_deinit_alloc(js->layouts[i].doc, &mems_system_allocator);
+        free(js->layouts[i].file);
+    }
+    free(js->layouts);
+    js->layouts = NULL, js->layouts_n = js->layouts_cap = 0;
     kvgjs_deinit(js->kvg);
     js->kvg = NULL;
     if (js->ctx != NULL) JS_FreeContext(js->ctx);

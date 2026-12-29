@@ -57,6 +57,18 @@ THE FORMAT
     an object ({ fontSize: 11 }) or an array. kui/layout's import is the
     document's own (written from the parts it uses).
 
+    Bindings: a path's first name a prop, a host (hosts: its field,
+    player.health), or in a repeat (each={list}) item, index or last (the
+    last item: a bool). Conversions: percent(x) (x * 100 "%"), px(x),
+    format(x, "{0} gold" or "{0:0.0} HP"), not(x), eq(a, b), choose(c, a,
+    b). Special attributes: each (repeated per item; key="field" keys them
+    by an item's field, else by index), if (shown when it's truthy), key,
+    class (a string), style (an object: numbers in px but unitless
+    properties'), slot (a use's child filling a slot). Handlers (on...): an
+    event's name (raised with what it's raised with), event(args), or
+    set(host.field, value); a component's events are on + its name
+    (onPress for press).
+
     Types (props, events): string, number, bool, color, image, list<T>,
     enum<a|b|c>, or a component's name (its props).
 
@@ -197,6 +209,9 @@ typedef struct kuilayout_component
     kuilayout_value parts[kuilayout_parts_n];
     unsigned root;
     unsigned line, column;
+    // (the runtime's: its css's edits, and the kui it last added them to)
+    unsigned css_version, css_added;
+    const void * css_ui;
 } kuilayout_component;
 
 typedef struct kuilayout_import
@@ -766,6 +781,7 @@ static void kuilayout__op_apply(kuilayout_doc * const doc, kuilayout__op * const
             const kuilayout_value t = c->parts[op->attr_index];
             c->parts[op->attr_index] = op->after;
             op->after = t;
+            if (op->attr_index == kuilayout_css) c->css_version++;
             break;
         }
         case kuilayout__op_add_component:
@@ -2730,8 +2746,9 @@ static void kuilayout__check_value(kuilayout__checker * const k, const kuilayout
         {
             const char * const dot = strchr(v->text, '.');
             const size_t n = dot != NULL ? (size_t)(dot - v->text) : strlen(v->text);
-            // (item and index: a repeat's inside one, else props as any)
-            const int item = ((n == 4u && strncmp(v->text, "item", 4) == 0) || (n == 5u && strncmp(v->text, "index", 5) == 0)) &&
+            // (item, index and last: a repeat's inside one, else props as any)
+            const int item = ((n == 4u && strncmp(v->text, "item", 4) == 0) || (n == 5u && strncmp(v->text, "index", 5) == 0) ||
+                (n == 4u && strncmp(v->text, "last", 4) == 0)) &&
                 (repeat || !kuilayout__in_object(&c->parts[kuilayout_props], v->text, n));
             if (item && !repeat) kuilayout__problem(k, v->line, v->column, "'%.*s' outside a repeat (each)", (int)n, v->text);
             else if (!item && !(n == 4u && strncmp(v->text, "data", 4) == 0) && !kuilayout__in_object(&c->parts[kuilayout_props], v->text, n) &&
@@ -2743,7 +2760,7 @@ static void kuilayout__check_value(kuilayout__checker * const k, const kuilayout
         }
         case kuilayout_call:
         {
-            static const char * const conversions[] = { "percent", "px", "format", "not", "eq" };
+            static const char * const conversions[] = { "percent", "px", "format", "not", "eq", "choose" };
             int known = 0;
             for (size_t i = 0; i < sizeof(conversions) / sizeof(conversions[0]); i++) if (strcmp(v->text, conversions[i]) == 0) known = 1;
             const int event = kuilayout__in_object(&c->parts[kuilayout_events], v->text, strlen(v->text));
@@ -2754,7 +2771,7 @@ static void kuilayout__check_value(kuilayout__checker * const k, const kuilayout
                         strchr(v->items[0].text, '.') - v->items[0].text : (ptrdiff_t)strlen(v->items[0].text)))))
                     kuilayout__problem(k, v->line, v->column, "set(host.field, value) expected");
             }
-            else if (!known) kuilayout__problem(k, v->line, v->column, "'%s' is no conversion (percent, px, format, not, eq)%s", v->text,
+            else if (!known) kuilayout__problem(k, v->line, v->column, "'%s' is no conversion (percent, px, format, not, eq, choose)%s", v->text,
                 handler ? " or event" : "");
             for (unsigned i = 0; i < v->n; i++) kuilayout__check_value(k, &v->items[i], repeat, 0);
             break;
@@ -2826,6 +2843,704 @@ KUILAYOUT_EXPORT unsigned kuilayout_check(const kuilayout_doc * const doc, kuila
 
 #endif // KUILAYOUT_IMPLEMENTED
 #endif // KUILAYOUT_IMPLEMENTATION
+
+/* ---- the runtime (with kui.h included first) ---- */
+
+#if defined(KUI_H) && !defined(KUILAYOUT_RUNTIME_H)
+#define KUILAYOUT_RUNTIME_H
+
+// What a component built needs from its host: each callback may be NULL.
+typedef struct kuilayout_env
+{
+    void * userdata;
+    // a host field's value ("player.health") into *out (borrowed: good
+    // until the next call into env); 0: none
+    int (*host)(void * userdata, const char * path, kuilayout_value * out);
+    // set(host.field, value) in a handler
+    void (*set)(void * userdata, const char * path, const kuilayout_value * value);
+    // an event of the component built raised (its args)
+    void (*event)(void * userdata, const char * name, const kuilayout_value * args, unsigned n);
+    // a slot of the component built: its content made here (kui's
+    // immediate API, into the element open)
+    void (*slot)(void * userdata, const char * name);
+    // a document another imports from (from as it's written: "./x.kui.jsx";
+    // NULL: none)
+    kuilayout_doc * (*import)(void * userdata, const kuilayout_doc * doc, const char * from);
+} kuilayout_env;
+
+// component (by its name) built into kui's tree with kui's immediate API
+// (between kui_begin and kui_end, into the element open), from props (an
+// object of the props' values: missing ones none; NULL: none), keyed by key
+// among its siblings (NULL: by its place). Its css is added to kui's rules
+// the first time (and again when it's edited); its events polled as it's
+// built (kui's last update's), and raised through env.
+KUILAYOUT_EXPORT kuilayout_result kuilayout_build(kuilayout_doc * doc, kui * ui, const char * component, const char * key,
+    const kuilayout_value * props, const kuilayout_env * env);
+
+#endif // KUILAYOUT_RUNTIME_H
+
+#if defined(KUILAYOUT_IMPLEMENTATION) && defined(KUI_H) && !defined(KUILAYOUT_RUNTIME_IMPLEMENTED)
+#define KUILAYOUT_RUNTIME_IMPLEMENTED
+
+// (where a binding's read: a component built's props, its repeat's item;
+// its use's scope, for its events and its slots' children)
+typedef struct kuilayout__scope
+{
+    kuilayout_doc * doc;
+    const kuilayout_component * component;
+    const kuilayout_value * props;
+    const kuilayout_value * item;
+    unsigned index;
+    int repeat, last;
+    // its component's breakpoints holding (a bit each)
+    kvg_u32 breakpoints;
+    const kuilayout_env * env;
+    kui * ui;
+    const struct kuilayout__scope * use;
+    unsigned use_node;
+} kuilayout__scope;
+
+static void kuilayout__eval(const kuilayout__scope * s, const kuilayout_value * v, kuilayout_value * out);
+
+// (a value's text: strings as they are, numbers as JS writes them)
+static void kuilayout__put_text(kuilayout__buf * const b, const kuilayout_value * const v)
+{
+    switch (v->kind)
+    {
+        case kuilayout_string: kuilayout__puts(b, v->text); break;
+        case kuilayout_number: kuilayout__put_number(b, v->number); break;
+        case kuilayout_bool: kuilayout__puts(b, v->boolean ? "true" : "false"); break;
+        default: break;
+    }
+}
+
+static int kuilayout__truthy(const kuilayout_value * const v)
+{
+    switch (v->kind)
+    {
+        case kuilayout_bool: return v->boolean != 0;
+        case kuilayout_number: return v->number != 0.0;
+        case kuilayout_string: return v->text[0] != '\0';
+        case kuilayout_array:
+        case kuilayout_object: return 1;
+        default: return 0;
+    }
+}
+
+// (a path's rest (".a.b") into a value: its member, copied; none)
+static void kuilayout__walk(const kuilayout_doc * const doc, const kuilayout_value * v, const char * rest, kuilayout_value * const out)
+{
+    char name[128];
+    while (v != NULL && *rest == '.')
+    {
+        rest++;
+        size_t n = 0;
+        while (rest[n] != '\0' && rest[n] != '.') n++;
+        if (n >= sizeof(name)) return;
+        memcpy(name, rest, n);
+        name[n] = '\0';
+        rest += n;
+        v = kuilayout__member(v, name);
+    }
+    if (v != NULL && !kuilayout__copy(doc, v, out)) memset(out, 0, sizeof(*out));
+}
+
+// (a ref: a repeat's item, index or last; a prop; a host's field)
+static void kuilayout__ref(const kuilayout__scope * const s, const char * const path, kuilayout_value * const out)
+{
+    const char * const dot = strchr(path, '.');
+    const size_t n = dot != NULL ? (size_t)(dot - path) : strlen(path);
+    const char * const rest = path + n;
+    if (s->repeat && n == 4u && strncmp(path, "item", 4) == 0) { kuilayout__walk(s->doc, s->item, rest, out); return; }
+    if (s->repeat && n == 5u && strncmp(path, "index", 5) == 0) { *out = kuilayout_number_value((double)s->index); return; }
+    if (s->repeat && n == 4u && strncmp(path, "last", 4) == 0) { *out = kuilayout_bool_value(s->last); return; }
+    const kuilayout_value * const props = &s->component->parts[kuilayout_props];
+    if (kuilayout__in_object(props, path, n))
+    {
+        char name[128];
+        if (n >= sizeof(name)) return;
+        memcpy(name, path, n);
+        name[n] = '\0';
+        kuilayout__walk(s->doc, kuilayout__member(s->props, name), rest, out);
+        return;
+    }
+    if (kuilayout__in_list(&s->component->parts[kuilayout_hosts], path, n) && s->env->host != NULL)
+    {
+        kuilayout_value borrowed;
+        memset(&borrowed, 0, sizeof(borrowed));
+        if (s->env->host(s->env->userdata, path, &borrowed) && !kuilayout__copy(s->doc, &borrowed, out)) memset(out, 0, sizeof(*out));
+    }
+}
+
+// (a string made from a buffer's text into out)
+static void kuilayout__text_value(const kuilayout_doc * const doc, kuilayout__buf * const b, kuilayout_value * const out)
+{
+    memset(out, 0, sizeof(*out));
+    if (b->failed || b->s == NULL) { kuilayout__free(doc, b->s); return; }
+    out->kind = kuilayout_string;
+    out->text = b->s;
+}
+
+// (format(x, "... {0} ..." or "{0:0.00}"): x in place of each {0}, to a
+// fixed count of decimals when it says)
+static void kuilayout__format(const kuilayout_doc * const doc, const kuilayout_value * const x, const char * f, kuilayout_value * const out)
+{
+    kuilayout__buf b = { .doc = doc };
+    kuilayout__put(&b, "", 0);
+    while (*f != '\0')
+    {
+        if (f[0] == '{' && f[1] == '0' && (f[2] == '}' || f[2] == ':'))
+        {
+            const char * end = strchr(f, '}');
+            if (end == NULL) break;
+            int decimals = -1;
+            if (f[2] == ':')
+            {
+                const char * point = memchr(f, '.', (size_t)(end - f));
+                decimals = point != NULL ? (int)(end - point - 1) : 0;
+            }
+            if (decimals >= 0 && x->kind == kuilayout_number)
+            {
+                char tmp[64];
+                snprintf(tmp, sizeof(tmp), "%.*f", decimals > 12 ? 12 : decimals, x->number);
+                kuilayout__puts(&b, tmp);
+            }
+            else kuilayout__put_text(&b, x);
+            f = end + 1;
+            continue;
+        }
+        kuilayout__putc(&b, *f++);
+    }
+    kuilayout__text_value(doc, &b, out);
+}
+
+static void kuilayout__call(const kuilayout__scope * const s, const kuilayout_value * const v, kuilayout_value * const out)
+{
+    kuilayout_value a[3];
+    memset(a, 0, sizeof(a));
+    for (unsigned i = 0; i < v->n && i < 3u; i++) kuilayout__eval(s, &v->items[i], &a[i]);
+    const char * const f = v->text;
+    if (strcmp(f, "percent") == 0 || strcmp(f, "px") == 0)
+    {
+        kuilayout__buf b = { .doc = s->doc };
+        kuilayout__put(&b, "", 0);
+        const int percent = f[1] == 'e';
+        if (a[0].kind == kuilayout_number) kuilayout__put_number(&b, percent ? a[0].number * 100.0 : a[0].number);
+        else kuilayout__put(&b, "0", 1);
+        kuilayout__puts(&b, percent ? "%" : "px");
+        kuilayout__text_value(s->doc, &b, out);
+    }
+    else if (strcmp(f, "format") == 0) kuilayout__format(s->doc, &a[0], a[1].kind == kuilayout_string ? a[1].text : "{0}", out);
+    else if (strcmp(f, "not") == 0) *out = kuilayout_bool_value(!kuilayout__truthy(&a[0]));
+    else if (strcmp(f, "eq") == 0) *out = kuilayout_bool_value(kuilayout_value_equal(&a[0], &a[1]));
+    else if (strcmp(f, "choose") == 0)
+    {
+        *out = kuilayout__truthy(&a[0]) ? a[1] : a[2];
+        memset(kuilayout__truthy(&a[0]) ? &a[1] : &a[2], 0, sizeof(kuilayout_value));
+    }
+    for (unsigned i = 0; i < 3u; i++) kuilayout_value_free(s->doc, &a[i]);
+}
+
+// (a value's binding read: out made (none: nothing there))
+static void kuilayout__eval(const kuilayout__scope * const s, const kuilayout_value * const v, kuilayout_value * const out)
+{
+    memset(out, 0, sizeof(*out));
+    switch (v->kind)
+    {
+        case kuilayout_ref: kuilayout__ref(s, v->text, out); return;
+        case kuilayout_call: kuilayout__call(s, v, out); return;
+        case kuilayout_array:
+        case kuilayout_object:
+        {
+            // (its items read)
+            out->kind = v->kind;
+            for (unsigned i = 0; i < v->n; i++)
+            {
+                kuilayout_value item;
+                kuilayout__eval(s, &v->items[i], &item);
+                char * const key = v->keys != NULL ? kuilayout__strdup(s->doc, v->keys[i]) : NULL;
+                if ((v->keys != NULL && key == NULL) || !kuilayout__push(s->doc, out, key, &item))
+                {
+                    kuilayout__free(s->doc, key);
+                    kuilayout_value_free(s->doc, &item);
+                }
+            }
+            return;
+        }
+        default:
+            if (!kuilayout__copy(s->doc, v, out)) memset(out, 0, sizeof(*out));
+            return;
+    }
+}
+
+// (a CSS property's: unitless, as kuijs's style objects have them)
+static int kuilayout__unitless(const char * const name)
+{
+    static const char * const unitless[] = {
+        "flex", "flexGrow", "flexShrink", "order", "opacity", "fontWeight", "zIndex", "aspectRatio", "gridColumn", "gridRow", "gridArea",
+    };
+    for (size_t i = 0; i < sizeof(unitless) / sizeof(unitless[0]); i++) if (strcmp(name, unitless[i]) == 0) return 1;
+    return 0;
+}
+
+// (a style object as CSS's declarations: names kebab-cased, numbers px)
+static void kuilayout__style(const kuilayout__scope * const s, const kuilayout_value * const style, kuilayout__buf * const b)
+{
+    kuilayout_value v;
+    kuilayout__eval(s, style, &v);
+    if (v.kind == kuilayout_string) kuilayout__puts(b, v.text);
+    for (unsigned i = 0; v.kind == kuilayout_object && i < v.n; i++)
+    {
+        const kuilayout_value * const x = &v.items[i];
+        if (x->kind != kuilayout_string && x->kind != kuilayout_number) continue;
+        for (const char * c = v.keys[i]; *c != '\0'; c++)
+        {
+            if (*c >= 'A' && *c <= 'Z') kuilayout__putc(b, '-'), kuilayout__putc(b, (char)(*c - 'A' + 'a'));
+            else kuilayout__putc(b, *c);
+        }
+        kuilayout__puts(b, ": ");
+        kuilayout__put_text(b, x);
+        if (x->kind == kuilayout_number && !kuilayout__unitless(v.keys[i])) kuilayout__puts(b, "px");
+        kuilayout__puts(b, "; ");
+    }
+    kuilayout_value_free(s->doc, &v);
+}
+
+static void kuilayout__raise(const kuilayout__scope * s, const char * name, const kuilayout_value * args, unsigned n);
+
+// (a handler: an event's name, event(args), or set(host.field, value))
+static void kuilayout__handle(const kuilayout__scope * const s, const kuilayout_value * const h, const kuilayout_value * const args,
+    const unsigned n)
+{
+    if (h->kind == kuilayout_string)
+    {
+        kuilayout__raise(s, h->text, args, n);
+        return;
+    }
+    if (h->kind != kuilayout_call) return;
+    if (strcmp(h->text, "set") == 0)
+    {
+        if (h->n != 2u || h->items[0].kind != kuilayout_ref || s->env->set == NULL) return;
+        kuilayout_value v;
+        kuilayout__eval(s, &h->items[1], &v);
+        s->env->set(s->env->userdata, h->items[0].text, &v);
+        kuilayout_value_free(s->doc, &v);
+        return;
+    }
+    kuilayout_value got[8];
+    const unsigned got_n = h->n < 8u ? h->n : 8u;
+    for (unsigned i = 0; i < got_n; i++) kuilayout__eval(s, &h->items[i], &got[i]);
+    kuilayout__raise(s, h->text, got, got_n);
+    for (unsigned i = 0; i < got_n; i++) kuilayout_value_free(s->doc, &got[i]);
+}
+
+// (an event of the component s builds: its use's handler, or the host's)
+static void kuilayout__raise(const kuilayout__scope * const s, const char * const name, const kuilayout_value * const args, const unsigned n)
+{
+    if (s->use == NULL)
+    {
+        if (s->env->event != NULL) s->env->event(s->env->userdata, name, args, n);
+        return;
+    }
+    char handler[136];
+    snprintf(handler, sizeof(handler), "on%c%s", name[0] >= 'a' && name[0] <= 'z' ? name[0] - 'a' + 'A' : name[0], name + 1);
+    const kuilayout_value * const h = kuilayout_attr_of(s->use->doc, s->use_node, handler);
+    if (h != NULL) kuilayout__handle(s->use, h, args, n);
+}
+
+static void kuilayout__build_node(const kuilayout__scope * s, unsigned id, int root);
+
+// (a component's own instance: its root, last built, and its breakpoints)
+typedef struct kuilayout__instance
+{
+    kui_el root;
+    kvg_u32 breakpoints;
+} kuilayout__instance;
+
+// (a breakpoint's condition: "width < 600", "window.width >= 1200", terms
+// joined by "and")
+static int kuilayout__breakpoint(const char * c, const float own[2], const float window[2])
+{
+    int holds = 1;
+    while (*c != '\0')
+    {
+        while (*c == ' ') c++;
+        const float * size = own;
+        if (strncmp(c, "window.", 7) == 0) size = window, c += 7;
+        float x;
+        if (strncmp(c, "width", 5) == 0) x = size[0], c += 5;
+        else if (strncmp(c, "height", 6) == 0) x = size[1], c += 6;
+        else return 0;
+        while (*c == ' ') c++;
+        char op[3] = { 0, 0, 0 };
+        if (*c == '<' || *c == '>' || *c == '=') op[0] = *c++;
+        if (*c == '=') op[1] = *c++;
+        char * end = NULL;
+        const double n = strtod(c, &end);
+        if (end == c) return 0;
+        c = end;
+        const int ok = strcmp(op, "<") == 0 ? x < n : strcmp(op, "<=") == 0 ? x <= n : strcmp(op, ">") == 0 ? x > n :
+            strcmp(op, ">=") == 0 ? x >= n : strcmp(op, "==") == 0 ? x == n : 0;
+        holds = holds && ok;
+        while (*c == ' ') c++;
+        if (strncmp(c, "and", 3) == 0) c += 3;
+        else if (*c != '\0') return 0;
+    }
+    return holds;
+}
+
+// (a use of a component: in this document, or one it imports)
+static const kuilayout_component * kuilayout__resolve(const kuilayout__scope * const s, const char * const name, kuilayout_doc ** const doc)
+{
+    const int here = kuilayout_find_component(s->doc, name);
+    if (here >= 0) { *doc = s->doc; return s->doc->components[here]; }
+    if (s->env->import == NULL) return NULL;
+    for (unsigned i = 0; i < s->doc->imports_n; i++)
+        for (unsigned k = 0; k < s->doc->imports[i].n; k++)
+            if (strcmp(s->doc->imports[i].names[k], name) == 0)
+            {
+                kuilayout_doc * const other = s->env->import(s->env->userdata, s->doc, s->doc->imports[i].from);
+                const int at = kuilayout_find_component(other, name);
+                if (at < 0) return NULL;
+                *doc = other;
+                return other->components[at];
+            }
+    return NULL;
+}
+
+// (a component built: its css added, an instance of its own, its root's
+// classes its variants' and breakpoints')
+static void kuilayout__build_component(kuilayout_doc * const doc, const kuilayout_component * const c, kui * const ui, const kvg_u64 key,
+    const kuilayout_value * const props, const kuilayout_env * const env, const kuilayout__scope * const use, const unsigned use_node)
+{
+    kuilayout_component * const own = (kuilayout_component *)c;
+    if (c->parts[kuilayout_css].kind == kuilayout_string && (own->css_ui != (const void *)ui || own->css_added != c->css_version))
+    {
+        (void)kui_add_rules(ui, c->parts[kuilayout_css].text);
+        own->css_ui = ui;
+        own->css_added = c->css_version;
+    }
+    kvg_bool fresh = kvg_false;
+    kuilayout__instance * const instance = (kuilayout__instance *)kui_component_begin(ui, c->name, key, sizeof(kuilayout__instance), &fresh);
+    kuilayout__scope s = { .doc = doc, .component = c, .props = props, .env = env, .ui = ui, .use = use, .use_node = use_node };
+    if (instance != NULL)
+    {
+        // (its breakpoints: by its root's box and the window, as last laid out)
+        const kuilayout_value * const bps = &c->parts[kuilayout_breakpoints];
+        kvg_u32 on = 0;
+        if (bps->kind == kuilayout_object && instance->root != 0u)
+        {
+            const layz_bounds b = kui_bounds(ui, instance->root), w = kui_bounds(ui, kui_root(ui));
+            const float mine[2] = { b.max.x - b.min.x, b.max.y - b.min.y }, window[2] = { w.max.x - w.min.x, w.max.y - w.min.y };
+            for (unsigned i = 0; i < bps->n && i < 32u; i++) if (kuilayout__breakpoint(bps->items[i].text, mine, window)) on |= 1u << i;
+        }
+        instance->breakpoints = on;
+        s.breakpoints = on;
+        kuilayout__build_node(&s, c->root, 1);
+        instance->root = kui_last(ui);
+        kui_component_end(ui);
+    }
+}
+
+// (its root's own classes: its variants' and breakpoints')
+static void kuilayout__root_classes(const kuilayout__scope * const s, kuilayout__buf * const b)
+{
+    const kuilayout_component * const c = s->component;
+    const kuilayout_value * const variants = &c->parts[kuilayout_variants];
+    for (unsigned i = 0; variants->kind == kuilayout_object && i < variants->n; i++)
+    {
+        const kuilayout_value * const v = kuilayout__member(s->props, variants->items[i].text);
+        if (v == NULL) continue;
+        if (v->kind == kuilayout_string && v->text[0] != '\0')
+        {
+            // (an enum's: name-value)
+            kuilayout__putc(b, ' '), kuilayout__puts(b, variants->keys[i]), kuilayout__putc(b, '-'), kuilayout__puts(b, v->text);
+        }
+        else if (kuilayout__truthy(v)) kuilayout__putc(b, ' '), kuilayout__puts(b, variants->keys[i]);
+    }
+    const kuilayout_value * const bps = &c->parts[kuilayout_breakpoints];
+    for (unsigned i = 0; bps->kind == kuilayout_object && i < bps->n && i < 32u; i++)
+        if ((s->breakpoints >> i) & 1u) kuilayout__putc(b, ' '), kuilayout__puts(b, bps->keys[i]);
+}
+
+// (whether an attribute's the runtime's own, not an element's or a prop)
+static int kuilayout__special(const char * const name)
+{
+    return strcmp(name, "each") == 0 || strcmp(name, "if") == 0 || strcmp(name, "key") == 0 || strcmp(name, "slot") == 0;
+}
+
+static int kuilayout__handler(const char * const name)
+{
+    return name[0] == 'o' && name[1] == 'n' && name[2] >= 'A' && name[2] <= 'Z';
+}
+
+// (an attribute's value read as text into a buffer)
+static void kuilayout__attr_text(const kuilayout__scope * const s, const kuilayout_value * const v, kuilayout__buf * const b)
+{
+    kuilayout_value x;
+    kuilayout__eval(s, v, &x);
+    kuilayout__put_text(b, &x);
+    kuilayout_value_free(s->doc, &x);
+}
+
+// (the text kids of a text-holding element, read and joined)
+static void kuilayout__children_text(const kuilayout__scope * const s, const kuilayout_node * const n, kuilayout__buf * const b)
+{
+    for (unsigned i = 0; i < n->children_n; i++)
+    {
+        const kuilayout_node * const c = kuilayout_node_of(s->doc, n->children[i]);
+        if (c->kind == kuilayout_text) kuilayout__puts(b, c->text);
+        else if (c->kind == kuilayout_expr) kuilayout__attr_text(s, &c->value, b);
+    }
+}
+
+// (an element's events, as kui's last update had them: its handlers called)
+static void kuilayout__events(const kuilayout__scope * const s, const kuilayout_node * const n, const kui_el el)
+{
+    kvg_u32 happened = 0;
+    int asked = 0;
+    for (unsigned i = 0; i < n->attrs_n; i++)
+    {
+        const kuilayout_attr * const a = &n->attrs[i];
+        if (!kuilayout__handler(a->name)) continue;
+        if (strcmp(a->name, "onClick") == 0)
+        {
+            if (kui_clicked(s->ui, el) > 0) kuilayout__handle(s, &a->value, NULL, 0);
+            continue;
+        }
+        if (strcmp(a->name, "onDrag") == 0)
+        {
+            layz_point d;
+            if (kui_dragged(s->ui, el, &d))
+            {
+                const kuilayout_value args[2] = { kuilayout_number_value(d.x), kuilayout_number_value(d.y) };
+                kuilayout__handle(s, &a->value, args, 2);
+            }
+            continue;
+        }
+        static const struct { const char * name; unsigned kind; } kinds[] = {
+            { "onMouseDown", layz_event_press }, { "onMouseUp", layz_event_release }, { "onMouseEnter", layz_event_enter },
+            { "onMouseLeave", layz_event_leave }, { "onFocus", layz_event_focus }, { "onBlur", layz_event_blur },
+        };
+        for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++)
+        {
+            if (strcmp(a->name, kinds[k].name) != 0) continue;
+            if (!asked) happened = kui_happened(s->ui, el), asked = 1;
+            if ((happened >> kinds[k].kind) & 1u) kuilayout__handle(s, &a->value, NULL, 0);
+        }
+    }
+}
+
+// (kui's elements that hold their text)
+static int kuilayout__holds_text(const char * const tag)
+{
+    static const char * const tags[] = { "text", "button", "option", "span", "b", "strong", "i", "em", "u", "s" };
+    for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) if (strcmp(tag, tags[i]) == 0) return 1;
+    return 0;
+}
+
+static int kuilayout__span(const char * const tag)
+{
+    return kuilayout__holds_text(tag) && strcmp(tag, "text") != 0 && strcmp(tag, "button") != 0 && strcmp(tag, "option") != 0;
+}
+
+// (an element built: a kui element, a slot's content, or a component's use;
+// key its key (NULL: its place), comp_key a use's instance key)
+static void kuilayout__build_element(const kuilayout__scope * const s, const unsigned id, const int root, const char * const key,
+    const kvg_u64 comp_key)
+{
+    const kuilayout_node * const n = kuilayout_node_of(s->doc, id);
+    if (n->tag[0] >= 'A' && n->tag[0] <= 'Z')
+    {
+        kuilayout_doc * doc = NULL;
+        const kuilayout_component * const c = kuilayout__resolve(s, n->tag, &doc);
+        if (c == NULL) return;
+        // its props: its attributes read here
+        kuilayout_value props;
+        memset(&props, 0, sizeof(props));
+        props.kind = kuilayout_object;
+        for (unsigned i = 0; i < n->attrs_n; i++)
+        {
+            const kuilayout_attr * const a = &n->attrs[i];
+            if (kuilayout__special(a->name) || kuilayout__handler(a->name)) continue;
+            kuilayout_value v;
+            kuilayout__eval(s, &a->value, &v);
+            char * const name = kuilayout__strdup(s->doc, a->name);
+            if (name == NULL || !kuilayout__push(s->doc, &props, name, &v))
+            {
+                kuilayout__free(s->doc, name);
+                kuilayout_value_free(s->doc, &v);
+            }
+        }
+        kuilayout__build_component(doc, c, s->ui, comp_key, &props, s->env, s, id);
+        kuilayout_value_free(s->doc, &props);
+        return;
+    }
+    if (strcmp(n->tag, "slot") == 0)
+    {
+        const kuilayout_value * const name = kuilayout_attr_of(s->doc, id, "name");
+        if (name == NULL || name->kind != kuilayout_string) return;
+        if (s->use == NULL)
+        {
+            if (s->env->slot != NULL) s->env->slot(s->env->userdata, name->text);
+            return;
+        }
+        // (its use's children for it, in its use's scope)
+        const kuilayout_node * const use = kuilayout_node_of(s->use->doc, s->use_node);
+        for (unsigned i = 0; i < use->children_n; i++)
+        {
+            const kuilayout_value * const at = kuilayout_attr_of(s->use->doc, use->children[i], "slot");
+            if (at != NULL && at->kind == kuilayout_string && strcmp(at->text, name->text) == 0) kuilayout__build_node(s->use, use->children[i], 0);
+        }
+        return;
+    }
+    kuilayout__buf classes = { .doc = s->doc };
+    kuilayout__put(&classes, "", 0);
+    const kuilayout_value * const cls = kuilayout_attr_of(s->doc, id, "class");
+    if (cls != NULL) kuilayout__attr_text(s, cls, &classes);
+    if (root) kuilayout__root_classes(s, &classes);
+    const char * const class_text = classes.s != NULL && classes.s[0] == ' ' ? classes.s + 1 : classes.s;
+    // its text, when it holds only text
+    int elements = 0, texts = 0;
+    for (unsigned i = 0; i < n->children_n; i++)
+    {
+        const unsigned k = kuilayout_node_of(s->doc, n->children[i])->kind;
+        if (k == kuilayout_element) elements++;
+        else if (k == kuilayout_text || k == kuilayout_expr) texts++;
+    }
+    const int holds = kuilayout__holds_text(n->tag);
+    const int leaf_text = holds && elements == 0 && texts > 0;
+    const int open = !leaf_text && elements + texts > 0;
+    kui_el el;
+    if (open) el = kui_open(s->ui, n->tag, key, class_text);
+    else el = kui_leaf(s->ui, n->tag, key, class_text);
+    kuilayout__free(s->doc, classes.s);
+    if (leaf_text)
+    {
+        kuilayout__buf text = { .doc = s->doc };
+        kuilayout__put(&text, "", 0);
+        kuilayout__children_text(s, n, &text);
+        if (!text.failed) (void)kui_set_text(s->ui, el, text.s);
+        kuilayout__free(s->doc, text.s);
+    }
+    // its attributes
+    for (unsigned i = 0; i < n->attrs_n; i++)
+    {
+        const kuilayout_attr * const a = &n->attrs[i];
+        if (kuilayout__special(a->name) || kuilayout__handler(a->name) || strcmp(a->name, "class") == 0) continue;
+        kuilayout__buf v = { .doc = s->doc };
+        kuilayout__put(&v, "", 0);
+        if (strcmp(a->name, "style") == 0) kuilayout__style(s, &a->value, &v);
+        else kuilayout__attr_text(s, &a->value, &v);
+        if (!v.failed)
+        {
+            if (strcmp(a->name, "style") == 0) kui_style(s->ui, v.s);
+            else if (strcmp(a->name, "id") == 0) kui_id(s->ui, v.s);
+            else if (strcmp(a->name, "disabled") == 0 || strcmp(a->name, "draggable") == 0)
+            {
+                kuilayout_value x;
+                kuilayout__eval(s, &a->value, &x);
+                if (a->name[0] == 'd' && a->name[1] == 'i') kui_disabled(s->ui, kuilayout__truthy(&x));
+                else kui_draggable(s->ui, kuilayout__truthy(&x));
+                kuilayout_value_free(s->doc, &x);
+            }
+            else if (strcmp(a->name, "placeholder") == 0) (void)kui_set_placeholder(s->ui, el, v.s);
+            else (void)kui_set_attr(s->ui, el, a->name, v.s);
+        }
+        kuilayout__free(s->doc, v.s);
+    }
+    kuilayout__events(s, n, el);
+    if (!open) return;
+    const int rich = holds && !leaf_text;
+    for (unsigned i = 0; i < n->children_n; i++)
+    {
+        const kuilayout_node * const c = kuilayout_node_of(s->doc, n->children[i]);
+        if (c->kind == kuilayout_text || c->kind == kuilayout_expr)
+        {
+            kuilayout__buf text = { .doc = s->doc };
+            kuilayout__put(&text, "", 0);
+            if (c->kind == kuilayout_text) kuilayout__puts(&text, c->text);
+            else kuilayout__attr_text(s, &c->value, &text);
+            if (!text.failed)
+            {
+                if (rich) (void)kui_span(s->ui, "span", NULL, NULL, text.s);
+                else (void)kui_text(s->ui, NULL, NULL, text.s);
+            }
+            kuilayout__free(s->doc, text.s);
+        }
+        else if (c->kind == kuilayout_element && (!rich || kuilayout__span(c->tag) || (c->tag[0] >= 'A' && c->tag[0] <= 'Z') ||
+            strcmp(c->tag, "slot") == 0)) kuilayout__build_node(s, n->children[i], 0);
+    }
+    kui_close(s->ui);
+}
+
+// (a node built: its condition, its repeat)
+static void kuilayout__build_node(const kuilayout__scope * const s, const unsigned id, const int root)
+{
+    const kuilayout_node * const n = kuilayout_node_of(s->doc, id);
+    if (n->kind == kuilayout_text || n->kind == kuilayout_expr)
+    {
+        kuilayout__buf text = { .doc = s->doc };
+        kuilayout__put(&text, "", 0);
+        if (n->kind == kuilayout_text) kuilayout__puts(&text, n->text);
+        else kuilayout__attr_text(s, &n->value, &text);
+        if (!text.failed) (void)kui_text(s->ui, NULL, NULL, text.s);
+        kuilayout__free(s->doc, text.s);
+        return;
+    }
+    if (n->kind != kuilayout_element) return;
+    const kuilayout_value * const cond = kuilayout_attr_of(s->doc, id, "if");
+    if (cond != NULL)
+    {
+        kuilayout_value v;
+        kuilayout__eval(s, cond, &v);
+        const int shown = kuilayout__truthy(&v);
+        kuilayout_value_free(s->doc, &v);
+        if (!shown) return;
+    }
+    const kuilayout_value * const key_attr = kuilayout_attr_of(s->doc, id, "key");
+    const kuilayout_value * const each = kuilayout_attr_of(s->doc, id, "each");
+    if (each == NULL)
+    {
+        kuilayout__buf key = { .doc = s->doc };
+        if (key_attr != NULL) kuilayout__put(&key, "", 0), kuilayout__attr_text(s, key_attr, &key);
+        kuilayout__build_element(s, id, root, key.s, key.s != NULL ? kui_hash(key.s) : 0u);
+        kuilayout__free(s->doc, key.s);
+        return;
+    }
+    kuilayout_value list;
+    kuilayout__eval(s, each, &list);
+    for (unsigned i = 0; list.kind == kuilayout_array && i < list.n; i++)
+    {
+        kuilayout__scope item = *s;
+        item.item = &list.items[i];
+        item.index = i;
+        item.last = i + 1u == list.n;
+        item.repeat = 1;
+        // (keyed by an item's field when key names one; else by its index)
+        kuilayout__buf key = { .doc = s->doc };
+        if (key_attr != NULL && key_attr->kind == kuilayout_string && strcmp(key_attr->text, "index") != 0)
+        {
+            const kuilayout_value * const field = kuilayout__member(item.item, key_attr->text);
+            if (field != NULL) kuilayout__put(&key, "", 0), kuilayout__put_text(&key, field);
+        }
+        kuilayout__build_element(&item, id, 0, key.s, key.s != NULL ? kui_hash(key.s) : (kvg_u64)i + 1u);
+        kuilayout__free(s->doc, key.s);
+    }
+    kuilayout_value_free(s->doc, &list);
+}
+
+KUILAYOUT_EXPORT kuilayout_result kuilayout_build(kuilayout_doc * const doc, kui * const ui, const char * const component, const char * const key,
+    const kuilayout_value * const props, const kuilayout_env * const env)
+{
+    static const kuilayout_env none = { 0 };
+    const int at = kuilayout_find_component(doc, component);
+    if (at < 0 || ui == NULL) return kuilayout_error;
+    kuilayout__build_component(doc, doc->components[at], ui, key != NULL ? kui_hash(key) : 0u, props, env != NULL ? env : &none, NULL, 0);
+    return kuilayout_ok;
+}
+
+#endif // KUILAYOUT_RUNTIME_IMPLEMENTED
 
 /*
 Zlib License

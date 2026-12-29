@@ -408,6 +408,35 @@ export function useHost(name) {
   return hostOf(names[name] !== undefined ? names[name] : name);
 }
 
+// a layout file's (.kui.jsx) component: built by kuilayout.h's runtime as
+// it renders; its host bindings this one's (useHost), its events its
+// props' on... handlers, its slots its children with slot="name"
+export function __layout(doc, name) {
+  const f = function (props) {
+    const names = useContext(HostContext);
+    const host = (n) => hostOf(names[n] !== undefined ? names[n] : n);
+    const field = (path, f) => {
+      const dot = path.indexOf(".");
+      return f(host(path.slice(0, dot)), path.slice(dot + 1));
+    };
+    N.layout(doc, name, props, {
+      host: (path) => field(path, (h, k) => h[k]),
+      set: (path, value) => field(path, (h, k) => h.set({ [k]: value })),
+      event: (event, args) => {
+        const handler = props["on" + event[0].toUpperCase() + event.slice(1)];
+        if (typeof handler === "function") handler(...args);
+      },
+      slot: (slot) => {
+        const children = flatten([props.children], []);
+        for (const c of children) if (c !== null && typeof c === "object" && c.props && c.props.slot === slot) render(c);
+      },
+    });
+    return null;
+  };
+  Object.defineProperty(f, "name", { value: name });
+  return f;
+}
+
 globalThis.__kuiHostFlush = function flush() {
   const sets = [...pending];
   pending.clear();
