@@ -1382,6 +1382,96 @@ static void test_pixel_root(void)
     TEST_ASSERT_EQUAL_FLOAT(1.0f, k);
 }
 
+// a scale root: designed at 1920 x 1080, laid out over its scale (the
+// whole area: no bars), drawn at it, input mapped back; by width (the
+// default), height, between (log2), expand and shrink; from the root's
+// scale-root too, a pixel root first
+static void test_scale_root(void)
+{
+    kui_deinit(ui);
+    kui_options options = { .scale_width = 1920.0f, .scale_height = 1080.0f };
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_init(&ui, &options));
+    kui_add_rules(ui, "button { position: absolute; left: 100px; top: 100px; width: 200px; height: 100px; }");
+    const kui_el button = add(kui_root(ui), "button", NULL);
+    clicks c = {0};
+    kui_listen(ui, button, on_event, &c);
+    // 960 x 1080: by its width, 0.5; laid out at 1920 x 2160
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.0f, 960.0f, 1080.0f));
+    float x, y, k;
+    kui_view(ui, &x, &y, &k);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, k);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, x);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, y);
+    TEST_ASSERT_EQUAL_FLOAT(1920.0f, kui_bounds(ui, kui_root(ui)).max.x);
+    TEST_ASSERT_EQUAL_FLOAT(2160.0f, kui_bounds(ui, kui_root(ui)).max.y);
+    TEST_ASSERT_FALSE(style_of(button)->pixelated);
+    // a click where it's drawn (its middle, 200 150, at 0.5): on it
+    layz_input in = { .mouse = { 100.0f, 75.0f } };
+    for (int i = 0; i < 3; i++)
+    {
+        in.buttons = i == 1 ? layz_button_left : 0u;
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in, 0.0f, 960.0f, 1080.0f));
+    }
+    TEST_ASSERT_EQUAL_INT(1, c.clicks);
+    // where it'd be unscaled (250 150): not on it
+    in.mouse = (layz_point){ 250.0f, 150.0f };
+    for (int i = 0; i < 3; i++)
+    {
+        in.buttons = i == 1 ? layz_button_left : 0u;
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in, 0.0f, 960.0f, 1080.0f));
+    }
+    TEST_ASSERT_EQUAL_INT(1, c.clicks);
+    // by height, between, expand, shrink
+    const struct { float match; kvg_u32 mode; float w, h, k; } cases[] = {
+        { 1.0f, kui_scale_match, 960.0f, 1080.0f, 1.0f },
+        { 0.5f, kui_scale_match, 3840.0f, 540.0f, 1.0f },
+        { 0.5f, kui_scale_match, 3840.0f, 2160.0f, 2.0f },
+        { 0.25f, kui_scale_match, 3840.0f, 135.0f, 1.0f },
+        { 0.0f, kui_scale_expand, 960.0f, 1080.0f, 0.5f },
+        { 0.0f, kui_scale_shrink, 960.0f, 1080.0f, 1.0f },
+        { 0.0f, kui_scale_expand, 3840.0f, 1080.0f, 1.0f },
+        { 0.0f, kui_scale_shrink, 3840.0f, 1080.0f, 2.0f },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        kui_deinit(ui);
+        options.scale_match = cases[i].match, options.scale_mode = cases[i].mode;
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_init(&ui, &options));
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.0f, cases[i].w, cases[i].h));
+        kui_view(ui, NULL, NULL, &k);
+        TEST_ASSERT_FLOAT_WITHIN(1e-4f, cases[i].k, k);
+        TEST_ASSERT_FLOAT_WITHIN(1e-2f, cases[i].w / cases[i].k, kui_bounds(ui, kui_root(ui)).max.x);
+    }
+    // the root's scale-root, its mode by keyword
+    kui_deinit(ui);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_init(&ui, NULL));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, kui_root(ui), "scale-root: 1000px 500px expand"));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.0f, 3000.0f, 1000.0f));
+    kui_view(ui, NULL, NULL, &k);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, k);
+    TEST_ASSERT_EQUAL_FLOAT(1500.0f, kui_bounds(ui, kui_root(ui)).max.x);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, kui_root(ui), "-kui-scale-root: 1000px 500px 1"));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.0f, 3000.0f, 1000.0f));
+    kui_view(ui, NULL, NULL, &k);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, k);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, kui_root(ui), "scale-root: 1000px 500px"));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.0f, 3000.0f, 1000.0f));
+    kui_view(ui, NULL, NULL, &k);
+    TEST_ASSERT_EQUAL_FLOAT(3.0f, k);
+    // (unreadable: none)
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, kui_root(ui), "scale-root: 1000px wide"));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.0f, 3000.0f, 1000.0f));
+    kui_view(ui, NULL, NULL, &k);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, k);
+    TEST_ASSERT_EQUAL_FLOAT(3000.0f, kui_bounds(ui, kui_root(ui)).max.x);
+    // a pixel root first
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, kui_root(ui), "scale-root: 1000px 500px; pixel-root: 320px 200px"));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.0f, 3000.0f, 1000.0f));
+    kui_view(ui, &x, &y, &k);
+    TEST_ASSERT_EQUAL_FLOAT(5.0f, k);
+    TEST_ASSERT_EQUAL_FLOAT(320.0f, kui_bounds(ui, kui_root(ui)).max.x);
+}
+
 // @sprites: UI.png's pieces named in CSS (rects, CSS-order insets, a fill,
 // a pivot, an animation), loaded and registered; refusals told
 static void test_sprite_sheets(void)
@@ -3068,6 +3158,7 @@ int main(void)
     RUN_TEST(test_pixel_fonts);
     RUN_TEST(test_sprites);
     RUN_TEST(test_pixel_root);
+    RUN_TEST(test_scale_root);
     RUN_TEST(test_sprite_sheets);
     return UNITY_END();
 }

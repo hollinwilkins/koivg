@@ -2,11 +2,15 @@
 // RectTransform): each panel pinned to a point of the screen (its pivot at
 // its anchor, moved by its offset) or stretched between two (plus its
 // offsets), so it keeps its place as the window resizes. Inside them flex
-// rows and columns, and a grid: modes nest. Click a hotbar slot to pick it;
-// I or the bag opens the inventory, stretched over the middle.
+// rows and columns, and a grid: modes nest. Designed at 1280x720 (its
+// scale-root: its scale between its width's and its height's, as Unity's
+// CanvasScaler), so it's the same HUD at any window size, scaled. Click a
+// hotbar slot to pick it; I or the bag opens the inventory, stretched over
+// the middle.
 import { mount, addRules, useState } from "kui";
 
 addRules(`
+:root { scale-root: 1280px 720px 0.5; }
 .hud { display: anchor; width: grow; height: grow; background: #1b2433; color: #e8edf5; font-family: "Open Sans"; }
 .panel { background: rgba(10, 14, 22, 0.78); border-radius: 8px; padding: 10px; }
 .status { offset-min: 16px 16px; flex-direction: column; gap: 6px; width: 200px; }

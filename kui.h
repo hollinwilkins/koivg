@@ -99,6 +99,10 @@ STYLES
         kui's own properties (-kui-...) are also written without -kui-:
             anchor-min, pivot, pixel-root and the rest; and @font-face's
             glyph-grid and the rest
+        -kui-pixel-root: <w>px <h>px (the root's: kui_options.base_width
+            and base_height's, a pixel root), -kui-scale-root: <w>px <h>px
+            [<match> | expand | shrink] (the root's: kui_options'
+            scale_width, scale_height, scale_match and scale_mode)
         display: flex | grid | -kui-anchor (or anchor) | none (-kui-anchor: each child
             by its rect, as Unity UGUI's RectTransform: -kui-anchor-min and
             -kui-anchor-max (fractions or percents of its content box: 0 0
@@ -254,8 +258,27 @@ typedef struct kui_options
     // holds, centred (the rest the host's), input mapped back;
     // image-rendering: pixelated throughout (kui_view: where it's drawn)
     float base_width, base_height;
+    // a scale root (0: none; a pixel root comes first): designed at
+    // scale_width by scale_height (CSS pixels), the whole area laid out at
+    // its own size over a scale, drawn at it, input mapped back (kui_view):
+    // kui_scale_match (the default) its width's ratio to scale_width, its
+    // height's to scale_height, or between, by scale_match (0 width, 1
+    // height; blended in log2, as Unity's CanvasScaler does);
+    // kui_scale_expand the smaller ratio (all the design seen, more room
+    // along the other side), kui_scale_shrink the larger (the design
+    // filling the area, cut along the other)
+    float scale_width, scale_height, scale_match;
+    kvg_u32 scale_mode;
     kvg_bool is_initialized;
 } kui_options;
+
+// kui_options.scale_mode (and -kui-scale-root's)
+typedef enum kui_scale_mode_enum
+{
+    kui_scale_match = 0,
+    kui_scale_expand = 1,
+    kui_scale_shrink = 2,
+} kui_scale_mode_enum;
 
 // kui_options.colors:
 // - linear (the default): koivg works in linear light, as it's made to
@@ -320,7 +343,7 @@ typedef enum kui_prop_enum
     kui_prop_grid_template_areas, kui_prop_grid_area,
     kui_prop_user_select, kui_prop_cursor,
     kui_prop_image_rendering, kui_prop_pixel_unit,
-    kui_prop_background_image, kui_prop_background_repeat, kui_prop_border_image, kui_prop_pixel_root,
+    kui_prop_background_image, kui_prop_background_repeat, kui_prop_border_image, kui_prop_pixel_root, kui_prop_scale_root,
     kui_prop_anchor_min, kui_prop_anchor_max, kui_prop_pivot, kui_prop_offset_min, kui_prop_offset_max,
     kui_prop_transform, kui_prop_transform_origin, kui_prop_perspective, kui_prop_perspective_origin, kui_prop_backface_visibility,
     kui_prop_count,
@@ -789,8 +812,12 @@ typedef struct kui__style
     const char * background_image;
     const char * border_image;
     kvg_bool background_repeat;
-    // -kui-pixel-root (the root's): its base size (0: none)
+    // -kui-pixel-root (the root's): its base size (0: none);
+    // -kui-scale-root (the root's): its design size (0: none), match and
+    // mode
     float pixel_root[2];
+    float scale_root[3];
+    kvg_u32 scale_mode;
     kvg_bool hidden;
     kvg_bool scrolls;
     int order;
@@ -1162,7 +1189,10 @@ struct kui
     kvg_u32 tag_sprite, tag_meter;
     // a pixel root's place in the area: its offset and whole-number scale,
     // and its base size (0: none)
+    // where it's drawn (kui_view): its offset and scale; a pixel root's base
+    // size (view_w: clipped to it), or a scale root's (view_scaled)
     float view_x, view_y, view_scale, view_w, view_h;
+    kvg_bool view_scaled;
 };
 
 static int kui__strncmp(const char * a, const char * b, kvg_size n)
@@ -1592,6 +1622,7 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
 // -kui- prefix or without it: name without it made the prefixed one's
 static const char * const kui__own_names[] = {
     "-kui-anchor-min", "-kui-anchor-max", "-kui-pivot", "-kui-offset-min", "-kui-offset-max", "-kui-pixel-root", "-kui-pixel-unit",
+    "-kui-scale-root",
     "-kui-glyph-grid", "-kui-glyph-origin", "-kui-glyph-baseline", "-kui-glyph-columns", "-kui-glyph-codes", "-kui-glyph-spacing",
 };
 
@@ -1779,10 +1810,12 @@ static kvg_bool kui__parse_decl(kui * const ui, const char * name, kvg_size name
         if (vn > 0u) add[add_n++] = (kui_decl){ prop, KUI_STRING(kui__atom_string(ui, kui__atom_n(ui, v, vn, kvg_true))) };
     }
     else if (kui__word_is(name, name_n, "background-image") || kui__word_is(name, name_n, "border-image") ||
-        kui__word_is(name, name_n, "-kui-pixel-root"))
+        kui__word_is(name, name_n, "-kui-pixel-root") || kui__word_is(name, name_n, "-kui-scale-root"))
     {
-        // (sprite(set, name) and its keywords, or a base size: read as it's styled)
-        const kui_prop prop = name_n == 16u ? kui_prop_background_image : name_n == 15u ? kui_prop_pixel_root : kui_prop_border_image;
+        // (sprite(set, name) and its keywords, or a base or a design size:
+        // read as it's styled)
+        const kui_prop prop = name_n == 16u ? kui_prop_background_image : kui__word_is(name, name_n, "-kui-pixel-root") ? kui_prop_pixel_root :
+            kui__word_is(name, name_n, "-kui-scale-root") ? kui_prop_scale_root : kui_prop_border_image;
         const char * v = value;
         kvg_size vn = value_n;
         while (vn > 0u && kui__space(*v)) v++, vn--;
@@ -3994,6 +4027,36 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
             if (any) s->pixel_root[k++] = n;
         }
         if (k < 2) s->pixel_root[0] = s->pixel_root[1] = 0.0f;
+    }
+    s->scale_root[0] = s->scale_root[1] = s->scale_root[2] = 0.0f;
+    s->scale_mode = kui_scale_match;
+    if (v[kui_prop_scale_root].unit == kui_unit_string)
+    {
+        // ("1920px 1080px", then a match (0 to 1), expand or shrink)
+        const char * c = v[kui_prop_scale_root].string;
+        const char * const end = c + KVG_STRLEN(c);
+        int k = 0;
+        kvg_bool good = kvg_true;
+        while (good)
+        {
+            while (c < end && kui__space(*c)) c++;
+            if (c >= end) break;
+            const char * word = c;
+            while (c < end && !kui__space(*c)) c++;
+            const kvg_size n = (kvg_size)(c - word);
+            if (k == 2 && kui__word_is(word, n, "expand")) s->scale_mode = kui_scale_expand, k++;
+            else if (k == 2 && kui__word_is(word, n, "shrink")) s->scale_mode = kui_scale_shrink, k++;
+            else if (k < 3)
+            {
+                const char * after;
+                const float f = kui__number(word, c, &after);
+                if (after == NULL || (after != c && !(k < 2 && c - after == 2 && after[0] == 'p' && after[1] == 'x'))) good = kvg_false;
+                else s->scale_root[k] = k == 2 ? (f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f) : f, k++;
+            }
+            else good = kvg_false;
+        }
+        if (!good || k < 2 || !(s->scale_root[0] > 0.0f && s->scale_root[1] > 0.0f))
+            s->scale_root[0] = s->scale_root[1] = s->scale_root[2] = 0.0f, s->scale_mode = kui_scale_match;
     }
     const kui_value * const ir = &v[kui_prop_image_rendering];
     s->pixelated = ir->unit == kui_unit_keyword ? (ir->keyword == kui_keyword_pixelated || ir->keyword == kui_keyword_crisp_edges) :
@@ -7985,15 +8048,44 @@ static void kui__place_drawn(kui * const ui)
     }
 }
 
+// a scale root's scale: by its mode, for an area of width by height
+static float kui__scale_of(const float width, const float height, const float sw, const float sh, const float match, const kvg_u32 mode)
+{
+    const float rx = width / sw, ry = height / sh;
+    if (mode == kui_scale_expand) return rx < ry ? rx : ry;
+    if (mode == kui_scale_shrink) return rx > ry ? rx : ry;
+    // (log2-blended, 2^lerp(log2 rx, log2 ry): halfway between twice and
+    // half is 1)
+    if (match <= 0.0f) return rx;
+    if (match >= 1.0f) return ry;
+    return KVG_POWF(rx, 1.0f - match) * KVG_POWF(ry, match);
+}
+
 // a pixel root's place (kui_options', else its root's -kui-pixel-root):
-// its whole-number scale, its offset centring it, the size it's laid out at
+// its whole-number scale, its offset centring it, the size it's laid out
+// at; else a scale root's (kui_options', else its root's
+// -kui-scale-root): the area laid out at its size over its scale
 static void kui__view(kui * const ui, const float width, const float height, float * const lw, float * const lh)
 {
     float bw = ui->options.base_width, bh = ui->options.base_height;
     if (!(bw > 0.0f && bh > 0.0f) && ui->root != NULL) bw = ui->root->style.pixel_root[0], bh = ui->root->style.pixel_root[1];
     ui->view_x = ui->view_y = 0.0f, ui->view_scale = 1.0f, ui->view_w = 0.0f, ui->view_h = 0.0f;
+    ui->view_scaled = kvg_false;
     *lw = width, *lh = height;
-    if (!(bw > 0.0f && bh > 0.0f)) return;
+    if (!(bw > 0.0f && bh > 0.0f))
+    {
+        const kui_options * const o = &ui->options;
+        const kui__style * const rs = ui->root != NULL ? &ui->root->style : NULL;
+        const kvg_bool own = o->scale_width > 0.0f && o->scale_height > 0.0f;
+        if (!own && (rs == NULL || !(rs->scale_root[0] > 0.0f && rs->scale_root[1] > 0.0f))) return;
+        if (!(width > 0.0f && height > 0.0f)) return;
+        const float k = own ? kui__scale_of(width, height, o->scale_width, o->scale_height, o->scale_match, o->scale_mode) :
+            kui__scale_of(width, height, rs->scale_root[0], rs->scale_root[1], rs->scale_root[2], rs->scale_mode);
+        if (!(k > 0.0f)) return;
+        ui->view_scale = k, ui->view_scaled = kvg_true;
+        *lw = width / k, *lh = height / k;
+        return;
+    }
     float k = (float)(kvg_u32)(width / bw < height / bh ? width / bw : height / bh);
     if (k < 1.0f) k = 1.0f;
     ui->view_scale = k;
@@ -8016,7 +8108,7 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
     layz_input mapped;
     const layz_input * in = input;
     kui__view(ui, width, height, &lw, &lh);
-    if (input != NULL && ui->view_w > 0.0f)
+    if (input != NULL && (ui->view_w > 0.0f || ui->view_scaled))
     {
         const float k = ui->view_scale;
         mapped = *input;
@@ -8791,7 +8883,8 @@ KUI_EXPORT kui_result kui_draw(kui * const ui)
     if (ui == NULL) return kui_error;
     kui__mark_selection(ui);
     kvg_push_scope();
-    // (a pixel root: at its place and scale, inside its base size)
+    // (a pixel root: at its place and scale, inside its base size; a scale
+    // root: at its scale)
     const kvg_bool pixel_root = ui->view_w > 0.0f && ui->view_h > 0.0f;
     if (pixel_root)
     {
@@ -8799,6 +8892,7 @@ KUI_EXPORT kui_result kui_draw(kui * const ui)
         kvg_scale(ui->view_scale, ui->view_scale);
         kvg_clip_rect(0.0f, 0.0f, ui->view_w, ui->view_h);
     }
+    else if (ui->view_scaled) kvg_scale(ui->view_scale, ui->view_scale);
     // (the transform it began under, and the pixel root's: transformed
     // elements' worlds after it)
     kvg_transform base;
