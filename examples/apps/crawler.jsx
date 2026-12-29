@@ -1,8 +1,11 @@
 // A dungeon crawler's screen at 320x200 (a pixel root: drawn at the largest
 // whole-number scale the window holds), from UI.png's pieces in kui alone:
 // the stone bottom bar, a nine-sliced log window, slots, a turning ring,
-// bars bound to state, and arrow buttons that press, laid out by flexbox
-// (the slots and the arrows in grids, no positions). UI.png is a sheet's
+// bars bound to state, and arrow buttons that press, laid out by anchors
+// (display: -kui-anchor, Unity UGUI's RectTransform: each panel pinned to
+// a corner or an edge of the screen or its parent, the bottom bar stretched
+// across it; the slots and the arrows in grids, the log's lines a column).
+// UI.png is a sheet's
 // pieces, named in UI.json (an Aseprite export: its frames, the ring's
 // "turn" tag, the window's nine-slice); @sprites loads them, @font-face
 // makes its glyph sheet a font.
@@ -23,24 +26,26 @@ addRules(`
   aseprite: url(${UI_SHEET});
 }
 :root { -kui-pixel-root: 320px 200px; background: #000000; color: #c8c8c8; font-family: "MxPlus IBM BIOS"; font-size: 8px; }
-.screen { width: 320px; height: 200px; flex-direction: column; }
-.top { height: 128px; flex-direction: row; padding: 2px 0px 0px 2px; gap: 4px; }
-.log { width: 206px; height: 124px; border-image: sprite(ui, window) fill; flex-direction: column; padding: 4px 8px 6px 7px; }
-.title { height: 22px; font-family: "UI Sheet"; font-size: 13px; }
-.lines { flex-direction: column; padding-left: 1px; }
+.screen { display: -kui-anchor; width: 320px; height: 200px; }
+.log { display: -kui-anchor; -kui-offset-min: 2px 2px; width: 206px; height: 124px; border-image: sprite(ui, window) fill; }
+.title { -kui-offset-min: 7px 4px; font-family: "UI Sheet"; font-size: 13px; }
+.lines { -kui-anchor-max: 1 0; -kui-offset-min: 8px 26px; -kui-offset-max: -8px 26px; flex-direction: column; }
 .line { font-family: "UI Sheet"; font-size: 13px; }
 .line.new { font-family: "MxPlus IBM BIOS"; font-size: 8px; color: #ffd36b; }
-.side { width: 104px; flex-direction: column; padding-top: 4px; }
+.side { display: -kui-anchor; -kui-anchor-min: 1 0; -kui-anchor-max: 1 0; -kui-pivot: 1 0; -kui-offset-min: -4px 6px;
+  width: 104px; height: 120px; }
 .bag { display: grid; grid-template-columns: repeat(4, 22px); grid-auto-rows: 20px; gap: 2px; }
 .cell { background-image: sprite(ui, slot); background-repeat: no-repeat; justify-content: center; align-items: center; }
 .cell:hover { background: #3a3530; }
-.caption { padding: 26px 0px 0px 2px; font-family: "UI Sheet"; font-size: 13px; }
-.bottom { width: 320px; height: 72px; flex-direction: row; padding: 27px 0px 0px 187px; background-image: sprite(ui, bottom); background-repeat: no-repeat; }
-.stats { width: 64px; flex-direction: column; }
-.name { height: 21px; font-family: "UI Sheet"; font-size: 13px; }
-.bars { flex-direction: column; padding-left: 32px; gap: 12px; }
+.caption { -kui-offset-min: 2px 90px; font-family: "UI Sheet"; font-size: 13px; }
+.bottom { display: -kui-anchor; -kui-anchor-min: 0 1; -kui-anchor-max: 1 1; -kui-pivot: 0 1; height: 72px;
+  background-image: sprite(ui, bottom); background-repeat: no-repeat; }
+.name { -kui-offset-min: 187px 27px; font-family: "UI Sheet"; font-size: 13px; }
 .bar { width: 25px; height: 4px; }
-.pads { display: grid; grid-template-columns: repeat(3, 22px); grid-template-rows: repeat(2, 20px); padding-top: 3px; }
+.health { -kui-offset-min: 219px 48px; }
+.resolve { -kui-offset-min: 219px 64px; }
+.pads { display: grid; -kui-anchor-min: 1 0; -kui-anchor-max: 1 0; -kui-pivot: 1 0; -kui-offset-min: -3px 30px;
+  grid-template-columns: repeat(3, 22px); grid-template-rows: repeat(2, 20px); }
 .pad { padding: 0px; background: transparent; border-radius: 0px; }
 .pad:hover { background: transparent; }
 .pad:focus { border-width: 0px; }
@@ -75,32 +80,26 @@ function Crawler() {
   };
   return (
     <box class="screen">
-      <box class="top">
-        <box class="log">
-          <text class="title">DUNGEON LOG</text>
-          <box class="lines">
-            {log.map((line, i) => <text key={i} class={i === log.length - 1 ? "line new" : "line"}>{line}</text>)}
-          </box>
-        </box>
-        <box class="side">
-          <box class="bag">
-            {ITEMS.map((item, i) => (
-              <box key={i} class="cell" onClick={() => use(item)}>
-                {item === "turn" ? <sprite set="ui" animation="turn" playing={true} /> : <sprite set="ui" name={item} />}
-              </box>
-            ))}
-          </box>
-          <text class="caption">{"Steps: " + steps}</text>
+      <box class="log">
+        <text class="title">DUNGEON LOG</text>
+        <box class="lines">
+          {log.map((line, i) => <text key={i} class={i === log.length - 1 ? "line new" : "line"}>{line}</text>)}
         </box>
       </box>
-      <box class="bottom">
-        <box class="stats">
-          <text class="name">DUNCAN</text>
-          <box class="bars">
-            <bar class="bar" track="sprite(ui, track)" fill="sprite(ui, health)" value={health} />
-            <bar class="bar" track="sprite(ui, track)" fill="sprite(ui, resolve)" value={resolve} />
-          </box>
+      <box class="side">
+        <box class="bag">
+          {ITEMS.map((item, i) => (
+            <box key={i} class="cell" onClick={() => use(item)}>
+              {item === "turn" ? <sprite set="ui" animation="turn" playing={true} /> : <sprite set="ui" name={item} />}
+            </box>
+          ))}
         </box>
+        <text class="caption">{"Steps: " + steps}</text>
+      </box>
+      <box class="bottom">
+        <text class="name">DUNCAN</text>
+        <bar class="bar health" track="sprite(ui, track)" fill="sprite(ui, health)" value={health} />
+        <bar class="bar resolve" track="sprite(ui, track)" fill="sprite(ui, resolve)" value={resolve} />
         <box class="pads">
           <Pad cls="left" onClick={() => turn(-1)} />
           <Pad cls="up" onClick={() => step(1)} />
