@@ -998,6 +998,83 @@ static void test_pressed_shortcuts(void)
     TEST_ASSERT_EQUAL_STRING("undo,undo,redo,esc", text_of("r"));
 }
 
+// a drag with nothing picked: the nearest box at or above where it began
+// (a panel's, begun on its text or a use in it), or what's placed by
+// anchors itself (a button), never the component's root
+static void test_layout_drag_nearest_box(void)
+{
+    char dir[] = "/tmp/kuilayout-box-XXXXXX";
+    TEST_ASSERT_NOT_NULL(mkdtemp(dir));
+    char file[256], app[4096];
+    snprintf(file, sizeof(file), "%s/hud.kui.jsx", dir);
+    write_text(file,
+        "import { layout } from \"kui/layout\";\n"
+        "\n"
+        "export const Chip = layout({\n"
+        "  render: () => (\n"
+        "    <box style={{ width: 20, height: 20 }} onClick=\"press\">\n"
+        "      <text>x</text>\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n"
+        "\n"
+        "export const Hud = layout({\n"
+        "  css: `.hud { display: anchor; width: 400px; height: 300px; } .p { offset-min: 10px 10px; width: 100px; height: 80px; gap: 4px; }"
+        " .b { offset-min: 300px 200px; width: 60px; height: 30px; }`,\n"
+        "  render: () => (\n"
+        "    <box class=\"hud\">\n"
+        "      <box class=\"p\" id=\"p\">\n"
+        "        <text style={{ width: 40, height: 20 }}>Hi</text>\n"
+        "        <Chip each={[1, 2]} />\n"
+        "      </box>\n"
+        "      <button class=\"b\">Go</button>\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n");
+    snprintf(app, sizeof(app),
+        "import { mount } from 'kui';\n"
+        "import * as N from 'kui:native';\n"
+        "const doc = N.editOpen('%s');\n"
+        "globalThis.log = [];\n"
+        "function App() {\n"
+        "  N.preview(0, doc, 'Hud', 0);\n"
+        "  const drag = N.previewDrag(0);\n"
+        "  const kids = N.editTree(doc, 'Hud').children;\n"
+        "  const name = (id) => id === kids[0].id ? 'p' : id === kids[1].id ? 'b' : String(id);\n"
+        "  if (drag && drag.phase === 'start') log.push(drag.handle + ':' + name(drag.node));\n"
+        "  return <box><canvas id='pv' paint='kuilayout-preview' data='0' draggable style={{ width: 400, height: 300 }} /><text id='r'>{log.join(',')}</text></box>;\n"
+        "}\n"
+        "mount(<App />);\n", file);
+    load(app);
+    frame(NULL);
+    kuijs__preview * const p = &js->previews[0];
+    p->el = kui_find(ui, "pv");
+    p->w = 400.0f, p->h = 300.0f;
+    frame(NULL);
+    frame(NULL);
+    float bx, by, bw, bh;
+    kui_paint_box(ui, p->el, &bx, &by, &bw, &bh);
+    // (on the text, on the chip (a use), on the button)
+    const float at[][2] = { { 20.0f, 20.0f }, { 60.0f, 20.0f }, { 320.0f, 210.0f } };
+    for (int k = 0; k < 3; k++)
+    {
+        layz_input in = { .mouse = { bx + at[k][0], by + at[k][1] } };
+        frame(&in);
+        in.buttons = layz_button_left;
+        frame(&in);
+        for (int i = 1; i <= 4; i++)
+        {
+            in.mouse.x += 5.0f;
+            frame(&in);
+        }
+        in.buttons = 0;
+        for (int i = 0; i < 3; i++) frame(&in);
+    }
+    TEST_ASSERT_EQUAL_STRING("anchor:p,anchor:p,anchor:b", text_of("r"));
+    unlink(file);
+    rmdir(dir);
+}
+
 // a component's use in a preview: its root's element its use's (picked and
 // boxed as one, its insides its use's)
 static void test_layout_preview_use(void)
@@ -1563,6 +1640,7 @@ int main(void)
     RUN_TEST(test_layout_editing);
     RUN_TEST(test_pressed_shortcuts);
     RUN_TEST(test_layout_preview_use);
+    RUN_TEST(test_layout_drag_nearest_box);
     RUN_TEST(test_layout_dragging);
     RUN_TEST(test_layout_anchor_drag);
     RUN_TEST(test_textarea);

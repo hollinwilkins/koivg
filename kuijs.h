@@ -3721,7 +3721,7 @@ static kui_el kuijs__preview_selected(const kuijs__preview * const p)
 }
 
 // (what a drag began on, from where it was pressed: see handle)
-static void kuijs__preview_classify(kuijs__preview * const p, const float k)
+static void kuijs__preview_classify(kuijs__preview * const p, const kuilayout_doc * const doc, const float k)
 {
     p->handle[0] = '\0';
     p->grabbed = 0u;
@@ -3775,15 +3775,29 @@ static void kuijs__preview_classify(kuijs__preview * const p, const float k)
         }
     }
 other:
-    // (what moves, in an anchor parent: moved by its offsets)
-    for (kui_el el = p->grabbed != 0u ? p->grabbed : kui_hit(p->ui, x, y); el != 0u; el = kui_parent(p->ui, el))
+    // (what moves: the selection, begun inside it; else the nearest box at
+    // or above where it began, or what's placed by anchors (a button in an
+    // anchor parent), not the component's root; else what's under it. In
+    // an anchor parent, moved by its offsets)
     {
-        int built = 0;
-        for (size_t i = 0; i < p->built_n && !built; i++) built = p->built[i].el == el;
-        if (!built) continue;
-        if (kui_anchored(p->ui, el, NULL)) snprintf(p->handle, sizeof(p->handle), "anchor");
-        p->grabbed = el;
-        return;
+        kui_el first = 0u;
+        for (kui_el el = p->grabbed != 0u ? p->grabbed : kui_hit(p->ui, x, y); el != 0u; el = kui_parent(p->ui, el))
+        {
+            unsigned node = 0u;
+            for (size_t i = 0; i < p->built_n && node == 0u; i++) if (p->built[i].el == el) node = p->built[i].node;
+            if (node == 0u) continue;
+            if (first == 0u) first = el;
+            const kuilayout_node * const n = doc != NULL ? kuilayout_node_of(doc, node) : NULL;
+            const int anchored = kui_anchored(p->ui, el, NULL);
+            if (p->grabbed == 0u && node != p->root && !anchored && (n == NULL || strcmp(n->tag, "box") != 0)) continue;
+            if (p->grabbed == 0u && node == p->root) break;
+            if (anchored) snprintf(p->handle, sizeof(p->handle), "anchor");
+            p->grabbed = el;
+            return;
+        }
+        // (no box above it but the root: what's under it)
+        if (first != 0u && kui_anchored(p->ui, first, NULL)) snprintf(p->handle, sizeof(p->handle), "anchor");
+        p->grabbed = first;
     }
 }
 
@@ -3902,7 +3916,7 @@ static JSValue kuijs__n_preview_drag(JSContext * ctx, JSValueConst self, int arg
         kui_view(p->ui, &vx, &vy, &k);
         p->dragging = 1;
         p->drag_x = p->last_x, p->drag_y = p->last_y;
-        kuijs__preview_classify(p, k);
+        kuijs__preview_classify(p, p->doc >= 0 && (size_t)p->doc < js->layouts_n ? js->layouts[p->doc].doc : NULL, k);
         phase = "start";
     }
     // (going on while it's held: a pause isn't its end)
