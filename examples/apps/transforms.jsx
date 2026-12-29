@@ -4,8 +4,11 @@
 // transform-origin. Click the card to turn it over: its faces are anchored
 // over each other, the back turned half round about its center (an
 // anchored child's origin is its pivot, its top left, unless it's set),
-// both backface-visibility: hidden, so the face toward you shows. Clicks
-// land where things are drawn.
+// both backface-visibility: hidden, so the face toward you shows; it turns
+// over by a transition (transform's: function by function where the lists
+// match, as here, else by their matrices' parts). Hover the moving tiles:
+// a whole turn, a lift by half their own height (a percent of their box),
+// a swing about a point 10px in. Clicks land where things are drawn.
 import { mount, addRules, useState } from "kui";
 
 addRules(`
@@ -16,11 +19,16 @@ addRules(`
 .tile { width: 90px; height: 60px; border-radius: 8px; background: #3f7be0; color: #ffffff; justify-content: center; align-items: center; }
 .tile:hover { background: #2f63c0; }
 .stage { gap: 28px; padding: 10px; perspective: 600px; }
-.card { display: anchor; width: 160px; height: 100px; }
+.card { display: anchor; width: 160px; height: 100px; transform-origin: center; transition: transform 0.6s ease-in-out; }
 .face { anchor-max: 1 1; border-radius: 10px; justify-content: center; align-items: center; backface-visibility: hidden; }
 .front { background: #2b3a55; color: #ffffff; }
 .back { background: #e0b84a; color: #1a1f29; transform: rotateY(180deg); transform-origin: center; }
-.turned { transform: rotateY(180deg); transform-origin: center; }
+.turned { transform: rotateY(180deg); }
+.move { transition: transform 0.5s ease-in-out; }
+.spin:hover { transform: rotate(360deg); }
+.lift:hover { transform: translateY(-50%) scale(1.05); }
+.swing { transform-origin: 10px 10px; }
+.swing:hover { transform: rotate(-25deg); }
 `);
 
 function Tile({ label, transform, origin }) {
@@ -51,6 +59,12 @@ function App() {
         <Tile label="rotate3d" transform="rotate3d(1, 1, 0, 40deg)" />
         <Tile label="closer" transform="translateZ(80px)" />
         <Tile label="hinge" transform="rotateY(-60deg)" origin="left" />
+      </box>
+      <box class="row">
+        <text class="label">Moving</text>
+        <box class="tile move spin"><text style={{ fontSize: 12 }}>spin</text></box>
+        <box class="tile move lift"><text style={{ fontSize: 12 }}>lift</text></box>
+        <box class="tile move swing"><text style={{ fontSize: 12 }}>swing</text></box>
       </box>
       <box class="row stage">
         <text class="label">Turn over</text>

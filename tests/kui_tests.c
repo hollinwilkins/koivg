@@ -1937,6 +1937,121 @@ static void test_transforms(void)
     stop_shaping(api);
 }
 
+// (updates for seconds of kui's clock, a 60th each)
+static void run_for(const float seconds)
+{
+    for (int i = 0; i < (int)(seconds * 60.0f + 0.5f); i++) update(NULL);
+}
+
+// transform transitions: function by function (rotate to rotate(90deg)
+// halfway, and a whole turn: half a turn halfway, not none), by their
+// matrices' parts (scale(2) to rotate(90deg): 1.5 and 45 degrees), cut
+// short (from where it's shown); a matrix's parts and back; a translate's
+// percents and an origin's pixels in its box (again as it changes); a
+// mirror's not seen from behind
+static void test_transform_transitions(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".t { width: 40px; height: 20px; transition: transform 1s linear; }"
+        ".quarter { transform: rotate(90deg); } .turn { transform: rotate(360deg); } .none { transform: rotate(0deg); }"
+        ".big { transform: scale(2); } .moved { transform: translateX(100px); }"
+        ".pct { transform: translate(50%, -100%); transform-origin: 10px 5px; }"
+        ".mirror { transform: scaleX(-1); backface-visibility: hidden; }"));
+    const kui_el a = add(kui_root(ui), "box", "t");
+    const layz_node * const n = &kui__get(ui, a)->node;
+    update(NULL);
+    TEST_ASSERT_FALSE(n->transformed);
+    kui_set_attr(ui, a, "class", "t quarter");
+    run_for(0.5f);
+    TEST_ASSERT_FLOAT_WITHIN(0.03f, cosf(0.785398f), n->transform[0]);
+    TEST_ASSERT_FLOAT_WITHIN(0.03f, sinf(0.785398f), n->transform[1]);
+    run_for(0.6f);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.0f, n->transform[0]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 1.0f, n->transform[1]);
+    // a whole turn: half a turn halfway
+    kui_set_attr(ui, a, "class", "t none");
+    run_for(1.1f);
+    kui_set_attr(ui, a, "class", "t turn");
+    run_for(0.5f);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, -1.0f, n->transform[0]);
+    run_for(0.6f);
+    // by parts: scale(2) to rotate(90deg), halfway 1.5 at 45 degrees
+    kui_set_attr(ui, a, "class", "t big");
+    run_for(1.1f);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 2.0f, n->transform[0]);
+    kui_set_attr(ui, a, "class", "t quarter");
+    run_for(0.5f);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 1.5f * cosf(0.785398f), n->transform[0]);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 1.5f * sinf(0.785398f), n->transform[1]);
+    // cut short: from where it was
+    float was[16];
+    memcpy(was, n->transform, sizeof(was));
+    kui_set_attr(ui, a, "class", "t moved");
+    update(NULL);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, was[0], n->transform[0]);
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, was[1], n->transform[1]);
+    TEST_ASSERT_FLOAT_WITHIN(2.0f, 0.0f, n->transform[12]);
+    run_for(1.1f);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 1.0f, n->transform[0]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f, 100.0f, n->transform[12]);
+
+    // percents of its box, an origin's pixels: again as it changes
+    kui_set_attr(ui, a, "class", "t pct");
+    kui_set_style(ui, a, "transition: none");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(20.0f, n->transform[12]);
+    TEST_ASSERT_EQUAL_FLOAT(-20.0f, n->transform[13]);
+    TEST_ASSERT_EQUAL_FLOAT(0.25f, n->origin.x);
+    TEST_ASSERT_EQUAL_FLOAT(0.25f, n->origin.y);
+    kui_set_style(ui, a, "transition: none; width: 80px");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(40.0f, n->transform[12]);
+    TEST_ASSERT_EQUAL_FLOAT(0.125f, n->origin.x);
+    // (a mirror isn't seen from behind)
+    kui_set_attr(ui, a, "class", "t mirror");
+    update(NULL);
+    TEST_ASSERT_TRUE(n->transformed);
+    TEST_ASSERT_FALSE(layz_backface(n));
+
+    // a matrix's parts and back (turned in 3D, skewed, scaled, mirrored,
+    // in perspective)
+    const char * const texts[] = { "rotate3d(1, 2, 3, 50deg) translate3d(5px, 6px, 7px)", "skew(20deg, 10deg) scale(1.5, 0.5)",
+        "scaleX(-2) rotate(30deg)", "perspective(400px) rotateY(40deg) translateZ(20px)" };
+    for (int i = 0; i < 4; i++)
+    {
+        kui__tf * tfs = NULL;
+        kvg_u32 tn = 0, cap = 0;
+        TEST_ASSERT_TRUE(kui__transform_list(ui, texts[i], &tfs, &tn, &cap));
+        float m[16], back[16];
+        kui__tfs_matrix(tfs, tn, 40.0f, 20.0f, m);
+        kui__parts parts;
+        TEST_ASSERT_TRUE(kui__decompose(m, &parts));
+        kui__recompose(&parts, back);
+        // (the same up to its scale: homogeneous, normalized to m[15] 1)
+        for (int k = 0; k < 16; k++) TEST_ASSERT_FLOAT_WITHIN(1e-3f, m[k] / m[15], back[k]);
+        kui__free(ui, tfs);
+    }
+}
+
+// a turned text's caret places: through its turn (half round: its left
+// end on the right)
+static void test_transformed_text_hit(void)
+{
+    kvg_api * const api = start_shaping();
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui, ".flip { transform: rotate(180deg); }"));
+    const kui_el t = kui_create(ui, "text");
+    kui_set_text(ui, t, "abcdef");
+    kui_set_attr(ui, t, "class", "flip");
+    kui_append(ui, kui_root(ui), t);
+    update(NULL);
+    kui__element * const e = kui__get(ui, t);
+    const layz_bounds b = e->node.bounds;
+    const float mid = 0.5f * (b.min.y + b.max.y);
+    TEST_ASSERT_EQUAL_UINT32(6u, kui__text_hit(ui, e, b.min.x + 1.0f, mid));
+    TEST_ASSERT_EQUAL_UINT32(0u, kui__text_hit(ui, e, b.max.x - 1.0f, mid));
+    stop_shaping(api);
+}
+
 static kui_el option_of(const kui_el select, const char * const text, const char * const value)
 {
     const kui_el o = add(select, "option", NULL);
@@ -2811,6 +2926,8 @@ int main(void)
     RUN_TEST(test_layout_properties);
     RUN_TEST(test_anchor_layout);
     RUN_TEST(test_transforms);
+    RUN_TEST(test_transform_transitions);
+    RUN_TEST(test_transformed_text_hit);
     RUN_TEST(test_cascade);
     RUN_TEST(test_selectors_and_inheritance);
     RUN_TEST(test_vars_and_c_rules);

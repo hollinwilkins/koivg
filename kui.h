@@ -719,10 +719,29 @@ enum
     // sizes (as CSS: between fixed values, or percents)
     kui__group_width,
     kui__group_height,
+    // transform: its progress from the transform shown to its own (0 to 1)
+    kui__group_transform,
     kui__groups,
     // its laid-out size and place, however they changed (not in all)
     kui__group_layout = kui__groups,
 };
+
+// A transform function as written: its kind, its arguments (lengths in
+// pixels, or (pct's bits) percents of its box's size; angles in radians)
+typedef struct kui__tf
+{
+    kvg_u8 fn, n;
+    kvg_u16 pct;
+    float a[16];
+} kui__tf;
+
+// a transform-origin's or perspective-origin's place: x and y, each a
+// fraction of its size or (px) pixels; set: written
+typedef struct kui__origin
+{
+    float v[2];
+    kvg_bool px[2], set;
+} kui__origin;
 
 typedef struct kui__style
 {
@@ -758,6 +777,10 @@ typedef struct kui__style
     // their grid, images nearest; -kui-pixel-unit, inherited (0: found)
     kvg_bool pixelated;
     float pixel_unit;
+    // transform (its text, an atom's: NULL none), and its transition's
+    // progress (1: shown as it is)
+    const char * transform;
+    float transform_t;
     // background-image and border-image (their text: sprite(set, name) and
     // keywords; NULL none), background-repeat (repeat: true)
     const char * background_image;
@@ -868,6 +891,14 @@ typedef struct kui__element
     layz_bounds drawn, drawn_visible, drawn_clip;
     // (backface-visibility: hidden: not drawn when it's seen from behind)
     kvg_bool backface_hidden;
+    // its transform's functions (from its style's text), those it
+    // transitions from (or, tf_from_set, the matrix it was shown at: a
+    // transition cut short), and its origins as written
+    kui__tf * tfs, * tf_from;
+    kvg_u32 tfs_n, tfs_cap, tf_from_n, tf_from_cap;
+    float tf_from_matrix[16];
+    kvg_bool tf_from_set;
+    kui__origin origin, perspective_origin;
     // an input's or textarea's: its selection (codepoints: anchor to
     // caret), its text scrolled, its placeholder (shaped, or " ": its line's
     // height), its caret's places (each codepoint's, then the end's) and
@@ -2751,6 +2782,7 @@ static float * kui__group(kui__style * const s, const kvg_u32 g, kvg_u32 * const
         case kui__group_shadow: *n = 3u; return s->shadow;
         case kui__group_width: *n = 3u; return s->size[0];
         case kui__group_height: *n = 3u; return s->size[1];
+        case kui__group_transform: *n = 1u; return &s->transform_t;
         default: *n = 1u; return &s->opacity;
     }
 }
@@ -2821,6 +2853,7 @@ static void kui__parse_transition(const char * p, kui__style * const s)
             else if (kui__word_is(t, tn, "width")) groups |= 1u << kui__group_width;
             else if (kui__word_is(t, tn, "height")) groups |= 1u << kui__group_height;
             else if (kui__word_is(t, tn, "layout")) groups |= 1u << kui__group_layout;
+            else if (kui__word_is(t, tn, "transform")) groups |= 1u << kui__group_transform;
         }
         // (a duration alone: everything)
         if (groups == 0u && duration > 0.0f) groups = (1u << kui__groups) - 1u;
@@ -2877,6 +2910,22 @@ static void kui__start_transitions(kui * const ui, kui__element * const e, kui__
         float * const shown = kui__group(&e->shown, g, &n);
         kvg_bool changed = kvg_false;
         for (kvg_u32 i = 0; i < n; i++) changed = changed || was[i] != now[i];
+        // (a transform: its text changed, from 0 (what was shown) to 1)
+        if (g == kui__group_transform)
+        {
+            changed = old->transform != e->style.transform;
+            if (changed && e->style.transition[g] > 0.0f && e->styled)
+            {
+                const float zero = 0.0f, one = 1.0f;
+                kui__start(ui, e, g, &zero, &one, 1u, e->style.transition[g], e->style.ease[g], 0u);
+            }
+            else if (!(e->style.transition[g] > 0.0f) || !e->styled)
+            {
+                if ((e->animating & 1u << g) != 0u) animz_stop(ui->animz, e->anim_id[g]);
+                e->animating &= ~(1u << g);
+            }
+            continue;
+        }
         // (sizes: between values of one kind, fixed or percent, as CSS)
         const kvg_bool size = g == kui__group_width || g == kui__group_height;
         const kvg_u32 kind = size ? e->style.size_kind[g - kui__group_width] : 0u;
@@ -3054,108 +3103,366 @@ static void kui__mat4_identity(float * const m)
     m[0] = m[5] = m[10] = m[15] = 1.0f;
 }
 
-// A transform's functions (CSS's), applied left to right, into m (column by
-// column): translate(x[, y]), translateX/Y/Z, translate3d, scale(x[, y]),
-// scaleX/Y/Z, scale3d, rotate (= rotateZ), rotateX/Y/Z, rotate3d(x, y, z,
-// angle), skew(x[, y]), skewX/Y, matrix(a..f), matrix3d(16),
-// perspective(d). Lengths in pixels (no percents: of its own size, kui's
-// translate's), angles deg, rad, grad or turn. kvg_false: none, or one it
-// can't read
-static kvg_bool kui__transform(const char * s, float * const m)
+// transform functions' kinds
+enum
 {
-    kui__mat4_identity(m);
-    kvg_bool any = kvg_false;
+    kui__tf_translate, kui__tf_translate_x, kui__tf_translate_y, kui__tf_translate_z, kui__tf_translate_3d,
+    kui__tf_scale, kui__tf_scale_x, kui__tf_scale_y, kui__tf_scale_z, kui__tf_scale_3d,
+    kui__tf_rotate, kui__tf_rotate_x, kui__tf_rotate_y, kui__tf_rotate_3d,
+    kui__tf_skew, kui__tf_skew_x, kui__tf_skew_y, kui__tf_matrix, kui__tf_matrix_3d, kui__tf_perspective,
+};
+
+// A transform's functions (CSS's) as written, into out (grown; its count
+// in n): translate(x[, y]), translateX/Y/Z, translate3d, scale(x[, y]),
+// scaleX/Y/Z, scale3d, rotate (rotateZ), rotateX/Y, rotate3d(x, y, z,
+// angle), skew(x[, y]), skewX/Y, matrix(a..f), matrix3d(16),
+// perspective(d); lengths pixels or (translate's x and y) percents of its
+// box, angles deg, rad, grad or turn. kvg_false: none, or one it can't read
+static kvg_bool kui__transform_list(kui * const ui, const char * s, kui__tf ** const out, kvg_u32 * const n, kvg_u32 * const cap)
+{
+    static const struct { const char * name; kvg_u8 fn, lo, hi; } fns[] = {
+        { "translate", kui__tf_translate, 1, 2 }, { "translateX", kui__tf_translate_x, 1, 1 }, { "translateY", kui__tf_translate_y, 1, 1 },
+        { "translateZ", kui__tf_translate_z, 1, 1 }, { "translate3d", kui__tf_translate_3d, 3, 3 },
+        { "scale", kui__tf_scale, 1, 2 }, { "scaleX", kui__tf_scale_x, 1, 1 }, { "scaleY", kui__tf_scale_y, 1, 1 },
+        { "scaleZ", kui__tf_scale_z, 1, 1 }, { "scale3d", kui__tf_scale_3d, 3, 3 },
+        { "rotate", kui__tf_rotate, 1, 1 }, { "rotateZ", kui__tf_rotate, 1, 1 }, { "rotateX", kui__tf_rotate_x, 1, 1 },
+        { "rotateY", kui__tf_rotate_y, 1, 1 }, { "rotate3d", kui__tf_rotate_3d, 4, 4 },
+        { "skew", kui__tf_skew, 1, 2 }, { "skewX", kui__tf_skew_x, 1, 1 }, { "skewY", kui__tf_skew_y, 1, 1 },
+        { "matrix", kui__tf_matrix, 6, 6 }, { "matrix3d", kui__tf_matrix_3d, 16, 16 }, { "perspective", kui__tf_perspective, 1, 1 },
+    };
+    *n = 0;
     for (;;)
     {
         while (*s != '\0' && (kui__space(*s) || *s == ',')) s++;
-        if (*s == '\0') return any;
-        const char * const fn = s;
+        if (*s == '\0') return *n > 0u;
+        const char * const name = s;
         while (*s != '\0' && *s != '(') s++;
         if (*s != '(') return kvg_false;
-        const kvg_size fn_n = (kvg_size)(s - fn);
+        const kvg_size name_n = (kvg_size)(s - name);
         const char * const args = ++s;
         while (*s != '\0' && *s != ')') s++;
         if (*s != ')') return kvg_false;
         const char * const args_end = s++;
-        // its arguments: numbers (lengths, scales) or angles
-        float a[16];
-        int n = 0;
-        for (const char * q = args; q < args_end && n < 16;)
+        kvg_size f = 0;
+        while (f < sizeof(fns) / sizeof(fns[0]) && !kui__word_is(name, name_n, fns[f].name)) f++;
+        if (f == sizeof(fns) / sizeof(fns[0])) return kvg_false;
+        kui__tf tf;
+        KVG_MEMSET(&tf, 0, sizeof(tf));
+        tf.fn = fns[f].fn;
+        for (const char * q = args; q < args_end;)
         {
             while (q < args_end && (kui__space(*q) || *q == ',')) q++;
             if (q >= args_end) break;
-            const char * t = q;
+            if (tf.n >= 16u) return kvg_false;
+            const char * const t = q;
             while (q < args_end && !kui__space(*q) && *q != ',') q++;
             const kvg_size tn = (kvg_size)(q - t);
-            float angle = 0.0f;
             const char * after;
-            a[n] = kui__number(t, t + tn, &after);
+            float v = kui__number(t, t + tn, &after);
             if (after == NULL) return kvg_false;
             const kvg_size rest = (kvg_size)(t + tn - after);
-            if (rest > 0u && !kui__word_is(after, rest, "px"))
+            if (rest == 1u && *after == '%')
             {
-                if (!kui__angle(t, tn, &angle)) return kvg_false;
-                a[n] = angle;
+                // (a translate's x or y: of its box)
+                const kvg_bool lengthy = tf.fn == kui__tf_translate || tf.fn == kui__tf_translate_x || tf.fn == kui__tf_translate_y ||
+                    (tf.fn == kui__tf_translate_3d && tf.n < 2u);
+                if (!lengthy) return kvg_false;
+                tf.pct |= (kvg_u16)(1u << tf.n);
             }
-            n++;
+            else if (rest > 0u && !kui__word_is(after, rest, "px") && !kui__angle(t, tn, &v)) return kvg_false;
+            tf.a[tf.n++] = v;
         }
-        float f[16];
-        kui__mat4_identity(f);
-        #define KUI__FN(name) kui__word_is(fn, fn_n, name)
-        if (KUI__FN("translate") && (n == 1 || n == 2)) f[12] = a[0], f[13] = n == 2 ? a[1] : 0.0f;
-        else if (KUI__FN("translateX") && n == 1) f[12] = a[0];
-        else if (KUI__FN("translateY") && n == 1) f[13] = a[0];
-        else if (KUI__FN("translateZ") && n == 1) f[14] = a[0];
-        else if (KUI__FN("translate3d") && n == 3) f[12] = a[0], f[13] = a[1], f[14] = a[2];
-        else if (KUI__FN("scale") && (n == 1 || n == 2)) f[0] = a[0], f[5] = n == 2 ? a[1] : a[0];
-        else if (KUI__FN("scaleX") && n == 1) f[0] = a[0];
-        else if (KUI__FN("scaleY") && n == 1) f[5] = a[0];
-        else if (KUI__FN("scaleZ") && n == 1) f[10] = a[0];
-        else if (KUI__FN("scale3d") && n == 3) f[0] = a[0], f[5] = a[1], f[10] = a[2];
-        else if ((KUI__FN("rotate") || KUI__FN("rotateZ")) && n == 1)
-        {
-            const float c = cosf(a[0]), si = sinf(a[0]);
-            f[0] = c, f[1] = si, f[4] = -si, f[5] = c;
-        }
-        else if (KUI__FN("rotateX") && n == 1)
-        {
-            const float c = cosf(a[0]), si = sinf(a[0]);
-            f[5] = c, f[6] = si, f[9] = -si, f[10] = c;
-        }
-        else if (KUI__FN("rotateY") && n == 1)
-        {
-            const float c = cosf(a[0]), si = sinf(a[0]);
-            f[0] = c, f[2] = -si, f[8] = si, f[10] = c;
-        }
-        else if (KUI__FN("rotate3d") && n == 4)
+        if (tf.n < fns[f].lo || tf.n > fns[f].hi) return kvg_false;
+        if (!kui__grow(ui, (void **)out, cap, *n + 1u, sizeof(kui__tf))) return kvg_false;
+        (*out)[(*n)++] = tf;
+    }
+}
+
+// a transform function's matrix (column by column) in a box w by h (its
+// percents': a translateY's of its height, a translate's second too; the
+// rest of its width)
+static void kui__tf_to_matrix(const kui__tf * const tf, const float w, const float h, float * const f)
+{
+    kui__mat4_identity(f);
+    float a[16];
+    for (kvg_u32 i = 0; i < 16u; i++)
+    {
+        const float of = tf->fn == kui__tf_translate_y || i == 1u ? h : w;
+        a[i] = i < tf->n && (tf->pct & 1u << i) != 0u ? tf->a[i] * 0.01f * of : tf->a[i];
+    }
+    switch (tf->fn)
+    {
+        case kui__tf_translate: f[12] = a[0], f[13] = tf->n == 2u ? a[1] : 0.0f; break;
+        case kui__tf_translate_x: f[12] = a[0]; break;
+        case kui__tf_translate_y: f[13] = a[0]; break;
+        case kui__tf_translate_z: f[14] = a[0]; break;
+        case kui__tf_translate_3d: f[12] = a[0], f[13] = a[1], f[14] = a[2]; break;
+        case kui__tf_scale: f[0] = a[0], f[5] = tf->n == 2u ? a[1] : a[0]; break;
+        case kui__tf_scale_x: f[0] = a[0]; break;
+        case kui__tf_scale_y: f[5] = a[0]; break;
+        case kui__tf_scale_z: f[10] = a[0]; break;
+        case kui__tf_scale_3d: f[0] = a[0], f[5] = a[1], f[10] = a[2]; break;
+        case kui__tf_rotate: { const float c = cosf(a[0]), si = sinf(a[0]); f[0] = c, f[1] = si, f[4] = -si, f[5] = c; break; }
+        case kui__tf_rotate_x: { const float c = cosf(a[0]), si = sinf(a[0]); f[5] = c, f[6] = si, f[9] = -si, f[10] = c; break; }
+        case kui__tf_rotate_y: { const float c = cosf(a[0]), si = sinf(a[0]); f[0] = c, f[2] = -si, f[8] = si, f[10] = c; break; }
+        case kui__tf_rotate_3d:
         {
             const float len = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
-            if (!(len > 0.0f)) return kvg_false;
+            if (!(len > 0.0f)) break;
             const float x = a[0] / len, y = a[1] / len, z = a[2] / len, c = cosf(a[3]), si = sinf(a[3]), t = 1.0f - c;
             f[0] = 1.0f + t * (x * x - 1.0f), f[1] = z * si + x * y * t, f[2] = -y * si + x * z * t;
             f[4] = -z * si + x * y * t, f[5] = 1.0f + t * (y * y - 1.0f), f[6] = x * si + y * z * t;
             f[8] = y * si + x * z * t, f[9] = -x * si + y * z * t, f[10] = 1.0f + t * (z * z - 1.0f);
+            break;
         }
-        else if (KUI__FN("skew") && (n == 1 || n == 2)) f[4] = tanf(a[0]), f[1] = n == 2 ? tanf(a[1]) : 0.0f;
-        else if (KUI__FN("skewX") && n == 1) f[4] = tanf(a[0]);
-        else if (KUI__FN("skewY") && n == 1) f[1] = tanf(a[0]);
-        else if (KUI__FN("matrix") && n == 6) f[0] = a[0], f[1] = a[1], f[4] = a[2], f[5] = a[3], f[12] = a[4], f[13] = a[5];
-        else if (KUI__FN("matrix3d") && n == 16) KVG_MEMCPY(f, a, sizeof(f));
-        else if (KUI__FN("perspective") && n == 1) { if (a[0] > 0.0f) f[11] = -1.0f / a[0]; }
-        else return kvg_false;
-        #undef KUI__FN
-        kui__mat4_mul(m, f);
-        any = kvg_true;
+        case kui__tf_skew: f[4] = tanf(a[0]), f[1] = tf->n == 2u ? tanf(a[1]) : 0.0f; break;
+        case kui__tf_skew_x: f[4] = tanf(a[0]); break;
+        case kui__tf_skew_y: f[1] = tanf(a[0]); break;
+        case kui__tf_matrix: f[0] = a[0], f[1] = a[1], f[4] = a[2], f[5] = a[3], f[12] = a[4], f[13] = a[5]; break;
+        case kui__tf_matrix_3d: KVG_MEMCPY(f, a, sizeof(a)); break;
+        default: if (a[0] > 0.0f) f[11] = -1.0f / a[0]; break;
     }
 }
 
-// a place in a box (transform-origin's, perspective-origin's): keywords
-// (left, center, right; top, center, bottom, in either order) or percents
-// (x, then y), one or two (one: the other center), into a fraction of its
-// size. kvg_false: none it can read (pixels: not yet)
-static kvg_bool kui__origin_place(const char * s, layz_point * const out)
+// a transform's functions applied left to right, into m
+static void kui__tfs_matrix(const kui__tf * const tfs, const kvg_u32 n, const float w, const float h, float * const m)
 {
-    float xy[2] = { 0.5f, 0.5f };
+    kui__mat4_identity(m);
+    for (kvg_u32 i = 0; i < n; i++)
+    {
+        float f[16];
+        kui__tf_to_matrix(&tfs[i], w, h, f);
+        kui__mat4_mul(m, f);
+    }
+}
+
+// (a transform function doing nothing, of tf's kind: for none, matched
+// against a list)
+static kui__tf kui__tf_identity(const kui__tf * const tf)
+{
+    kui__tf r;
+    KVG_MEMSET(&r, 0, sizeof(r));
+    r.fn = tf->fn, r.n = tf->n, r.pct = tf->pct;
+    const kvg_bool scale = tf->fn >= kui__tf_scale && tf->fn <= kui__tf_scale_3d;
+    for (kvg_u32 i = 0; i < tf->n; i++) r.a[i] = scale ? 1.0f : 0.0f;
+    // (rotate3d's axis kept, its angle 0)
+    if (tf->fn == kui__tf_rotate_3d) r.a[0] = tf->a[0], r.a[1] = tf->a[1], r.a[2] = tf->a[2];
+    return r;
+}
+
+// A 4x4 (column by column) as CSS decomposes it: its translation, scale,
+// skew (xy, xz, yz), perspective and rotation (a quaternion)
+typedef struct kui__parts
+{
+    float translate[3], scale[3], skew[3], perspective[4], quat[4];
+} kui__parts;
+
+static kvg_bool kui__invert4(const float * const m, float * const out)
+{
+    float inv[16];
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+    const float det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (!(det > 1e-12f || det < -1e-12f)) return kvg_false;
+    for (int i = 0; i < 16; i++) out[i] = inv[i] / det;
+    return kvg_true;
+}
+
+// (m[col][row] = m[col * 4 + row], as CSS's pseudo-code's matrix[i][j];
+// kvg_false: it can't be)
+static kvg_bool kui__decompose(const float * const in, kui__parts * const d)
+{
+    if (!(in[15] > 1e-12f || in[15] < -1e-12f)) return kvg_false;
+    float m[16];
+    for (int i = 0; i < 16; i++) m[i] = in[i] / in[15];
+    float pm[16];
+    KVG_MEMCPY(pm, m, sizeof(pm));
+    pm[3] = pm[7] = pm[11] = 0.0f, pm[15] = 1.0f;
+    float inv[16];
+    if (!kui__invert4(pm, inv)) return kvg_false;
+    if (m[3] != 0.0f || m[7] != 0.0f || m[11] != 0.0f)
+    {
+        // (rhs times the inverse's transpose)
+        const float rhs[4] = { m[3], m[7], m[11], m[15] };
+        for (int i = 0; i < 4; i++) d->perspective[i] = rhs[0] * inv[i * 4] + rhs[1] * inv[i * 4 + 1] + rhs[2] * inv[i * 4 + 2] + rhs[3] * inv[i * 4 + 3];
+    }
+    else d->perspective[0] = d->perspective[1] = d->perspective[2] = 0.0f, d->perspective[3] = 1.0f;
+    d->translate[0] = m[12], d->translate[1] = m[13], d->translate[2] = m[14];
+    float row[3][3];
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) row[i][j] = m[i * 4 + j];
+    #define KUI__LEN(v) sqrtf((v)[0] * (v)[0] + (v)[1] * (v)[1] + (v)[2] * (v)[2])
+    #define KUI__DOT(a, b) ((a)[0] * (b)[0] + (a)[1] * (b)[1] + (a)[2] * (b)[2])
+    d->scale[0] = KUI__LEN(row[0]);
+    if (!(d->scale[0] > 0.0f)) return kvg_false;
+    for (int j = 0; j < 3; j++) row[0][j] /= d->scale[0];
+    d->skew[0] = KUI__DOT(row[0], row[1]);
+    for (int j = 0; j < 3; j++) row[1][j] -= d->skew[0] * row[0][j];
+    d->scale[1] = KUI__LEN(row[1]);
+    if (!(d->scale[1] > 0.0f)) return kvg_false;
+    for (int j = 0; j < 3; j++) row[1][j] /= d->scale[1];
+    d->skew[0] /= d->scale[1];
+    d->skew[1] = KUI__DOT(row[0], row[2]);
+    for (int j = 0; j < 3; j++) row[2][j] -= d->skew[1] * row[0][j];
+    d->skew[2] = KUI__DOT(row[1], row[2]);
+    for (int j = 0; j < 3; j++) row[2][j] -= d->skew[2] * row[1][j];
+    d->scale[2] = KUI__LEN(row[2]);
+    if (!(d->scale[2] > 0.0f)) return kvg_false;
+    for (int j = 0; j < 3; j++) row[2][j] /= d->scale[2];
+    d->skew[1] /= d->scale[2];
+    d->skew[2] /= d->scale[2];
+    // (a mirror: its scales and rows negated)
+    const float cross[3] = { row[1][1] * row[2][2] - row[1][2] * row[2][1], row[1][2] * row[2][0] - row[1][0] * row[2][2],
+        row[1][0] * row[2][1] - row[1][1] * row[2][0] };
+    if (KUI__DOT(row[0], cross) < 0.0f)
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            d->scale[i] = -d->scale[i];
+            for (int j = 0; j < 3; j++) row[i][j] = -row[i][j];
+        }
+    }
+    #undef KUI__LEN
+    #undef KUI__DOT
+    // its rotation's quaternion (Shepperd's: from its largest diagonal
+    // term, steady at half turns, where CSS's signs are ambiguous); M(i, j)
+    // row i, column j: row[j][i]
+    #define KUI__M(i, j) row[j][i]
+    #define KUI__POS(v) ((v) > 1e-12f ? (v) : 1e-12f)
+    const float tr = KUI__M(0, 0) + KUI__M(1, 1) + KUI__M(2, 2);
+    float * const q = d->quat;
+    if (tr > 0.0f)
+    {
+        const float k = 2.0f * sqrtf(tr + 1.0f);
+        q[3] = 0.25f * k, q[0] = (KUI__M(2, 1) - KUI__M(1, 2)) / k, q[1] = (KUI__M(0, 2) - KUI__M(2, 0)) / k, q[2] = (KUI__M(1, 0) - KUI__M(0, 1)) / k;
+    }
+    else if (KUI__M(0, 0) > KUI__M(1, 1) && KUI__M(0, 0) > KUI__M(2, 2))
+    {
+        const float k = 2.0f * sqrtf(KUI__POS(1.0f + KUI__M(0, 0) - KUI__M(1, 1) - KUI__M(2, 2)));
+        q[3] = (KUI__M(2, 1) - KUI__M(1, 2)) / k, q[0] = 0.25f * k, q[1] = (KUI__M(0, 1) + KUI__M(1, 0)) / k, q[2] = (KUI__M(0, 2) + KUI__M(2, 0)) / k;
+    }
+    else if (KUI__M(1, 1) > KUI__M(2, 2))
+    {
+        const float k = 2.0f * sqrtf(KUI__POS(1.0f + KUI__M(1, 1) - KUI__M(0, 0) - KUI__M(2, 2)));
+        q[3] = (KUI__M(0, 2) - KUI__M(2, 0)) / k, q[0] = (KUI__M(0, 1) + KUI__M(1, 0)) / k, q[1] = 0.25f * k, q[2] = (KUI__M(1, 2) + KUI__M(2, 1)) / k;
+    }
+    else
+    {
+        const float k = 2.0f * sqrtf(KUI__POS(1.0f + KUI__M(2, 2) - KUI__M(0, 0) - KUI__M(1, 1)));
+        q[3] = (KUI__M(1, 0) - KUI__M(0, 1)) / k, q[0] = (KUI__M(0, 2) + KUI__M(2, 0)) / k, q[1] = (KUI__M(1, 2) + KUI__M(2, 1)) / k, q[2] = 0.25f * k;
+    }
+    #undef KUI__M
+    #undef KUI__POS
+    return kvg_true;
+}
+
+// (parts back into a 4x4, column by column: perspective, translation,
+// rotation, skews, scale, as CSS's pseudo-code)
+static void kui__recompose(const kui__parts * const d, float * const m)
+{
+    kui__mat4_identity(m);
+    for (int i = 0; i < 4; i++) m[i * 4 + 3] = d->perspective[i];
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 3; j++) m[3 * 4 + i] += d->translate[j] * m[j * 4 + i];
+    const float x = d->quat[0], y = d->quat[1], z = d->quat[2], w = d->quat[3];
+    float r[16];
+    kui__mat4_identity(r);
+    r[0] = 1.0f - 2.0f * (y * y + z * z), r[1] = 2.0f * (x * y + z * w), r[2] = 2.0f * (x * z - y * w);
+    r[4] = 2.0f * (x * y - z * w), r[5] = 1.0f - 2.0f * (x * x + z * z), r[6] = 2.0f * (y * z + x * w);
+    r[8] = 2.0f * (x * z + y * w), r[9] = 2.0f * (y * z - x * w), r[10] = 1.0f - 2.0f * (x * x + y * y);
+    kui__mat4_mul(m, r);
+    float t[16];
+    if (d->skew[2] != 0.0f) { kui__mat4_identity(t); t[9] = d->skew[2]; kui__mat4_mul(m, t); }
+    if (d->skew[1] != 0.0f) { kui__mat4_identity(t); t[8] = d->skew[1]; kui__mat4_mul(m, t); }
+    if (d->skew[0] != 0.0f) { kui__mat4_identity(t); t[4] = d->skew[0]; kui__mat4_mul(m, t); }
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 4; j++) m[i * 4 + j] *= d->scale[i];
+}
+
+// two 4x4s between (p: 0 a, 1 b), by their parts (the rotation's
+// quaternions slerped); one not decomposable: a until halfway, then b
+static void kui__matrix_between(const float * const a, const float * const b, const float p, float * const m)
+{
+    kui__parts x, y;
+    if (!kui__decompose(a, &x) || !kui__decompose(b, &y))
+    {
+        KVG_MEMCPY(m, p < 0.5f ? a : b, 16u * sizeof(float));
+        return;
+    }
+    kui__parts r;
+    for (int i = 0; i < 3; i++)
+    {
+        r.translate[i] = x.translate[i] + (y.translate[i] - x.translate[i]) * p;
+        r.scale[i] = x.scale[i] + (y.scale[i] - x.scale[i]) * p;
+        r.skew[i] = x.skew[i] + (y.skew[i] - x.skew[i]) * p;
+    }
+    for (int i = 0; i < 4; i++) r.perspective[i] = x.perspective[i] + (y.perspective[i] - x.perspective[i]) * p;
+    float dot = x.quat[0] * y.quat[0] + x.quat[1] * y.quat[1] + x.quat[2] * y.quat[2] + x.quat[3] * y.quat[3];
+    dot = dot > 1.0f ? 1.0f : dot < -1.0f ? -1.0f : dot;
+    if (dot > 0.99999f || dot < -0.99999f) for (int i = 0; i < 4; i++) r.quat[i] = x.quat[i];
+    else
+    {
+        const float theta = acosf(dot), w = sinf(p * theta) / sqrtf(1.0f - dot * dot), c = cosf(p * theta) - dot * w;
+        for (int i = 0; i < 4; i++) r.quat[i] = x.quat[i] * c + y.quat[i] * w;
+    }
+    kui__recompose(&r, m);
+}
+
+// A transform between two (p: 0 from, 1 to) in a box w by h: function by
+// function when their lists match (the same functions, in order; none
+// matching any as doing nothing), else by their matrices' parts
+static void kui__tfs_between(const kui__tf * const from, const kvg_u32 from_n, const kui__tf * const to, const kvg_u32 to_n, const float p,
+    const float w, const float h, float * const m)
+{
+    kvg_bool match = from_n == to_n || from_n == 0u || to_n == 0u;
+    const kvg_u32 n = from_n > to_n ? from_n : to_n;
+    for (kvg_u32 i = 0; i < n && match; i++)
+    {
+        const kui__tf * const t = i < from_n ? &from[i] : &to[i];
+        match = t->fn != kui__tf_matrix && t->fn != kui__tf_matrix_3d && t->fn != kui__tf_perspective &&
+            (i >= from_n || i >= to_n || (from[i].fn == to[i].fn && from[i].n == to[i].n && from[i].pct == to[i].pct));
+    }
+    if (match)
+    {
+        kui__mat4_identity(m);
+        for (kvg_u32 i = 0; i < n; i++)
+        {
+            const kui__tf a = i < from_n ? from[i] : kui__tf_identity(&to[i]);
+            const kui__tf b = i < to_n ? to[i] : kui__tf_identity(&from[i]);
+            kui__tf c = a;
+            for (kvg_u32 k = 0; k < c.n; k++) c.a[k] = a.a[k] + (b.a[k] - a.a[k]) * p;
+            float f[16];
+            kui__tf_to_matrix(&c, w, h, f);
+            kui__mat4_mul(m, f);
+        }
+        return;
+    }
+    float a[16], b[16];
+    kui__tfs_matrix(from, from_n, w, h, a);
+    kui__tfs_matrix(to, to_n, w, h, b);
+    kui__matrix_between(a, b, p, m);
+}
+
+// a place in a box (transform-origin's, perspective-origin's): keywords
+// (left, center, right; top, center, bottom, in either order), percents or
+// pixels (x, then y), one or two (one: the other center). kvg_false: none
+// it can read
+static kvg_bool kui__origin_parse(const char * s, kui__origin * const out)
+{
+    kui__origin o;
+    KVG_MEMSET(&o, 0, sizeof(o));
+    o.v[0] = o.v[1] = 0.5f, o.set = kvg_true;
     kvg_bool set[2] = { kvg_false, kvg_false };
     int n = 0;
     for (; n < 2; n++)
@@ -3165,25 +3472,69 @@ static kvg_bool kui__origin_place(const char * s, layz_point * const out)
         const char * const t = s;
         while (*s != '\0' && !kui__space(*s)) s++;
         const kvg_size tn = (kvg_size)(s - t);
-        if (kui__word_is(t, tn, "left") || kui__word_is(t, tn, "right")) xy[0] = t[0] == 'l' ? 0.0f : 1.0f, set[0] = kvg_true;
-        else if (kui__word_is(t, tn, "top") || kui__word_is(t, tn, "bottom")) xy[1] = t[0] == 't' ? 0.0f : 1.0f, set[1] = kvg_true;
+        if (kui__word_is(t, tn, "left") || kui__word_is(t, tn, "right")) o.v[0] = t[0] == 'l' ? 0.0f : 1.0f, set[0] = kvg_true;
+        else if (kui__word_is(t, tn, "top") || kui__word_is(t, tn, "bottom")) o.v[1] = t[0] == 't' ? 0.0f : 1.0f, set[1] = kvg_true;
         else
         {
             float v = 0.5f;
+            kvg_bool px = kvg_false;
             if (!kui__word_is(t, tn, "center"))
             {
                 const char * after;
                 v = kui__number(t, t + tn, &after);
-                if (after == NULL || after != t + tn - 1u || *after != '%') return kvg_false;
-                v /= 100.0f;
+                if (after == NULL) return kvg_false;
+                const kvg_size rest = (kvg_size)(t + tn - after);
+                if (rest == 1u && *after == '%') v /= 100.0f;
+                else if (rest == 0u || kui__word_is(after, rest, "px")) px = kvg_true;
+                else return kvg_false;
             }
             const int axis = set[0] ? 1 : 0;
-            xy[axis] = v, set[axis] = kvg_true;
+            o.v[axis] = v, o.px[axis] = px, set[axis] = kvg_true;
         }
     }
     if (n == 0) return kvg_false;
-    *out = (layz_point){ xy[0], xy[1] };
+    *out = o;
     return kvg_true;
+}
+
+// An element's transform as it's laid out (a translate's percents and its
+// origins' pixels in its box), or between the one it transitions from and
+// its own: into its node. Whether that changed
+static kvg_bool kui__resolve_transform(kui__element * const e)
+{
+    layz_node * const n = &e->node;
+    const float w = n->layz__.size[0], h = n->layz__.size[1];
+    float m[16];
+    kvg_bool on = e->tfs_n > 0u;
+    if ((e->animating & 1u << kui__group_transform) != 0u)
+    {
+        const float p = e->shown.transform_t;
+        if (e->tf_from_set)
+        {
+            float to[16];
+            kui__tfs_matrix(e->tfs, e->tfs_n, w, h, to);
+            kui__matrix_between(e->tf_from_matrix, to, p, m);
+        }
+        else kui__tfs_between(e->tf_from, e->tf_from_n, e->tfs, e->tfs_n, p, w, h, m);
+        on = kvg_true;
+    }
+    else if (on) kui__tfs_matrix(e->tfs, e->tfs_n, w, h, m);
+    const kui__origin * const os[2] = { &e->origin, &e->perspective_origin };
+    layz_point at[2];
+    for (int i = 0; i < 2; i++)
+    {
+        at[i].x = os[i]->px[0] ? (w > 0.0f ? os[i]->v[0] / w : 0.0f) : os[i]->v[0];
+        at[i].y = os[i]->px[1] ? (h > 0.0f ? os[i]->v[1] / h : 0.0f) : os[i]->v[1];
+    }
+    kvg_bool changed = on != n->transformed || e->origin.set != n->origin_set || e->perspective_origin.set != n->perspective_origin_set;
+    if (on) changed = changed || KVG_MEMCMP(m, n->transform, sizeof(m)) != 0;
+    if (e->origin.set) changed = changed || at[0].x != n->origin.x || at[0].y != n->origin.y;
+    if (e->perspective_origin.set) changed = changed || at[1].x != n->perspective_origin.x || at[1].y != n->perspective_origin.y;
+    n->transformed = on;
+    if (on) KVG_MEMCPY(n->transform, m, sizeof(m));
+    n->origin_set = e->origin.set, n->origin = at[0];
+    n->perspective_origin_set = e->perspective_origin.set, n->perspective_origin = at[1];
+    return changed;
 }
 
 // one or two numbers (in s: space separated; a percent a fraction when
@@ -3432,12 +3783,30 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     }
     // transform (drawing and input, not layout), about transform-origin;
     // perspective (its children's) from perspective-origin
-    node->transformed = v[kui_prop_transform].unit == kui_unit_string && kui__transform(v[kui_prop_transform].string, node->transform);
-    node->origin_set = v[kui_prop_transform_origin].unit == kui_unit_string && kui__origin_place(v[kui_prop_transform_origin].string, &node->origin);
+    // (its functions read when its text changes, the last kept: a
+    // transition's from; resolved as it's laid out, kui__resolve_transform)
+    {
+        const char * const text = v[kui_prop_transform].unit == kui_unit_string ? v[kui_prop_transform].string : NULL;
+        if (text != e->style.transform || (text != NULL && e->tfs_n == 0u))
+        {
+            kui__tf * const t = e->tf_from;
+            const kvg_u32 cap = e->tf_from_cap;
+            e->tf_from = e->tfs, e->tf_from_n = e->tfs_n, e->tf_from_cap = e->tfs_cap;
+            e->tfs = t, e->tfs_cap = cap, e->tfs_n = 0;
+            // (one cut short: from the matrix it's shown at)
+            e->tf_from_set = (e->animating & 1u << kui__group_transform) != 0u;
+            if (e->tf_from_set) KVG_MEMCPY(e->tf_from_matrix, node->transform, sizeof(e->tf_from_matrix));
+            if (text != NULL && !kui__transform_list(ui, text, &e->tfs, &e->tfs_n, &e->tfs_cap)) e->tfs_n = 0;
+        }
+        e->style.transform = e->tfs_n > 0u ? text : NULL;
+        e->style.transform_t = 1.0f;
+    }
+    if (v[kui_prop_transform_origin].unit != kui_unit_string || !kui__origin_parse(v[kui_prop_transform_origin].string, &e->origin))
+        e->origin.set = kvg_false;
     node->perspective = v[kui_prop_perspective].unit == kui_unit_px || v[kui_prop_perspective].unit == kui_unit_number ?
         (v[kui_prop_perspective].number > 0.0f ? v[kui_prop_perspective].number : 0.0f) : 0.0f;
-    node->perspective_origin_set = v[kui_prop_perspective_origin].unit == kui_unit_string &&
-        kui__origin_place(v[kui_prop_perspective_origin].string, &node->perspective_origin);
+    if (v[kui_prop_perspective_origin].unit != kui_unit_string || !kui__origin_parse(v[kui_prop_perspective_origin].string, &e->perspective_origin))
+        e->perspective_origin.set = kvg_false;
     e->backface_hidden = v[kui_prop_backface_visibility].unit == kui_unit_keyword && v[kui_prop_backface_visibility].keyword == kui_keyword_hidden;
     kui__grid_lines(v[kui_prop_grid_column].unit == kui_unit_string ? v[kui_prop_grid_column].string : NULL,
         &node->column, &node->column_end, &node->column_span);
@@ -3710,6 +4079,8 @@ static void kui__release(kui * const ui, kui__element * const e)
     kui__free(ui, e->text);
     kui__history_free(ui, e);
     kui__paras_free(ui, e);
+    kui__free(ui, e->tfs);
+    kui__free(ui, e->tf_from);
     kui__free(ui, e->inline_decls);
     kui__free(ui, e->style_text);
     kui__free(ui, e->placeholder);
@@ -6672,8 +7043,17 @@ static kui__element * kui__text_near(kui * const ui, const float x, const float 
         kui__element * const e = kui__element_of(n);
         const layz_bounds v = n->visible;
         if (!(v.max.x > v.min.x) || !(v.max.y > v.min.y) || !kui__selectable(ui, e)) continue;
-        const float dy = y < v.min.y ? v.min.y - y : y > v.max.y ? y - v.max.y : 0.0f;
-        const float dx = x < v.min.x ? v.min.x - x : x > v.max.x ? x - v.max.x : 0.0f;
+        float dy = y < v.min.y ? v.min.y - y : y > v.max.y ? y - v.max.y : 0.0f;
+        float dx = x < v.min.x ? v.min.x - x : x > v.max.x ? x - v.max.x : 0.0f;
+        // (under a transform: on it where its box is, in its layout space)
+        layz_point at;
+        if (layz_world(n, NULL) && layz_to_local(n, (layz_point){ x, y }, &at))
+        {
+            const layz_bounds b = n->bounds;
+            const float ly = at.y < b.min.y ? b.min.y - at.y : at.y > b.max.y ? at.y - b.max.y : 0.0f;
+            const float lx = at.x < b.min.x ? b.min.x - at.x : at.x > b.max.x ? at.x - b.max.x : 0.0f;
+            if (lx == 0.0f && ly == 0.0f) dx = dy = 0.0f;
+        }
         if (best != NULL && (dy > best_dy || (dy == best_dy && dx >= best_dx))) continue;
         best = e;
         best_dy = dy;
@@ -6689,13 +7069,16 @@ static kvg_u32 kui__text_hit(kui * const ui, kui__element * const e, const float
     const kui__breaks b = kui__input_breaks(ui, e);
     if (kui__carets(ui, e) == NULL) return 0u;
     const layz_node * const n = &e->node;
-    const float ly = y - n->bounds.min.y - n->padding.top;
+    // (under a transform: the point in its layout space)
+    layz_point at = { x, y };
+    if (layz_world(n, NULL) && !layz_to_local(n, at, &at)) at = (layz_point){ x, y };
+    const float ly = at.y - n->bounds.min.y - n->padding.top;
     const kui__line * const last = &e->lines[e->lines_n - 1u];
     if (ly < e->lines[0].top) return 0u;
     if (ly >= last->top + last->height) return e->carets_n - 1u;
     kvg_u32 line = 0;
     while (line + 1u < e->lines_n && ly >= e->lines[line].top + e->lines[line].height) line++;
-    return kui__line_hit(e, &b, line, x - n->bounds.min.x - n->padding.left);
+    return kui__line_hit(e, &b, line, at.x - n->bounds.min.x - n->padding.left);
 }
 
 // the selection in the tree's order: from (a codepoint in a text) to; false
@@ -7550,6 +7933,16 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
     if (layz_layout(&ui->root->node, lw, lh, ui) != layz_ok) return kui_error;
     if (kui__animate_layout(ui, tick, resized) && layz_layout(&ui->root->node, lw, lh, ui) != layz_ok) return kui_error;
     if (kui__reveal_options(ui) && layz_layout(&ui->root->node, lw, lh, ui) != layz_ok) return kui_error;
+    // (transforms in their boxes as laid out, and transitions' as they
+    // are: worlds placed again where they changed)
+    {
+        kvg_bool moved = kvg_false;
+        for (kui__element * e = ui->root; e != NULL; e = kui__next(ui->root, e, kvg_true))
+        {
+            if (e->tfs_n > 0u || e->node.transformed || e->origin.set || e->perspective_origin.set) moved = kui__resolve_transform(e) || moved;
+        }
+        if (moved && layz_place_transforms(&ui->root->node, lw, lh) != layz_ok) return kui_error;
+    }
     kui__place_drawn(ui);
     // (inputs' text scrolled to their carets)
     for (kui__element * e = ui->root; e != NULL; e = kui__next(ui->root, e, kvg_true))
@@ -8196,20 +8589,14 @@ static void kui__set_world(const layz_node * const n, const kvg_transform * cons
 
 // An element under a transform: in a scope of its own, the clips above it
 // pushed each in its own space, then it in its world (backface-visibility:
-// hidden, its or an element's above it, and that seen from behind, mirrored:
-// not drawn, as what's in it is drawn into it)
+// hidden, its or an element's above it, and that seen from behind by its 3D
+// transforms (layz_backface; a mirror isn't): not drawn, as what's in it
+// is drawn into it)
 static void kui__draw_transformed(kui * const ui, const kui__element * const e, const kvg_transform * const base)
 {
     const layz_node * const n = &e->node;
     // (it, or an element it's drawn into (flat), seen from behind)
-    for (const kui__element * up = e; up != NULL; up = up->parent)
-    {
-        if (!up->backface_hidden) continue;
-        float h[9];
-        layz_world(&up->node, h);
-        const float det = h[0] * (h[4] * h[8] - h[5] * h[7]) - h[1] * (h[3] * h[8] - h[5] * h[6]) + h[2] * (h[3] * h[7] - h[4] * h[6]);
-        if (det < 0.0f) return;
-    }
+    for (const kui__element * up = e; up != NULL; up = up->parent) if (up->backface_hidden && layz_backface(&up->node)) return;
     const layz_node * clips[32];
     int clips_n = 0;
     for (const layz_node * a = n->parent; a != NULL && clips_n < 32; a = a->parent)
