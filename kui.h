@@ -297,7 +297,7 @@ typedef enum kui_prop_enum
     kui_prop_grid_template_areas, kui_prop_grid_area,
     kui_prop_user_select, kui_prop_cursor,
     kui_prop_image_rendering, kui_prop_pixel_unit,
-    kui_prop_background_image, kui_prop_background_repeat, kui_prop_border_image,
+    kui_prop_background_image, kui_prop_background_repeat, kui_prop_border_image, kui_prop_pixel_root,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -505,6 +505,14 @@ KUI_EXPORT kui_result kui_load_fonts(kui * ui);
 // sprite) and <sprite set=name>; images the koivg image of each of its
 // images (copied)
 KUI_EXPORT kui_result kui_add_sprites(kui * ui, const char * name, const spritez_set * set, const kvg_u32 * images);
+// @sprites rules' sets loaded (kui_options.load_file) and registered (as
+// kui_add_sprites; koivg's api current): src a PNG (a koivg image of it);
+// aseprite an Aseprite export's sprites and tags; and sprites and
+// animations, one a declaration:
+//     name: x y w h [/ top right bottom left [tile|stretch|round]] [pivot x y]
+//     name: sprite ms, sprite ms, ... [forward|reverse|ping-pong|ping-pong-reverse] [repeat n]
+// kui_update loads those not loaded; the first failure, else kui_ok.
+KUI_EXPORT kui_result kui_load_sprites(kui * ui);
 // where the tree's drawn in the area (a pixel root's offset and scale; else
 // 0, 0 and 1): a point of the area is (x + scale * px, y + scale * py)
 KUI_EXPORT void kui_view(const kui * ui, float * x, float * y, float * scale);
@@ -726,6 +734,8 @@ typedef struct kui__style
     const char * background_image;
     const char * border_image;
     kvg_bool background_repeat;
+    // -kui-pixel-root (the root's): its base size (0: none)
+    float pixel_root[2];
     kvg_bool hidden;
     kvg_bool scrolls;
     int order;
@@ -1013,9 +1023,14 @@ struct kui
     // sprite sets by name, and their images' koivg images
     struct kui__sprites { kvg_u32 name; const spritez_set * set; kvg_u32 * images; } * sprite_sets;
     kvg_u32 sprite_sets_n, sprite_sets_cap;
+    // @sprites rules: their names and bodies, the sets made of them (kui's),
+    // and how many are loaded
+    struct kui__sheet { kvg_u32 name; char * body; spritez_set * set; } * sheets;
+    kvg_u32 sheets_n, sheets_cap, sheets_loaded;
     kvg_u32 tag_sprite, tag_meter;
-    // a pixel root's place in the area: its offset and whole-number scale
-    float view_x, view_y, view_scale;
+    // a pixel root's place in the area: its offset and whole-number scale,
+    // and its base size (0: none)
+    float view_x, view_y, view_scale, view_w, view_h;
 };
 
 static int kui__strncmp(const char * a, const char * b, kvg_size n)
@@ -1579,10 +1594,11 @@ static kvg_bool kui__parse_decl(kui * const ui, const char * name, kvg_size name
         if (vn > 6u && kui__strncmp(v, "var(--", 6) == 0 && kui__value(ui, v, vn, &var)) add[add_n++] = (kui_decl){ prop, var };
         else if (vn > 0u) add[add_n++] = (kui_decl){ prop, KUI_STRING(kui__atom_string(ui, kui__atom_n(ui, v, vn, kvg_true))) };
     }
-    else if (kui__word_is(name, name_n, "background-image") || kui__word_is(name, name_n, "border-image"))
+    else if (kui__word_is(name, name_n, "background-image") || kui__word_is(name, name_n, "border-image") ||
+        kui__word_is(name, name_n, "-kui-pixel-root"))
     {
-        // (sprite(set, name) and its keywords: read as it's styled)
-        const kui_prop prop = name_n == 16u ? kui_prop_background_image : kui_prop_border_image;
+        // (sprite(set, name) and its keywords, or a base size: read as it's styled)
+        const kui_prop prop = name_n == 16u ? kui_prop_background_image : name_n == 15u ? kui_prop_pixel_root : kui_prop_border_image;
         const char * v = value;
         kvg_size vn = value_n;
         while (vn > 0u && kui__space(*v)) v++, vn--;
@@ -2091,6 +2107,256 @@ static kui_result kui__load_face(kui * const ui, struct kui__font_face * const f
 #endif
 }
 
+/* ---- @sprites ---- */
+
+// a declaration's words in turn (split at spaces, commas and slashes, a
+// slash a word of its own); false at its end
+static kvg_bool kui__word(const char ** const s, const char * const end, const char ** const w, kvg_size * const n)
+{
+    const char * p = *s;
+    while (p < end && (kui__space(*p) || *p == ',')) p++;
+    if (p >= end) { *s = p; return kvg_false; }
+    *w = p;
+    if (*p == '/') p++;
+    else while (p < end && !kui__space(*p) && *p != ',' && *p != '/') p++;
+    *n = (kvg_size)(p - *w);
+    *s = p;
+    return kvg_true;
+}
+
+static kvg_bool kui__word_number(const char * const w, const kvg_size n, float * const out)
+{
+    float v = 0.0f, scale = 0.0f;
+    kvg_size i = 0;
+    const kvg_bool minus = n > 0u && w[0] == '-';
+    if (minus) i++;
+    if (i >= n) return kvg_false;
+    for (; i < n; i++)
+    {
+        if (w[i] == '.' && scale == 0.0f) { scale = 1.0f; continue; }
+        if (w[i] < '0' || w[i] > '9') return kvg_false;
+        v = v * 10.0f + (float)(w[i] - '0');
+        if (scale > 0.0f) scale *= 10.0f;
+    }
+    *out = (minus ? -1.0f : 1.0f) * (scale > 0.0f ? v / scale : v);
+    return kvg_true;
+}
+
+// a file loaded (load_file): its bytes, NULL none
+static void * kui__load(kui * const ui, const char * const path, kvg_size * const len)
+{
+    return ui->options.load_file != NULL ? ui->options.load_file(ui->options.file_userdata, path, len) : NULL;
+}
+
+static void kui__unload(kui * const ui, void * const data)
+{
+    if (ui->options.free_file != NULL && data != NULL) ui->options.free_file(ui->options.file_userdata, data);
+}
+
+// one @sprites body into a set: counted (set NULL) or added
+static kui_result kui__sheet_decls(kui * const ui, const char * const body, spritez_set * const set, spritez_set_options * const count,
+    char * const src, char * const aseprite)
+{
+    const char * s = body;
+    const char * const end = body + KVG_STRLEN(body);
+    char name[256];
+    while (s < end)
+    {
+        while (s < end && (kui__space(*s) || *s == ';')) s++;
+        if (s >= end) break;
+        const char * const key = s;
+        while (s < end && *s != ':' && *s != ';') s++;
+        if (s >= end || *s != ':') return kui_error;
+        kvg_size key_n = (kvg_size)(s - key);
+        while (key_n > 0u && kui__space(key[key_n - 1u])) key_n--;
+        const char * const value = ++s;
+        int depth = 0;
+        while (s < end && (depth > 0 || *s != ';')) { if (*s == '(') depth++; if (*s == ')') depth--; s++; }
+        const char * const value_end = s;
+        if (key_n == 0u || key_n >= sizeof(name)) return kui_error;
+        KVG_MEMCPY(name, key, key_n);
+        name[key_n] = '\0';
+        if (kui__word_is(key, key_n, "src") || kui__word_is(key, key_n, "aseprite"))
+        {
+            char * const out = key[0] == 's' ? src : aseprite;
+            char * const v = kui__face_value(ui, value, (kvg_size)(value_end - value));
+            if (v == NULL) return kui_alloc;
+            const kvg_size n = KVG_STRLEN(v);
+            if (n >= 1024u) { kui__free(ui, v); return kui_error; }
+            KVG_MEMCPY(out, v, n + 1u);
+            kui__free(ui, v);
+            continue;
+        }
+        const char * c = value;
+        const char * w;
+        kvg_size wn;
+        float first;
+        if (!kui__word(&c, value_end, &w, &wn)) return kui_error;
+        if (kui__word_number(w, wn, &first))
+        {
+            // a sprite: x y w h [/ t r b l [fill]] [pivot x y]
+            float r[4] = { first, 0, 0, 0 }, inset[4] = { 0, 0, 0, 0 }, pivot[2] = { 0, 0 };
+            for (int k = 1; k < 4; k++)
+            {
+                if (!kui__word(&c, value_end, &w, &wn) || !kui__word_number(w, wn, &r[k])) return kui_error;
+            }
+            spritez_u8 fill = spritez_fill_tile;
+            while (kui__word(&c, value_end, &w, &wn))
+            {
+                if (wn == 1u && w[0] == '/')
+                {
+                    int k = 0;
+                    const char * back = c;
+                    while (k < 4 && kui__word(&c, value_end, &w, &wn) && kui__word_number(w, wn, &inset[k])) k++, back = c;
+                    c = back;
+                    if (k == 0) return kui_error;
+                    // (CSS's: one for all, two for top and bottom, right and left, ...)
+                    if (k == 1) inset[1] = inset[2] = inset[3] = inset[0];
+                    if (k == 2) inset[2] = inset[0], inset[3] = inset[1];
+                    if (k == 3) inset[3] = inset[1];
+                }
+                else if (kui__word_is(w, wn, "tile")) fill = spritez_fill_tile;
+                else if (kui__word_is(w, wn, "stretch")) fill = spritez_fill_stretch;
+                else if (kui__word_is(w, wn, "round")) fill = spritez_fill_round;
+                else if (kui__word_is(w, wn, "pivot"))
+                {
+                    for (int k = 0; k < 2; k++)
+                    {
+                        if (!kui__word(&c, value_end, &w, &wn) || !kui__word_number(w, wn, &pivot[k])) return kui_error;
+                    }
+                }
+                else return kui_error;
+            }
+            for (int k = 0; k < 4; k++) if (!(r[k] >= 0.0f && r[k] <= 65535.0f) || !(inset[k] >= 0.0f && inset[k] <= 65535.0f)) return kui_error;
+            if (set == NULL) { count->max_sprites++, count->names_capacity += key_n + 1u; continue; }
+            const spritez_result sr = spritez_add_sprite(set, &(spritez_sprite_desc){
+                .name = name, .image = 0, .rect = { (spritez_u16)r[0], (spritez_u16)r[1], (spritez_u16)r[2], (spritez_u16)r[3] },
+                .pivot_x = (spritez_i16)pivot[0], .pivot_y = (spritez_i16)pivot[1],
+                .slice_t = (spritez_u16)inset[0], .slice_r = (spritez_u16)inset[1], .slice_b = (spritez_u16)inset[2], .slice_l = (spritez_u16)inset[3],
+                .fill = fill,
+            }, NULL);
+            if (sr != spritez_ok) return sr == spritez_alloc ? kui_alloc : kui_error;
+            continue;
+        }
+        // an animation: sprite ms, ... [direction] [repeat n]
+        spritez_frame frames[256];
+        kvg_u32 frames_n = 0;
+        spritez_direction direction = spritez_forward;
+        float repeat = 0.0f;
+        c = value;
+        while (kui__word(&c, value_end, &w, &wn))
+        {
+            if (kui__word_is(w, wn, "forward")) { direction = spritez_forward; continue; }
+            if (kui__word_is(w, wn, "reverse")) { direction = spritez_reverse; continue; }
+            if (kui__word_is(w, wn, "ping-pong")) { direction = spritez_ping_pong; continue; }
+            if (kui__word_is(w, wn, "ping-pong-reverse")) { direction = spritez_ping_pong_reverse; continue; }
+            if (kui__word_is(w, wn, "repeat"))
+            {
+                if (!kui__word(&c, value_end, &w, &wn) || !kui__word_number(w, wn, &repeat) || !(repeat >= 0.0f && repeat <= 65535.0f)) return kui_error;
+                continue;
+            }
+            char sprite[256];
+            if (wn >= sizeof(sprite) || frames_n >= 256u) return kui_error;
+            KVG_MEMCPY(sprite, w, wn);
+            sprite[wn] = '\0';
+            float ms;
+            if (!kui__word(&c, value_end, &w, &wn) || !kui__word_number(w, wn, &ms) || !(ms >= 1.0f && ms <= 65535.0f)) return kui_error;
+            frames[frames_n] = (spritez_frame){ .sprite = set != NULL ? spritez_find_sprite(set, sprite) : 0u, .duration = (spritez_u16)ms };
+            if (set != NULL && frames[frames_n].sprite == SPRITEZ_NONE) return kui_error;
+            frames_n++;
+        }
+        if (frames_n == 0u) return kui_error;
+        if (set == NULL) { count->max_animations++, count->max_frames += frames_n, count->names_capacity += key_n + 1u; continue; }
+        const spritez_result ar = spritez_add_animation(set, name, frames, frames_n, direction, (spritez_u16)repeat, NULL);
+        if (ar != spritez_ok) return ar == spritez_alloc ? kui_alloc : kui_error;
+    }
+    return kui_ok;
+}
+
+// a sheet loaded: its image decoded into a koivg image, its set made (its
+// Aseprite export's, then its own declarations'), registered
+static kui_result kui__load_sheet(kui * const ui, struct kui__sheet * const sheet)
+{
+    static char src[1024], aseprite[1024];
+    src[0] = aseprite[0] = '\0';
+    spritez_set_options count = { .max_images = 1, .names_capacity = 64 };
+    kui_result r = kui__sheet_decls(ui, sheet->body, NULL, &count, src, aseprite);
+    if (r != kui_ok) return r;
+    if (src[0] == '\0') return kui_error;
+    // its image
+    kvg_size len = 0;
+    void * const png = kui__load(ui, src, &len);
+    if (png == NULL) return kui_error;
+    hwotf_size need = 0;
+    hwotf_u8 * rgba = NULL;
+    hwotf_u32 w = 0, h = 0;
+    void * pixels = NULL;
+    hwotf_result decoded = hwotf_decode_png(png, len, NULL, 0, &need, &rgba, &w, &h);
+    if (decoded == hwotf_alloc && (pixels = kui__alloc(ui, need)) != NULL) decoded = hwotf_decode_png(png, len, pixels, need, &need, &rgba, &w, &h);
+    kui__unload(ui, png);
+    kvg_u32 image = 0;
+    if (decoded != hwotf_ok || w > 65535u || h > 65535u) r = kui_error;
+    else if (kvg_create_image(w, h, &image) != kvg_ok || kvg_upload_image(image, kvg_pixel_format_rgba8_srgb, rgba) != kvg_ok) r = kui_error;
+    kui__free(ui, pixels);
+    if (r != kui_ok) return r;
+    // its Aseprite export (room for it: its frames, at most a frame a 64
+    // bytes of it)
+    void * json = NULL;
+    kvg_size json_len = 0;
+    if (aseprite[0] != '\0')
+    {
+        json = kui__load(ui, aseprite, &json_len);
+        if (json == NULL) return kui_error;
+        count.max_sprites += (kvg_u32)(json_len / 64u) + 1u;
+        count.max_frames += (kvg_u32)(json_len / 64u) + 1u;
+        count.max_animations += (kvg_u32)(json_len / 64u) + 1u;
+        count.names_capacity += json_len;
+        count.max_images++;
+    }
+    if (count.max_frames == 0u) count.max_frames = 1u;
+    if (count.max_animations == 0u) count.max_animations = 1u;
+    spritez_size bytes = 0;
+    spritez_set * set = NULL;
+    (void)spritez_set_init(&set, &count, 0, NULL, &bytes);
+    void * const memory = kui__alloc(ui, bytes);
+    if (memory == NULL || spritez_set_init(&set, &count, bytes, memory, &bytes) != spritez_ok)
+    {
+        kui__free(ui, memory);
+        kui__unload(ui, json);
+        return kui_alloc;
+    }
+    if (spritez_add_image(set, kui__atom_string(ui, sheet->name), (spritez_u16)w, (spritez_u16)h, NULL) != spritez_ok) r = kui_error;
+    if (r == kui_ok && json != NULL)
+    {
+        // (its image: the sheet's, whatever its export names it)
+        spritez_u32 named = 0;
+        if (spritez_load_aseprite(set, (const char *)json, json_len, &named) != spritez_ok) r = kui_error;
+    }
+    kui__unload(ui, json);
+    if (r == kui_ok) r = kui__sheet_decls(ui, sheet->body, set, &count, src, aseprite);
+    // (every image of it the sheet's koivg image)
+    kvg_u32 images[2] = { image, image };
+    if (r == kui_ok) r = kui_add_sprites(ui, kui__atom_string(ui, sheet->name), set, images);
+    if (r != kui_ok) { kui__free(ui, memory); return r; }
+    kui__free(ui, sheet->set);
+    sheet->set = (spritez_set *)memory;
+    return kui_ok;
+}
+
+KUI_EXPORT kui_result kui_load_sprites(kui * const ui)
+{
+    if (ui == NULL) return kui_error;
+    if (ui->sheets_loaded >= ui->sheets_n) return kui_ok;
+    if (kvg_get_api() == NULL) return kui_error;
+    kui_result result = kui_ok;
+    for (; ui->sheets_loaded < ui->sheets_n; ui->sheets_loaded++)
+    {
+        const kui_result r = kui__load_sheet(ui, &ui->sheets[ui->sheets_loaded]);
+        if (r != kui_ok && result == kui_ok) result = r;
+    }
+    return result;
+}
+
 KUI_EXPORT kui_result kui_load_fonts(kui * const ui)
 {
     if (ui == NULL) return kui_error;
@@ -2132,6 +2398,22 @@ KUI_EXPORT kui_result kui_add_rules(kui * const ui, const char * const css)
             while (s < end && depth > 0) { if (*s == '{') depth++; if (*s == '}') depth--; s++; }
             if (depth > 0) return kui_error;
             if (kui__strncmp(at, "@font-face", 10) == 0 && !kui__add_font_face(ui, open, s - 1)) return kui_alloc;
+            if (kui__strncmp(at, "@sprites", 8) == 0 && kui__space(at[8]))
+            {
+                // (its name, and its body kept to load)
+                const char * n = at + 8;
+                while (kui__space(*n)) n++;
+                const char * ne = n;
+                while (ne < open - 1 && !kui__space(*ne)) ne++;
+                const kvg_u32 name = kui__atom_n(ui, n, (kvg_size)(ne - n), kvg_true);
+                char * const body = kui__strndup(ui, open, (kvg_size)(s - 1 - open));
+                if (name == 0u || body == NULL || !kui__grow(ui, (void **)&ui->sheets, &ui->sheets_cap, ui->sheets_n + 1u, sizeof(*ui->sheets)))
+                {
+                    kui__free(ui, body);
+                    return kui_alloc;
+                }
+                ui->sheets[ui->sheets_n++] = (struct kui__sheet){ name, body, NULL };
+            }
             continue;
         }
         const char * const sel = s;
@@ -2883,9 +3165,25 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     const kui_value * const us = &v[kui_prop_user_select];
     s->user_select = us->unit == kui_unit_keyword && (us->keyword == kui_keyword_none || us->keyword == kui_keyword_text) ?
         (us->keyword == kui_keyword_none ? 1u : 0u) : up != NULL ? up->user_select : 0u;
+    s->pixel_root[0] = s->pixel_root[1] = 0.0f;
+    if (v[kui_prop_pixel_root].unit == kui_unit_string)
+    {
+        // ("320px 200px": its two numbers)
+        int k = 0;
+        for (const char * c = v[kui_prop_pixel_root].string; *c != '\0' && k < 2;)
+        {
+            while (*c != '\0' && (*c < '0' || *c > '9')) c++;
+            float n = 0.0f;
+            kvg_bool any = kvg_false;
+            for (; *c >= '0' && *c <= '9'; c++) n = n * 10.0f + (float)(*c - '0'), any = kvg_true;
+            while (*c != '\0' && *c != ' ' && *c != '\t') c++;
+            if (any) s->pixel_root[k++] = n;
+        }
+        if (k < 2) s->pixel_root[0] = s->pixel_root[1] = 0.0f;
+    }
     const kui_value * const ir = &v[kui_prop_image_rendering];
     s->pixelated = ir->unit == kui_unit_keyword ? (ir->keyword == kui_keyword_pixelated || ir->keyword == kui_keyword_crisp_edges) :
-        up != NULL ? up->pixelated : ui->options.base_width > 0.0f && ui->options.base_height > 0.0f;
+        up != NULL ? up->pixelated : (ui->options.base_width > 0.0f && ui->options.base_height > 0.0f) || s->pixel_root[0] > 0.0f;
     s->background_image = v[kui_prop_background_image].unit == kui_unit_string ? v[kui_prop_background_image].string : NULL;
     s->border_image = v[kui_prop_border_image].unit == kui_unit_string ? v[kui_prop_border_image].string : NULL;
     s->background_repeat = !(v[kui_prop_background_repeat].unit == kui_unit_keyword && v[kui_prop_background_repeat].keyword == kui_keyword_no_repeat);
@@ -3072,6 +3370,8 @@ KUI_EXPORT void kui_deinit(kui * const ui)
     kui__free(ui, ui->faces);
     for (kvg_u32 i = 0; i < ui->sprite_sets_n; i++) kui__free(ui, ui->sprite_sets[i].images);
     kui__free(ui, ui->sprite_sets);
+    for (kvg_u32 i = 0; i < ui->sheets_n; i++) kui__free(ui, ui->sheets[i].body), kui__free(ui, ui->sheets[i].set);
+    kui__free(ui, ui->sheets);
     kui__free(ui, ui->painters);
     for (kvg_u32 i = 0; i < ui->atoms_n; i++) kui__free(ui, ui->atoms[i]);
     for (kvg_u32 i = 0; i < ui->vars_n; i++) kui__free(ui, ui->var_values[i]);
@@ -3516,14 +3816,7 @@ KUI_EXPORT kui_result kui_set_attr(kui * const ui, const kui_el el, const char *
 {
     kui__element * const e = kui__get(ui, el);
     if (e == NULL || name == NULL) return kui_error;
-    if (kui__strcmp(name, "id") == 0) return kui_set_id(ui, el, value);
-    if (kui__strcmp(name, "style") == 0) return kui_set_style(ui, el, value);
-    if (kui__strcmp(name, "text") == 0) return kui_set_text(ui, el, value);
-    if (kui__strcmp(name, "value") == 0) return kui_set_value(ui, el, value);
-    if (kui__strcmp(name, "placeholder") == 0) return kui_set_placeholder(ui, el, value);
-    if (kui__strcmp(name, "disabled") == 0) return kui_set_disabled(ui, el, value != NULL && kui__strcmp(value, "false") != 0);
-    if (kui__strcmp(name, "draggable") == 0) return kui_set_draggable(ui, el, value != NULL && kui__strcmp(value, "false") != 0);
-    if (kui__strcmp(name, "data") == 0) return kui_set_data(ui, el, value);
+    // (a sprite's and a bar's own: before the rest, a bar's value its own)
     if (e->tag == ui->tag_sprite || e->tag == ui->tag_meter)
     {
         const kvg_u32 a = value != NULL && *value != '\0' ? kui__atom(ui, value) : 0u;
@@ -3566,6 +3859,14 @@ KUI_EXPORT kui_result kui_set_attr(kui * const ui, const kui_el el, const char *
             return kui_ok;
         }
     }
+    if (kui__strcmp(name, "id") == 0) return kui_set_id(ui, el, value);
+    if (kui__strcmp(name, "style") == 0) return kui_set_style(ui, el, value);
+    if (kui__strcmp(name, "text") == 0) return kui_set_text(ui, el, value);
+    if (kui__strcmp(name, "value") == 0) return kui_set_value(ui, el, value);
+    if (kui__strcmp(name, "placeholder") == 0) return kui_set_placeholder(ui, el, value);
+    if (kui__strcmp(name, "disabled") == 0) return kui_set_disabled(ui, el, value != NULL && kui__strcmp(value, "false") != 0);
+    if (kui__strcmp(name, "draggable") == 0) return kui_set_draggable(ui, el, value != NULL && kui__strcmp(value, "false") != 0);
+    if (kui__strcmp(name, "data") == 0) return kui_set_data(ui, el, value);
     if (kui__strcmp(name, "paint") == 0)
     {
         const kvg_u32 a = value != NULL && *value != '\0' ? kui__atom(ui, value) : 0u;
@@ -6224,6 +6525,23 @@ static void kui__place_drawn(kui * const ui)
     }
 }
 
+// a pixel root's place (kui_options', else its root's -kui-pixel-root):
+// its whole-number scale, its offset centring it, the size it's laid out at
+static void kui__view(kui * const ui, const float width, const float height, float * const lw, float * const lh)
+{
+    float bw = ui->options.base_width, bh = ui->options.base_height;
+    if (!(bw > 0.0f && bh > 0.0f) && ui->root != NULL) bw = ui->root->style.pixel_root[0], bh = ui->root->style.pixel_root[1];
+    ui->view_x = ui->view_y = 0.0f, ui->view_scale = 1.0f, ui->view_w = 0.0f, ui->view_h = 0.0f;
+    *lw = width, *lh = height;
+    if (!(bw > 0.0f && bh > 0.0f)) return;
+    float k = (float)(kvg_u32)(width / bw < height / bh ? width / bw : height / bh);
+    if (k < 1.0f) k = 1.0f;
+    ui->view_scale = k;
+    ui->view_x = (float)(kvg_i32)((width - bw * k) * 0.5f), ui->view_y = (float)(kvg_i32)((height - bh * k) * 0.5f);
+    ui->view_w = bw, ui->view_h = bh;
+    *lw = bw, *lh = bh;
+}
+
 KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input, const float dt, const float width, const float height)
 {
     if (ui == NULL || ui->stack_n > 0u) return kui_error;
@@ -6237,28 +6555,23 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
     float lw = width, lh = height;
     layz_input mapped;
     const layz_input * in = input;
-    ui->view_x = ui->view_y = 0.0f, ui->view_scale = 1.0f;
-    if (ui->options.base_width > 0.0f && ui->options.base_height > 0.0f)
+    kui__view(ui, width, height, &lw, &lh);
+    if (input != NULL && ui->view_w > 0.0f)
     {
-        const float bw = ui->options.base_width, bh = ui->options.base_height;
-        float k = (float)(kvg_u32)(width / bw < height / bh ? width / bw : height / bh);
-        if (k < 1.0f) k = 1.0f;
-        ui->view_scale = k;
-        ui->view_x = (float)(kvg_i32)((width - bw * k) * 0.5f), ui->view_y = (float)(kvg_i32)((height - bh * k) * 0.5f);
-        lw = bw, lh = bh;
-        if (input != NULL)
-        {
-            mapped = *input;
-            mapped.mouse = (layz_point){ (input->mouse.x - ui->view_x) / k, (input->mouse.y - ui->view_y) / k };
-            mapped.wheel = (layz_point){ input->wheel.x / k, input->wheel.y / k };
-            in = &mapped;
-        }
+        const float k = ui->view_scale;
+        mapped = *input;
+        mapped.mouse = (layz_point){ (input->mouse.x - ui->view_x) / k, (input->mouse.y - ui->view_y) / k };
+        mapped.wheel = (layz_point){ input->wheel.x / k, input->wheel.y / k };
+        in = &mapped;
     }
     // (@font-face's fonts not loaded yet: their failures kui_load_fonts's to tell)
     if (ui->faces_loaded < ui->faces_n && kvg_get_api() != NULL) (void)kui_load_fonts(ui);
+    if (ui->sheets_loaded < ui->sheets_n && kvg_get_api() != NULL) (void)kui_load_sprites(ui);
     {
         kui_result r = kui__prepare(ui);
         if (r != kui_ok) return r;
+        // (its root's -kui-pixel-root, as it's styled now)
+        kui__view(ui, width, height, &lw, &lh);
         if (ui->focus_requested)
         {
             // (kui_focus's: the tree laid out first, to find it in)
@@ -6936,12 +7249,12 @@ KUI_EXPORT kui_result kui_draw(kui * const ui)
     kui__mark_selection(ui);
     kvg_push_scope();
     // (a pixel root: at its place and scale, inside its base size)
-    const kvg_bool pixel_root = ui->options.base_width > 0.0f && ui->options.base_height > 0.0f;
+    const kvg_bool pixel_root = ui->view_w > 0.0f && ui->view_h > 0.0f;
     if (pixel_root)
     {
         kvg_translate(ui->view_x, ui->view_y);
         kvg_scale(ui->view_scale, ui->view_scale);
-        kvg_clip_rect(0.0f, 0.0f, ui->options.base_width, ui->options.base_height);
+        kvg_clip_rect(0.0f, 0.0f, ui->view_w, ui->view_h);
     }
     layz_iter it;
     layz_iter_init(&it, &ui->root->node);

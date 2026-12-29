@@ -71,6 +71,9 @@ THE MODULE "kui"
     placeholder, onChange ({ value }), onSubmit ({ value }: Enter). <select>
     (a choice of its <option>s: their text, and value): value (controlled, as
     an input's: its option's), or defaultValue, onChange ({ value }).
+    <sprite> (a sprite of a set kui has, @sprites's): set, name, or
+    animation (playing, speed); <bar>: track and fill (sprite(set, name)),
+    value (0 to 1).
 
 THE MODULE "ffi" (after quickjs-ffi)
     new CFunction(name, nfixed, ret, ...args)     a C function: by a name
@@ -1463,6 +1466,9 @@ static const char kuijs__runtime_js[] =
     "  if (N.submitted(el) && props.onSubmit !== undefined) props.onSubmit({ type: \"submit\", target: el, value: N.getValue(el) });\n"
     "}\n"
     "\n"
+    "// <sprite>'s and <bar>'s attributes (kui_set_attr's)\n"
+    "const SPRITE_ATTRS = [\"set\", \"name\", \"animation\", \"speed\", \"playing\", \"track\", \"fill\", \"value\"];\n"
+    "\n"
     "// spans: parts of a text's text in their own styles (rich text)\n"
     "const SPANS = new Set([\"span\", \"b\", \"strong\", \"i\", \"em\", \"u\", \"s\"]);\n"
     "\n"
@@ -1506,6 +1512,10 @@ static const char kuijs__runtime_js[] =
     "  if (props.data !== undefined || type === \"canvas\") {\n"
     "    const d = props.data;\n"
     "    N.setData(el, d == null ? null : typeof d === \"string\" ? d : JSON.stringify(d));\n"
+    "  }\n"
+    "  // (a sprite's and a bar's attributes: kui's)\n"
+    "  if (type === \"sprite\" || type === \"bar\") {\n"
+    "    for (const a of SPRITE_ATTRS) if (props[a] !== undefined && props[a] !== null) N.setAttr(el, a, String(props[a]));\n"
     "  }\n"
     "  if (props.disabled !== undefined) N.setDisabled(el, !!props.disabled);\n"
     "  if (props.draggable !== undefined || props.onDrag !== undefined) N.setDraggable(el, props.draggable !== undefined ? !!props.draggable : true);\n"
@@ -2202,6 +2212,18 @@ static JSValue kuijs__n_set_style(JSContext * ctx, JSValueConst self, int argc, 
 static JSValue kuijs__n_set_id(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv) { (void)self; return kuijs__n_set_string(ctx, argc, argv, kui_set_id); }
 static JSValue kuijs__n_set_value(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv) { (void)self; return kuijs__n_set_string(ctx, argc, argv, kui_set_value); }
 static JSValue kuijs__n_set_placeholder(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv) { (void)self; return kuijs__n_set_string(ctx, argc, argv, kui_set_placeholder); }
+
+// an element's attribute by name (kui_set_attr: a sprite's, a bar's)
+static JSValue kuijs__n_set_attr(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    const char * const name = kuijs__str(ctx, KUIJS__ARG(1));
+    const char * const value = kuijs__str(ctx, KUIJS__ARG(2));
+    if (name != NULL) kui_set_attr(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0)), name, value);
+    kuijs__unstr(ctx, name);
+    kuijs__unstr(ctx, value);
+    return JS_UNDEFINED;
+}
 
 // (a painter by name: JS's gone)
 static kui_result kuijs__set_paint(kui * const ui, const kui_el el, const char * const name)
@@ -2954,6 +2976,7 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("setValue", 2, kuijs__n_set_value),
     JS_CFUNC_DEF("getValue", 1, kuijs__n_get_value),
     JS_CFUNC_DEF("setPlaceholder", 2, kuijs__n_set_placeholder),
+    JS_CFUNC_DEF("setAttr", 3, kuijs__n_set_attr),
     JS_CFUNC_DEF("setPaint", 2, kuijs__n_set_paint),
     JS_CFUNC_DEF("setJsPaint", 1, kuijs__n_set_js_paint),
     JS_CFUNC_DEF("paintSize", 1, kuijs__n_paint_size),

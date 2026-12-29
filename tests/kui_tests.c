@@ -1089,6 +1089,7 @@ static void test_sprites(void)
     kui_set_attr(ui, bar, "track", "sprite(ui, track)");
     kui_set_attr(ui, bar, "fill", "sprite(ui, fill)");
     TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_attr(ui, bar, "value", "0.5"));
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, kui__get(ui, bar)->bar_value);
     update(NULL);
     // natural sizes: the sprite's, the ring's, the track's
     TEST_ASSERT_EQUAL_FLOAT(16.0f, kui_bounds(ui, slot).max.x - kui_bounds(ui, slot).min.x);
@@ -1172,6 +1173,75 @@ static void test_pixel_root(void)
     TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.0f, 200.0f, 100.0f));
     kui_view(ui, &x, &y, &k);
     TEST_ASSERT_EQUAL_FLOAT(1.0f, k);
+}
+
+// @sprites: UI.png's pieces named in CSS (rects, CSS-order insets, a fill,
+// a pivot, an animation), loaded and registered; refusals told
+static void test_sprite_sheets(void)
+{
+    kvg_api * const api = start_shaping();
+    kui_deinit(ui);
+    kui_options options = { .load_file = test_load_file, .free_file = test_free_file };
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_init(&ui, &options));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        "@sprites ui {\n"
+        "  src: url(tests/assets/texture-ui/UI.png);\n"
+        "  window: 11 372 122 93 / 24 21 6 6 stretch;\n"
+        "  even: 0 0 10 10 / 2;\n"
+        "  pair: 0 0 10 10 / 1 3;\n"
+        "  hero: 0 0 16 16 pivot 8 15;\n"
+        "  ring1: 395 204 22 20; ring2: 418 204 22 20; ring3: 441 204 22 20;\n"
+        "  turn: ring1 110, ring2 120, ring3 130 ping-pong repeat 2;\n"
+        "}\n"
+        ".a { color: red; }\n"));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_load_sprites(ui));
+    const struct kui__sprites * const s = kui__sprites_of(ui, kui__atom(ui, "ui"));
+    TEST_ASSERT_NOT_NULL(s);
+    const spritez_set * const set = s->set;
+    TEST_ASSERT_EQUAL_UINT16(1024, set->images[0].width);
+    const spritez_sprite * const window = spritez_get_sprite(set, spritez_find_sprite(set, "window"));
+    TEST_ASSERT_NOT_NULL(window);
+    TEST_ASSERT_EQUAL_UINT16(372, window->rect.y);
+    TEST_ASSERT_EQUAL_UINT16(24, window->slice_t);
+    TEST_ASSERT_EQUAL_UINT16(21, window->slice_r);
+    TEST_ASSERT_EQUAL_UINT16(6, window->slice_b);
+    TEST_ASSERT_EQUAL_UINT16(6, window->slice_l);
+    TEST_ASSERT_EQUAL_UINT8(spritez_fill_stretch, window->fill);
+    const spritez_sprite * const even = spritez_get_sprite(set, spritez_find_sprite(set, "even"));
+    TEST_ASSERT_EQUAL_UINT16(2, even->slice_l);
+    TEST_ASSERT_EQUAL_UINT16(2, even->slice_b);
+    const spritez_sprite * const pair = spritez_get_sprite(set, spritez_find_sprite(set, "pair"));
+    TEST_ASSERT_EQUAL_UINT16(1, pair->slice_t);
+    TEST_ASSERT_EQUAL_UINT16(3, pair->slice_r);
+    TEST_ASSERT_EQUAL_UINT16(1, pair->slice_b);
+    TEST_ASSERT_EQUAL_UINT16(3, pair->slice_l);
+    TEST_ASSERT_EQUAL_INT16(15, spritez_get_sprite(set, spritez_find_sprite(set, "hero"))->pivot_y);
+    const spritez_u32 turn = spritez_find_animation(set, "turn");
+    const spritez_animation * const anim = spritez_get_animation(set, turn);
+    TEST_ASSERT_NOT_NULL(anim);
+    TEST_ASSERT_EQUAL_UINT32(3, anim->count);
+    TEST_ASSERT_EQUAL(spritez_ping_pong, anim->direction);
+    TEST_ASSERT_EQUAL_UINT16(2, anim->repeat);
+    TEST_ASSERT_EQUAL_UINT16(120, spritez_get_frame(set, turn, 1)->duration);
+    TEST_ASSERT_EQUAL_UINT32(spritez_find_sprite(set, "ring3"), spritez_get_frame(set, turn, 2)->sprite);
+    // a <sprite> of it, sized by its sprite
+    const kui_el hero = add(kui_root(ui), "sprite", NULL);
+    kui_set_attr(ui, hero, "set", "ui");
+    kui_set_attr(ui, hero, "name", "hero");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(16.0f, kui_bounds(ui, hero).max.x - kui_bounds(ui, hero).min.x);
+    // refused: no image, a frame of no sprite, a sprite's rect not numbers
+    const char * const bad[3] = {
+        "@sprites a { b: 0 0 1 1; }",
+        "@sprites c { src: url(tests/assets/texture-ui/UI.png); d: nowhere 100; }",
+        "@sprites e { src: url(tests/assets/texture-ui/UI.png); f: 0 0 x 1; }",
+    };
+    for (int i = 0; i < 3; i++)
+    {
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui, bad[i]));
+        TEST_ASSERT_EQUAL_UINT32(kui_error, kui_load_sprites(ui));
+    }
+    stop_shaping(api);
 }
 
 // shaped: carets move over graphemes and words as scripz breaks them
@@ -2429,5 +2499,6 @@ int main(void)
     RUN_TEST(test_pixel_fonts);
     RUN_TEST(test_sprites);
     RUN_TEST(test_pixel_root);
+    RUN_TEST(test_sprite_sheets);
     return UNITY_END();
 }

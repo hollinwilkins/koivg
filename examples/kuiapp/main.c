@@ -1158,6 +1158,7 @@ static void * render(void * const arg)
     if (a->edit) { }
     else if (kuijs_load(js, a->path) != kuijs_ok) fprintf(stderr, "kuiapp: %s\n", kuijs_last_error(js));
     if (kui_load_fonts(ui) != kui_ok) fprintf(stderr, "kuiapp: an @font-face's font failed to load\n");
+    if (kui_load_sprites(ui) != kui_ok) fprintf(stderr, "kuiapp: an @sprites rule's sprites failed to load\n");
 
     double last = glfwGetTime();
     unsigned char * shot = NULL;
