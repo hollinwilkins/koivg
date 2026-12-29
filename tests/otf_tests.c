@@ -1114,6 +1114,126 @@ static void test_strike_color(void)
     free(f.data);
 }
 
+/* ---- pixel mode ---- */
+
+#define FIVE_BY_SEVEN "tests/assets/fonts/5by7/5by7.ttf"
+
+// a glyph in pixel mode, its buffer grown as it asks
+static hwotf_u8 * pixel_glyph(const hwotf_font * font, hwotf_u32 glyph, hwotf_u32 unit, hwotf_u32 scale, hwotf_glyph_bitmap * b)
+{
+    static void * buf;
+    static hwotf_size cap;
+    hwotf_size need = 0;
+    hwotf_u8 * px = NULL;
+    hwotf_result r;
+    while ((r = hwotf_rasterize_pixels(font, NULL, glyph, unit, scale, cap, buf, &need, b, &px)) == hwotf_alloc)
+    {
+        TEST_ASSERT_TRUE(need > cap);
+        buf = realloc(buf, need), cap = need;
+    }
+    TEST_ASSERT_EQUAL(hwotf_ok, r);
+    return px;
+}
+
+// a glyph's pixels as '#' and '.' rows, its box's
+static void pixel_rows(const hwotf_glyph_bitmap * b, const hwotf_u8 * px, char * out)
+{
+    for (int y = 0; y < b->height; y++)
+    {
+        for (int x = 0; x < b->width; x++) *out++ = px[y * b->width + x] ? '#' : '.';
+        *out++ = '\n';
+    }
+    *out = '\0';
+}
+
+static void test_pixel_unit(void)
+{
+    file m = load(MXPLUS), f = load(FIVE_BY_SEVEN), o = load(OPEN_SANS);
+    hwotf_font mx = init(m), five = init(f), open = init(o);
+    TEST_ASSERT_EQUAL_UINT32(100, hwotf_pixel_unit(&mx));
+    TEST_ASSERT_EQUAL_UINT32(100, hwotf_pixel_unit(&five));
+    TEST_ASSERT_EQUAL_UINT32(0, hwotf_pixel_unit(&open));
+    free(m.data), free(f.data), free(o.data);
+}
+
+// MxPlus's outlines in pixel mode are its 8 ppem strike: every glyph's
+// pixels (where they are from the pen) and advance
+static void test_pixel_mode_matches_strike(void)
+{
+    file m = load(MXPLUS);
+    hwotf_font font = init(m);
+    int compared = 0, different = 0;
+    for (hwotf_u32 g = 0; g < font.glyph_count; g++)
+    {
+        hwotf_glyph_bitmap s, p;
+        if (hwotf_get_glyph_bitmap(&font, 0, g, &s) != hwotf_ok) continue;
+        static hwotf_u8 sp[64 * 64];
+        TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(&font, 0, g, sp, sizeof(sp), NULL));
+        const hwotf_u8 * const pp = pixel_glyph(&font, g, 100, 1, &p);
+        TEST_ASSERT_EQUAL_UINT16(s.advance, p.advance);
+        // (on pixels by where they are from the pen: x right, y up)
+        int same = 1;
+        for (int y = 7; y >= -2 && same; y--)
+        {
+            for (int x = -1; x < 9 && same; x++)
+            {
+                const int sx = x - s.bearing_x, sy = s.bearing_y - 1 - y;
+                const int px = x - p.bearing_x, py = p.bearing_y - 1 - y;
+                const int a = sx >= 0 && sy >= 0 && sx < s.width && sy < s.height && sp[sy * s.width + sx] >= 128;
+                const int b = px >= 0 && py >= 0 && px < p.width && py < p.height && pp[py * p.width + px] >= 128;
+                same = a == b;
+            }
+        }
+        compared++;
+        if (!same) different++;
+    }
+    TEST_ASSERT_TRUE(compared > 200);
+    TEST_ASSERT_EQUAL_INT_MESSAGE(0, different, "glyphs whose outline in pixel mode isn't the strike's");
+    free(m.data);
+}
+
+// 5by7's round dots: one pixel each; 2x and 3x each pixel's square
+static void test_pixel_mode_dots(void)
+{
+    file f = load(FIVE_BY_SEVEN);
+    hwotf_font font = init(f);
+    const hwotf_u32 a = hwotf_glyph_index(&font, 'A');
+    hwotf_glyph_bitmap b;
+    char rows[64 * 65];
+    const hwotf_u8 * px = pixel_glyph(&font, a, 100, 1, &b);
+    pixel_rows(&b, px, rows);
+    TEST_ASSERT_EQUAL_UINT16(5, b.width);
+    TEST_ASSERT_EQUAL_UINT16(7, b.height);
+    TEST_ASSERT_EQUAL_INT16(7, b.bearing_y);
+    TEST_ASSERT_EQUAL_UINT16(6, b.advance);
+    TEST_ASSERT_EQUAL_STRING(
+        ".###.\n"
+        "#...#\n"
+        "#...#\n"
+        "#...#\n"
+        "#####\n"
+        "#...#\n"
+        "#...#\n", rows);
+    hwotf_u8 one[35];
+    memcpy(one, px, 35);
+    for (hwotf_u32 k = 2; k <= 3; k++)
+    {
+        px = pixel_glyph(&font, a, 100, k, &b);
+        TEST_ASSERT_EQUAL_UINT16(5 * k, b.width);
+        TEST_ASSERT_EQUAL_UINT16(6 * k, b.advance);
+        TEST_ASSERT_EQUAL_INT16(7 * (int)k, b.bearing_y);
+        for (hwotf_u32 y = 0; y < 7 * k; y++)
+        {
+            for (hwotf_u32 x = 0; x < 5 * k; x++) TEST_ASSERT_EQUAL_UINT8(one[(y / k) * 5 + x / k], px[y * 5 * k + x]);
+        }
+    }
+    // a space: no pixels, its advance
+    px = pixel_glyph(&font, hwotf_glyph_index(&font, ' '), 100, 2, &b);
+    TEST_ASSERT_EQUAL_UINT16(0, b.width);
+    TEST_ASSERT_TRUE(b.advance > 0);
+    free(f.data);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -1136,6 +1256,9 @@ int main(void)
     RUN_TEST(test_strikes_mxplus);
     RUN_TEST(test_strike_formats);
     RUN_TEST(test_strike_color);
+    RUN_TEST(test_pixel_unit);
+    RUN_TEST(test_pixel_mode_matches_strike);
+    RUN_TEST(test_pixel_mode_dots);
     free(glyph_buffer);
     return UNITY_END();
 }
