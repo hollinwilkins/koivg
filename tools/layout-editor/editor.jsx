@@ -287,14 +287,17 @@ function Editor() {
   // where)
   const onDrag = (id, drag) => attempt(setError, () => {
     if (drag.phase === "start") {
-      const moved = drag.handle ? picked : drag.node || picked;
+      // (the selection's handles its; an anchored element's drag, or a move,
+      // what it began on, picked as it begins)
+      const moved = drag.handle && drag.handle !== "anchor" ? picked : drag.node || picked;
       dragging.current = { node: moved, handle: drag.handle, box: N.previewBox(id, moved), model: N.previewBoxModel(id, moved),
         anchor: N.previewAnchor(id, moved), moved: false, group: false };
       if (moved && moved !== picked) setPicked(moved);
       return;
     }
     const d = dragging.current;
-    if (d === null || !d.node) return;
+    if (d === null) return;
+    if (!d.node) { if (drag.phase === "end") dragging.current = null; return; }
     const dx = drag.x - drag.fromX, dy = drag.y - drag.fromY;
     // (a click on a handle no edit: a drag once it's gone a pixel or two)
     d.moved = d.moved || Math.abs(dx) + Math.abs(dy) >= (d.handle === "anchor" ? 2 : d.handle ? 1 : 4);

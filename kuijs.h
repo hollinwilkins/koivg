@@ -3537,6 +3537,9 @@ typedef struct kuijs__preview
     // edge), "" (anything else: a move))
     int dragging;
     char handle[24];
+    // (what it moves: the selection, begun inside it; 0: what's under where
+    // it began)
+    kui_el grabbed;
     float drag_x, drag_y;
     // (where it was last pressed: a drag begins there)
     float last_x, last_y;
@@ -3721,6 +3724,7 @@ static kui_el kuijs__preview_selected(const kuijs__preview * const p)
 static void kuijs__preview_classify(kuijs__preview * const p, const float k)
 {
     p->handle[0] = '\0';
+    p->grabbed = 0u;
     const kui_el sel = kuijs__preview_selected(p);
     float pad[4], gaps[2];
     kvg_bool row = kvg_true, grid = kvg_false;
@@ -3729,6 +3733,9 @@ static void kuijs__preview_classify(kuijs__preview * const p, const float k)
     const layz_bounds b = kui_bounds(p->ui, sel);
     if (x >= b.max.x - near && x <= b.max.x + near && y >= b.max.y - near && y <= b.max.y + near) { snprintf(p->handle, sizeof(p->handle), "size"); return; }
     if (x < b.min.x || x > b.max.x || y < b.min.y || y > b.max.y) goto other;
+    // (inside it, on no handle: it's what moves, not what's inside it; not
+    // its component's root, which moves nowhere)
+    if (p->selected != p->root) p->grabbed = sel;
     if (grid)
     {
         float sizes[64];
@@ -3768,13 +3775,14 @@ static void kuijs__preview_classify(kuijs__preview * const p, const float k)
         }
     }
 other:
-    // (what it began on, in an anchor parent: moved by its offsets)
-    for (kui_el el = kui_hit(p->ui, x, y); el != 0u; el = kui_parent(p->ui, el))
+    // (what moves, in an anchor parent: moved by its offsets)
+    for (kui_el el = p->grabbed != 0u ? p->grabbed : kui_hit(p->ui, x, y); el != 0u; el = kui_parent(p->ui, el))
     {
         int built = 0;
         for (size_t i = 0; i < p->built_n && !built; i++) built = p->built[i].el == el;
         if (!built) continue;
         if (kui_anchored(p->ui, el, NULL)) snprintf(p->handle, sizeof(p->handle), "anchor");
+        p->grabbed = el;
         return;
     }
 }
@@ -3873,8 +3881,8 @@ static JSValue kuijs__n_edit_download(JSContext * ctx, JSValueConst self, int ar
 
 // N.previewDrag(id): its drag this update: null, or { phase: "start",
 // "move" or "end", x, y (its layout's space, now), fromX, fromY, node (the
-// node under where it began), handle (begun on the selection's resize
-// handle) }
+// node under where it began; an anchor drag's, the anchored one it moves),
+// handle (what it began on: see kuijs__preview's) }
 static JSValue kuijs__n_preview_drag(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
     (void)self;
@@ -3914,7 +3922,9 @@ static JSValue kuijs__n_preview_drag(JSContext * ctx, JSValueConst self, int arg
     JS_SetPropertyStr(ctx, o, "y", JS_NewFloat64(ctx, y));
     JS_SetPropertyStr(ctx, o, "fromX", JS_NewFloat64(ctx, p->drag_x));
     JS_SetPropertyStr(ctx, o, "fromY", JS_NewFloat64(ctx, p->drag_y));
-    JS_SetPropertyStr(ctx, o, "node", JS_NewUint32(ctx, kuijs__preview_node(p, kui_hit(p->ui, p->drag_x, p->drag_y))));
+    // (what it moves: the selection, begun inside it; else what's under
+    // where it began, picked or not)
+    JS_SetPropertyStr(ctx, o, "node", JS_NewUint32(ctx, kuijs__preview_node(p, p->grabbed != 0u ? p->grabbed : kui_hit(p->ui, p->drag_x, p->drag_y))));
     JS_SetPropertyStr(ctx, o, "handle", JS_NewString(ctx, p->handle));
     return o;
 }

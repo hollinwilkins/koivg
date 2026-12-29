@@ -1211,7 +1211,8 @@ static void test_layout_dragging(void)
 
 // a drag on a child of an anchor parent: moved by its offsets (its rect's,
 // N.previewAnchor), not in the tree; applied as it's dragged (seen in its
-// preview before it's let go), the drag one undo
+// preview before it's let go), the drag one undo; begun on a child of it
+// (p picked): p that's moved, not the child
 static void test_layout_anchor_drag(void)
 {
     char dir[] = "/tmp/kuilayout-anchor-XXXXXX";
@@ -1225,7 +1226,9 @@ static void test_layout_anchor_drag(void)
         "  css: `.hud { display: anchor; width: 400px; height: 300px; } .p { offset-min: 10px 10px; width: 50px; height: 40px; }`,\n"
         "  render: () => (\n"
         "    <box class=\"hud\">\n"
-        "      <box class=\"p\" id=\"p\" />\n"
+        "      <box class=\"p\" id=\"p\">\n"
+        "        <box id=\"inner\" style={{ width: 30, height: 30 }} />\n"
+        "      </box>\n"
         "    </box>\n"
         "  ),\n"
         "});\n");
@@ -1236,7 +1239,7 @@ static void test_layout_anchor_drag(void)
         "globalThis.log = [];\n"
         "function App() {\n"
         "  const d = useRef(null);\n"
-        "  N.preview(0, doc, 'Hud', 0);\n"
+        "  N.preview(0, doc, 'Hud', N.editTree(doc, 'Hud').children[0].id);\n"
         "  const drag = N.previewDrag(0);\n"
         "  if (drag && drag.phase === 'start') { d.current = { node: drag.node, anchor: N.previewAnchor(0, drag.node) }; log.push(drag.handle + ':' + JSON.stringify(d.current.anchor.offsetMin)); }\n"
         "  if (drag && drag.phase !== 'start' && d.current) {\n"
