@@ -96,7 +96,15 @@ STYLES
         order: <integer> (children laid out and drawn by it, then as they
             are)
         overflow, overflow-x, overflow-y: visible | hidden | scroll
-        display: flex | grid | none
+        display: flex | grid | -kui-anchor | none (-kui-anchor: each child
+            by its rect, as Unity UGUI's RectTransform: -kui-anchor-min and
+            -kui-anchor-max (fractions or percents of its content box: 0 0
+            its top left, 1 1 its bottom right), -kui-pivot (of its own
+            size), -kui-offset-min and -kui-offset-max (pixels from its
+            anchors); one value both axes'. An axis whose anchors differ
+            stretches between them (plus the offsets); else its own size,
+            its pivot at its anchor moved by -kui-offset-min. Its own fit
+            size its padding's: its children don't size it)
         grid (display: grid): grid-template-columns, grid-template-rows (a
             track list: <px> | <percent> | <n>fr | auto | minmax(<min>,
             <max>) | repeat(<n>, <tracks>) | repeat(auto-fill | auto-fit,
@@ -310,6 +318,7 @@ typedef enum kui_prop_enum
     kui_prop_user_select, kui_prop_cursor,
     kui_prop_image_rendering, kui_prop_pixel_unit,
     kui_prop_background_image, kui_prop_background_repeat, kui_prop_border_image, kui_prop_pixel_root,
+    kui_prop_anchor_min, kui_prop_anchor_max, kui_prop_pivot, kui_prop_offset_min, kui_prop_offset_max,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -343,7 +352,7 @@ typedef enum kui_keyword_enum
     kui_keyword_default, kui_keyword_pointer, kui_keyword_move, kui_keyword_grab, kui_keyword_grabbing, kui_keyword_not_allowed,
     kui_keyword_crosshair, kui_keyword_ew_resize, kui_keyword_ns_resize, kui_keyword_nwse_resize, kui_keyword_nesw_resize,
     kui_keyword_pixelated, kui_keyword_crisp_edges, kui_keyword_smooth,
-    kui_keyword_repeat, kui_keyword_no_repeat,
+    kui_keyword_repeat, kui_keyword_no_repeat, kui_keyword_kui_anchor,
 } kui_keyword_enum;
 typedef kvg_u32 kui_keyword;
 
@@ -1356,7 +1365,7 @@ static kvg_bool kui__keyword(const char * const s, const kvg_size n, kui_keyword
         "default", "pointer", "move", "grab", "grabbing", "not-allowed",
         "crosshair", "ew-resize", "ns-resize", "nwse-resize", "nesw-resize",
         "pixelated", "crisp-edges", "smooth",
-        "repeat", "no-repeat",
+        "repeat", "no-repeat", "-kui-anchor",
     };
     // (CSS's start and end: flex-start's and flex-end's)
     if (kui__word_is(s, n, "start")) { *out = kui_keyword_start; return kvg_true; }
@@ -1428,7 +1437,10 @@ static kvg_bool kui__value(kui * const ui, const char * s, kvg_size n, kui_value
         }
         return any;
     }
-    if ((s[0] >= '0' && s[0] <= '9') || s[0] == '-' || s[0] == '.' || s[0] == '+')
+    // (a number: a digit or a point first, after its sign; -kui-anchor a
+    // keyword)
+    const char d = n > 1u && (s[0] == '-' || s[0] == '+') ? s[1] : s[0];
+    if ((d >= '0' && d <= '9') || d == '.')
     {
         const char * after;
         out->number = kui__number(s, s + n, &after);
@@ -1647,6 +1659,21 @@ static kvg_bool kui__parse_decl(kui * const ui, const char * name, kvg_size name
         kui_value var;
         if (vn > 6u && kui__strncmp(v, "var(--", 6) == 0 && kui__value(ui, v, vn, &var)) add[add_n++] = (kui_decl){ prop, var };
         else if (vn > 0u) add[add_n++] = (kui_decl){ prop, KUI_STRING(kui__atom_string(ui, kui__atom_n(ui, v, vn, kvg_true))) };
+    }
+    else if (kui__word_is(name, name_n, "-kui-anchor-min") || kui__word_is(name, name_n, "-kui-anchor-max") ||
+        kui__word_is(name, name_n, "-kui-pivot") || kui__word_is(name, name_n, "-kui-offset-min") ||
+        kui__word_is(name, name_n, "-kui-offset-max"))
+    {
+        // (a child's rect in an anchor parent: one or two values, read as
+        // it's laid out)
+        const kui_prop prop = kui__word_is(name, name_n, "-kui-anchor-min") ? kui_prop_anchor_min :
+            kui__word_is(name, name_n, "-kui-anchor-max") ? kui_prop_anchor_max : kui__word_is(name, name_n, "-kui-pivot") ? kui_prop_pivot :
+            kui__word_is(name, name_n, "-kui-offset-min") ? kui_prop_offset_min : kui_prop_offset_max;
+        const char * v = value;
+        kvg_size vn = value_n;
+        while (vn > 0u && kui__space(*v)) v++, vn--;
+        while (vn > 0u && kui__space(v[vn - 1u])) vn--;
+        if (vn > 0u) add[add_n++] = (kui_decl){ prop, KUI_STRING(kui__atom_string(ui, kui__atom_n(ui, v, vn, kvg_true))) };
     }
     else if (kui__word_is(name, name_n, "background-image") || kui__word_is(name, name_n, "border-image") ||
         kui__word_is(name, name_n, "-kui-pixel-root"))
@@ -2967,6 +2994,28 @@ static kvg_bool kui__tracks(kui * const ui, const char * s, const char * const e
     return kvg_true;
 }
 
+// one or two numbers (in s: space separated; a percent a fraction when
+// fractions, as anchors and pivots are; else pixels), into xy: how many
+static kvg_u32 kui__pair(const char * s, const kvg_bool fractions, float * const xy)
+{
+    kvg_u32 got = 0;
+    const char * const end = s + KVG_STRLEN(s);
+    while (got < 2u)
+    {
+        while (s < end && kui__space(*s)) s++;
+        if (s >= end) break;
+        const char * after;
+        float n = kui__number(s, end, &after);
+        if (after == NULL) return 0u;
+        if (after < end && *after == '%') n = fractions ? n / 100.0f : n, after++;
+        else if (end - after >= 2 && after[0] == 'p' && after[1] == 'x') after += 2;
+        if (after < end && !kui__space(*after)) return 0u;
+        xy[got++] = n;
+        s = after;
+    }
+    return got;
+}
+
 // grid-column's or grid-row's: <line> [/ <line>] | span <n> [/ <line>] |
 // <line> / span <n> (lines from 1, negative from the end: -1 the last;
 // 0: none): its start and end lines, and span (0: 1)
@@ -3168,6 +3217,26 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
         g->g.align_columns = jc->unit == kui_unit_keyword ? kui__align(jc) : (layz_align)layz_align_stretch;
         g->g.align_rows = ac->unit == kui_unit_keyword ? kui__align(ac) : (layz_align)layz_align_stretch;
         node->grid = &g->g;
+    }
+    // (display: -kui-anchor: its children each by its rect)
+    node->mode = grid ? (layz_layout_mode)layz_layout_grid :
+        v[kui_prop_display].unit == kui_unit_keyword && v[kui_prop_display].keyword == kui_keyword_kui_anchor ?
+        (layz_layout_mode)layz_layout_anchor : (layz_layout_mode)layz_layout_flex;
+    // its rect, in an anchor parent: -kui-anchor-min, -kui-anchor-max,
+    // -kui-pivot (fractions or percents), -kui-offset-min, -kui-offset-max
+    // (pixels); one value both axes'; none: 0 (its parent's top left, its
+    // own size)
+    {
+        const kui_prop props[5] = { kui_prop_anchor_min, kui_prop_anchor_max, kui_prop_pivot, kui_prop_offset_min, kui_prop_offset_max };
+        layz_point * const points[5] = { &node->rect.anchor_min, &node->rect.anchor_max, &node->rect.pivot, &node->rect.offset_min,
+            &node->rect.offset_max };
+        for (int i = 0; i < 5; i++)
+        {
+            float xy[2] = { 0.0f, 0.0f };
+            const kvg_u32 got = v[props[i]].unit == kui_unit_string ? kui__pair(v[props[i]].string, i < 3, xy) : 0u;
+            if (got == 1u) xy[1] = xy[0];
+            *points[i] = (layz_point){ xy[0], xy[1] };
+        }
     }
     kui__grid_lines(v[kui_prop_grid_column].unit == kui_unit_string ? v[kui_prop_grid_column].string : NULL,
         &node->column, &node->column_end, &node->column_span);

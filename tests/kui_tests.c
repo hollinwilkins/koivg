@@ -70,6 +70,68 @@ static void update(const layz_input * const input)
     TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, input, 1.0f / 60.0f, 400.0f, 300.0f));
 }
 
+// (an element's box from its parent's top left)
+static void check_in(const kui_el parent, const kui_el el, const float x, const float y, const float w, const float h)
+{
+    const layz_bounds p = kui_bounds(ui, parent), b = kui_bounds(ui, el);
+    TEST_ASSERT_EQUAL_FLOAT(x, b.min.x - p.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(y, b.min.y - p.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(w, b.max.x - b.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(h, b.max.y - b.min.y);
+}
+
+// display: -kui-anchor: each child by its rect (-kui-anchor-min and -max,
+// -kui-pivot: fractions or percents; -kui-offset-min and -max: pixels; one
+// value both axes'), in the content box; none: its top left, its own size;
+// its own size by its padding (fit); a rect in a flex parent: nothing
+static void test_anchor_layout(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".panel { display: -kui-anchor; width: 200px; height: 100px; padding: 10px; }"
+        ".fill { -kui-anchor-max: 1 1; -kui-offset-min: 5px 5px; -kui-offset-max: -5px -5px; }"
+        ".corner { -kui-anchor-min: 100% 0; -kui-anchor-max: 100% 0; -kui-pivot: 1 0; -kui-offset-min: -4px 6px; width: 30px; height: 20px; }"
+        ".middle { -kui-anchor-min: 50%; -kui-anchor-max: 50%; -kui-pivot: 0.5; width: 40px; height: 10px; }"
+        ".bar { -kui-anchor-min: 0 1; -kui-anchor-max: 1 1; -kui-pivot: 0 1; height: 8px; }"
+        ".plain { width: 12px; height: 12px; }"
+        ".small { display: -kui-anchor; padding: 3px; }"
+        ".row { width: 100px; height: 20px; }"));
+    const kui_el panel = add(kui_root(ui), "box", "panel");
+    const kui_el fill = add(panel, "box", "fill");
+    const kui_el corner = add(panel, "box", "corner");
+    const kui_el middle = add(panel, "box", "middle");
+    const kui_el bar = add(panel, "box", "bar");
+    const kui_el plain = add(panel, "box", "plain");
+    const kui_el small = add(kui_root(ui), "box", "small");
+    const kui_el inside = add(small, "box", "fill");
+    const kui_el row = add(kui_root(ui), "box", "row");
+    const kui_el flexed = add(row, "box", "corner");
+    update(NULL);
+    TEST_ASSERT_EQUAL_UINT32(layz_layout_anchor, kui__get(ui, panel)->node.mode);
+    check_in(panel, fill, 15, 15, 170, 70);
+    check_in(panel, corner, 156, 16, 30, 20);
+    check_in(panel, middle, 80, 45, 40, 10);
+    check_in(panel, bar, 10, 82, 180, 8);
+    check_in(panel, plain, 10, 10, 12, 12);
+    // (fit: its padding alone; its child stretched over its 0 by 0, less
+    // its offsets: nothing, at its offset_min)
+    check_in(small, small, 0, 0, 6, 6);
+    check_in(small, inside, 8, 8, 0, 0);
+    // (in a row: flexed, its rect not read)
+    check_in(row, flexed, 0, 0, 30, 20);
+    TEST_ASSERT_EQUAL_UINT32(layz_layout_flex, kui__get(ui, row)->node.mode);
+    // the panel a column (its children not restyled): flexed, their rects
+    // kept for when it's an anchor parent again
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, panel, "display: flex; flex-direction: column"));
+    update(NULL);
+    TEST_ASSERT_EQUAL_UINT32(layz_layout_flex, kui__get(ui, panel)->node.mode);
+    check_in(panel, fill, 10, 10, 0, 0);
+    check_in(panel, corner, 10, 10, 30, 20);
+    check_in(panel, middle, 10, 30, 40, 10);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, panel, ""));
+    update(NULL);
+    check_in(panel, corner, 156, 16, 30, 20);
+}
+
 static void test_layout_properties(void)
 {
     TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
@@ -2679,6 +2741,7 @@ int main(void)
 {
     UNITY_BEGIN();
     RUN_TEST(test_layout_properties);
+    RUN_TEST(test_anchor_layout);
     RUN_TEST(test_cascade);
     RUN_TEST(test_selectors_and_inheritance);
     RUN_TEST(test_vars_and_c_rules);
