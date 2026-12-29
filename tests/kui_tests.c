@@ -1038,6 +1038,142 @@ static void test_pixel_fonts(void)
     stop_shaping(api);
 }
 
+// sprites: a set registered (its image koivg's), <sprite> sized by its
+// sprite and animated on kui's clock (a repeat stops on its last frame),
+// <bar> by its track, border-image and background-image drawn; a pixel
+// root's scale, offset and input
+static void test_sprites(void)
+{
+    kvg_api * const api = start_shaping();
+    kvg_u32 image;
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_create_image(64, 64, &image));
+    static kvg_u8 pixels[64 * 64 * 4];
+    for (int i = 0; i < 64 * 64 * 4; i++) pixels[i] = (kvg_u8)(i * 7);
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_upload_image(image, kvg_pixel_format_rgba8_srgb, pixels));
+    spritez_set * set;
+    const spritez_set_options so = { .max_images = 1, .max_sprites = 16, .max_frames = 8, .max_animations = 4, .names_capacity = 512 };
+    TEST_ASSERT_EQUAL(spritez_ok, spritez_set_init_alloc(&set, &so, &mems_system_allocator));
+    TEST_ASSERT_EQUAL(spritez_ok, spritez_add_image(set, "ui", 64, 64, NULL));
+    spritez_u32 ring[3];
+    TEST_ASSERT_EQUAL(spritez_ok, spritez_add_sprite(set, &(spritez_sprite_desc){ .name = "slot", .rect = { 0, 0, 16, 14 } }, NULL));
+    TEST_ASSERT_EQUAL(spritez_ok, spritez_add_sprite(set, &(spritez_sprite_desc){ .name = "panel", .rect = { 16, 0, 24, 24 }, .slice_l = 8, .slice_t = 8, .slice_r = 8, .slice_b = 8 }, NULL));
+    TEST_ASSERT_EQUAL(spritez_ok, spritez_add_sprite(set, &(spritez_sprite_desc){ .name = "track", .rect = { 0, 30, 20, 6 }, .slice_l = 2, .slice_t = 2, .slice_r = 2, .slice_b = 2 }, NULL));
+    TEST_ASSERT_EQUAL(spritez_ok, spritez_add_sprite(set, &(spritez_sprite_desc){ .name = "fill", .rect = { 0, 40, 16, 2 } }, NULL));
+    for (int i = 0; i < 3; i++)
+    {
+        char name[8];
+        snprintf(name, sizeof(name), "ring%d", i);
+        TEST_ASSERT_EQUAL(spritez_ok, spritez_add_sprite(set, &(spritez_sprite_desc){ .name = name, .rect = { (spritez_u16)(i * 10), 50, 9, 10 } }, &ring[i]));
+    }
+    const spritez_frame frames[3] = { { ring[0], 100, 0 }, { ring[1], 100, 0 }, { ring[2], 100, 0 } };
+    TEST_ASSERT_EQUAL(spritez_ok, spritez_add_animation(set, "turn", frames, 3, spritez_forward, 0, NULL));
+    TEST_ASSERT_EQUAL(spritez_ok, spritez_add_animation(set, "once", frames, 3, spritez_forward, 1, NULL));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_sprites(ui, "ui", set, &image));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".panel { border-image: sprite(ui, panel) fill round; width: 100px; height: 50px; }\n"
+        ".tiles { background-image: sprite(ui, slot); width: 40px; height: 30px; }\n"
+        ".once { background-image: sprite(ui, slot); background-repeat: no-repeat; width: 40px; height: 30px; }\n"));
+    const kui_el panel = add(kui_root(ui), "box", "panel");
+    const kui_el tiles = add(kui_root(ui), "box", "tiles");
+    add(kui_root(ui), "box", "once");
+    const kui_el slot = add(kui_root(ui), "sprite", NULL);
+    kui_set_attr(ui, slot, "set", "ui");
+    kui_set_attr(ui, slot, "name", "slot");
+    const kui_el turn = add(kui_root(ui), "sprite", NULL);
+    kui_set_attr(ui, turn, "set", "ui");
+    kui_set_attr(ui, turn, "animation", "turn");
+    const kui_el once = add(kui_root(ui), "sprite", NULL);
+    kui_set_attr(ui, once, "set", "ui");
+    kui_set_attr(ui, once, "animation", "once");
+    const kui_el bar = add(kui_root(ui), "bar", NULL);
+    kui_set_attr(ui, bar, "track", "sprite(ui, track)");
+    kui_set_attr(ui, bar, "fill", "sprite(ui, fill)");
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_attr(ui, bar, "value", "0.5"));
+    update(NULL);
+    // natural sizes: the sprite's, the ring's, the track's
+    TEST_ASSERT_EQUAL_FLOAT(16.0f, kui_bounds(ui, slot).max.x - kui_bounds(ui, slot).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(14.0f, kui_bounds(ui, slot).max.y - kui_bounds(ui, slot).min.y);
+    TEST_ASSERT_EQUAL_FLOAT(9.0f, kui_bounds(ui, turn).max.x - kui_bounds(ui, turn).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(20.0f, kui_bounds(ui, bar).max.x - kui_bounds(ui, bar).min.x);
+    TEST_ASSERT_EQUAL_FLOAT(50.0f, kui_bounds(ui, panel).max.y - kui_bounds(ui, panel).min.y);
+    (void)tiles;
+    // not playing: its first frame, nothing to animate
+    kvg_u32 now = SPRITEZ_NONE;
+    TEST_ASSERT_NOT_NULL(kui__sprite_now(ui, kui__get(ui, turn), &now, NULL));
+    TEST_ASSERT_EQUAL_UINT32(ring[0], now);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_animating(ui));
+    // playing: a frame each 100 ms, around again; animating; the hash moves
+    kui_set_attr(ui, turn, "playing", "true");
+    kui_set_attr(ui, once, "playing", "true");
+    const kvg_u64 h0 = kui_draw_hash(ui);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.15f, 400.0f, 300.0f));
+    kui__sprite_now(ui, kui__get(ui, turn), &now, NULL);
+    TEST_ASSERT_EQUAL_UINT32(ring[1], now);
+    TEST_ASSERT_TRUE(kui_animating(ui) > 0u);
+    TEST_ASSERT_NOT_EQUAL(h0, kui_draw_hash(ui));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.2f, 400.0f, 300.0f));
+    kui__sprite_now(ui, kui__get(ui, turn), &now, NULL);
+    TEST_ASSERT_EQUAL_UINT32(ring[0], now);
+    // the repeat of 1: done on its last frame, still
+    kui__sprite_now(ui, kui__get(ui, once), &now, NULL);
+    TEST_ASSERT_EQUAL_UINT32(ring[2], now);
+    // twice as fast
+    kui_set_attr(ui, turn, "speed", "2");
+    kui_set_attr(ui, turn, "animation", "once");
+    kui_set_attr(ui, turn, "animation", "turn");
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.06f, 400.0f, 300.0f));
+    kui__sprite_now(ui, kui__get(ui, turn), &now, NULL);
+    TEST_ASSERT_EQUAL_UINT32(ring[1], now);
+    // drawn (koivg's CPU api): no errors
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_begin_frame());
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_draw(ui));
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_get_api()->last_error);
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
+    stop_shaping(api);
+    spritez_set_deinit_alloc(set, &mems_system_allocator);
+}
+
+static void test_pixel_root(void)
+{
+    kui_deinit(ui);
+    const kui_options options = { .base_width = 320.0f, .base_height = 200.0f };
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_init(&ui, &options));
+    kui_add_rules(ui, "button { position: absolute; left: 10px; top: 10px; width: 40px; height: 20px; }");
+    const kui_el button = add(kui_root(ui), "button", NULL);
+    clicks c = {0};
+    kui_listen(ui, button, on_event, &c);
+    // 1280 x 820: 4x (820 / 200 is 4.1), 10 left over above and below
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.0f, 1280.0f, 820.0f));
+    float x, y, k;
+    kui_view(ui, &x, &y, &k);
+    TEST_ASSERT_EQUAL_FLOAT(4.0f, k);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, x);
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, y);
+    // laid out at its base size; pixelated throughout
+    TEST_ASSERT_EQUAL_FLOAT(320.0f, kui_bounds(ui, kui_root(ui)).max.x);
+    TEST_ASSERT_TRUE(style_of(button)->pixelated);
+    // a click where it's drawn (10 + 4 * 5, 10 + 4 * 15): on it
+    layz_input in = { .mouse = { 4.0f * 15.0f, 10.0f + 4.0f * 15.0f } };
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in, 0.0f, 1280.0f, 820.0f));
+    in.buttons = layz_button_left;
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in, 0.0f, 1280.0f, 820.0f));
+    in.buttons = 0;
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in, 0.0f, 1280.0f, 820.0f));
+    TEST_ASSERT_EQUAL_INT(1, c.clicks);
+    // where it'd be unscaled: not on it
+    in.mouse = (layz_point){ 20.0f, 20.0f };
+    for (int i = 0; i < 3; i++)
+    {
+        in.buttons = i == 1 ? layz_button_left : 0u;
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in, 0.0f, 1280.0f, 820.0f));
+    }
+    TEST_ASSERT_EQUAL_INT(1, c.clicks);
+    // smaller than its base: 1x
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.0f, 200.0f, 100.0f));
+    kui_view(ui, &x, &y, &k);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, k);
+}
+
 // shaped: carets move over graphemes and words as scripz breaks them
 static void test_input_graphemes_and_words(void)
 {
@@ -2291,5 +2427,7 @@ int main(void)
     RUN_TEST(test_text_selection_autoscroll);
     RUN_TEST(test_cursor);
     RUN_TEST(test_pixel_fonts);
+    RUN_TEST(test_sprites);
+    RUN_TEST(test_pixel_root);
     return UNITY_END();
 }
