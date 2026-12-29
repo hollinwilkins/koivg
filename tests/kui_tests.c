@@ -1020,6 +1020,9 @@ static void test_pixel_fonts(void)
         TEST_ASSERT_EQUAL_UINT32_MESSAGE(scales[i], run->pixel_scale, classes[i]);
     }
     TEST_ASSERT_EQUAL_UINT32(0u, first_run(texts[6])->flags & scripz_run_flag_pixel_grid);
+    // the sheet's text measured by its glyphs' ink (bitmaps: no outlines),
+    // its last A's too: A A, a space, A (5 wide on 6 advances), 2x
+    TEST_ASSERT_EQUAL_FLOAT(46.0f, kui_bounds(ui, texts[2]).max.x - kui_bounds(ui, texts[2]).min.x);
     // the sheet's two tones: a color font; Tiny's one: coverage (tinted)
     hwotf_font * otf;
     hwotf_strike strike;
