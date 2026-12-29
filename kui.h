@@ -542,6 +542,9 @@ KUI_EXPORT kui_el kui_find(const kui * ui, const char * id);
 // rules: parsed ("selector, selector { prop: value; ... } ..."), or one
 // selector's declarations from C
 KUI_EXPORT kui_result kui_add_rules(kui * ui, const char * css);
+// rules added once (keyed: the same key again adds nothing): a layout
+// component's css, as each of its builds asks for it
+KUI_EXPORT kui_result kui_add_rules_once(kui * ui, kvg_u64 key, const char * css);
 // @font-face rules' fonts loaded (kui_options.load_file) and added to
 // koivg (its api current): OpenType as it is; BMFont (src a .fnt, its pages
 // beside it) and grid sheets (src an image: -kui-glyph-grid: W H; and
@@ -1094,6 +1097,9 @@ struct kui
     kvg_u32 * atom_table;
     kvg_u32 atom_table_cap;
     kui__rule * rules;
+    // kui_add_rules_once's keys added
+    kvg_u64 * rule_keys;
+    kvg_u32 rule_keys_n, rule_keys_cap;
     kvg_u32 rules_n, rules_cap;
     kui_decl * decls;
     kvg_u32 decls_n, decls_cap;
@@ -2631,6 +2637,16 @@ KUI_EXPORT kui_result kui_load_fonts(kui * const ui)
         if (ui->elements[i].alive && ui->elements[i].text != NULL) ui->elements[i].text_dirty = kvg_true;
     }
     return result;
+}
+
+KUI_EXPORT kui_result kui_add_rules_once(kui * const ui, const kvg_u64 key, const char * const css)
+{
+    if (ui == NULL) return kui_error;
+    for (kvg_u32 i = 0; i < ui->rule_keys_n; i++) if (ui->rule_keys[i] == key) return kui_ok;
+    if (!kui__grow(ui, (void **)&ui->rule_keys, &ui->rule_keys_cap, ui->rule_keys_n + 1u, sizeof(kvg_u64))) return kui_alloc;
+    const kui_result r = kui_add_rules(ui, css);
+    if (r == kui_ok) ui->rule_keys[ui->rule_keys_n++] = key;
+    return r;
 }
 
 KUI_EXPORT kui_result kui_add_rules(kui * const ui, const char * const css)
@@ -4345,6 +4361,7 @@ KUI_EXPORT void kui_deinit(kui * const ui)
     kui__free(ui, ui->atoms);
     kui__free(ui, ui->atom_table);
     kui__free(ui, ui->rules);
+    kui__free(ui, ui->rule_keys);
     kui__free(ui, ui->decls);
     kui__free(ui, ui->var_names);
     kui__free(ui, ui->var_values);

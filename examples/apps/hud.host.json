@@ -1,0 +1,7 @@
+{
+  "player": {
+    "name": { "type": "string", "sample": "Wren" },
+    "health": { "type": "number", "sample": 0.72 },
+    "stamina": { "type": "number", "sample": 0.45 }
+  }
+}

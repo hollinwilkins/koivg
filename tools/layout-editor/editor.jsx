@@ -1,12 +1,15 @@
-// The layout editor (first pass): a layout file (.kui.jsx, its data's file)
-// opened, its components' trees in Layers, each previewed at two sizes
-// side by side (in kuis of their own: the layout's css its own), a node
-// picked there or in Layers, its attributes and text edited in the
-// Inspector (each an expression: "slot", 12, eq(index, picked)), the
-// component's parts (its interface and css) under it; undo, redo, save.
+// The layout editor: a layout file (.kui.jsx, its data's file) opened, its
+// components' trees in Layers, each previewed at two sizes side by side
+// and in each of its variants (in kuis of their own: the layout's css its
+// own; its props their samples, its hosts' fields Data's), a node picked
+// there or in Layers; the Inspector (its attributes by their kinds, or
+// bound to a prop, a host's field, a repeat's item), the Interface (the
+// component's props, events, slots, variants, hosts, breakpoints, css),
+// Data (its hosts' fields and samples: name.host.json); undo, redo, save.
 //   kuiapp tools/layout-editor/editor.jsx      (editor.json: the file)
 import { mount, useState, useData, addRules } from "kui";
 import * as N from "kui:native";
+import { Inspector, Interface, Data, attempt } from "./panels.jsx";
 
 addRules(`
 :root { background: #f4f5f8; color: #1d2330; font-family: "Open Sans"; font-size: 13px; }
@@ -21,7 +24,7 @@ addRules(`
 .status.bad { color: #c2410c; }
 .main { width: grow; height: grow; }
 .side { width: 260px; height: grow; flex-direction: column; background: #ffffff; padding: 10px; gap: 6px; overflow-y: scroll; }
-.side.right { width: 340px; }
+.side.right { width: 380px; }
 .heading { font-size: 11px; font-weight: 700; color: #6b7385; }
 .row { gap: 6px; align-items: center; }
 .layer { padding: 2px 6px; border-radius: 4px; }
@@ -35,22 +38,34 @@ addRules(`
 .label { font-size: 11px; color: #6b7385; }
 
 .field { width: grow; }
-.edit { background: #f7f8fa; border-color: #d4d8e0; border-width: 1px; border-radius: 4px; padding: 3px 6px; width: grow; font-size: 12px; }
+.edit { min-width: 40px; background: #f7f8fa; border-color: #d4d8e0; border-width: 1px; border-radius: 4px; padding: 3px 6px; width: grow; font-size: 12px; }
 .edit.long { height: 90px; }
 .error { color: #c2410c; font-size: 11px; }
+.section { flex-direction: column; gap: 8px; width: grow; }
+.tabs { gap: 4px; }
+.value { gap: 4px; align-items: center; width: grow; }
+.value .row { width: grow; }
+.bind { width: 110px; flex-shrink: 0; background: #eef1f6; border-radius: 4px; padding: 2px 4px; font-size: 11px; }
+.swatch { width: 18px; height: 18px; border-radius: 4px; border-color: #c9ced8; border-width: 1px; }
+.members { flex-direction: column; gap: 4px; width: grow; }
+.members .row { width: grow; }
+.key { width: 90px; font-size: 11px; color: #4b5263; }
+.tool.small { padding: 1px 6px; font-size: 11px; }
+.variants { flex-direction: column; gap: 6px; width: grow; }
+.strip { gap: 12px; flex-wrap: wrap; }
 `);
 
 const SIZES = [[640, 360], [360, 560]];
-const PARTS = ["props", "events", "slots", "variants", "hosts", "breakpoints", "css"];
+const SMALL = [320, 180];
 
-// (an edit: done, else its error shown)
-function attempt(setError, f) {
-  try {
-    f();
-    setError(null);
-  } catch (e) {
-    setError(String(e.message || e));
+// (a node's path from the root: the node last; null: not there)
+function pathTo(node, id) {
+  if (node.id === id) return [node];
+  for (const c of node.children) {
+    const p = pathTo(c, id);
+    if (p) return [node, ...p];
   }
+  return null;
 }
 
 function label(node) {
@@ -58,7 +73,8 @@ function label(node) {
   if (node.kind === "expr") return "{" + node.text + "}";
   if (node.kind === "comment") return "/* " + node.text + " */";
   const cls = node.attrs.find((a) => a[0] === "class");
-  return "<" + node.tag + (cls ? " ." + cls[1].replace(/^"|"$/g, "").split(" ").join(".") : "") + ">";
+  const each = node.attrs.find((a) => a[0] === "each");
+  return "<" + node.tag + (cls && cls[2] === "string" ? " ." + cls[3].split(" ").join(".") : "") + ">" + (each ? " each " + each[1] : "");
 }
 
 function Layer({ node, depth, picked, onPick }) {
@@ -72,79 +88,39 @@ function Layer({ node, depth, picked, onPick }) {
   );
 }
 
-// (a node's place: its parent, its index, by id)
-function find(node, id, parent) {
-  if (node.id === id) return { node, parent };
-  for (const c of node.children) {
-    const f = find(c, id, node);
-    if (f) return f;
-  }
-  return null;
-}
-
-function Field({ name, value, steps, multiline, onApply }) {
-  const props = { key: name + ":" + steps, class: multiline ? "edit long" : "edit", defaultValue: value, onSubmit: (e) => onApply(e.value) };
-  return (
-    <box class="field">
-      <text class="label">{name}</text>
-      {multiline ? <textarea {...props} /> : <input {...props} />}
-    </box>
-  );
-}
-
-function Inspector({ doc, tree, picked, component, steps, setError, error }) {
-  const [attr, setAttr] = useState("");
-  const found = tree && picked ? find(tree, picked, null) : null;
-  const node = found ? found.node : null;
-  return (
-    <box class="side right">
-      <text class="heading">INSPECTOR</text>
-      {error ? <text class="error">{error}</text> : null}
-      {node === null ? <text class="label">Pick a node in Layers or a preview.</text> : null}
-      {node && node.kind === "element" ? <text class="title">{"<" + node.tag + ">"}</text> : null}
-      {node && node.kind === "element"
-        ? node.attrs.map(([name, value]) => (
-          <Field key={node.id + ":" + name} name={name} value={value} steps={steps}
-            onApply={(v) => attempt(setError, () => N.editSetAttr(doc, node.id, name, v.trim() === "" ? null : v))} />
-        ))
-        : null}
-      {node && node.kind === "element" ? (
-        <box class="field">
-          <text class="label">new attribute (name, Enter; then its value)</text>
-          <input key={"new:" + node.id + ":" + steps} class="edit" defaultValue="" onSubmit={(e) => {
-            const name = e.value.trim();
-            if (name !== "") attempt(setError, () => N.editSetAttr(doc, node.id, name, "\"\""));
-          }} />
-        </box>
-      ) : null}
-      {node && node.kind !== "element" ? (
-        <Field name={node.kind === "expr" ? "expression" : "text"} value={node.text} steps={steps}
-          onApply={(v) => attempt(setError, () => N.editSetText(doc, node.id, v))} />
-      ) : null}
-      <text class="heading" style={{ marginTop: 12 }}>{"COMPONENT " + component}</text>
-      {PARTS.map((part) => (
-        <Field key={part} name={part + (part === "css" ? " (Ctrl+Enter)" : " (Ctrl+Enter)")} value={N.editPart(doc, componentIndex(doc, component), part)}
-          steps={steps} multiline
-          onApply={(v) => attempt(setError, () => N.editSetPart(doc, componentIndex(doc, component), part, v))} />
-      ))}
-    </box>
-  );
-}
-
-function componentIndex(doc, name) {
-  return Math.max(0, N.editComponents(doc).indexOf(name));
-}
-
-function Preview({ id, doc, component, size, picked, onPick }) {
-  N.preview(id, doc, component, picked || 0);
+function Preview({ id, doc, component, size, picked, props, hosts, title, onPick }) {
+  N.preview(id, doc, component, picked || 0, props, hosts);
   const hit = N.previewClicked(id);
   if (hit !== 0 && hit !== picked) onPick(hit);
   return (
     <box class="frame">
-      <text class="label">{size[0] + " x " + size[1]}</text>
+      <text class="label">{title}</text>
       <canvas class="canvas" paint="kuilayout-preview" data={String(id)} style={{ width: size[0], height: size[1] }} />
     </box>
   );
+}
+
+// (each variant's props: a bool's on, an enum's each value)
+function variantsOf(variants, propTypes, samples) {
+  const out = [];
+  for (const name of Object.keys(variants || {})) {
+    const prop = variants[name];
+    const type = propTypes[prop] ? propTypes[prop].type : "bool";
+    const m = /^enum<(.*)>$/.exec(type);
+    if (m) for (const v of m[1].split("|")) out.push({ title: name + ": " + v, props: { ...samples, [prop]: v } });
+    else out.push({ title: name, props: { ...samples, [prop]: true } });
+  }
+  return out;
+}
+
+// (the hosts' samples: { binding: { field: sample } })
+function hostSamples(hosts) {
+  const out = {};
+  for (const b of Object.keys(hosts)) {
+    out[b] = {};
+    for (const f of Object.keys(hosts[b])) out[b][f] = hosts[b][f].sample;
+  }
+  return out;
 }
 
 function Editor() {
@@ -162,27 +138,51 @@ function Editor() {
     throw new Error("no layout file to open (editor.json's file)");
   });
   const { file, doc } = opened;
+  const hostFile = file.replace(/\.kui\.jsx$/, "") + ".host.json";
   const names = N.editComponents(doc);
   const [component, setComponent] = useState(names[names.length - 1]);
   const [picked, setPicked] = useState(0);
+  const [tab, setTab] = useState("inspector");
   const [error, setError] = useState(null);
-  // (saved: its text as it was written; edited: another, even if undone back)
-  const [saved, setSaved] = useState(() => N.editText(doc));
+  const [hosts, setHosts] = useState(() => {
+    const text = N.editReadFile(hostFile);
+    try { return text ? JSON.parse(text) : {}; } catch (e) { return {}; }
+  });
+  // (saved: its text (and its hosts') as written; edited: another, even if
+  // undone back)
+  const [saved, setSaved] = useState(() => N.editText(doc) + JSON.stringify(hosts));
   const steps = N.editHistory(doc, "steps");
-  const clean = N.editText(doc) === saved;
+  const clean = N.editText(doc) + JSON.stringify(hosts) === saved;
+  const c = Math.max(0, names.indexOf(component));
   const tree = N.editTree(doc, component);
   const problems = N.editCheck(doc);
-  const found = tree && picked ? find(tree, picked, null) : null;
-  // the picked node's edits: a child added, removed, moved among its siblings
+  const path = tree && picked ? pathTo(tree, picked) : null;
+  const node = path ? path[path.length - 1] : null;
+  const parent = path && path.length > 1 ? path[path.length - 2] : null;
+  const propTypes = N.editPartValue(doc, c, "props") || {};
+  const samples = N.editSamples(doc, c);
+  const hostValues = hostSamples(hosts);
+  const can = (repeat) => {
+    const out = Object.keys(propTypes);
+    for (const b of Object.keys(hosts)) for (const f of Object.keys(hosts[b])) out.push(b + "." + f);
+    if (repeat) out.push("item", "index", "last");
+    return out;
+  };
+  // (a host's field bound: its binding among the component's hosts)
+  const onBind = (binding) => attempt(setError, () => {
+    const now = N.editPartValue(doc, c, "hosts") || [];
+    if (!now.includes(binding)) N.editSetPart(doc, c, "hosts", JSON.stringify([...now, binding]));
+  });
   const add = (kind, what) => attempt(setError, () => {
-    if (!found || found.node.kind !== "element") return;
-    setPicked(N.editInsert(doc, picked, found.node.children.length, kind, what));
+    if (!node || node.kind !== "element") return;
+    setPicked(N.editInsert(doc, picked, node.children.length, kind, what));
   });
   const shift = (by) => attempt(setError, () => {
-    if (!found || !found.parent) return;
-    const at = found.parent.children.findIndex((c) => c.id === picked) + by;
-    if (at >= 0 && at < found.parent.children.length) N.editMove(doc, picked, found.parent.id, at);
+    if (!parent) return;
+    const at = parent.children.findIndex((x) => x.id === picked) + by;
+    if (at >= 0 && at < parent.children.length) N.editMove(doc, picked, parent.id, at);
   });
+  const variants = variantsOf(N.editPartValue(doc, c, "variants"), propTypes, samples);
   return (
     <box class="editor">
       <box class="toolbar">
@@ -195,7 +195,11 @@ function Editor() {
         </text>
         <button class="tool" disabled={!N.editHistory(doc, "canUndo")} onClick={() => N.editHistory(doc, "undo")}>Undo</button>
         <button class="tool" disabled={!N.editHistory(doc, "canRedo")} onClick={() => N.editHistory(doc, "redo")}>Redo</button>
-        <button class="tool" onClick={() => attempt(setError, () => { N.editSave(doc, file); setSaved(N.editText(doc)); })}>Save</button>
+        <button class="tool" onClick={() => attempt(setError, () => {
+          N.editSave(doc, file);
+          if (Object.keys(hosts).length > 0) N.editWriteFile(hostFile, JSON.stringify(hosts, null, 2) + "\n");
+          setSaved(N.editText(doc) + JSON.stringify(hosts));
+        })}>Save</button>
       </box>
       <box class="main">
         <box class="side">
@@ -208,14 +212,38 @@ function Editor() {
           <box class="row">
             <button class="tool" onClick={() => shift(-1)}>Up</button>
             <button class="tool" onClick={() => shift(1)}>Down</button>
-            <button class="tool" onClick={() => attempt(setError, () => { if (found && found.parent) { N.editRemove(doc, picked); setPicked(found.parent.id); } })}>Delete</button>
+            <button class="tool" onClick={() => attempt(setError, () => { if (parent) { N.editRemove(doc, picked); setPicked(parent.id); } })}>Delete</button>
           </box>
           {tree ? <Layer node={tree} depth={0} picked={picked} onPick={setPicked} /> : null}
         </box>
         <box class="previews">
-          {SIZES.map((size, i) => <Preview key={i} id={i} doc={doc} component={component} size={size} picked={picked} onPick={setPicked} />)}
+          {[SIZES[0]].map((size) => (
+            <Preview key={0} id={0} doc={doc} component={component} size={size} picked={picked} props={samples} hosts={hostValues}
+              title={size[0] + " x " + size[1]} onPick={setPicked} />
+          ))}
+          {variants.length > 0 ? (
+            <box class="variants">
+              <text class="heading">VARIANTS</text>
+              <box class="strip">
+                {variants.slice(0, 24).map((v, i) => (
+                  <Preview key={v.title} id={2 + i} doc={doc} component={component} size={SMALL} picked={picked} props={v.props} hosts={hostValues}
+                    title={v.title} onPick={setPicked} />
+                ))}
+              </box>
+            </box>
+          ) : null}
+          <Preview key={1} id={1} doc={doc} component={component} size={SIZES[1]} picked={picked} props={samples} hosts={hostValues}
+            title={SIZES[1][0] + " x " + SIZES[1][1]} onPick={setPicked} />
         </box>
-        <Inspector doc={doc} tree={tree} picked={picked} component={component} steps={steps} setError={setError} error={error} />
+        <box class="side right">
+          <box class="tabs">
+            {["inspector", "interface", "data"].map((t) => <button key={t} class={t === tab ? "tool on" : "tool"} onClick={() => setTab(t)}>{t[0].toUpperCase() + t.slice(1)}</button>)}
+          </box>
+          {error ? <text class="error">{error}</text> : null}
+          {tab === "inspector" ? <Inspector doc={doc} node={node} path={path || []} steps={steps} can={can} onBind={onBind} setError={setError} error={null} /> : null}
+          {tab === "interface" ? <Interface doc={doc} component={component} steps={steps} setError={setError} /> : null}
+          {tab === "data" ? <Data hosts={hosts} setHosts={setHosts} steps={steps} /> : null}
+        </box>
       </box>
     </box>
   );

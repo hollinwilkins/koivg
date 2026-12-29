@@ -3073,6 +3073,26 @@ static JSValue kuijs__edit_node(JSContext * const ctx, const kuilayout_doc * con
         JSValue pair = JS_NewArray(ctx);
         JS_SetPropertyUint32(ctx, pair, 0, JS_NewString(ctx, n->attrs[i].name));
         JS_SetPropertyUint32(ctx, pair, 1, kuijs__edit_value_text(ctx, doc, &n->attrs[i].value));
+        static const char * const kinds[] = { "none", "null", "bool", "number", "string", "array", "object", "ref", "call" };
+        const kuilayout_kind k = n->attrs[i].value.kind;
+        JS_SetPropertyUint32(ctx, pair, 2, JS_NewString(ctx, k <= kuilayout_call ? kinds[k] : "none"));
+        // (its value, as JS's: literals' and objects' (an object's members' texts too))
+        JS_SetPropertyUint32(ctx, pair, 3, kuijs__from_layout(ctx, &n->attrs[i].value));
+        // (an object's members: [key, expression, kind])
+        const kuilayout_value * const v = &n->attrs[i].value;
+        if (v->kind == kuilayout_object)
+        {
+            JSValue members = JS_NewArray(ctx);
+            for (unsigned m = 0; m < v->n; m++)
+            {
+                JSValue member = JS_NewArray(ctx);
+                JS_SetPropertyUint32(ctx, member, 0, JS_NewString(ctx, v->keys[m]));
+                JS_SetPropertyUint32(ctx, member, 1, kuijs__edit_value_text(ctx, doc, &v->items[m]));
+                JS_SetPropertyUint32(ctx, member, 2, JS_NewString(ctx, v->items[m].kind <= kuilayout_call ? kinds[v->items[m].kind] : "none"));
+                JS_SetPropertyUint32(ctx, members, m, member);
+            }
+            JS_SetPropertyUint32(ctx, pair, 4, members);
+        }
         JS_SetPropertyUint32(ctx, attrs, i, pair);
     }
     JS_SetPropertyStr(ctx, o, "attrs", attrs);
@@ -3344,10 +3364,72 @@ static JSValue kuijs__n_edit_save(JSContext * ctx, JSValueConst self, int argc, 
     return r;
 }
 
+// N.editPartValue(doc, component, part): its value as JS's (bindings
+// undefined; none: null)
+static JSValue kuijs__n_edit_part_value(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    const kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
+    if (doc == NULL) return JS_EXCEPTION;
+    const unsigned c = kuijs__edit_u32(ctx, KUIJS__ARG(1));
+    const int part = kuijs__edit_part(ctx, KUIJS__ARG(2));
+    if (c >= doc->components_n || part < 0) return JS_ThrowRangeError(ctx, "no such part");
+    const kuilayout_value * const v = &doc->components[c]->parts[part];
+    return v->kind == kuilayout_none ? JS_NULL : kuijs__from_layout(ctx, v);
+}
+
+// N.editSamples(doc, component): its props' samples ({ name: value })
+static JSValue kuijs__n_edit_samples(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    const kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
+    if (doc == NULL) return JS_EXCEPTION;
+    kuilayout_value v;
+    if (kuilayout_samples(doc, kuijs__edit_u32(ctx, KUIJS__ARG(1)), &v) != kuilayout_ok) return JS_NewObject(ctx);
+    JSValue o = kuijs__from_layout(ctx, &v);
+    kuilayout_value_free((kuilayout_doc *)doc, &v);
+    return o;
+}
+
+// N.editReadFile(path): a file's text (null: none); N.editWriteFile(path,
+// text): written (the editor's files beside its layout: name.host.json)
+static JSValue kuijs__n_edit_read_file(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    const char * const path = JS_ToCString(ctx, KUIJS__ARG(0));
+    if (path == NULL) return JS_EXCEPTION;
+    size_t len = 0;
+    char * const text = kuijs__read(path, &len);
+    JS_FreeCString(ctx, path);
+    if (text == NULL) return JS_NULL;
+    JSValue s = JS_NewStringLen(ctx, text, len);
+    free(text);
+    return s;
+}
+
+static JSValue kuijs__n_edit_write_file(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    const char * const path = JS_ToCString(ctx, KUIJS__ARG(0));
+    size_t len = 0;
+    const char * const text = JS_ToCStringLen(ctx, &len, KUIJS__ARG(1));
+    int ok = 0;
+    if (path != NULL && text != NULL)
+    {
+        FILE * const f = fopen(path, "wb");
+        ok = f != NULL && fwrite(text, 1, len, f) == len;
+        if (f != NULL) ok = fclose(f) == 0 && ok;
+    }
+    JSValue r = ok ? JS_TRUE : JS_ThrowInternalError(ctx, "can't write '%s'", path != NULL ? path : "");
+    if (path != NULL) JS_FreeCString(ctx, path);
+    if (text != NULL) JS_FreeCString(ctx, text);
+    return r;
+}
+
 /* ---- previews: a layout's component in a kui of its own, drawn in an
    element of the app's (paint="kuilayout-preview", data its number) ---- */
 
-#define KUIJS__PREVIEWS 8
+#define KUIJS__PREVIEWS 32
 
 typedef struct kuijs__preview
 {
@@ -3364,6 +3446,9 @@ typedef struct kuijs__preview
     struct { kui_el el; unsigned node; } * built;
     size_t built_n, built_cap;
     unsigned frame;
+    // what its kui's rules came from (its document, component, its css's
+    // edits): another, a kui made again (rules can't be taken out of one)
+    kvg_u64 rules;
 } kuijs__preview;
 
 // (a preview's build: N.layout's env (its imports read beside it), the
@@ -3373,6 +3458,7 @@ typedef struct kuijs__preview_env
     kuijs__layout_env base;
     kuijs__preview * p;
     const kuilayout_doc * doc;
+    kuilayout_value hosts;
 } kuijs__preview_env;
 
 static void kuijs__preview_built(void * const userdata, const kuilayout_doc * const doc, const unsigned node, const kui_el el)
@@ -3431,8 +3517,31 @@ static void kuijs__preview_paint(kui * const ui, const kui_el el, const float wi
     }
 }
 
-// N.preview(id, doc, component, selected): preview id's kui built from
-// the component (its props its samples) and laid out at its element's size
+// (a preview's host: a field's value from its hosts' object, by path)
+static int kuijs__preview_host(void * const userdata, const char * const path, kuilayout_value * const out)
+{
+    const kuijs__preview_env * const e = (const kuijs__preview_env *)userdata;
+    const kuilayout_value * v = &e->hosts;
+    const char * p = path;
+    while (v != NULL && *p != '\0')
+    {
+        const char * const dot = strchr(p, '.');
+        const size_t n = dot != NULL ? (size_t)(dot - p) : strlen(p);
+        const kuilayout_value * next = NULL;
+        for (unsigned i = 0; v->kind == kuilayout_object && i < v->n; i++)
+            if (strlen(v->keys[i]) == n && strncmp(v->keys[i], p, n) == 0) next = &v->items[i];
+        v = next;
+        p += n + (dot != NULL ? 1u : 0u);
+    }
+    if (v == NULL || v->kind == kuilayout_none) return 0;
+    *out = *v;
+    return 1;
+}
+
+// N.preview(id, doc, component, selected, props, hosts): preview id's kui
+// built from the component (props: an object of its props; undefined: its
+// samples; hosts: { binding: { field: value } }, its host's) and laid out at
+// its element's size
 static JSValue kuijs__n_preview(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
     (void)self;
@@ -3446,6 +3555,15 @@ static JSValue kuijs__n_preview(JSContext * ctx, JSValueConst self, int argc, JS
     const char * const name = JS_ToCString(ctx, KUIJS__ARG(2));
     if (name == NULL) return JS_EXCEPTION;
     const int c = kuilayout_find_component(doc, name);
+    kvg_u64 rules = kui_hash(name) ^ (kvg_u64)(uintptr_t)doc * 0x9e3779b97f4a7c15ull;
+    for (unsigned i = 0; i < doc->components_n; i++) rules = rules * 31u + doc->components[i]->css_version + (kvg_u64)(uintptr_t)doc->components[i];
+    if (p->ui != NULL && rules != p->rules)
+    {
+        kui_deinit(p->ui);
+        p->ui = NULL;
+        p->hash = 0;
+    }
+    p->rules = rules;
     if (p->ui == NULL && kui_init(&p->ui, kui_get_options(js->ui)) != kui_ok)
     {
         JS_FreeCString(ctx, name);
@@ -3455,14 +3573,17 @@ static JSValue kuijs__n_preview(JSContext * ctx, JSValueConst self, int argc, JS
     p->selected = kuijs__edit_u32(ctx, KUIJS__ARG(3));
     p->built_n = 0;
     kuijs__preview_env e = { .base = { .ctx = ctx, .env = JS_UNDEFINED, .js = js, .doc = doc }, .p = p, .doc = doc };
-    const kuilayout_env env = { .userdata = &e, .import = kuijs__layout_import, .built = kuijs__preview_built };
+    const kuilayout_env env = { .userdata = &e, .host = kuijs__preview_host, .import = kuijs__layout_import, .built = kuijs__preview_built };
     kuilayout_value samples;
     memset(&samples, 0, sizeof(samples));
-    if (c >= 0) (void)kuilayout_samples(doc, (unsigned)c, &samples);
+    if (argc > 4 && JS_IsObject(argv[4])) kuijs__to_layout(ctx, argv[4], doc, &samples, 0);
+    else if (c >= 0) (void)kuilayout_samples(doc, (unsigned)c, &samples);
+    if (argc > 5 && JS_IsObject(argv[5])) kuijs__to_layout(ctx, argv[5], doc, &e.hosts, 0);
     (void)kui_begin(p->ui, 0);
     if (c >= 0) (void)kuilayout_build(doc, p->ui, name, NULL, &samples, &env);
     (void)kui_end(p->ui);
     kuilayout_value_free(doc, &samples);
+    kuilayout_value_free(doc, &e.hosts);
     JS_FreeCString(ctx, name);
     (void)kui_update(p->ui, NULL, 1.0f / 60.0f, p->w, p->h);
     const kvg_u64 hash = kui_draw_hash(p->ui) ^ (kvg_u64)p->selected * 0x9e3779b97f4a7c15ull;
@@ -3561,7 +3682,11 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("editCheck", 1, kuijs__n_edit_check),
     JS_CFUNC_DEF("editText", 1, kuijs__n_edit_text),
     JS_CFUNC_DEF("editSave", 2, kuijs__n_edit_save),
-    JS_CFUNC_DEF("preview", 4, kuijs__n_preview),
+    JS_CFUNC_DEF("editSamples", 2, kuijs__n_edit_samples),
+    JS_CFUNC_DEF("editPartValue", 3, kuijs__n_edit_part_value),
+    JS_CFUNC_DEF("editReadFile", 1, kuijs__n_edit_read_file),
+    JS_CFUNC_DEF("editWriteFile", 2, kuijs__n_edit_write_file),
+    JS_CFUNC_DEF("preview", 6, kuijs__n_preview),
     JS_CFUNC_DEF("previewClicked", 1, kuijs__n_preview_clicked),
 };
 

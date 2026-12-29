@@ -3184,7 +3184,10 @@ static void test_layout_runtime(void)
         "{ items: [\"a\", \"b\", \"c\"], picked: 1, open: false, size: \"large\" }", &props, &problem));
     layout_host host = { 0 };
     build_layout(doc, &props, &host);
+    const kvg_u32 rules = ui->rules_n;
     build_layout(doc, &props, &host);
+    // (its components' css added once, not each build)
+    TEST_ASSERT_EQUAL_UINT32(rules, ui->rules_n);
     // repeated, the picked one on (its variant's class: wider)
     TEST_ASSERT_NOT_EQUAL_UINT32(0u, kui_find(ui, "a"));
     TEST_ASSERT_TRUE(kui_has_class(ui, kui_find(ui, "b"), "on"));

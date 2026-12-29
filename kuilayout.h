@@ -209,9 +209,8 @@ typedef struct kuilayout_component
     kuilayout_value parts[kuilayout_parts_n];
     unsigned root;
     unsigned line, column;
-    // (the runtime's: its css's edits, and the kui it last added them to)
-    unsigned css_version, css_added;
-    const void * css_ui;
+    // (its css's edits: a preview made again when they change)
+    unsigned css_version;
 } kuilayout_component;
 
 typedef struct kuilayout_import
@@ -3258,13 +3257,10 @@ static const kuilayout_component * kuilayout__resolve(const kuilayout__scope * c
 static void kuilayout__build_component(kuilayout_doc * const doc, const kuilayout_component * const c, kui * const ui, const kvg_u64 key,
     const kuilayout_value * const props, const kuilayout_env * const env, const kuilayout__scope * const use, const unsigned use_node)
 {
-    kuilayout_component * const own = (kuilayout_component *)c;
-    if (c->parts[kuilayout_css].kind == kuilayout_string && (own->css_ui != (const void *)ui || own->css_added != c->css_version))
-    {
-        (void)kui_add_rules(ui, c->parts[kuilayout_css].text);
-        own->css_ui = ui;
-        own->css_added = c->css_version;
-    }
+    // (its css, once a kui: keyed by its text; an edited one's added too)
+    if (c->parts[kuilayout_css].kind == kuilayout_string)
+        (void)kui_add_rules_once(ui, kui_hash(c->parts[kuilayout_css].text) ^ kui_hash(c->name) * 0x9e3779b97f4a7c15ull,
+            c->parts[kuilayout_css].text);
     kvg_bool fresh = kvg_false;
     kuilayout__instance * const instance = (kuilayout__instance *)kui_component_begin(ui, c->name, key, sizeof(kuilayout__instance), &fresh);
     kuilayout__scope s = { .doc = doc, .component = c, .props = props, .env = env, .ui = ui, .use = use, .use_node = use_node };
