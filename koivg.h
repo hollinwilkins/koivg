@@ -18748,7 +18748,7 @@ static kvg_bool kvg__text_wind_fast(
 // A segment's glyphs as bitmaps when its font has a strike its size is a
 // whole multiple of, or its run is on scripz's pixel grid with a native size
 // (its outlines in pixel mode at scripz's unit)
-static void kvg__text_bitmaps_prepare(kvg__text_font * const font, const scripz_display_segment * const segment)
+KVG_NOINLINE void kvg__text_bitmaps_prepare(kvg__text_font * const font, const scripz_display_segment * const segment)
 {
     font->bitmaps.ok = kvg_false;
     const float em = (float)font->otf->units_per_em;
@@ -18918,7 +18918,7 @@ static kvg_result kvg__text_bitmap_color_glyph(kvg_api * const api, kvg__text_fo
 // atlas (made once, kept while it's drawn), drawn with the fill brush, each
 // of its pixels k text pixels, sampled nearest, its corner on a whole target
 // pixel where the transform's upright
-static kvg_result kvg__text_bitmap_glyph(kvg_api * const api, kvg__text_font * const font, const kvg_u32 glyph_id, const float x, const float y)
+KVG_NOINLINE kvg_result kvg__text_bitmap_glyph(kvg_api * const api, kvg__text_font * const font, const kvg_u32 glyph_id, const float x, const float y)
 {
     const kvg__scope * const scope = kvg__api_get_current_scope();
     if (scope->fill == kvg_fill_none) return kvg_ok;
@@ -19015,8 +19015,6 @@ static kvg_result kvg__text_glyph(
     const float x, const float y
 )
 {
-    // a bitmap font's (or a pixel font's on its grid)
-    if (font->bitmaps.ok) return kvg__text_bitmap_glyph(api, font, glyph_id, x, y);
     // its fill mask resolved (not a color glyph): straight from it
     if (font->masks.ok && (font->otf->colr.length == 0u || !hwotf_glyph_has_color(font->otf, glyph_id)))
     {
@@ -19243,7 +19241,9 @@ KVG_EXPORT kvg_result kvg_draw_text(
             case scripz_display_kind_glyph:
             {
                 const scripz_display_glyph glyph = display.data.glyph;
-                KVG_TRY_GUARD(api, kvg__text_glyph(api, &font, glyph.id, segment.scale, x + glyph.x + glyph.offset_x, y + glyph.y + glyph.offset_y));
+                // (a bitmap font's, or a pixel font's on its grid: out of the way)
+                if (font.bitmaps.ok) KVG_TRY_GUARD(api, kvg__text_bitmap_glyph(api, &font, glyph.id, x + glyph.x + glyph.offset_x, y + glyph.y + glyph.offset_y));
+                else KVG_TRY_GUARD(api, kvg__text_glyph(api, &font, glyph.id, segment.scale, x + glyph.x + glyph.offset_x, y + glyph.y + glyph.offset_y));
                 pen_x = x + glyph.x + glyph.advance_x;
             } break;
             default: break;
