@@ -96,7 +96,10 @@ STYLES
         order: <integer> (children laid out and drawn by it, then as they
             are)
         overflow, overflow-x, overflow-y: visible | hidden | scroll
-        display: flex | grid | -kui-anchor | none (-kui-anchor: each child
+        kui's own properties (-kui-...) are also written without -kui-:
+            anchor-min, pivot, pixel-root and the rest; and @font-face's
+            glyph-grid and the rest
+        display: flex | grid | -kui-anchor (or anchor) | none (-kui-anchor: each child
             by its rect, as Unity UGUI's RectTransform: -kui-anchor-min and
             -kui-anchor-max (fractions or percents of its content box: 0 0
             its top left, 1 1 its bottom right), -kui-pivot (of its own
@@ -1367,8 +1370,9 @@ static kvg_bool kui__keyword(const char * const s, const kvg_size n, kui_keyword
         "pixelated", "crisp-edges", "smooth",
         "repeat", "no-repeat", "-kui-anchor",
     };
-    // (CSS's start and end: flex-start's and flex-end's)
+    // (CSS's start and end: flex-start's and flex-end's; anchor -kui-anchor's)
     if (kui__word_is(s, n, "start")) { *out = kui_keyword_start; return kvg_true; }
+    if (kui__word_is(s, n, "anchor")) { *out = kui_keyword_kui_anchor; return kvg_true; }
     if (kui__word_is(s, n, "end")) { *out = kui_keyword_end; return kvg_true; }
     for (kui_keyword k = 0; k < sizeof(words) / sizeof(words[0]); k++)
     {
@@ -1517,10 +1521,29 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
 
 // a declaration's (name: value) longhands appended (shorthands expanded);
 // unknown names and bad values skipped
+// kui's own properties (and @font-face's descriptors), written with their
+// -kui- prefix or without it: name without it made the prefixed one's
+static const char * const kui__own_names[] = {
+    "-kui-anchor-min", "-kui-anchor-max", "-kui-pivot", "-kui-offset-min", "-kui-offset-max", "-kui-pixel-root", "-kui-pixel-unit",
+    "-kui-glyph-grid", "-kui-glyph-origin", "-kui-glyph-baseline", "-kui-glyph-columns", "-kui-glyph-codes", "-kui-glyph-spacing",
+};
+
+static void kui__own_name(const char ** const name, kvg_size * const name_n)
+{
+    for (kvg_size i = 0; i < sizeof(kui__own_names) / sizeof(kui__own_names[0]); i++)
+    {
+        if (!kui__word_is(*name, *name_n, kui__own_names[i] + 5)) continue;
+        *name = kui__own_names[i];
+        *name_n = KVG_STRLEN(kui__own_names[i]);
+        return;
+    }
+}
+
 static kvg_bool kui__parse_decl(kui * const ui, const char * name, kvg_size name_n, const char * value, const kvg_size value_n,
     kui_decl ** const decls, kvg_u32 * const n, kvg_u32 * const cap)
 {
     while (name_n > 0u && kui__space(name[name_n - 1u])) name_n--;
+    kui__own_name(&name, &name_n);
     kui_decl add[4];
     kvg_u32 add_n = 0;
     const char * const end = value + value_n;
@@ -1930,6 +1953,8 @@ static kvg_bool kui__add_font_face(kui * const ui, const char * s, const char * 
         if (s >= end || *s == ';') { if (s < end) s++; continue; }
         kvg_size name_n = (kvg_size)(s - name);
         while (name_n > 0u && kui__space(name[name_n - 1u])) name_n--;
+        const char * named = name;
+        kui__own_name(&named, &name_n);
         const char * const value = ++s;
         int depth = 0;
         while (s < end && (depth > 0 || *s != ';')) { if (*s == '(') depth++; if (*s == ')') depth--; s++; }
@@ -1941,7 +1966,7 @@ static kvg_bool kui__add_font_face(kui * const ui, const char * s, const char * 
         };
         for (int i = 0; i < 8; i++)
         {
-            if (!kui__word_is(name, name_n, names[i])) continue;
+            if (!kui__word_is(named, name_n, names[i])) continue;
             kui__free(ui, face.values[i]);
             face.values[i] = kui__face_value(ui, value, value_n);
             if (face.values[i] == NULL) return kvg_false;

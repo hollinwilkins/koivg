@@ -2,7 +2,7 @@
 // whole-number scale the window holds), from UI.png's pieces in kui alone:
 // the stone bottom bar, a nine-sliced log window, slots, a turning ring,
 // bars bound to state, and arrow buttons that press, laid out by anchors
-// (display: -kui-anchor, Unity UGUI's RectTransform: each panel pinned to
+// (display: anchor, Unity UGUI's RectTransform: each panel pinned to
 // a corner or an edge of the screen or its parent, the bottom bar stretched
 // across it; the slots and the arrows in grids, the log's lines a column).
 // UI.png is a sheet's
@@ -17,34 +17,34 @@ const UI_SHEET = "../../tests/assets/texture-ui/UI.json";
 addRules(`
 @font-face {
   font-family: "UI Sheet"; src: url(${UI});
-  -kui-glyph-grid: 10px 13px; -kui-glyph-origin: 770px 2px; -kui-glyph-baseline: 9px; -kui-glyph-columns: 25;
-  -kui-glyph-codes: U+1D-7E, U+A0-AC, U+AE-FF;
+  glyph-grid: 10px 13px; glyph-origin: 770px 2px; glyph-baseline: 9px; glyph-columns: 25;
+  glyph-codes: U+1D-7E, U+A0-AC, U+AE-FF;
 }
 @font-face { font-family: "MxPlus IBM BIOS"; src: url(../../tests/assets/fonts/mxplus-ibm-bios/MxPlus_IBM_BIOS.ttf); }
 @sprites ui {
   src: url(${UI});
   aseprite: url(${UI_SHEET});
 }
-:root { -kui-pixel-root: 320px 200px; background: #000000; color: #c8c8c8; font-family: "MxPlus IBM BIOS"; font-size: 8px; }
-.screen { display: -kui-anchor; width: 320px; height: 200px; }
-.log { display: -kui-anchor; -kui-offset-min: 2px 2px; width: 206px; height: 124px; border-image: sprite(ui, window) fill; }
-.title { -kui-offset-min: 7px 4px; font-family: "UI Sheet"; font-size: 13px; }
-.lines { -kui-anchor-max: 1 0; -kui-offset-min: 8px 26px; -kui-offset-max: -8px 26px; flex-direction: column; }
+:root { pixel-root: 320px 200px; background: #000000; color: #c8c8c8; font-family: "MxPlus IBM BIOS"; font-size: 8px; }
+.screen { display: anchor; width: 320px; height: 200px; }
+.log { display: anchor; offset-min: 2px 2px; width: 206px; height: 124px; border-image: sprite(ui, window) fill; }
+.title { offset-min: 7px 4px; font-family: "UI Sheet"; font-size: 13px; }
+.lines { anchor-max: 1 0; offset-min: 8px 26px; offset-max: -8px 26px; flex-direction: column; }
 .line { font-family: "UI Sheet"; font-size: 13px; }
 .line.new { font-family: "MxPlus IBM BIOS"; font-size: 8px; color: #ffd36b; }
-.side { display: -kui-anchor; -kui-anchor-min: 1 0; -kui-anchor-max: 1 0; -kui-pivot: 1 0; -kui-offset-min: -4px 6px;
+.side { display: anchor; anchor-min: 1 0; anchor-max: 1 0; pivot: 1 0; offset-min: -4px 6px;
   width: 104px; height: 120px; }
 .bag { display: grid; grid-template-columns: repeat(4, 22px); grid-auto-rows: 20px; gap: 2px; }
 .cell { background-image: sprite(ui, slot); background-repeat: no-repeat; justify-content: center; align-items: center; }
 .cell:hover { background: #3a3530; }
-.caption { -kui-offset-min: 2px 90px; font-family: "UI Sheet"; font-size: 13px; }
-.bottom { display: -kui-anchor; -kui-anchor-min: 0 1; -kui-anchor-max: 1 1; -kui-pivot: 0 1; height: 72px;
+.caption { offset-min: 2px 90px; font-family: "UI Sheet"; font-size: 13px; }
+.bottom { display: anchor; anchor-min: 0 1; anchor-max: 1 1; pivot: 0 1; height: 72px;
   background-image: sprite(ui, bottom); background-repeat: no-repeat; }
-.name { -kui-offset-min: 187px 27px; font-family: "UI Sheet"; font-size: 13px; }
+.name { offset-min: 187px 27px; font-family: "UI Sheet"; font-size: 13px; }
 .bar { width: 25px; height: 4px; }
-.health { -kui-offset-min: 219px 48px; }
-.resolve { -kui-offset-min: 219px 64px; }
-.pads { display: grid; -kui-anchor-min: 1 0; -kui-anchor-max: 1 0; -kui-pivot: 1 0; -kui-offset-min: -3px 30px;
+.health { offset-min: 219px 48px; }
+.resolve { offset-min: 219px 64px; }
+.pads { display: grid; anchor-min: 1 0; anchor-max: 1 0; pivot: 1 0; offset-min: -3px 30px;
   grid-template-columns: repeat(3, 22px); grid-template-rows: repeat(2, 20px); }
 .pad { padding: 0px; background: transparent; border-radius: 0px; }
 .pad:hover { background: transparent; }
