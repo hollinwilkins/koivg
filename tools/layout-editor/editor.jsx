@@ -208,6 +208,19 @@ function Editor() {
     if (!node || node.kind !== "element") return;
     setPicked(N.editInsert(doc, picked, node.children.length, kind, what));
   });
+  // (into the element before it, last; out of its parent, after it)
+  const indent = () => attempt(setError, () => {
+    if (!parent) return;
+    const at = parent.children.findIndex((x) => x.id === picked);
+    const before = at > 0 ? parent.children[at - 1] : null;
+    if (before && before.kind === "element" && /^[a-z]/.test(before.tag) && before.tag !== "text" && before.tag !== "button")
+      N.editMove(doc, picked, before.id, before.children.length);
+  });
+  const outdent = () => attempt(setError, () => {
+    if (!path || path.length < 3) return;
+    const grand = path[path.length - 3];
+    N.editMove(doc, picked, grand.id, grand.children.findIndex((x) => x.id === parent.id) + 1);
+  });
   const shift = (by) => attempt(setError, () => {
     if (!parent) return;
     const at = parent.children.findIndex((x) => x.id === picked) + by;
@@ -358,6 +371,8 @@ function Editor() {
           <box class="row">
             <button class="tool" onClick={() => shift(-1)}>Up</button>
             <button class="tool" onClick={() => shift(1)}>Down</button>
+            <button class="tool" onClick={indent}>In</button>
+            <button class="tool" onClick={outdent}>Out</button>
             <button class="tool" onClick={() => attempt(setError, () => { if (parent) { N.editRemove(doc, picked); setPicked(parent.id); } })}>Delete</button>
           </box>
           {tree ? <Layer node={tree} depth={0} picked={picked} onPick={setPicked} /> : null}
