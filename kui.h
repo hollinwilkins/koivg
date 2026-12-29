@@ -1025,8 +1025,10 @@ struct kui
     kvg_u32 sprite_sets_n, sprite_sets_cap;
     // @sprites rules: their names and bodies, the sets made of them (kui's),
     // and how many are loaded
-    struct kui__sheet { kvg_u32 name; char * body; spritez_set * set; } * sheets;
-    kvg_u32 sheets_n, sheets_cap, sheets_loaded;
+    // (a sheet's image kept by its src: a sheet loaded again, as an app
+    // reloaded adds its rules again, reuses it)
+    struct kui__sheet { kvg_u32 name; char * body; spritez_set * set; char * src; kvg_u32 image; kvg_bool loaded; } * sheets;
+    kvg_u32 sheets_n, sheets_cap;
     kvg_u32 tag_sprite, tag_meter;
     // a pixel root's place in the area: its offset and whole-number scale,
     // and its base size (0: none)
@@ -1866,6 +1868,19 @@ static kvg_bool kui__add_font_face(kui * const ui, const char * s, const char * 
             if (face.values[i] == NULL) return kvg_false;
         }
     }
+    // (one there already, the same: an app's rules added again as it reloads)
+    for (kvg_u32 f = 0; f < ui->faces_n; f++)
+    {
+        kvg_bool same = kvg_true;
+        for (int i = 0; i < 8 && same; i++)
+        {
+            const char * const a = ui->faces[f].values[i], * const b = face.values[i];
+            same = (a == NULL && b == NULL) || (a != NULL && b != NULL && kui__strcmp(a, b) == 0);
+        }
+        if (!same) continue;
+        for (int i = 0; i < 8; i++) kui__free(ui, face.values[i]);
+        return kvg_true;
+    }
     if (!kui__grow(ui, (void **)&ui->faces, &ui->faces_cap, ui->faces_n + 1u, sizeof(ui->faces[0])))
     {
         for (int i = 0; i < 8; i++) kui__free(ui, face.values[i]);
@@ -2283,22 +2298,34 @@ static kui_result kui__load_sheet(kui * const ui, struct kui__sheet * const shee
     kui_result r = kui__sheet_decls(ui, sheet->body, NULL, &count, src, aseprite);
     if (r != kui_ok) return r;
     if (src[0] == '\0') return kui_error;
-    // its image
-    kvg_size len = 0;
-    void * const png = kui__load(ui, src, &len);
-    if (png == NULL) return kui_error;
-    hwotf_size need = 0;
-    hwotf_u8 * rgba = NULL;
-    hwotf_u32 w = 0, h = 0;
-    void * pixels = NULL;
-    hwotf_result decoded = hwotf_decode_png(png, len, NULL, 0, &need, &rgba, &w, &h);
-    if (decoded == hwotf_alloc && (pixels = kui__alloc(ui, need)) != NULL) decoded = hwotf_decode_png(png, len, pixels, need, &need, &rgba, &w, &h);
-    kui__unload(ui, png);
+    // its image (its src's, kept: loaded again, the same one)
     kvg_u32 image = 0;
-    if (decoded != hwotf_ok || w > 65535u || h > 65535u) r = kui_error;
-    else if (kvg_create_image(w, h, &image) != kvg_ok || kvg_upload_image(image, kvg_pixel_format_rgba8_srgb, rgba) != kvg_ok) r = kui_error;
-    kui__free(ui, pixels);
-    if (r != kui_ok) return r;
+    hwotf_u32 w = 0, h = 0;
+    if (sheet->src != NULL && kui__strcmp(sheet->src, src) == 0 && sheet->set != NULL)
+    {
+        const spritez_set * const old = (const spritez_set *)(void *)((char *)sheet->set + ((16u - ((kvg_size)sheet->set & 15u)) & 15u));
+        image = sheet->image, w = old->images[0].width, h = old->images[0].height;
+    }
+    else
+    {
+        kvg_size len = 0;
+        void * const png = kui__load(ui, src, &len);
+        if (png == NULL) return kui_error;
+        hwotf_size need = 0;
+        hwotf_u8 * rgba = NULL;
+        void * pixels = NULL;
+        hwotf_result decoded = hwotf_decode_png(png, len, NULL, 0, &need, &rgba, &w, &h);
+        if (decoded == hwotf_alloc && (pixels = kui__alloc(ui, need)) != NULL) decoded = hwotf_decode_png(png, len, pixels, need, &need, &rgba, &w, &h);
+        kui__unload(ui, png);
+        if (decoded != hwotf_ok || w > 65535u || h > 65535u) r = kui_error;
+        else if (kvg_create_image(w, h, &image) != kvg_ok || kvg_upload_image(image, kvg_pixel_format_rgba8_srgb, rgba) != kvg_ok) r = kui_error;
+        kui__free(ui, pixels);
+        if (r != kui_ok) return r;
+        char * const kept = kui__strndup(ui, src, KVG_STRLEN(src));
+        if (kept == NULL) return kui_alloc;
+        kui__free(ui, sheet->src);
+        sheet->src = kept, sheet->image = image;
+    }
     // its Aseprite export (room for it: its frames, at most a frame a 64
     // bytes of it)
     void * json = NULL;
@@ -2343,15 +2370,24 @@ static kui_result kui__load_sheet(kui * const ui, struct kui__sheet * const shee
     return kui_ok;
 }
 
+static kvg_bool kui__sheets_pending(const kui * const ui)
+{
+    for (kvg_u32 i = 0; i < ui->sheets_n; i++) if (!ui->sheets[i].loaded) return kvg_true;
+    return kvg_false;
+}
+
 KUI_EXPORT kui_result kui_load_sprites(kui * const ui)
 {
     if (ui == NULL) return kui_error;
-    if (ui->sheets_loaded >= ui->sheets_n) return kui_ok;
+    if (!kui__sheets_pending(ui)) return kui_ok;
     if (kvg_get_api() == NULL) return kui_error;
     kui_result result = kui_ok;
-    for (; ui->sheets_loaded < ui->sheets_n; ui->sheets_loaded++)
+    for (kvg_u32 i = 0; i < ui->sheets_n; i++)
     {
-        const kui_result r = kui__load_sheet(ui, &ui->sheets[ui->sheets_loaded]);
+        if (ui->sheets[i].loaded) continue;
+        // (tried once: a failure isn't tried again each update)
+        ui->sheets[i].loaded = kvg_true;
+        const kui_result r = kui__load_sheet(ui, &ui->sheets[i]);
         if (r != kui_ok && result == kui_ok) result = r;
     }
     return result;
@@ -2407,12 +2443,23 @@ KUI_EXPORT kui_result kui_add_rules(kui * const ui, const char * const css)
                 while (ne < open - 1 && !kui__space(*ne)) ne++;
                 const kvg_u32 name = kui__atom_n(ui, n, (kvg_size)(ne - n), kvg_true);
                 char * const body = kui__strndup(ui, open, (kvg_size)(s - 1 - open));
-                if (name == 0u || body == NULL || !kui__grow(ui, (void **)&ui->sheets, &ui->sheets_cap, ui->sheets_n + 1u, sizeof(*ui->sheets)))
+                if (name == 0u || body == NULL) { kui__free(ui, body); return kui_alloc; }
+                // (a sheet of its name: the same, kept; else its body new,
+                // loaded again)
+                kvg_u32 i = 0;
+                while (i < ui->sheets_n && ui->sheets[i].name != name) i++;
+                if (i < ui->sheets_n)
+                {
+                    if (kui__strcmp(ui->sheets[i].body, body) == 0) kui__free(ui, body);
+                    else kui__free(ui, ui->sheets[i].body), ui->sheets[i].body = body, ui->sheets[i].loaded = kvg_false;
+                    continue;
+                }
+                if (!kui__grow(ui, (void **)&ui->sheets, &ui->sheets_cap, ui->sheets_n + 1u, sizeof(*ui->sheets)))
                 {
                     kui__free(ui, body);
                     return kui_alloc;
                 }
-                ui->sheets[ui->sheets_n++] = (struct kui__sheet){ name, body, NULL };
+                ui->sheets[ui->sheets_n++] = (struct kui__sheet){ .name = name, .body = body };
             }
             continue;
         }
@@ -3370,7 +3417,7 @@ KUI_EXPORT void kui_deinit(kui * const ui)
     kui__free(ui, ui->faces);
     for (kvg_u32 i = 0; i < ui->sprite_sets_n; i++) kui__free(ui, ui->sprite_sets[i].images);
     kui__free(ui, ui->sprite_sets);
-    for (kvg_u32 i = 0; i < ui->sheets_n; i++) kui__free(ui, ui->sheets[i].body), kui__free(ui, ui->sheets[i].set);
+    for (kvg_u32 i = 0; i < ui->sheets_n; i++) kui__free(ui, ui->sheets[i].body), kui__free(ui, ui->sheets[i].set), kui__free(ui, ui->sheets[i].src);
     kui__free(ui, ui->sheets);
     kui__free(ui, ui->painters);
     for (kvg_u32 i = 0; i < ui->atoms_n; i++) kui__free(ui, ui->atoms[i]);
@@ -6566,7 +6613,7 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
     }
     // (@font-face's fonts not loaded yet: their failures kui_load_fonts's to tell)
     if (ui->faces_loaded < ui->faces_n && kvg_get_api() != NULL) (void)kui_load_fonts(ui);
-    if (ui->sheets_loaded < ui->sheets_n && kvg_get_api() != NULL) (void)kui_load_sprites(ui);
+    if (kvg_get_api() != NULL && kui__sheets_pending(ui)) (void)kui_load_sprites(ui);
     {
         kui_result r = kui__prepare(ui);
         if (r != kui_ok) return r;

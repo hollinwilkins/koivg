@@ -1241,6 +1241,22 @@ static void test_sprite_sheets(void)
     TEST_ASSERT_EQUAL_UINT32(6, spritez_get_animation(sheet, spin)->count);
     TEST_ASSERT_EQUAL_UINT16(110, spritez_get_frame(sheet, spin, 5)->duration);
     TEST_ASSERT_EQUAL_UINT32(spritez_find_sprite(sheet, "ring6"), spritez_get_frame(sheet, spin, 5)->sprite);
+    // an app reloaded adds its rules again: the same sheet kept (its image
+    // not loaded again), a changed one loaded again (its image the same);
+    // the same face once
+    const kvg_u32 sheet_image = ui->sheets[1].image;
+    const kvg_size images = kvg_get_api()->atlas.allocations.len;
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui, "@sprites sheet { src: url(tests/assets/texture-ui/UI.png); aseprite: url(tests/assets/texture-ui/UI.json); }"));
+    TEST_ASSERT_TRUE(ui->sheets[1].loaded);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui, "@sprites sheet { src: url(tests/assets/texture-ui/UI.png); aseprite: url(tests/assets/texture-ui/UI.json); extra: 0 0 4 4; }"));
+    TEST_ASSERT_FALSE(ui->sheets[1].loaded);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_load_sprites(ui));
+    TEST_ASSERT_EQUAL_UINT32(sheet_image, ui->sheets[1].image);
+    TEST_ASSERT_EQUAL_size_t(images, kvg_get_api()->atlas.allocations.len);
+    TEST_ASSERT_NOT_EQUAL(SPRITEZ_NONE, spritez_find_sprite(kui__sprites_of(ui, kui__atom(ui, "sheet"))->set, "extra"));
+    const kvg_u32 faces = ui->faces_n;
+    for (int i = 0; i < 2; i++) TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui, "@font-face { font-family: X; src: url(nowhere.ttf); }"));
+    TEST_ASSERT_EQUAL_UINT32(faces + 1u, ui->faces_n);
     // a <sprite> of it, sized by its sprite
     const kui_el hero = add(kui_root(ui), "sprite", NULL);
     kui_set_attr(ui, hero, "set", "ui");
