@@ -880,6 +880,72 @@ static void test_input_typing(void)
     TEST_ASSERT_EQUAL_STRING("\xc3\xa9", kui_get_value(ui, el));
 }
 
+// undo and redo (Command or Control: Z, Shift+Z, Y): typing grouped a word
+// and its spaces at a time, deletions together, a paste and a newline groups
+// of their own, typing after a second's pause a new group; an edit after an
+// undo drops what redo had; a value set (not typed) drops the history
+static void test_input_undo(void)
+{
+    const kui_el el = make_input();
+    const layz_key undo[] = { key_of(KUI_KEY_Z, KUI_MOD_SUPER) };
+    const layz_key redo[] = { key_of(KUI_KEY_Z, KUI_MOD_SUPER | KUI_MOD_SHIFT) };
+    const layz_key redo_y[] = { key_of(KUI_KEY_Y, KUI_MOD_CONTROL) };
+    kvg_u32 anchor, caret;
+    type_text("one two");
+    type_keys(undo, 1);
+    TEST_ASSERT_EQUAL_STRING("one ", kui_get_value(ui, el));
+    TEST_ASSERT_TRUE(kui_changed(ui, el));
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(4u, caret);
+    type_keys(undo, 1);
+    TEST_ASSERT_EQUAL_STRING("", kui_get_value(ui, el));
+    type_keys(undo, 1);
+    TEST_ASSERT_EQUAL_STRING("", kui_get_value(ui, el));
+    TEST_ASSERT_FALSE(kui_changed(ui, el));
+    type_keys(redo, 1);
+    TEST_ASSERT_EQUAL_STRING("one ", kui_get_value(ui, el));
+    type_keys(redo_y, 1);
+    TEST_ASSERT_EQUAL_STRING("one two", kui_get_value(ui, el));
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(7u, caret);
+    type_keys(redo, 1);
+    TEST_ASSERT_EQUAL_STRING("one two", kui_get_value(ui, el));
+
+    // three backspaces, undone together
+    const layz_key backs[] = { key_of(KUI_KEY_BACKSPACE, 0), key_of(KUI_KEY_BACKSPACE, 0), key_of(KUI_KEY_BACKSPACE, 0) };
+    type_keys(backs, 3);
+    TEST_ASSERT_EQUAL_STRING("one ", kui_get_value(ui, el));
+    type_keys(undo, 1);
+    TEST_ASSERT_EQUAL_STRING("one two", kui_get_value(ui, el));
+    // a paste, undone alone
+    const layz_key paste[] = { key_of(KUI_KEY_A, KUI_MOD_SUPER), key_of(KUI_KEY_C, KUI_MOD_SUPER), key_of(KUI_KEY_END, 0),
+        key_of(KUI_KEY_V, KUI_MOD_SUPER) };
+    type_keys(paste, 4);
+    TEST_ASSERT_EQUAL_STRING("one twoone two", kui_get_value(ui, el));
+    type_keys(undo, 1);
+    TEST_ASSERT_EQUAL_STRING("one two", kui_get_value(ui, el));
+    kui_selection(ui, el, &anchor, &caret);
+    TEST_ASSERT_EQUAL_UINT32(7u, caret);
+    // a pause: a new group
+    type_text("x");
+    for (int i = 0; i < 61; i++) update(NULL);
+    type_text("y");
+    type_keys(undo, 1);
+    TEST_ASSERT_EQUAL_STRING("one twox", kui_get_value(ui, el));
+    // an edit after an undo: nothing to redo
+    type_text("z");
+    type_keys(redo, 1);
+    TEST_ASSERT_EQUAL_STRING("one twoxz", kui_get_value(ui, el));
+    type_keys(undo, 1);
+    TEST_ASSERT_EQUAL_STRING("one twox", kui_get_value(ui, el));
+    // a value set: no history
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_value(ui, el, "fresh"));
+    update(NULL);
+    type_keys(undo, 1);
+    TEST_ASSERT_EQUAL_STRING("fresh", kui_get_value(ui, el));
+    TEST_ASSERT_NULL(kui__get(ui, el)->history);
+}
+
 // a koivg api on the CPU with IBM Plex Mono (text shaped), and after it
 static kvg_api * start_shaping(void)
 {
@@ -1449,6 +1515,23 @@ static void test_textarea_lines(void)
 
 // a textarea shaped: wrapped at its width, Up and Down by its lines,
 // scrolled to its caret, and by the wheel
+// a textarea's undo: a newline a group of its own, between the words typed
+static void test_textarea_undo(void)
+{
+    const kui_el el = make_textarea();
+    const layz_key enter[] = { key_of(KUI_KEY_ENTER, 0) };
+    const layz_key undo[] = { key_of(KUI_KEY_Z, KUI_MOD_CONTROL) };
+    type_text("ab");
+    type_keys(enter, 1);
+    type_text("cd");
+    TEST_ASSERT_EQUAL_STRING("ab\ncd", kui_get_value(ui, el));
+    type_keys(undo, 1);
+    TEST_ASSERT_EQUAL_STRING("ab\n", kui_get_value(ui, el));
+    type_keys(undo, 1);
+    TEST_ASSERT_EQUAL_STRING("ab", kui_get_value(ui, el));
+    TEST_ASSERT_EQUAL_UINT32(2u, caret_of(el));
+}
+
 static void test_textarea_wrapped(void)
 {
     kvg_api * const api = start_shaping();
@@ -2502,9 +2585,11 @@ int main(void)
     RUN_TEST(test_components);
     RUN_TEST(test_fmt_and_headless_text);
     RUN_TEST(test_input_typing);
+    RUN_TEST(test_input_undo);
     RUN_TEST(test_input_graphemes_and_words);
     RUN_TEST(test_rich_text);
     RUN_TEST(test_textarea_lines);
+    RUN_TEST(test_textarea_undo);
     RUN_TEST(test_textarea_wrapped);
     RUN_TEST(test_textarea_long);
     RUN_TEST(test_input_mouse_and_scroll);

@@ -28,8 +28,10 @@ COMPILING & LINKING
         #define LAYZ_IMPLEMENTATION
         #define ANIMZ_IMPLEMENTATION
     kui uses an api of koivg's (kvg_get_api) for text and drawing. spritez.h's
-    implementation comes with kui's (#define KUI_NO_SPRITEZ_IMPLEMENTATION
-    where it's compiled elsewhere).
+    and ropez.h's implementations come with kui's (#define
+    KUI_NO_SPRITEZ_IMPLEMENTATION, KUI_NO_ROPEZ_IMPLEMENTATION where they're
+    compiled elsewhere; ropez.h with its engine, ROPEZ_ENGINE, kui defines
+    it: an input's history).
 
 USING IT
     kui * ui;
@@ -171,6 +173,14 @@ STYLES
 #include "layz.h"
 #include "animz.h"
 #include "spritez.h"
+// (ropez's engine: an input's history)
+#if defined(ROPEZ_H) && !defined(ROPEZ_ENGINE)
+#   error "kui.h needs ropez.h's engine: define ROPEZ_ENGINE before ropez.h is included"
+#endif
+#ifndef ROPEZ_ENGINE
+#   define ROPEZ_ENGINE
+#endif
+#include "ropez.h"
 #ifndef KVG_NO_CRT
 #   include <stdarg.h>
 #   include <stdio.h>
@@ -268,6 +278,8 @@ typedef enum kui_colors_enum
 #define KUI_KEY_C 67u
 #define KUI_KEY_V 86u
 #define KUI_KEY_X 88u
+#define KUI_KEY_Y 89u
+#define KUI_KEY_Z 90u
 #define KUI_MOD_SHIFT 1u
 #define KUI_MOD_CONTROL 2u
 #define KUI_MOD_ALT 4u
@@ -635,6 +647,10 @@ KUI_EXPORT kvg_bool kui_dragged(const kui * ui, kui_el el, layz_point * delta);
 #   define SPRITEZ_IMPLEMENTATION
 #   include "spritez.h"
 #endif
+#ifndef KUI_NO_ROPEZ_IMPLEMENTATION
+#   define ROPEZ_IMPLEMENTATION
+#   include "ropez.h"
+#endif
 
 #define KUI__SLOT_BITS 20u
 #define KUI__SLOT_MASK ((1u << KUI__SLOT_BITS) - 1u)
@@ -847,6 +863,8 @@ typedef struct kui__element
     kvg_u32 sel_lo, sel_hi;
     float blink;
     kvg_u32 changed_update, submitted_update;
+    // its value's history (its first edit's on): undo and redo
+    struct kui__history * history;
     // an option's value, a select's (its option's: NULL its first), and a
     // select's menu (its picker: its options laid out in it, out of its
     // children)
@@ -1029,6 +1047,8 @@ struct kui
     // reloaded adds its rules again, reuses it)
     struct kui__sheet { kvg_u32 name; char * body; spritez_set * set; char * src; kvg_u32 image; kvg_bool loaded; } * sheets;
     kvg_u32 sheets_n, sheets_cap;
+    // inputs' histories' ropes (made at the first edit)
+    ropez_pool * ropes;
     kvg_u32 tag_sprite, tag_meter;
     // a pixel root's place in the area: its offset and whole-number scale,
     // and its base size (0: none)
@@ -3377,11 +3397,14 @@ KUI_EXPORT kui_result kui_init(kui ** const out, const kui_options * const optio
     return kui_ok;
 }
 
+static void kui__history_free(kui * ui, kui__element * e);
+
 static void kui__release(kui * const ui, kui__element * const e)
 {
     if (ui->animz != NULL) kui__stop_all(ui, e);
     kui__free(ui, e->classes);
     kui__free(ui, e->text);
+    kui__history_free(ui, e);
     kui__free(ui, e->inline_decls);
     kui__free(ui, e->style_text);
     kui__free(ui, e->placeholder);
@@ -3447,6 +3470,7 @@ KUI_EXPORT void kui_deinit(kui * const ui)
     if (ui->animz != NULL) animz_api_deinit_alloc(ui->animz, &ui->allocator);
     if (ui->display_iter != NULL) scripz_display_iter_deinit_alloc(ui->display_iter, &ui->allocator);
     kui__free(ui, ui->clipboard);
+    if (ui->ropes != NULL) ropez_pool_deinit_alloc(ui->ropes, &ui->allocator);
     mems_allocator allocator = ui->allocator;
     mems_allocator_free(&allocator, ui);
 }
@@ -3676,6 +3700,8 @@ KUI_EXPORT kui_result kui_set_text(kui * const ui, const kui_el el, const char *
     kui__element * const e = kui__get(ui, el);
     if (e == NULL) return kui_error;
     if (text != NULL && e->text != NULL && kui__strcmp(text, e->text) == 0) return kui_ok;
+    // (an input's value set (not edited): its history gone, as a page's)
+    kui__history_free(ui, e);
     kui__free(ui, e->text);
     e->text = text != NULL ? kui__strndup(ui, text, KVG_STRLEN(text)) : NULL;
     if (text != NULL && e->text == NULL) return kui_alloc;
@@ -5441,10 +5467,96 @@ static kvg_u32 kui__word_edge(const char * const s, const kui__breaks * const b,
     return i;
 }
 
+// An input's history: ropez's engine over its value (from its first edit),
+// its undo groups done (oldest first) and undone (those dropped, undone and
+// then edited past, first: undone for good; then redo's, newest last), and
+// the group the next edit can join: its kind (typed, deleted), where it
+// ended (a byte), whether it typed a space last, and when
+typedef struct kui__history
+{
+    ropez_engine engine;
+    kvg_u32 * done, * undone;
+    kvg_u32 done_n, done_cap, undone_n, undone_cap, dropped_n;
+    kvg_u32 next, open, kind;
+    kvg_size at;
+    kvg_bool space;
+    double time;
+} kui__history;
+
+// an edit's kind, for its undo group: typed, or a codepoint (a word)
+// deleted, joining the group of the edit before it of its kind (typing: a
+// word and the spaces after it a group), where it ended and within a second;
+// others (a paste, a cut, a newline, a selection replaced) groups of their own
+#define KUI__EDIT_OWN 0u
+#define KUI__EDIT_TYPE 1u
+#define KUI__EDIT_DELETE 2u
+
+static void kui__history_free(kui * const ui, kui__element * const e)
+{
+    kui__history * const h = e->history;
+    if (h == NULL) return;
+    ropez_engine_deinit(&h->engine);
+    kui__free(ui, h->done);
+    kui__free(ui, h->undone);
+    kui__free(ui, h);
+    e->history = NULL;
+}
+
+// (its history, made from its value at its first edit)
+static kui__history * kui__history_of(kui * const ui, kui__element * const e)
+{
+    if (e->history != NULL) return e->history;
+    if (ui->ropes == NULL && ropez_pool_init_alloc(&ui->ropes, &ui->allocator) != ropez_ok) return NULL;
+    kui__history * const h = (kui__history *)kui__alloc(ui, sizeof(kui__history));
+    if (h == NULL) return NULL;
+    KVG_MEMSET(h, 0, sizeof(kui__history));
+    const char * const text = e->text != NULL ? e->text : "";
+    ropez_rope r = { NULL };
+    if (ropez_from_utf8(ui->ropes, text, KVG_STRLEN(text), &r) != ropez_ok ||
+        ropez_engine_init(&h->engine, ui->ropes, &ui->allocator, r) != ropez_ok)
+    {
+        ropez_release(ui->ropes, r);
+        kui__free(ui, h);
+        return NULL;
+    }
+    ropez_release(ui->ropes, r);
+    // (group 0: its value as it was)
+    h->next = 1u;
+    e->history = h;
+    return h;
+}
+
+// (its value: its history's head, flattened)
+static kvg_bool kui__history_text(kui * const ui, kui__element * const e)
+{
+    const ropez_rope head = ropez_engine_head(&e->history->engine);
+    const ropez_size n = ropez_len(head);
+    char * const s = (char *)kui__alloc(ui, n + 1u);
+    if (s == NULL) return kvg_false;
+    ropez_copy(head, 0, n, s);
+    s[n] = '\0';
+    kui__free(ui, e->text);
+    e->text = s;
+    return kvg_true;
+}
+
+// (its value changed by the user, in this update: shaped again, its caret
+// shown and scrolled to)
+static void kui__input_changed(kui * const ui, kui__element * const e)
+{
+    e->text_dirty = kvg_true;
+    e->carets_dirty = kvg_true;
+    e->changed_update = ui->updates;
+    e->blink = 0.0f;
+    e->reveal = kvg_true;
+    e->has_goal = kvg_false;
+    kui__dirty(e);
+}
+
 // codepoints [from, to) of an input's value replaced by text (an input's
-// newlines and tabs spaces, a textarea's tabs; returns dropped); the caret
-// after it, changed in this update
-static void kui__input_replace(kui * const ui, kui__element * const e, kvg_u32 from, kvg_u32 to, const char * const text)
+// newlines and tabs spaces, a textarea's tabs; returns dropped), an edit of
+// kind in its history; the caret after it
+static void kui__input_replace(kui * const ui, kui__element * const e, kvg_u32 from, kvg_u32 to, const char * const text, const kvg_u32 kind)
 {
     const char * const old = e->text != NULL ? e->text : "";
     const kvg_bool multiline = kui__multiline(ui, e);
@@ -5455,29 +5567,98 @@ static void kui__input_replace(kui * const ui, kui__element * const e, kvg_u32 f
         to = t;
     }
     const kvg_size a = kui__utf8_offset(old, from), b = kui__utf8_offset(old, to);
-    const kvg_size old_n = KVG_STRLEN(old), add = text != NULL ? KVG_STRLEN(text) : 0u;
-    if (a == b && add == 0u) return;
-    char * const s = (char *)kui__alloc(ui, old_n - (b - a) + add + 1u);
-    if (s == NULL) return;
-    KVG_MEMCPY(s, old, a);
+    const kvg_size add = text != NULL ? KVG_STRLEN(text) : 0u;
+    char * const ins = (char *)kui__alloc(ui, add + 1u);
+    if (ins == NULL) return;
     kvg_size added = 0;
     for (kvg_size i = 0; i < add; i++)
     {
         const char c = text[i];
         if (multiline && c == '\r') continue;
-        s[a + added++] = c == '\t' || (!multiline && (c == '\n' || c == '\r')) ? ' ' : c;
+        ins[added++] = c == '\t' || (!multiline && (c == '\n' || c == '\r')) ? ' ' : c;
     }
-    KVG_MEMCPY(s + a + added, old + b, old_n - b);
-    s[old_n - (b - a) + added] = '\0';
-    kui__free(ui, e->text);
-    e->text = s;
-    e->text_dirty = kvg_true;
-    e->carets_dirty = kvg_true;
-    e->caret = e->anchor = from + kui__utf8_count(s + a) - kui__utf8_count(s + a + added);
-    e->changed_update = ui->updates;
-    e->blink = 0.0f;
-    e->reveal = kvg_true;
-    kui__dirty(e);
+    ins[added] = '\0';
+    kui__history * const h = a == b && added == 0u ? NULL : kui__history_of(ui, e);
+    ropez_rope r = { NULL };
+    ropez_delta d;
+    ropez_delta_init(&d, KVG_STRLEN(old), &ui->allocator);
+    kvg_bool ok = h != NULL && ropez_from_utf8(ui->ropes, ins, added, &r) == ropez_ok && ropez_delta_replace(&d, a, b, r) == ropez_ok;
+    if (ok)
+    {
+        // (its group: the last one's, joined, or a new one; undone groups
+        // redo could bring back dropped)
+        const kvg_bool space = added > 0u && (ins[0] == ' ' || ins[0] == '\n');
+        const kvg_bool joins = kind != KUI__EDIT_OWN && h->open != 0u && h->kind == kind && ui->clock - h->time < 1.0 &&
+            (kind == KUI__EDIT_TYPE ? a == h->at && (space || !h->space) : b == h->at || a == h->at);
+        h->dropped_n = h->undone_n;
+        if (!joins)
+        {
+            ok = kui__grow(ui, (void **)&h->done, &h->done_cap, h->done_n + 1u, sizeof(kvg_u32));
+            if (ok) h->open = h->next++, h->done[h->done_n++] = h->open;
+        }
+        if (ok) ok = ropez_engine_edit(&h->engine, ropez_engine_head_rev(&h->engine), &d, h->open, 0u) == ropez_ok;
+        if (ok)
+        {
+            h->kind = kind;
+            h->at = kind == KUI__EDIT_TYPE ? a + added : a;
+            h->space = space;
+            h->time = ui->clock;
+            if (kind == KUI__EDIT_OWN) h->open = 0u;
+            ok = kui__history_text(ui, e);
+        }
+    }
+    ropez_release(ui->ropes, r);
+    ropez_delta_deinit(ui->ropes, &d);
+    if (ok)
+    {
+        e->caret = e->anchor = from + kui__utf8_count(ins);
+        kui__input_changed(ui, e);
+    }
+    kui__free(ui, ins);
+}
+
+// an input's last edit (a group of them) undone, or its last undone redone;
+// the caret where it changed
+static void kui__input_undo(kui * const ui, kui__element * const e, const kvg_bool redo)
+{
+    kui__history * const h = e->history;
+    if (h == NULL || (redo ? h->undone_n == h->dropped_n : h->done_n == 0u)) return;
+    if (!redo && !kui__grow(ui, (void **)&h->undone, &h->undone_cap, h->undone_n + 1u, sizeof(kvg_u32))) return;
+    if (redo && !kui__grow(ui, (void **)&h->done, &h->done_cap, h->done_n + 1u, sizeof(kvg_u32))) return;
+    const ropez_rev before = ropez_engine_head_rev(&h->engine);
+    if (redo) h->done[h->done_n++] = h->undone[--h->undone_n];
+    else h->undone[h->undone_n++] = h->done[--h->done_n];
+    if (ropez_engine_undo(&h->engine, h->undone, h->undone_n) != ropez_ok)
+    {
+        if (redo) h->undone[h->undone_n++] = h->done[--h->done_n];
+        else h->done[h->done_n++] = h->undone[--h->undone_n];
+        return;
+    }
+    h->open = 0u;
+    // (where: the end of the last text it put back, or where it took text out)
+    kvg_size at = 0, pos = 0, copied = 0;
+    ropez_delta d;
+    if (ropez_engine_delta_since(&h->engine, before, &d) == ropez_ok)
+    {
+        for (ropez_size i = 0; i < d.n; i++)
+        {
+            const ropez_delta_el * const el = &d.els[i];
+            if (el->is_insert)
+            {
+                pos += ropez_len(el->insert);
+                at = pos;
+                continue;
+            }
+            if (el->start > copied) at = pos;
+            pos += el->end - el->start;
+            copied = el->end;
+        }
+        if (copied < d.base_len) at = pos;
+    }
+    ropez_delta_deinit(ui->ropes, &d);
+    if (!kui__history_text(ui, e)) return;
+    e->caret = e->anchor = (kvg_u32)ropez_convert(ropez_engine_head(&h->engine), at, ropez_metric_bytes, ropez_metric_codepoints);
+    kui__input_changed(ui, e);
 }
 
 static const char * kui__clipboard(kui * const ui)
@@ -5588,8 +5769,7 @@ static void kui__input_event(kui * const ui, kui__element * const e, const layz_
     {
         char utf8[5] = { 0 };
         utf8[kui__utf8_encode(event->codepoint, utf8)] = '\0';
-        kui__input_replace(ui, e, lo, hi, utf8);
-        e->has_goal = kvg_false;
+        kui__input_replace(ui, e, lo, hi, utf8, selected ? KUI__EDIT_OWN : KUI__EDIT_TYPE);
         return;
     }
     kvg_u32 to = e->caret;
@@ -5602,12 +5782,12 @@ static void kui__input_event(kui * const ui, kui__element * const e, const layz_
     switch (event->key)
     {
         case KUI_KEY_BACKSPACE:
-            if (selected) kui__input_replace(ui, e, lo, hi, NULL);
-            else if (e->caret > 0u) kui__input_replace(ui, e, word ? kui__word_edge(text, &b, e->caret, -1) : kui__grapheme_step(&b, e->caret, -1), e->caret, NULL);
+            if (selected) kui__input_replace(ui, e, lo, hi, NULL, KUI__EDIT_OWN);
+            else if (e->caret > 0u) kui__input_replace(ui, e, word ? kui__word_edge(text, &b, e->caret, -1) : kui__grapheme_step(&b, e->caret, -1), e->caret, NULL, KUI__EDIT_DELETE);
             return;
         case KUI_KEY_DELETE:
-            if (selected) kui__input_replace(ui, e, lo, hi, NULL);
-            else if (e->caret < n) kui__input_replace(ui, e, e->caret, word ? kui__word_edge(text, &b, e->caret, 1) : kui__grapheme_step(&b, e->caret, 1), NULL);
+            if (selected) kui__input_replace(ui, e, lo, hi, NULL, KUI__EDIT_OWN);
+            else if (e->caret < n) kui__input_replace(ui, e, e->caret, word ? kui__word_edge(text, &b, e->caret, 1) : kui__grapheme_step(&b, e->caret, 1), NULL, KUI__EDIT_DELETE);
             return;
         case KUI_KEY_LEFT:
             to = selected && !shift ? lo : word ? kui__word_edge(text, &b, e->caret, -1) : kui__grapheme_step(&b, e->caret, -1);
@@ -5631,7 +5811,7 @@ static void kui__input_event(kui * const ui, kui__element * const e, const layz_
         case KUI_KEY_HOME: to = cs != NULL && !command ? e->lines[cs[e->caret].line].first : 0u; break;
         case KUI_KEY_END: to = cs != NULL && !command ? kui__line_end(e, cs[e->caret].line) : n; break;
         case KUI_KEY_ENTER:
-            if (multiline && !command) kui__input_replace(ui, e, lo, hi, "\n");
+            if (multiline && !command) kui__input_replace(ui, e, lo, hi, "\n", KUI__EDIT_OWN);
             else e->submitted_update = ui->updates;
             return;
         case KUI_KEY_A:
@@ -5643,15 +5823,20 @@ static void kui__input_event(kui * const ui, kui__element * const e, const layz_
         case KUI_KEY_X:
             if (!command || !selected) return;
             kui__set_clipboard(ui, text + kui__utf8_offset(text, lo), kui__utf8_offset(text, hi) - kui__utf8_offset(text, lo));
-            if (event->key == KUI_KEY_X) kui__input_replace(ui, e, lo, hi, NULL);
+            if (event->key == KUI_KEY_X) kui__input_replace(ui, e, lo, hi, NULL, KUI__EDIT_OWN);
             return;
         case KUI_KEY_V:
         {
             if (!command) return;
             const char * const paste = kui__clipboard(ui);
-            if (paste != NULL && paste[0] != '\0') kui__input_replace(ui, e, lo, hi, paste);
+            if (paste != NULL && paste[0] != '\0') kui__input_replace(ui, e, lo, hi, paste, KUI__EDIT_OWN);
             return;
         }
+        // (Command or Control: Z undoes, with Shift redoes; Y redoes)
+        case KUI_KEY_Z:
+        case KUI_KEY_Y:
+            if (command) kui__input_undo(ui, e, event->key == KUI_KEY_Y || shift);
+            return;
         default: return;
     }
     e->caret = to;
