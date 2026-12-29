@@ -1,7 +1,8 @@
 // A dungeon crawler's screen at 320x200 (a pixel root: drawn at the largest
 // whole-number scale the window holds), from UI.png's pieces in kui alone:
 // the stone bottom bar, a nine-sliced log window, slots, a turning ring,
-// bars bound to state, and arrow buttons that press. UI.png is a sheet's
+// bars bound to state, and arrow buttons that press, laid out by flexbox
+// (the slots and the arrows in grids, no positions). UI.png is a sheet's
 // pieces, named in UI.json (an Aseprite export: its frames, the ring's
 // "turn" tag, the window's nine-slice); @sprites loads them, @font-face
 // makes its glyph sheet a font.
@@ -22,20 +23,25 @@ addRules(`
   aseprite: url(${UI_SHEET});
 }
 :root { -kui-pixel-root: 320px 200px; background: #000000; color: #c8c8c8; font-family: "MxPlus IBM BIOS"; font-size: 8px; }
-.log { position: absolute; left: 2px; top: 2px; width: 206px; height: 124px; border-image: sprite(ui, window) fill;
-  flex-direction: column; padding: 26px 8px 6px 8px; gap: 0px; }
-.title { position: absolute; left: 9px; top: 6px; font-family: "UI Sheet"; font-size: 13px; }
+.screen { width: 320px; height: 200px; flex-direction: column; }
+.top { height: 128px; flex-direction: row; padding: 2px 0px 0px 2px; gap: 4px; }
+.log { width: 206px; height: 124px; border-image: sprite(ui, window) fill; flex-direction: column; padding: 4px 8px 6px 7px; }
+.title { height: 22px; font-family: "UI Sheet"; font-size: 13px; }
+.lines { flex-direction: column; padding-left: 1px; }
 .line { font-family: "UI Sheet"; font-size: 13px; }
 .line.new { font-family: "MxPlus IBM BIOS"; font-size: 8px; color: #ffd36b; }
-.bag { position: absolute; left: 212px; top: 6px; width: 104px; flex-direction: row; flex-wrap: wrap; gap: 2px; }
-.cell { width: 22px; height: 20px; background-image: sprite(ui, slot); background-repeat: no-repeat;
-  justify-content: center; align-items: center; }
+.side { width: 104px; flex-direction: column; padding-top: 4px; }
+.bag { display: grid; grid-template-columns: repeat(4, 22px); grid-auto-rows: 20px; gap: 2px; }
+.cell { background-image: sprite(ui, slot); background-repeat: no-repeat; justify-content: center; align-items: center; }
 .cell:hover { background: #3a3530; }
-.caption { position: absolute; left: 214px; top: 96px; width: 104px; font-family: "UI Sheet"; font-size: 13px; }
-.bottom { position: absolute; left: 0px; top: 128px; width: 320px; height: 72px; background-image: sprite(ui, bottom); background-repeat: no-repeat; }
-.name { position: absolute; left: 187px; top: 27px; font-family: "UI Sheet"; font-size: 13px; }
-.bar { position: absolute; left: 219px; width: 25px; height: 4px; }
-.pad { position: absolute; width: 22px; height: 20px; padding: 0px; background: transparent; border-radius: 0px; }
+.caption { padding: 26px 0px 0px 2px; font-family: "UI Sheet"; font-size: 13px; }
+.bottom { width: 320px; height: 72px; flex-direction: row; padding: 27px 0px 0px 187px; background-image: sprite(ui, bottom); background-repeat: no-repeat; }
+.stats { width: 64px; flex-direction: column; }
+.name { height: 21px; font-family: "UI Sheet"; font-size: 13px; }
+.bars { flex-direction: column; padding-left: 32px; gap: 12px; }
+.bar { width: 25px; height: 4px; }
+.pads { display: grid; grid-template-columns: repeat(3, 22px); grid-template-rows: repeat(2, 20px); padding-top: 3px; }
+.pad { padding: 0px; background: transparent; border-radius: 0px; }
 .pad:hover { background: transparent; }
 .pad:focus { border-width: 0px; }
 .pad.left:active { background-image: sprite(ui, left-up); }
@@ -49,8 +55,8 @@ addRules(`
 const ITEMS = ["turn", "potion", "scroll", "sword", "blue-ring", "gear", "disk", "speech", "sparkle", "horseshoe", "turn", "potion"];
 const FACING = ["north", "east", "south", "west"];
 
-function Pad({ cls, x, y, onClick }) {
-  return <button class={"pad " + cls} style={{ left: x, top: y }} onClick={onClick} />;
+function Pad({ cls, onClick }) {
+  return <button class={"pad " + cls} onClick={onClick} />;
 }
 
 function Crawler() {
@@ -68,29 +74,41 @@ function Crawler() {
     else say("The " + item.replace("-", " ") + " does nothing.");
   };
   return (
-    <box>
-      <box class="log">
-        {log.map((line, i) => <text key={i} class={i === log.length - 1 ? "line new" : "line"}>{line}</text>)}
-      </box>
-      <text class="title">DUNGEON LOG</text>
-      <box class="bag">
-        {ITEMS.map((item, i) => (
-          <box key={i} class="cell" onClick={() => use(item)}>
-            {item === "turn" ? <sprite set="ui" animation="turn" playing={true} /> : <sprite set="ui" name={item} />}
+    <box class="screen">
+      <box class="top">
+        <box class="log">
+          <text class="title">DUNGEON LOG</text>
+          <box class="lines">
+            {log.map((line, i) => <text key={i} class={i === log.length - 1 ? "line new" : "line"}>{line}</text>)}
           </box>
-        ))}
+        </box>
+        <box class="side">
+          <box class="bag">
+            {ITEMS.map((item, i) => (
+              <box key={i} class="cell" onClick={() => use(item)}>
+                {item === "turn" ? <sprite set="ui" animation="turn" playing={true} /> : <sprite set="ui" name={item} />}
+              </box>
+            ))}
+          </box>
+          <text class="caption">{"Steps: " + steps}</text>
+        </box>
       </box>
-      <text class="caption">{"Steps: " + steps}</text>
       <box class="bottom">
-        <text class="name">DUNCAN</text>
-        <bar class="bar" style={{ top: 48 }} track="sprite(ui, track)" fill="sprite(ui, health)" value={health} />
-        <bar class="bar" style={{ top: 64 }} track="sprite(ui, track)" fill="sprite(ui, resolve)" value={resolve} />
-        <Pad cls="left" x={251} y={30} onClick={() => turn(-1)} />
-        <Pad cls="up" x={273} y={30} onClick={() => step(1)} />
-        <Pad cls="right" x={295} y={30} onClick={() => turn(1)} />
-        <Pad cls="back-left" x={251} y={50} onClick={() => turn(-1)} />
-        <Pad cls="back" x={273} y={50} onClick={() => step(-1)} />
-        <Pad cls="back-right" x={295} y={50} onClick={() => turn(1)} />
+        <box class="stats">
+          <text class="name">DUNCAN</text>
+          <box class="bars">
+            <bar class="bar" track="sprite(ui, track)" fill="sprite(ui, health)" value={health} />
+            <bar class="bar" track="sprite(ui, track)" fill="sprite(ui, resolve)" value={resolve} />
+          </box>
+        </box>
+        <box class="pads">
+          <Pad cls="left" onClick={() => turn(-1)} />
+          <Pad cls="up" onClick={() => step(1)} />
+          <Pad cls="right" onClick={() => turn(1)} />
+          <Pad cls="back-left" onClick={() => turn(-1)} />
+          <Pad cls="back" onClick={() => step(-1)} />
+          <Pad cls="back-right" onClick={() => turn(1)} />
+        </box>
       </box>
     </box>
   );
