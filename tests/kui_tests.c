@@ -1871,6 +1871,72 @@ static void click_at(const float x, const float y)
     update(&in);
 }
 
+// transform: its functions into a matrix (column by column), applied left
+// to right; transform-origin and perspective-origin's keywords and
+// percents; none, and one it can't read, nothing; a turned element hit
+// where it's turned to; drawn (turned, and turned in 3D) without errors
+static void test_transforms(void)
+{
+    kvg_api * const api = start_shaping();
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".stage { width: 200px; height: 200px; padding: 30px; perspective: 500px; perspective-origin: right; }"
+        ".turned { width: 40px; height: 20px; transform: rotate(90deg); transform-origin: 50% 50%; }"
+        ".moved { transform: translateX(10px) scale(2); transform-origin: left top; }"
+        ".flipped { width: 30px; height: 30px; transform: rotateY(180deg); backface-visibility: hidden; transform-origin: bottom; }"
+        ".tilted { width: 60px; height: 40px; transform: rotateX(30deg) translate3d(1px, 2px, 3px); }"
+        ".plain { transform: none; } .wrong { transform: spin(3deg); }"));
+    const kui_el stage = add(kui_root(ui), "box", "stage");
+    const kui_el turned = add(stage, "box", "turned");
+    const kui_el moved = add(stage, "box", "moved");
+    const kui_el flipped = add(stage, "box", "flipped");
+    const kui_el tilted = add(stage, "box", "tilted");
+    const kui_el plain = add(stage, "box", "plain");
+    const kui_el wrong = add(stage, "box", "wrong");
+    update(NULL);
+    const layz_node * const t = &kui__get(ui, turned)->node;
+    TEST_ASSERT_TRUE(t->transformed);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 0.0f, t->transform[0]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 1.0f, t->transform[1]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, -1.0f, t->transform[4]);
+    TEST_ASSERT_TRUE(t->origin_set);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, t->origin.x);
+    const layz_node * const m = &kui__get(ui, moved)->node;
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, m->transform[0]);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, m->transform[5]);
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, m->transform[12]);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, m->origin.x);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, m->origin.y);
+    const layz_node * const f = &kui__get(ui, flipped)->node;
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, f->origin.x);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, f->origin.y);
+    TEST_ASSERT_TRUE(kui__get(ui, flipped)->backface_hidden);
+    float h[9];
+    TEST_ASSERT_TRUE(layz_world(f, h));
+    TEST_ASSERT_TRUE(h[0] * (h[4] * h[8] - h[5] * h[7]) - h[1] * (h[3] * h[8] - h[5] * h[6]) + h[2] * (h[3] * h[7] - h[4] * h[6]) < 0.0f);
+    const layz_node * const ti = &kui__get(ui, tilted)->node;
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, ti->transform[12]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 2.0f * cosf(0.5235988f) - 3.0f * sinf(0.5235988f), ti->transform[13]);
+    const layz_node * const st = &kui__get(ui, stage)->node;
+    TEST_ASSERT_EQUAL_FLOAT(500.0f, st->perspective);
+    TEST_ASSERT_TRUE(st->perspective_origin_set);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, st->perspective_origin.x);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, st->perspective_origin.y);
+    TEST_ASSERT_FALSE(kui__get(ui, plain)->node.transformed);
+    TEST_ASSERT_FALSE(kui__get(ui, wrong)->node.transformed);
+    // (turned about its center: a point above its laid-out box is on it)
+    const layz_bounds b = kui_bounds(ui, turned);
+    const float cx = 0.5f * (b.min.x + b.max.x), cy = 0.5f * (b.min.y + b.max.y);
+    click_at(cx, cy - 15.0f);
+    TEST_ASSERT_TRUE(kui_clicked(ui, turned));
+    click_at(cx - 15.0f, cy);
+    TEST_ASSERT_FALSE(kui_clicked(ui, turned));
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_begin_frame());
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_draw(ui));
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, api->last_error);
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
+    stop_shaping(api);
+}
+
 static kui_el option_of(const kui_el select, const char * const text, const char * const value)
 {
     const kui_el o = add(select, "option", NULL);
@@ -2744,6 +2810,7 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(test_layout_properties);
     RUN_TEST(test_anchor_layout);
+    RUN_TEST(test_transforms);
     RUN_TEST(test_cascade);
     RUN_TEST(test_selectors_and_inheritance);
     RUN_TEST(test_vars_and_c_rules);
