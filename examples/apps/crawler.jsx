@@ -8,6 +8,7 @@
 import { mount, addRules, useState } from "kui";
 
 const UI = "../../tests/assets/texture-ui/UI.png";
+const UI_SHEET = "../../tests/assets/texture-ui/UI.json";
 
 addRules(`
 @font-face {
@@ -18,7 +19,7 @@ addRules(`
 @font-face { font-family: "MxPlus IBM BIOS"; src: url(../../tests/assets/fonts/mxplus-ibm-bios/MxPlus_IBM_BIOS.ttf); }
 @sprites ui {
   src: url(${UI});
-  aseprite: url(../../tests/assets/texture-ui/UI.json);
+  aseprite: url(${UI_SHEET});
 }
 :root { -kui-pixel-root: 320px 200px; background: #000000; color: #c8c8c8; font-family: "MxPlus IBM BIOS"; font-size: 8px; }
 .log { position: absolute; left: 2px; top: 2px; width: 206px; height: 124px; border-image: sprite(ui, window) fill;
