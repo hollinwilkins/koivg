@@ -15,6 +15,8 @@
 #define KVG_CPU_POOL
 
 #include "koivg.h"
+#define SPRITEZ_IMPLEMENTATION
+#include "spritez.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -1715,6 +1717,51 @@ static void pixel_text_scene(const kvg_u32 frame)
     free(text_buffer);
 }
 
+// image pieces: a nine-slice of UI.png's stone panel tiled, stretched and
+// rounded, at 1x, 2x and 3x (an offset a fraction: snapped), nearest
+static void pieces_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    kvg_size png_len;
+    void * const png = read_asset("texture-ui/UI.png", &png_len);
+    hwotf_size need = 0;
+    hwotf_u8 * rgba;
+    hwotf_u32 w, h;
+    TEST_ASSERT_EQUAL(hwotf_alloc, hwotf_decode_png(png, png_len, KVG_NULL, 0, &need, &rgba, &w, &h));
+    void * const buffer = malloc(need);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_decode_png(png, png_len, buffer, need, &need, &rgba, &w, &h));
+    free(png);
+    static hwotf_u8 crop[96 * 72 * 4];
+    for (int y = 0; y < 72; y++) memcpy(crop + (size_t)y * 96 * 4, rgba + ((size_t)(200 + y) * w) * 4, 96 * 4);
+    free(buffer);
+    kvg_u32 image;
+    ok(kvg_create_image(96, 72, &image));
+    ok(kvg_upload_image(image, kvg_pixel_format_rgba8_srgb, crop));
+    spritez_set * sz;
+    const spritez_set_options so = { .max_images = 1, .max_sprites = 4, .max_frames = 1, .max_animations = 1, .names_capacity = 256 };
+    TEST_ASSERT_EQUAL(spritez_ok, spritez_set_init_alloc(&sz, &so, &mems_system_allocator));
+    TEST_ASSERT_EQUAL(spritez_ok, spritez_add_image(sz, "panel", 96, 72, KVG_NULL));
+    const float zooms[3] = { 1.0f, 2.0f, 3.0f }, at[3][2] = { { 0, 0 }, { 150.3f, 10.7f }, { 20.4f, 200.6f } };
+    for (int f = 0; f < 3; f++)
+    {
+        const char * const names[3] = { "tile", "stretch", "round" };
+        spritez_u32 sprite;
+        TEST_ASSERT_EQUAL(spritez_ok, spritez_add_sprite(sz, &(spritez_sprite_desc){
+            .name = names[f], .rect = { 30, 20, 24, 24 }, .slice_l = 8, .slice_t = 8, .slice_r = 8, .slice_b = 8, .fill = (spritez_u8)f,
+        }, &sprite));
+        spritez_piece sp[256];
+        kvg_image_piece kp[256];
+        const spritez_size n = spritez_nine_slice(sz, sprite, 4.0f, 3.0f, 70.0f, 45.0f, sp, 256);
+        for (spritez_size i = 0; i < n; i++) kp[i] = (kvg_image_piece){ sp[i].sx, sp[i].sy, sp[i].sw, sp[i].sh, sp[i].dx, sp[i].dy, sp[i].dw, sp[i].dh };
+        ok(kvg_push_scope());
+        ok(kvg_translate(at[f][0], at[f][1]));
+        ok(kvg_scale(zooms[f], zooms[f]));
+        ok(kvg_draw_image_pieces(image, kp, n, kvg_quality_nearest, KVG_NULL));
+        ok(kvg_pop_scope());
+    }
+    spritez_set_deinit_alloc(sz, &mems_system_allocator);
+}
+
 // filtered layers: a blur, a drop shadow over color filters, nested
 static void filters_scene(const kvg_u32 frame)
 {
@@ -2462,6 +2509,7 @@ void test_cpu_targets(void) { compare_with_gpu(targets_scene, 1u, 0.02); }
 void test_cpu_caches(void) { compare_with_gpu(cache_scene, 3u, 0.02); }
 void test_cpu_text(void) { compare_with_gpu(text_scene, 1u, 0.05); }
 void test_cpu_pixel_text(void) { compare_with_gpu(pixel_text_scene, 2u, 0.001); }
+void test_cpu_image_pieces(void) { compare_with_gpu(pieces_scene, 1u, 0.005); }
 void test_cpu_filters(void) { compare_with_gpu(filters_scene, 1u, 0.02); }
 void test_cpu_filter_effects(void) { compare_with_gpu(effects_scene, 1u, 0.02); }
 void test_cpu_textures(void) { compare_with_gpu(textures_scene, 1u, 0.02); }
@@ -3630,6 +3678,7 @@ int main(void)
     RUN_TEST(test_cpu_color_scenes_maintained);
     RUN_TEST(test_cpu_text);
     RUN_TEST(test_cpu_pixel_text);
+    RUN_TEST(test_cpu_image_pieces);
     RUN_TEST(test_cpu_filters);
     RUN_TEST(test_cpu_filter_effects);
     RUN_TEST(test_cpu_textures);

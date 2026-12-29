@@ -14,6 +14,8 @@
 #define HWOTF_WRITER
 
 #include "koivg.h"
+#define SPRITEZ_IMPLEMENTATION
+#include "spritez.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -4010,6 +4012,107 @@ void test_color_pixel_text(void)
     free(pixels);
 }
 
+// Image pieces: a nine-slice of a crop of UI.png's stone panel (spritez.h's
+// pieces), tiled, stretched and rounded, at 1x, 2x and 3x (its offset a
+// fraction: snapped), pixel for pixel against nearest sampling done here
+static float srgb_to_linear(const float v) { return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f); }
+
+static void pieces_case(spritez_set * const sz, const spritez_u32 sprite, const hwotf_u8 * const crop, const int crop_w,
+    const kvg_u32 image, const float zoom, const float tx, const float ty, const float w, const float h)
+{
+    spritez_piece sp[256];
+    const spritez_size n = spritez_nine_slice(sz, sprite, 4.0f, 3.0f, w, h, sp, 256);
+    TEST_ASSERT_TRUE(n > 0 && n <= 256);
+    kvg_image_piece kp[256];
+    for (spritez_size i = 0; i < n; i++) kp[i] = (kvg_image_piece){ sp[i].sx, sp[i].sy, sp[i].sw, sp[i].sh, sp[i].dx, sp[i].dy, sp[i].dw, sp[i].dh };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(tx, ty));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_scale(zoom, zoom));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_image_pieces(image, kp, n, kvg_quality_nearest, KVG_NULL));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
+    // expected: each piece's target pixels (its corners rounded to whole
+    // pixels), each from its texel (nearest)
+    float * const expected = calloc((size_t)target_w * target_h * 4, sizeof(float));
+    for (spritez_size i = 0; i < n; i++)
+    {
+        const float X0 = floorf(tx + zoom * sp[i].dx + 0.5f), X1 = floorf(tx + zoom * (sp[i].dx + sp[i].dw) + 0.5f);
+        const float Y0 = floorf(ty + zoom * sp[i].dy + 0.5f), Y1 = floorf(ty + zoom * (sp[i].dy + sp[i].dh) + 0.5f);
+        for (int y = (int)Y0; y < (int)Y1; y++)
+        {
+            for (int x = (int)X0; x < (int)X1; x++)
+            {
+                const int u = (int)sp[i].sx + (int)floorf(((float)x + 0.5f - X0) / (X1 - X0) * sp[i].sw);
+                const int v = (int)sp[i].sy + (int)floorf(((float)y + 0.5f - Y0) / (Y1 - Y0) * sp[i].sh);
+                const hwotf_u8 * const t = crop + ((size_t)v * crop_w + u) * 4;
+                const float a = t[3] / 255.0f;
+                float * const e = &expected[((size_t)y * target_w + x) * 4];
+                for (int c = 0; c < 3; c++) e[c] = srgb_to_linear(t[c] / 255.0f) * a;
+                e[3] = a;
+            }
+        }
+    }
+    float * const got = read_target();
+    kvg_u32 off = 0;
+    for (size_t i = 0; i < (size_t)target_w * target_h * 4; i++)
+    {
+        if (fabsf(got[i] - expected[i]) > 0.01f)
+        {
+            if (off < 6) printf("%s pieces x%g: pixel %d, %d channel %d is %g (expected %g)\n", backend_name, zoom, (int)(i / 4) % target_w, (int)(i / 4) / target_w, (int)(i % 4), got[i], expected[i]);
+            off++;
+        }
+    }
+    char message[128];
+    snprintf(message, sizeof(message), "%s: pieces at x%g: %u channels off", backend_name, zoom, off);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, off, message);
+    free(got);
+    free(expected);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+void test_image_pieces(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    kvg_size png_len;
+    void * const png = read_asset("texture-ui/UI.png", &png_len);
+    hwotf_size need = 0;
+    hwotf_u8 * rgba;
+    hwotf_u32 w, h;
+    TEST_ASSERT_EQUAL(hwotf_alloc, hwotf_decode_png(png, png_len, KVG_NULL, 0, &need, &rgba, &w, &h));
+    void * const buffer = malloc(need);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_decode_png(png, png_len, buffer, need, &need, &rgba, &w, &h));
+    free(png);
+    // the stone panel's corner: 96 x 72 from (0, 200)
+    enum { CW = 96, CH = 72 };
+    static hwotf_u8 crop[CW * CH * 4];
+    for (int y = 0; y < CH; y++) memcpy(crop + (size_t)y * CW * 4, rgba + ((size_t)(200 + y) * w) * 4, CW * 4);
+    free(buffer);
+    kvg_u32 image;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_create_image(CW, CH, &image));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_upload_image(image, kvg_pixel_format_rgba8_srgb, crop));
+    // a 24 x 24 frame of it, insets 8, in each fill
+    spritez_set * sz;
+    const spritez_set_options so = { .max_images = 1, .max_sprites = 4, .max_frames = 1, .max_animations = 1, .names_capacity = 256 };
+    TEST_ASSERT_EQUAL(spritez_ok, spritez_set_init_alloc(&sz, &so, &mems_system_allocator));
+    TEST_ASSERT_EQUAL(spritez_ok, spritez_add_image(sz, "panel", CW, CH, KVG_NULL));
+    spritez_u32 fills[3];
+    const char * const names[3] = { "tile", "stretch", "round" };
+    for (int f = 0; f < 3; f++)
+    {
+        TEST_ASSERT_EQUAL(spritez_ok, spritez_add_sprite(sz, &(spritez_sprite_desc){
+            .name = names[f], .rect = { 30, 20, 24, 24 }, .slice_l = 8, .slice_t = 8, .slice_r = 8, .slice_b = 8, .fill = (spritez_u8)f,
+        }, &fills[f]));
+    }
+    no_stroke();
+    pieces_case(sz, fills[0], crop, CW, image, 1.0f, 0.0f, 0.0f, 70.0f, 45.0f);
+    pieces_case(sz, fills[1], crop, CW, image, 1.0f, 0.0f, 0.0f, 70.0f, 45.0f);
+    pieces_case(sz, fills[2], crop, CW, image, 1.0f, 0.0f, 0.0f, 70.0f, 45.0f);
+    pieces_case(sz, fills[0], crop, CW, image, 2.0f, 2.0f, 4.0f, 60.0f, 44.0f);
+    pieces_case(sz, fills[0], crop, CW, image, 3.0f, 0.4f, 1.6f, 40.0f, 40.0f);
+    spritez_set_deinit_alloc(sz, &mems_system_allocator);
+}
+
 // every glyph entry resolved now has its mask: live, where it says
 static void check_resolved_entries(void)
 {
@@ -4692,6 +4795,7 @@ static void run_coarse_tests(void)
     RUN_TEST(test_wind_runs);
     RUN_TEST(test_pixel_text);
     RUN_TEST(test_color_pixel_text);
+    RUN_TEST(test_image_pieces);
 }
 
 int main(void)
@@ -4767,6 +4871,7 @@ int main(void)
         RUN_TEST(test_text_glyph_fallbacks);
         RUN_TEST(test_pixel_text);
         RUN_TEST(test_color_pixel_text);
+        RUN_TEST(test_image_pieces);
         RUN_TEST(test_coarse_textures);
         RUN_TEST(test_end_frame_coarse_reruns);
         RUN_TEST(test_analytic_takes_no_alphas);

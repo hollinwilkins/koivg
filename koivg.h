@@ -820,6 +820,17 @@ typedef enum kvg_quality_enum
     kvg_quality_medium = 1,
     kvg_quality_high = 2,
 } kvg_quality_enum;
+// low is nearest: each texel's own (pixel art: its texels as squares)
+#define kvg_quality_nearest kvg_quality_low
+
+// A piece of an image (its texels sx, sy, sw by sh, relative to the image)
+// drawn into dx, dy, dw by dh (the scope's units): a sprite, a nine-slice's
+// corner or tile (spritez.h's pieces, without their image)
+typedef struct kvg_image_piece
+{
+    float sx, sy, sw, sh;
+    float dx, dy, dw, dh;
+} kvg_image_piece;
 
 typedef struct kvg_linear_gradient
 {
@@ -1757,6 +1768,13 @@ KVG_EXPORT kvg_result kvg_set_layer_backdrop_filter(const kvg_filter * filter);
 KVG_EXPORT kvg_result kvg_begin_path();
 KVG_EXPORT kvg_result kvg_end_path();
 KVG_EXPORT kvg_result kvg_draw_rect(float x, float y, float width, float height);
+// An image's pieces (a sprite, a nine-slice's), each a rect filled with its
+// texels (clamped to them: neighbours in the atlas don't bleed in), at
+// quality (kvg_quality_nearest for pixel art), tinted (NULL: none). Where
+// the scope's transform is upright (scale and translation), each piece's
+// corners land on whole target pixels, so at a whole-number scale k each
+// texel is exactly k by k pixels. A draw a piece.
+KVG_EXPORT kvg_result kvg_draw_image_pieces(kvg_u32 image_id, const kvg_image_piece * pieces, kvg_size n, kvg_quality quality, const kvg_tint * tint);
 KVG_EXPORT kvg_result kvg_draw_blur(const kvg_blur * blur);
 KVG_EXPORT kvg_result kvg_draw_wind(const kvg_wind * wind);
 // The wind's outline as a path (its curves), drawn with the scope's fill and
@@ -14709,6 +14727,54 @@ static kvg_result kvg__api_empty_clip(kvg_api * const api)
     ));
     kvg__encoder_top_layer(&api->encoder)->rect = kvg_true;
     return kvg_ok;
+}
+
+static kvg_bool kvg__transform_bitmap_allowed(const kvg_transform * t);
+
+KVG_EXPORT kvg_result kvg_draw_image_pieces(const kvg_u32 image_id, const kvg_image_piece * const pieces, const kvg_size n,
+    const kvg_quality quality, const kvg_tint * const tint)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ENSURE_GUARD(api, kvg_error, (pieces != KVG_NULL || n == 0u) && quality <= kvg_quality_high);
+    const kvg__atlas_allocation * const allocation = kvg__atlas_get_allocation(&api->atlas, image_id);
+    KVG_ENSURE_GUARD(api, kvg_error, allocation != KVG_NULL);
+    if (n == 0u) return kvg_ok;
+    KVG_TRY(kvg_push_scope());
+    kvg_result result = kvg_set_stroke(&(kvg_stroke){0});
+    if (result == kvg_ok) result = kvg_set_fill(kvg_fill_non_zero);
+    // (upright: corners on whole target pixels)
+    kvg_transform to_target = kvg__api_get_current_scope()->transform;
+    kvg__api_to_target(api, &to_target);
+    const kvg_bool snap = kvg__transform_bitmap_allowed(&to_target) && !kvg__api_projected(api);
+    for (kvg_size i = 0; i < n && result == kvg_ok; i++)
+    {
+        const kvg_image_piece * const p = &pieces[i];
+        if (!(p->sw > 0.0f) || !(p->sh > 0.0f) || !(p->dw > 0.0f) || !(p->dh > 0.0f)) continue;
+        const float sx0 = floorf(p->sx + 0.5f), sy0 = floorf(p->sy + 0.5f);
+        const float sx1 = floorf(p->sx + p->sw + 0.5f), sy1 = floorf(p->sy + p->sh + 0.5f);
+        KVG_ENSURE_GUARD(api, kvg_error, sx0 >= 0.0f && sy0 >= 0.0f && sx1 <= (float)allocation->rect.width && sy1 <= (float)allocation->rect.height);
+        if (!(sx1 > sx0) || !(sy1 > sy0)) continue;
+        float x0 = p->dx, y0 = p->dy, x1 = p->dx + p->dw, y1 = p->dy + p->dh;
+        if (snap)
+        {
+            x0 = (floorf(to_target.c[0] * x0 + to_target.c[4] + 0.5f) - to_target.c[4]) / to_target.c[0];
+            x1 = (floorf(to_target.c[0] * x1 + to_target.c[4] + 0.5f) - to_target.c[4]) / to_target.c[0];
+            y0 = (floorf(to_target.c[3] * y0 + to_target.c[5] + 0.5f) - to_target.c[5]) / to_target.c[3];
+            y1 = (floorf(to_target.c[3] * y1 + to_target.c[5] + 0.5f) - to_target.c[5]) / to_target.c[3];
+            if (!(x1 > x0) || !(y1 > y0)) continue;
+        }
+        const kvg_bounds_u16 rect = { { (kvg_u16)sx0, (kvg_u16)sy0 }, { (kvg_u16)sx1, (kvg_u16)sy1 } };
+        const kvg_transform texels = { { (x1 - x0) / (sx1 - sx0), 0.0f, 0.0f, (y1 - y0) / (sy1 - sy0), x0, y0 } };
+        result = kvg_set_fill_image(&(kvg_image){
+            .transform = &texels, .extend_x = kvg_extend_pad, .extend_y = kvg_extend_pad,
+            .quality = quality, .image_id = image_id, .tint = tint, .rect = &rect,
+        });
+        if (result == kvg_ok) result = kvg_draw_rect(x0, y0, x1 - x0, y1 - y0);
+    }
+    const kvg_result popped = kvg_pop_scope();
+    return result != kvg_ok ? result : popped;
 }
 
 KVG_EXPORT kvg_result kvg_draw_rect(const float x, const float y, const float width, const float height)
