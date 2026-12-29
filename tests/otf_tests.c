@@ -718,6 +718,17 @@ static void corrupt(const char * path, int runs)
             hwotf_size need;
             hwotf_box box;
             float advance;
+            // (bitmaps: each strike's image, unpacked)
+            for (hwotf_u32 k = 0; k < hwotf_strike_count(&font) && k < 8u; k++)
+            {
+                hwotf_glyph_bitmap bitmap;
+                hwotf_size n = 0;
+                if (hwotf_get_glyph_bitmap(&font, k, g, &bitmap) != hwotf_ok) continue;
+                if (hwotf_unpack_glyph_bitmap(&font, k, g, NULL, 0, &n) != hwotf_ok || n > (1u << 20)) continue;
+                hwotf_u8 * const pixels = malloc(n + 1u);
+                hwotf_unpack_glyph_bitmap(&font, k, g, pixels, n, NULL);
+                free(pixels);
+            }
             hwotf_result result = hwotf_glyph_outline(&font, coords, g, &sink, size_hint, buffer, &need);
             if (result == hwotf_alloc && need < (64u << 20))
             {
@@ -750,6 +761,357 @@ static void test_corrupted_fonts(void)
     corrupt(ADOBE_VF, 300);
     corrupt(CJK, 30);
     corrupt(COLR_VARIABLE, 300);
+    corrupt("tests/assets/fonts/mxplus-ibm-bios/MxPlus_IBM_BIOS.ttf", 300);
+}
+
+/* ---- bitmap strikes ---- */
+
+#define MXPLUS "tests/assets/fonts/mxplus-ibm-bios/MxPlus_IBM_BIOS.ttf"
+
+// a glyph of a strike drawn into a cell (cell_w by cell_h, the baseline at
+// ascent): '#' and '.' rows
+static void strike_cell(const hwotf_font * font, hwotf_u32 strike, hwotf_u32 glyph, int cell_w, int cell_h, int ascent, char * out)
+{
+    hwotf_glyph_bitmap b;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_glyph_bitmap(font, strike, glyph, &b));
+    hwotf_size n = 0;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(font, strike, glyph, NULL, 0, &n));
+    TEST_ASSERT_EQUAL_UINT64((hwotf_size)b.width * b.height, n);
+    hwotf_u8 * const px = malloc(n + 1u);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(font, strike, glyph, px, n, NULL));
+    for (int y = 0; y < cell_h; y++)
+    {
+        for (int x = 0; x < cell_w; x++)
+        {
+            const int gx = x - b.bearing_x, gy = y - (ascent - b.bearing_y);
+            const int on = gx >= 0 && gy >= 0 && gx < b.width && gy < b.height && px[gy * b.width + gx] >= 128;
+            out[y * (cell_w + 1) + x] = on ? '#' : '.';
+        }
+        out[y * (cell_w + 1) + cell_w] = '\n';
+    }
+    out[cell_h * (cell_w + 1)] = '\0';
+    free(px);
+}
+
+// MxPlus IBM BIOS: two 1-bit strikes, 8 and 16 ppem; its A the BIOS's, and
+// the 16 the 8 doubled
+static void test_strikes_mxplus(void)
+{
+    file f = load(MXPLUS);
+    hwotf_font font = init(f);
+    TEST_ASSERT_EQUAL_UINT32(2, hwotf_strike_count(&font));
+    hwotf_strike s;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_strike(&font, 0, &s));
+    TEST_ASSERT_EQUAL_UINT16(8, s.ppem_y);
+    TEST_ASSERT_EQUAL_UINT8(1, s.bit_depth);
+    TEST_ASSERT_EQUAL_UINT8(hwotf_strike_mono, s.kind);
+    TEST_ASSERT_EQUAL_INT8(7, s.ascender);
+    TEST_ASSERT_EQUAL_INT8(-1, s.descender);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_strike(&font, 1, &s));
+    TEST_ASSERT_EQUAL_UINT16(16, s.ppem_y);
+    TEST_ASSERT_EQUAL(hwotf_error, hwotf_get_strike(&font, 2, &s));
+    // sizes: exact, a whole multiple, none
+    hwotf_u32 scale = 0;
+    TEST_ASSERT_EQUAL_INT32(0, hwotf_find_strike(&font, 8, &scale));
+    TEST_ASSERT_EQUAL_UINT32(1, scale);
+    TEST_ASSERT_EQUAL_INT32(1, hwotf_find_strike(&font, 16, &scale));
+    TEST_ASSERT_EQUAL_UINT32(1, scale);
+    TEST_ASSERT_EQUAL_INT32(0, hwotf_find_strike(&font, 24, &scale));
+    TEST_ASSERT_EQUAL_UINT32(3, scale);
+    TEST_ASSERT_EQUAL_INT32(1, hwotf_find_strike(&font, 32, &scale));
+    TEST_ASSERT_EQUAL_UINT32(2, scale);
+    TEST_ASSERT_EQUAL_INT32(-1, hwotf_find_strike(&font, 12, &scale));
+    const hwotf_u32 a = hwotf_glyph_index(&font, 'A');
+    hwotf_glyph_bitmap b;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_glyph_bitmap(&font, 0, a, &b));
+    TEST_ASSERT_EQUAL_UINT16(8, b.advance);
+    char cell[16 * 17 + 1];
+    strike_cell(&font, 0, a, 8, 8, 7, cell);
+    TEST_ASSERT_EQUAL_STRING(
+        "..##....\n"
+        ".####...\n"
+        "##..##..\n"
+        "##..##..\n"
+        "######..\n"
+        "##..##..\n"
+        "##..##..\n"
+        "........\n", cell);
+    char big[16 * 17 + 1];
+    strike_cell(&font, 1, a, 16, 16, 14, big);
+    for (int y = 0; y < 16; y++)
+    {
+        for (int x = 0; x < 16; x++) TEST_ASSERT_EQUAL_CHAR(cell[(y / 2) * 9 + x / 2], big[y * 17 + x]);
+    }
+    // every glyph of both: unpacked within its bounds
+    for (hwotf_u32 g = 0; g < font.glyph_count; g++)
+    {
+        for (hwotf_u32 k = 0; k < 2; k++)
+        {
+            const hwotf_result r = hwotf_get_glyph_bitmap(&font, k, g, &b);
+            TEST_ASSERT_TRUE(r == hwotf_ok || r == hwotf_unsupported);
+            if (r == hwotf_ok) TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(&font, k, g, NULL, 0, NULL));
+        }
+    }
+    free(f.data);
+}
+
+// (a font made here: big-endian bytes)
+typedef struct bytes
+{
+    unsigned char d[4096];
+    size_t n;
+} bytes;
+
+static void put8(bytes * b, unsigned v) { b->d[b->n++] = (unsigned char)v; }
+static void put16(bytes * b, unsigned v) { put8(b, v >> 8); put8(b, v); }
+static void put32(bytes * b, unsigned v) { put16(b, v >> 16); put16(b, v); }
+static void putn(bytes * b, const void * p, size_t n) { memcpy(b->d + b->n, p, n); b->n += n; }
+static void set32(bytes * b, size_t at, unsigned v) { b->d[at] = (unsigned char)(v >> 24), b->d[at + 1] = (unsigned char)(v >> 16), b->d[at + 2] = (unsigned char)(v >> 8), b->d[at + 3] = (unsigned char)v; }
+
+// a font of tables (tags in order), with head and maxp (glyphs) added
+static file make_font(int glyphs, const char * const * tags, const bytes * const * tables, int n)
+{
+    bytes head = { .n = 0 }, maxp = { .n = 0 }, hhea = { .n = 0 }, hmtx = { .n = 0 };
+    memset(head.d, 0, 54);
+    head.n = 54;
+    head.d[18] = 0x04, head.d[19] = 0x00; // 1024 upem
+    put32(&maxp, 0x00005000), put16(&maxp, (unsigned)glyphs);
+    memset(hhea.d, 0, 36);
+    hhea.n = 36;
+    hhea.d[4] = 0x03, hhea.d[5] = 0x00; // ascender 768
+    hhea.d[35] = 1;                     // one long metric
+    put16(&hmtx, 512), put16(&hmtx, 0);
+    const char * all_tags[16];
+    const bytes * all[16];
+    int m = 0;
+    for (int i = 0; i < n; i++) all_tags[m] = tags[i], all[m++] = tables[i];
+    all_tags[m] = "head", all[m++] = &head;
+    all_tags[m] = "hhea", all[m++] = &hhea;
+    all_tags[m] = "hmtx", all[m++] = &hmtx;
+    all_tags[m] = "maxp", all[m++] = &maxp;
+    file f = { .data = calloc(1, 65536) };
+    bytes * const o = (bytes *)malloc(sizeof(bytes) * 16);
+    size_t at = 12u + 16u * (size_t)m;
+    unsigned char * d = f.data;
+    d[0] = 0, d[1] = 1, d[2] = 0, d[3] = 0;
+    d[4] = 0, d[5] = (unsigned char)m;
+    for (int i = 0; i < m; i++)
+    {
+        unsigned char * const e = d + 12 + 16 * i;
+        memcpy(e, all_tags[i], 4);
+        e[8] = (unsigned char)(at >> 24), e[9] = (unsigned char)(at >> 16), e[10] = (unsigned char)(at >> 8), e[11] = (unsigned char)at;
+        e[12] = (unsigned char)(all[i]->n >> 24), e[13] = (unsigned char)(all[i]->n >> 16), e[14] = (unsigned char)(all[i]->n >> 8), e[15] = (unsigned char)all[i]->n;
+        memcpy(d + at, all[i]->d, all[i]->n);
+        at += (all[i]->n + 3u) & ~3u;
+    }
+    f.size = (long)at;
+    free(o);
+    return f;
+}
+
+// a strike's record in an EBLC: 48 bytes, its subtables at array (from the
+// EBLC's start)
+static void strike_record(bytes * l, unsigned array, unsigned size, unsigned subtables, int first, int last, unsigned ppem, unsigned depth)
+{
+    put32(l, array), put32(l, size), put32(l, subtables), put32(l, 0);
+    // hori: ascender 6, descender -2, widthMax 8, then nine zero bytes
+    put8(l, 6), put8(l, 0xfe), put8(l, 8);
+    for (int i = 0; i < 9; i++) put8(l, 0);
+    for (int i = 0; i < 12; i++) put8(l, 0);
+    put16(l, (unsigned)first), put16(l, (unsigned)last), put8(l, ppem), put8(l, ppem), put8(l, depth), put8(l, 1);
+}
+
+// small metrics: height, width, bearing x, bearing y, advance
+static void small_metrics(bytes * b, int h, int w, int bx, int by, int adv) { put8(b, (unsigned)h), put8(b, (unsigned)w), put8(b, (unsigned)bx & 255u), put8(b, (unsigned)by & 255u), put8(b, (unsigned)adv); }
+static void big_metrics(bytes * b, int h, int w, int bx, int by, int adv) { small_metrics(b, h, w, bx, by, adv); put8(b, 0), put8(b, 0), put8(b, 0); }
+
+// every index format (1 to 5), image formats 1, 5, 6, 7 and 9 (composite),
+// depths 1, 2, 4 and 8: one strike each, against the pixels written
+static void test_strike_formats(void)
+{
+    // glyphs 1-2: index 1, image 1 (byte-aligned, small metrics), depth 2;
+    // glyph 3: index 3, image 6 (byte-aligned, big), depth 2; glyph 4:
+    // index 4, image 7 (bit-aligned, big); glyphs 5-6: index 2, image 5
+    // (bit-aligned, metrics in the index); glyph 7: index 5, image 5;
+    // glyph 8: image 9, glyph 5 at (1, 0)
+    bytes dat = { .n = 0 }, loc = { .n = 0 };
+    put32(&dat, 0x00020000);
+    const unsigned g1 = (unsigned)dat.n;
+    small_metrics(&dat, 2, 3, 0, 2, 4), put8(&dat, 0xe4), put8(&dat, 0x1b); // 3,2,1,0 / 0,1,2,3 (2 bits): rows of 3 then padding
+    const unsigned g2 = (unsigned)dat.n;
+    small_metrics(&dat, 1, 2, 1, 1, 3), put8(&dat, 0xf0);                   // 3,3
+    const unsigned g3 = (unsigned)dat.n;
+    big_metrics(&dat, 1, 2, 0, 1, 2), put8(&dat, 0x5a);                     // 1,1,2,2
+    const unsigned g4 = (unsigned)dat.n;
+    big_metrics(&dat, 2, 3, 0, 2, 3), put8(&dat, 0xb4);                     // 101 101 (bit-aligned, 1 bit)
+    const unsigned g5 = (unsigned)dat.n;
+    put8(&dat, 0xf0);                                                        // 2x2: 11 11
+    const unsigned g6 = (unsigned)dat.n;
+    put8(&dat, 0x90);                                                        // 10 01
+    const unsigned g7 = (unsigned)dat.n;
+    put8(&dat, 0x60);                                                        // 01 10
+    const unsigned g8 = (unsigned)dat.n;
+    big_metrics(&dat, 2, 3, 0, 2, 3), put16(&dat, 1), put16(&dat, 5), put8(&dat, 1), put8(&dat, 0);
+    // EBLC: one strike per depth group: (a) depth 2: glyphs 1-3; (b) depth 1:
+    // glyphs 4-8
+    put32(&loc, 0x00020000), put32(&loc, 2);
+    const size_t rec_a = loc.n;
+    strike_record(&loc, 0, 0, 2, 1, 3, 4, 2);
+    const size_t rec_b = loc.n;
+    strike_record(&loc, 0, 0, 4, 4, 8, 4, 1);
+    // (a)'s array: [1-2 index 1], [3 index 3]
+    const size_t arr_a = loc.n;
+    set32(&loc, rec_a, (unsigned)arr_a);
+    put16(&loc, 1), put16(&loc, 2), put32(&loc, 16);
+    put16(&loc, 3), put16(&loc, 3), put32(&loc, 36);
+    put16(&loc, 1), put16(&loc, 1), put32(&loc, 0);                        // index 1, image 1, at 0
+    put32(&loc, g1), put32(&loc, g2), put32(&loc, g3);
+    while (loc.n < arr_a + 36) put8(&loc, 0);
+    put16(&loc, 3), put16(&loc, 6), put32(&loc, g3);                       // index 3, image 6
+    put16(&loc, 0), put16(&loc, g4 - g3);
+    // (b)'s array: [4 index 4], [5-6 index 2], [7-7 index 5], [8 index 1]
+    while (loc.n % 4) put8(&loc, 0);
+    const size_t arr_b = loc.n;
+    set32(&loc, rec_b, (unsigned)arr_b);
+    put16(&loc, 4), put16(&loc, 4), put32(&loc, 32);
+    put16(&loc, 5), put16(&loc, 6), put32(&loc, 52);
+    put16(&loc, 7), put16(&loc, 7), put32(&loc, 76);
+    put16(&loc, 8), put16(&loc, 8), put32(&loc, 104);
+    put16(&loc, 4), put16(&loc, 7), put32(&loc, 0), put32(&loc, 1);        // index 4: one glyph
+    put16(&loc, 4), put16(&loc, g4), put16(&loc, 0), put16(&loc, g5);
+    while (loc.n < arr_b + 52) put8(&loc, 0);
+    put16(&loc, 2), put16(&loc, 5), put32(&loc, g5), put32(&loc, 1);       // index 2: 1 byte each, 2x2
+    big_metrics(&loc, 2, 2, 0, 2, 2);
+    while (loc.n < arr_b + 76) put8(&loc, 0);
+    put16(&loc, 5), put16(&loc, 5), put32(&loc, g7), put32(&loc, 1);       // index 5: glyph 7
+    big_metrics(&loc, 2, 2, 0, 2, 2), put32(&loc, 1), put16(&loc, 7), put16(&loc, 0);
+    while (loc.n < arr_b + 104) put8(&loc, 0);
+    put16(&loc, 1), put16(&loc, 9), put32(&loc, g8), put32(&loc, 0), put32(&loc, (unsigned)dat.n - g8);
+    const char * tags[] = { "EBDT", "EBLC" };
+    const bytes * tables[] = { &dat, &loc };
+    file f = make_font(9, tags, tables, 2);
+    hwotf_font font = init(f);
+    TEST_ASSERT_EQUAL_UINT32(2, hwotf_strike_count(&font));
+    hwotf_strike s;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_strike(&font, 0, &s));
+    TEST_ASSERT_EQUAL_UINT8(hwotf_strike_gray, s.kind);
+    TEST_ASSERT_EQUAL_INT8(-2, s.descender);
+    hwotf_u8 px[16];
+    hwotf_glyph_bitmap b;
+    // 2 bits: 0, 85, 170, 255
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_glyph_bitmap(&font, 0, 1, &b));
+    TEST_ASSERT_EQUAL_UINT16(3, b.width);
+    TEST_ASSERT_EQUAL_UINT16(4, b.advance);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(&font, 0, 1, px, 16, NULL));
+    const hwotf_u8 want1[] = { 255, 170, 85, 0, 85, 170 };
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(want1, px, 6);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(&font, 0, 2, px, 16, NULL));
+    TEST_ASSERT_EQUAL_UINT8(255, px[0]), TEST_ASSERT_EQUAL_UINT8(255, px[1]);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(&font, 0, 3, px, 16, NULL));
+    const hwotf_u8 want3[] = { 85, 85 };
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(want3, px, 2);
+    // 1 bit
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(&font, 1, 4, px, 16, NULL));
+    const hwotf_u8 want4[] = { 255, 0, 255, 255, 0, 255 };
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(want4, px, 6);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(&font, 1, 6, px, 16, NULL));
+    const hwotf_u8 want6[] = { 255, 0, 0, 255 };
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(want6, px, 4);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_glyph_bitmap(&font, 1, 7, &b));
+    TEST_ASSERT_EQUAL_UINT16(2, b.height);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(&font, 1, 7, px, 16, NULL));
+    const hwotf_u8 want7[] = { 0, 255, 255, 0 };
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(want7, px, 4);
+    // the composite: 5 (all on, 2x2) at (1, 0) in a 3x2
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_glyph_bitmap(&font, 1, 8, &b));
+    TEST_ASSERT_EQUAL_UINT8(hwotf_bitmap_composite, b.format);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_unpack_glyph_bitmap(&font, 1, 8, px, 16, NULL));
+    const hwotf_u8 want8[] = { 0, 255, 255, 0, 255, 255 };
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(want8, px, 6);
+    // not in its strike; too small a buffer; none past the strikes
+    TEST_ASSERT_EQUAL(hwotf_unsupported, hwotf_get_glyph_bitmap(&font, 0, 4, &b));
+    TEST_ASSERT_EQUAL(hwotf_alloc, hwotf_unpack_glyph_bitmap(&font, 1, 4, px, 2, NULL));
+    TEST_ASSERT_EQUAL(hwotf_error, hwotf_get_glyph_bitmap(&font, 2, 4, &b));
+    free(f.data);
+}
+
+// a PNG's first bytes, its size in its header
+static void put_png(bytes * b, unsigned w, unsigned h)
+{
+    const unsigned char sig[] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 'I', 'H', 'D', 'R' };
+    putn(b, sig, sizeof(sig)), put32(b, w), put32(b, h), put8(b, 8), put8(b, 6), put8(b, 0), put8(b, 0), put8(b, 0), put32(b, 0);
+}
+
+// colour: CBDT's PNGs (formats 17 and 19), and sbix's (a PNG, a dupe of it)
+static void test_strike_color(void)
+{
+    bytes dat = { .n = 0 }, loc = { .n = 0 };
+    put32(&dat, 0x00030000);
+    const unsigned g1 = (unsigned)dat.n;
+    small_metrics(&dat, 5, 4, 1, 5, 6), put32(&dat, 33), put_png(&dat, 4, 5);
+    const unsigned g2 = (unsigned)dat.n;
+    put32(&dat, 33), put_png(&dat, 3, 3);
+    put32(&loc, 0x00030000), put32(&loc, 1);
+    const size_t rec = loc.n;
+    strike_record(&loc, 0, 0, 2, 1, 2, 109, 32);
+    const size_t arr = loc.n;
+    set32(&loc, rec, (unsigned)arr);
+    put16(&loc, 1), put16(&loc, 1), put32(&loc, 16);
+    put16(&loc, 2), put16(&loc, 2), put32(&loc, 32);
+    put16(&loc, 1), put16(&loc, 17), put32(&loc, 0), put32(&loc, g1), put32(&loc, g2);
+    put16(&loc, 2), put16(&loc, 19), put32(&loc, g2), put32(&loc, (unsigned)dat.n - g2);
+    big_metrics(&loc, 3, 3, 0, 3, 4);
+    const char * tags[] = { "CBDT", "CBLC" };
+    const bytes * tables[] = { &dat, &loc };
+    file f = make_font(3, tags, tables, 2);
+    hwotf_font font = init(f);
+    hwotf_strike s;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_strike(&font, 0, &s));
+    TEST_ASSERT_EQUAL_UINT8(hwotf_strike_color, s.kind);
+    TEST_ASSERT_EQUAL_UINT16(109, s.ppem_y);
+    hwotf_glyph_bitmap b;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_glyph_bitmap(&font, 0, 1, &b));
+    TEST_ASSERT_EQUAL_UINT8(hwotf_bitmap_png, b.format);
+    TEST_ASSERT_EQUAL_UINT32(33, b.data_len);
+    TEST_ASSERT_EQUAL_UINT8(0x89, b.data[0]);
+    TEST_ASSERT_EQUAL_UINT16(6, b.advance);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_glyph_bitmap(&font, 0, 2, &b));
+    TEST_ASSERT_EQUAL_UINT16(4, b.advance);
+    TEST_ASSERT_EQUAL_UINT8('P', b.data[1]);
+    TEST_ASSERT_EQUAL(hwotf_unsupported, hwotf_unpack_glyph_bitmap(&font, 0, 1, NULL, 0, NULL));
+    free(f.data);
+
+    // sbix: one strike at 32 ppem; glyph 1 a 6x4 PNG at (1, -1), glyph 2 its dupe
+    bytes sb = { .n = 0 };
+    put16(&sb, 1), put16(&sb, 1), put32(&sb, 1), put32(&sb, 12);
+    const size_t strike = sb.n;
+    put16(&sb, 32), put16(&sb, 72);
+    const size_t offs = sb.n;
+    for (int i = 0; i < 4; i++) put32(&sb, 0);
+    const unsigned d1 = (unsigned)(sb.n - strike);
+    put16(&sb, 1), put16(&sb, 0xffff), putn(&sb, "png ", 4), put_png(&sb, 6, 4);
+    const unsigned d2 = (unsigned)(sb.n - strike);
+    put16(&sb, 0), put16(&sb, 0), putn(&sb, "dupe", 4), put16(&sb, 1);
+    const unsigned end = (unsigned)(sb.n - strike);
+    set32(&sb, offs, d1), set32(&sb, offs + 4, d1), set32(&sb, offs + 8, d2), set32(&sb, offs + 12, end);
+    const char * tags2[] = { "sbix" };
+    const bytes * tables2[] = { &sb };
+    f = make_font(3, tags2, tables2, 1);
+    font = init(f);
+    TEST_ASSERT_EQUAL_UINT32(1, hwotf_strike_count(&font));
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_strike(&font, 0, &s));
+    TEST_ASSERT_EQUAL_UINT16(32, s.ppem_y);
+    TEST_ASSERT_EQUAL(hwotf_unsupported, hwotf_get_glyph_bitmap(&font, 0, 0, &b));
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_glyph_bitmap(&font, 0, 1, &b));
+    TEST_ASSERT_EQUAL_UINT16(6, b.width);
+    TEST_ASSERT_EQUAL_UINT16(4, b.height);
+    TEST_ASSERT_EQUAL_INT16(1, b.bearing_x);
+    TEST_ASSERT_EQUAL_INT16(3, b.bearing_y);
+    // (512 of 1024 units at 32 ppem)
+    TEST_ASSERT_EQUAL_UINT16(16, b.advance);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_get_glyph_bitmap(&font, 0, 2, &b));
+    TEST_ASSERT_EQUAL_UINT16(6, b.width);
+    free(f.data);
 }
 
 int main(void)
@@ -771,6 +1133,9 @@ int main(void)
     RUN_TEST(test_colr_palettes);
     RUN_TEST(test_colr_cycles);
     RUN_TEST(test_corrupted_fonts);
+    RUN_TEST(test_strikes_mxplus);
+    RUN_TEST(test_strike_formats);
+    RUN_TEST(test_strike_color);
     free(glyph_buffer);
     return UNITY_END();
 }
