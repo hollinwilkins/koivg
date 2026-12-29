@@ -967,6 +967,37 @@ static void test_layout_editing(void)
     rmdir(dir);
 }
 
+// shortcuts: pressed("mod+z") (Ctrl or Cmd), with Shift another, "escape"
+// by name; seen in the render after the update that had them
+static void test_pressed_shortcuts(void)
+{
+    load(
+        "import { mount, pressed } from 'kui';\n"
+        "globalThis.log = [];\n"
+        "function App() {\n"
+        "  if (pressed('mod+z')) log.push('undo');\n"
+        "  if (pressed('shift+mod+z')) log.push('redo');\n"
+        "  if (pressed('escape')) log.push('esc');\n"
+        "  return <text id='r'>{log.join(',')}</text>;\n"
+        "}\n"
+        "mount(<App />);\n");
+    frame(NULL);
+    const layz_key keys[][1] = {
+        { { .key = KUI_KEY_Z, .mods = KUI_MOD_SUPER, .action = layz_key_press } },
+        { { .key = KUI_KEY_Z, .mods = KUI_MOD_CONTROL, .action = layz_key_press } },
+        { { .key = KUI_KEY_Z, .mods = KUI_MOD_SUPER | KUI_MOD_SHIFT, .action = layz_key_press } },
+        { { .key = KUI_KEY_ESCAPE, .action = layz_key_press } },
+    };
+    for (int i = 0; i < 4; i++)
+    {
+        const layz_input in = { .mouse = { -10.0f, -10.0f }, .keys = keys[i], .keys_n = 1 };
+        frame(&in);
+    }
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("undo,undo,redo,esc", text_of("r"));
+}
+
 // a component's use in a preview: its root's element its use's (picked and
 // boxed as one, its insides its use's)
 static void test_layout_preview_use(void)
@@ -1527,6 +1558,7 @@ int main(void)
     RUN_TEST(test_host_state);
     RUN_TEST(test_layouts);
     RUN_TEST(test_layout_editing);
+    RUN_TEST(test_pressed_shortcuts);
     RUN_TEST(test_layout_preview_use);
     RUN_TEST(test_layout_dragging);
     RUN_TEST(test_layout_anchor_drag);

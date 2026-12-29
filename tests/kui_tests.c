@@ -3048,6 +3048,34 @@ static void test_text_selection_autoscroll(void)
     stop_shaping(api);
 }
 
+// shortcuts (kui_pressed): the last update's keys with exactly their
+// modifiers, none while an input has the focus (its own), again once a
+// press elsewhere takes it away
+static void test_pressed(void)
+{
+    const layz_key undo[] = { key_of(KUI_KEY_Z, KUI_MOD_SUPER), { .key = KUI_KEY_Z, .mods = KUI_MOD_SUPER, .action = layz_key_release } };
+    update(NULL);
+    type_keys(undo, 2);
+    TEST_ASSERT_EQUAL_UINT32(1u, kui_pressed(ui, KUI_KEY_Z, KUI_MOD_SUPER));
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_pressed(ui, KUI_KEY_Z, KUI_MOD_SUPER | KUI_MOD_SHIFT));
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_pressed(ui, KUI_KEY_Z, KUI_MOD_CONTROL));
+    update(NULL);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_pressed(ui, KUI_KEY_Z, KUI_MOD_SUPER));
+    // (an input's: its undo, not the app's)
+    const kui_el el = make_input();
+    type_text("one");
+    type_keys(undo, 1);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_pressed(ui, KUI_KEY_Z, KUI_MOD_SUPER));
+    TEST_ASSERT_EQUAL_STRING("", kui_get_value(ui, el));
+    // (a press outside it: the app's again)
+    const layz_input down = { .mouse = { 390.0f, 290.0f }, .buttons = layz_button_left }, up = { .mouse = { 390.0f, 290.0f } };
+    update(&down);
+    update(&up);
+    TEST_ASSERT_FALSE(kui_focused(ui, el));
+    type_keys(undo, 1);
+    TEST_ASSERT_EQUAL_UINT32(1u, kui_pressed(ui, KUI_KEY_Z, KUI_MOD_SUPER));
+}
+
 // the pointer's cursor: text over text and inputs, default over buttons,
 // its cursor style's (inherited), text while selecting
 static void test_cursor(void)
@@ -3466,6 +3494,7 @@ int main(void)
     RUN_TEST(test_fmt_and_headless_text);
     RUN_TEST(test_input_typing);
     RUN_TEST(test_input_undo);
+    RUN_TEST(test_pressed);
     RUN_TEST(test_input_graphemes_and_words);
     RUN_TEST(test_rich_text);
     RUN_TEST(test_textarea_lines);

@@ -1670,6 +1670,22 @@ static const char kuijs__runtime_js[] =
     "  return globalThis.__kuiData === undefined ? null : globalThis.__kuiData;\n"
     "}\n"
     "\n"
+    "// a shortcut pressed in the last update (\"mod+z\", \"shift+mod+z\", \"ctrl+y\",\n"
+    "// \"escape\"): mod is Ctrl or Cmd (either), the focus not in an input (its\n"
+    "// keys its own); how many times\n"
+    "const KEYS = { space: 32, escape: 256, enter: 257, tab: 258, backspace: 259, delete: 261, right: 262, left: 263, down: 264,\n"
+    "  up: 265, home: 268, end: 269 };\n"
+    "const MODS = { shift: 1, ctrl: 2, control: 2, alt: 4, option: 4, cmd: 8, super: 8, meta: 8 };\n"
+    "export function pressed(spec) {\n"
+    "  let mods = 0, mod = false, key = 0;\n"
+    "  for (const part of String(spec).toLowerCase().split(\"+\")) {\n"
+    "    if (part === \"mod\") mod = true;\n"
+    "    else if (MODS[part] !== undefined) mods |= MODS[part];\n"
+    "    else key = KEYS[part] !== undefined ? KEYS[part] : part.toUpperCase().charCodeAt(0);\n"
+    "  }\n"
+    "  return mod ? N.pressed(key, mods | 2) + N.pressed(key, mods | 8) : N.pressed(key, mods);\n"
+    "}\n"
+    "\n"
     "export const bounds = N.bounds;\n"
     "// style rules (kui's CSS-like text)\n"
     "export const addRules = N.addRules;\n"
@@ -2424,6 +2440,16 @@ static JSValue kuijs__n_happened(JSContext * ctx, JSValueConst self, int argc, J
 {
     (void)self;
     return JS_NewUint32(ctx, kui_happened(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0))));
+}
+
+// N.pressed(key, mods): kui_pressed's
+static JSValue kuijs__n_pressed(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    uint32_t key = 0, mods = 0;
+    JS_ToUint32(ctx, &key, KUIJS__ARG(0));
+    JS_ToUint32(ctx, &mods, KUIJS__ARG(1));
+    return JS_NewUint32(ctx, kui_pressed(kuijs__of(ctx)->ui, key, mods));
 }
 
 static JSValue kuijs__n_dragged(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
@@ -4157,6 +4183,7 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("setSizeClasses", 2, kuijs__n_set_size_classes),
     JS_CFUNC_DEF("clicked", 1, kuijs__n_clicked),
     JS_CFUNC_DEF("happened", 1, kuijs__n_happened),
+    JS_CFUNC_DEF("pressed", 2, kuijs__n_pressed),
     JS_CFUNC_DEF("dragged", 1, kuijs__n_dragged),
     JS_CFUNC_DEF("bounds", 1, kuijs__n_bounds),
     JS_CFUNC_DEF("componentBegin", 2, kuijs__n_component_begin),

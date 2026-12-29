@@ -10,7 +10,7 @@
 // Its data: { file, autosave, watch }: autosave writes the file (and its
 // host.json) as it's edited (no Save), watch opens it again when its text
 // changes underneath (VS Code's custom editor: the document's text its).
-import { mount, useState, useRef, useData, addRules } from "kui";
+import { mount, useState, useRef, useData, addRules, pressed } from "kui";
 import * as N from "kui:native";
 import { Inspector, Interface, Data, attempt, styleWith } from "./panels.jsx";
 
@@ -187,6 +187,19 @@ function Editor() {
   // (saved: its text (and its hosts') as written; edited: another, even if
   // undone back)
   const [saved, setSaved] = useState(() => N.editText(doc) + JSON.stringify(hosts));
+  const save = () => attempt(setError, () => {
+    N.editSave(doc, file);
+    if (Object.keys(hosts).length > 0) N.editWriteFile(hostFile, JSON.stringify(hosts, null, 2) + "\n");
+    setSaved(N.editText(doc) + JSON.stringify(hosts));
+  });
+  // (shortcuts, the focus not in a field (a field's undo its own): Cmd or
+  // Ctrl with Z undo, with Shift+Z or Y redo, with S save; hosted (VS
+  // Code), its own undo and save the document's)
+  if (!hosted.autosave) {
+    if (pressed("mod+z")) N.editHistory(doc, "undo");
+    if (pressed("shift+mod+z") || pressed("ctrl+y")) N.editHistory(doc, "redo");
+    if (pressed("mod+s")) save();
+  }
   const steps = N.editHistory(doc, "steps");
   const clean = N.editText(doc) + JSON.stringify(hosts) === saved;
   const c = Math.max(0, names.indexOf(component));
@@ -375,11 +388,7 @@ function Editor() {
           N.editWriteFile(out, N.editExport(doc));
           setError("exported " + out.split("/").pop());
         })}>Export JSX</button>
-        <button class="tool" onClick={() => attempt(setError, () => {
-          N.editSave(doc, file);
-          if (Object.keys(hosts).length > 0) N.editWriteFile(hostFile, JSON.stringify(hosts, null, 2) + "\n");
-          setSaved(N.editText(doc) + JSON.stringify(hosts));
-        })}>Save</button>
+        <button class="tool" onClick={save}>Save</button>
       </box>
       <box class="main">
         <box class="side">

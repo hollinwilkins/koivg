@@ -542,6 +542,22 @@ export function useData() {
   return globalThis.__kuiData === undefined ? null : globalThis.__kuiData;
 }
 
+// a shortcut pressed in the last update ("mod+z", "shift+mod+z", "ctrl+y",
+// "escape"): mod is Ctrl or Cmd (either), the focus not in an input (its
+// keys its own); how many times
+const KEYS = { space: 32, escape: 256, enter: 257, tab: 258, backspace: 259, delete: 261, right: 262, left: 263, down: 264,
+  up: 265, home: 268, end: 269 };
+const MODS = { shift: 1, ctrl: 2, control: 2, alt: 4, option: 4, cmd: 8, super: 8, meta: 8 };
+export function pressed(spec) {
+  let mods = 0, mod = false, key = 0;
+  for (const part of String(spec).toLowerCase().split("+")) {
+    if (part === "mod") mod = true;
+    else if (MODS[part] !== undefined) mods |= MODS[part];
+    else key = KEYS[part] !== undefined ? KEYS[part] : part.toUpperCase().charCodeAt(0);
+  }
+  return mod ? N.pressed(key, mods | 2) + N.pressed(key, mods | 8) : N.pressed(key, mods);
+}
+
 export const bounds = N.bounds;
 // style rules (kui's CSS-like text)
 export const addRules = N.addRules;

@@ -319,6 +319,12 @@ typedef enum kui_colors_enum
 #define KUI_MOD_ALT 4u
 #define KUI_MOD_SUPER 8u
 
+// shortcuts: how many times key was pressed (held: repeated) in the last
+// update with exactly mods (KUI_MOD_*), the focus not in an input (an
+// input's keys its own: its undo, its copy); an app's (Ctrl or Super with Z
+// for its undo)
+KUI_EXPORT kvg_u32 kui_pressed(const kui * ui, kvg_u32 key, kvg_u32 mods);
+
 // style properties (longhands; shorthands parse into them)
 typedef enum kui_prop_enum
 {
@@ -1120,6 +1126,10 @@ struct kui
     kui__element * elements;
     kvg_u32 free_first;
     kui__element * root;
+    // the last update's keys pressed (and repeated), the focus not in an
+    // input: kui_pressed's
+    layz_key pressed[16];
+    kvg_u32 pressed_n;
     // whether a size-class spec was ever set (the pass skipped until then)
     kvg_bool size_specs;
     // atoms: interned strings (index + 1), and their hash table
@@ -8302,6 +8312,7 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
 {
     if (ui == NULL || ui->stack_n > 0u) return kui_error;
     ui->updates++;
+    ui->pressed_n = 0u;
     const float step = dt > 0.0f ? dt : 0.0f;
     const kvg_bool resized = width != ui->area[0] || height != ui->area[1];
     ui->area[0] = width;
@@ -8349,6 +8360,9 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
             if (layz_layout(&ui->root->node, lw, lh, ui) != layz_ok) return kui_error;
             ui->updating = kvg_true;
             kui__select_keys(ui, in);
+            const kvg_bool typing = in->keys_n > 0u && kui__input_focused(ui);
+            for (kvg_u32 k = 0; k < in->keys_n && !typing && ui->pressed_n < 16u; k++)
+                if (in->keys[k].action != layz_key_release) ui->pressed[ui->pressed_n++] = in->keys[k];
             const layz_result lr = layz_update(ui->input, &ui->root->node, in, dt, ui);
             ui->updating = kvg_false;
             while (ui->doomed != NULL)
@@ -8443,6 +8457,14 @@ KUI_EXPORT const char * kui_cursor_name(const kui_cursor cursor)
         "ew-resize", "ns-resize", "nwse-resize", "nesw-resize",
     };
     return cursor < sizeof(names) / sizeof(names[0]) ? names[cursor] : "default";
+}
+
+KUI_EXPORT kvg_u32 kui_pressed(const kui * const ui, const kvg_u32 key, const kvg_u32 mods)
+{
+    kvg_u32 n = 0;
+    const kvg_u32 all = KUI_MOD_SHIFT | KUI_MOD_CONTROL | KUI_MOD_ALT | KUI_MOD_SUPER;
+    for (kvg_u32 k = 0; ui != NULL && k < ui->pressed_n; k++) n += ui->pressed[k].key == key && (ui->pressed[k].mods & all) == (mods & all);
+    return n;
 }
 
 KUI_EXPORT kui_cursor kui_get_cursor(const kui * const ui)
