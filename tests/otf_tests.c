@@ -1750,6 +1750,91 @@ static void test_kern_to_gpos(void)
     free(plain.data);
 }
 
+/* ---- PNG ---- */
+
+static hwotf_u8 * decode(const void * data, size_t len, hwotf_u32 * w, hwotf_u32 * h)
+{
+    hwotf_size need = 0;
+    hwotf_u8 * rgba = NULL;
+    TEST_ASSERT_EQUAL(hwotf_alloc, hwotf_decode_png(data, len, NULL, 0, &need, &rgba, w, h));
+    void * const buf = malloc(need);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_decode_png(data, len, buf, need, &need, &rgba, w, h));
+    return rgba; // (the buffer's start)
+}
+
+// UI.png (deflated by its tools), and images libpng writes in each format
+// it offers (gray, gray and alpha, RGB, RGBA, a palette): as libpng reads them
+static void test_decode_png(void)
+{
+    file f = load(UI_PNG);
+    unsigned lw, lh;
+    hwotf_u8 * const want = png_rgba(f.data, (size_t)f.size, &lw, &lh);
+    hwotf_u32 w, h;
+    hwotf_u8 * const got = decode(f.data, (size_t)f.size, &w, &h);
+    TEST_ASSERT_EQUAL_UINT32(lw, w);
+    TEST_ASSERT_EQUAL_UINT32(lh, h);
+    TEST_ASSERT_EQUAL_MEMORY(want, got, (size_t)w * h * 4);
+    free(got);
+    // a crop of it in each format
+    const unsigned cw = 96, ch = 40;
+    hwotf_u8 * const crop = malloc(cw * ch * 4);
+    for (unsigned y = 0; y < ch; y++) memcpy(crop + y * cw * 4, want + ((size_t)(200 + y) * lw + 300) * 4, cw * 4);
+    const png_uint_32 formats[5] = { PNG_FORMAT_GRAY, PNG_FORMAT_GA, PNG_FORMAT_RGB, PNG_FORMAT_RGBA, PNG_FORMAT_RGBA | PNG_FORMAT_FLAG_COLORMAP };
+    for (int k = 0; k < 5; k++)
+    {
+        png_image img = { .version = PNG_IMAGE_VERSION, .width = cw, .height = ch, .format = PNG_FORMAT_RGBA };
+        // (in its format first: libpng's own conversions)
+        hwotf_u8 * const in_format = malloc(PNG_IMAGE_SIZE(img) * 2);
+        png_image conv = { .version = PNG_IMAGE_VERSION };
+        size_t bytes = 0;
+        TEST_ASSERT_TRUE(png_image_write_get_memory_size(img, bytes, 0, crop, 0, NULL));
+        void * const rgba_png = malloc(bytes);
+        TEST_ASSERT_TRUE(png_image_write_to_memory(&img, rgba_png, &bytes, 0, crop, 0, NULL));
+        TEST_ASSERT_TRUE(png_image_begin_read_from_memory(&conv, rgba_png, bytes));
+        conv.format = formats[k] & ~(png_uint_32)PNG_FORMAT_FLAG_COLORMAP;
+        png_byte colormap[256 * 4];
+        if (formats[k] & PNG_FORMAT_FLAG_COLORMAP)
+        {
+            conv.format = PNG_FORMAT_RGBA_COLORMAP;
+            TEST_ASSERT_TRUE(png_image_finish_read(&conv, NULL, in_format, 0, colormap));
+        }
+        else TEST_ASSERT_TRUE(png_image_finish_read(&conv, NULL, in_format, 0, NULL));
+        size_t out_bytes = 0;
+        png_image out = conv;
+        out.opaque = NULL;
+        TEST_ASSERT_TRUE(png_image_write_get_memory_size(out, out_bytes, 0, in_format, 0, (formats[k] & PNG_FORMAT_FLAG_COLORMAP) ? colormap : NULL));
+        void * const png = malloc(out_bytes);
+        TEST_ASSERT_TRUE(png_image_write_to_memory(&out, png, &out_bytes, 0, in_format, 0, (formats[k] & PNG_FORMAT_FLAG_COLORMAP) ? colormap : NULL));
+        unsigned rw, rh;
+        hwotf_u8 * const ref = png_rgba(png, out_bytes, &rw, &rh);
+        hwotf_u8 * const mine = decode(png, out_bytes, &w, &h);
+        TEST_ASSERT_EQUAL_UINT32(cw, w);
+        char message[64];
+        snprintf(message, sizeof(message), "format %d", k);
+        TEST_ASSERT_EQUAL_MEMORY_MESSAGE(ref, mine, cw * ch * 4, message);
+        free(ref), free(mine), free(png), free(rgba_png), free(in_format);
+    }
+    free(crop);
+    // what's refused: not a PNG, cut short, its data corrupted
+    hwotf_size need;
+    hwotf_u8 * rgba;
+    TEST_ASSERT_EQUAL(hwotf_error, hwotf_decode_png(f.data + 1, (size_t)f.size - 1, NULL, 0, &need, &rgba, &w, &h));
+    void * const buf = malloc((size_t)lw * lh * 8 + 1024 * 1024);
+    TEST_ASSERT_EQUAL(hwotf_error, hwotf_decode_png(f.data, (size_t)f.size / 2, buf, (size_t)lw * lh * 8 + 1024 * 1024, &need, &rgba, &w, &h));
+    srand(3);
+    for (int run = 0; run < 200; run++)
+    {
+        unsigned char * const copy = malloc((size_t)f.size);
+        memcpy(copy, f.data, (size_t)f.size);
+        for (int i = 0; i < 1 + rand() % 16; i++) copy[33 + rand() % (int)(f.size - 33)] = (unsigned char)rand();
+        hwotf_decode_png(copy, (size_t)f.size, buf, (size_t)lw * lh * 8 + 1024 * 1024, &need, &rgba, &w, &h);
+        free(copy);
+    }
+    free(buf);
+    free(want);
+    free(f.data);
+}
+
 // built fonts corrupted (an EBDT strike with kern and GPOS; a CBDT one);
 // BMFont's three forms corrupted, parsed and built
 static void test_corrupted_built_fonts(void)
@@ -1845,6 +1930,7 @@ int main(void)
     RUN_TEST(test_parse_bmfont);
     RUN_TEST(test_grid_sheet);
     RUN_TEST(test_kern_to_gpos);
+    RUN_TEST(test_decode_png);
     RUN_TEST(test_corrupted_built_fonts);
     free(glyph_buffer);
     return UNITY_END();

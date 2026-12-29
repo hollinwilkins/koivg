@@ -11,6 +11,7 @@
 #define SCRIPZ_IMPLEMENTATION
 #define KB_TEXT_SHAPE_IMPLEMENTATION
 #define HWOTF_IMPLEMENTATION
+#define HWOTF_WRITER
 #define KVG_CPU_POOL
 
 #include "koivg.h"
@@ -1641,6 +1642,40 @@ static void pixel_text_scene(const kvg_u32 frame)
         ok(kvg_add_font(ttf, len));
         free(ttf);
     }
+    // and a color one: UI.png's glyph sheet as a CBDT font
+    if (!seen)
+    {
+        kvg_size png_len;
+        void * const png = read_asset("texture-ui/UI.png", &png_len);
+        hwotf_size need = 0;
+        hwotf_u8 * sheet;
+        hwotf_u32 w, h;
+        TEST_ASSERT_EQUAL(hwotf_alloc, hwotf_decode_png(png, png_len, KVG_NULL, 0, &need, &sheet, &w, &h));
+        void * const pixels = malloc(need);
+        TEST_ASSERT_EQUAL(hwotf_ok, hwotf_decode_png(png, png_len, pixels, need, &need, &sheet, &w, &h));
+        free(png);
+        hwotf_u32 cps[128], n = 0;
+        for (hwotf_u32 c = 29; c <= 126; c++) cps[n++] = c;
+        hwotf_bitmap_glyph_in glyphs[128];
+        hwotf_u32 count = 0;
+        TEST_ASSERT_EQUAL(hwotf_ok, hwotf_grid_sheet_glyphs(&(hwotf_grid_sheet){
+            .pixels = sheet, .width = (hwotf_u16)w, .height = (hwotf_u16)h, .channels = 4,
+            .x = 770, .y = 2, .cell_width = 10, .cell_height = 13, .columns = 25, .baseline = 9,
+            .codepoints = cps, .codepoint_count = n, .spacing = 1,
+        }, glyphs, 128, &count));
+        const hwotf_u8 * const pages[1] = { sheet };
+        const hwotf_bitmap_font_in in = {
+            .family = "UI Sheet", .line_height = 13, .base = 9, .glyphs = glyphs, .glyph_count = count,
+            .pages = pages, .page_count = 1, .page_width = (hwotf_u16)w, .page_height = (hwotf_u16)h, .page_channels = 4,
+        };
+        hwotf_size size = 0;
+        TEST_ASSERT_EQUAL(hwotf_alloc, hwotf_build_bitmap_font(&in, KVG_NULL, 0, &size));
+        void * const font = malloc(size);
+        TEST_ASSERT_EQUAL(hwotf_ok, hwotf_build_bitmap_font(&in, font, size, &size));
+        ok(kvg_add_font(font, size));
+        free(font);
+        free(pixels);
+    }
     scripz_size required = 0;
     scripz_text * text = KVG_NULL;
     TEST_ASSERT_EQUAL(scripz_alloc, scripz_text_init(&text, 64 * 1024, 0, KVG_NULL, &required));
@@ -1659,6 +1694,11 @@ static void pixel_text_scene(const kvg_u32 frame)
             TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, "Pixel fonts, AVA 1x2x3x! "));
             TEST_ASSERT_EQUAL(scripz_ok, scripz_pop_scope(sz));
         }
+        TEST_ASSERT_EQUAL(scripz_ok, scripz_push_scope(sz));
+        TEST_ASSERT_EQUAL(scripz_ok, scripz_set_family(sz, "UI Sheet"));
+        TEST_ASSERT_EQUAL(scripz_ok, scripz_set_size(sz, 13.0f * (float)k));
+        TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, "Sheet {Ag}!"));
+        TEST_ASSERT_EQUAL(scripz_ok, scripz_pop_scope(sz));
         TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, "\n"));
     }
     TEST_ASSERT_EQUAL(scripz_ok, scripz_end(sz));

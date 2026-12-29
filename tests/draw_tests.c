@@ -11,6 +11,7 @@
 #define SCRIPZ_IMPLEMENTATION
 #define KB_TEXT_SHAPE_IMPLEMENTATION
 #define HWOTF_IMPLEMENTATION
+#define HWOTF_WRITER
 
 #include "koivg.h"
 
@@ -3877,6 +3878,138 @@ void test_pixel_text(void)
     pixel_text_case("5by7", 10.0f, 3.0f, 2, 1);
 }
 
+// A color bitmap font: UI.png's glyph sheet (light glyphs, dark shadows)
+// built as a CBDT font, on the pixel grid at 1x to 3x and under 2x: each
+// glyph pixel a k-by-k block of the sheet's color (premultiplied, linear)
+static void color_text_case(const hwotf_u8 * const sheet, const kvg_u32 sheet_w, const float size, const float zoom, const int ox, const int oy)
+{
+    scripz_size required = 0;
+    scripz_text * text = KVG_NULL;
+    TEST_ASSERT_EQUAL(scripz_alloc, scripz_text_init(&text, 64 * 1024, 0, KVG_NULL, &required));
+    void * const text_buffer = malloc(required);
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_init(&text, 64 * 1024, required, text_buffer, &required));
+    scripz_api * const sz = kvg_get_text_builder();
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_begin(sz, text));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_family(sz, "UI Sheet"));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_size(sz, size));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_set_pixel_grid(sz, scripz_true));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_write(sz, "Ag{Q!"));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_end(sz));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_text_flow(text, 0.0f));
+
+    // expected: each glyph's cell crop (its bitmap's place in the sheet: the
+    // glyph's PNG decoded) at its pen
+    float * const expected = calloc((size_t)target_w * target_h * 4, sizeof(float));
+    TEST_ASSERT_EQUAL(scripz_ok, scripz_display_iter_begin(api->display_iter, text, scripz_align_left));
+    scripz_display d;
+    hwotf_font * otf = KVG_NULL;
+    scripz_u32 k = 0;
+    int glyphs = 0;
+    while (scripz_display_iter_next(api->display_iter, &d))
+    {
+        if (d.kind == scripz_display_kind_segment)
+        {
+            TEST_ASSERT_EQUAL(scripz_ok, scripz_fonts_get_font_otf(api->fonts, d.data.segment.font_id, &otf));
+            k = d.data.segment.pixel_scale;
+            TEST_ASSERT_TRUE(k > 0);
+        }
+        if (d.kind != scripz_display_kind_glyph) continue;
+        hwotf_glyph_bitmap b;
+        if (hwotf_get_glyph_bitmap(otf, 0, d.data.glyph.id, &b) != hwotf_ok) continue;
+        TEST_ASSERT_EQUAL(hwotf_bitmap_png, b.format);
+        static hwotf_u8 buffer[1 << 16];
+        hwotf_size need;
+        hwotf_u8 * rgba;
+        hwotf_u32 w, h;
+        TEST_ASSERT_EQUAL(hwotf_ok, hwotf_decode_png(b.data, b.data_len, buffer, sizeof(buffer), &need, &rgba, &w, &h));
+        const float pen_x = (float)ox + d.data.glyph.x + d.data.glyph.offset_x, pen_y = (float)oy + d.data.glyph.y + d.data.glyph.offset_y;
+        for (kvg_u32 j = 0; j < h; j++)
+        {
+            for (kvg_u32 i = 0; i < w; i++)
+            {
+                const hwotf_u8 * const s = rgba + ((size_t)j * w + i) * 4;
+                if (s[3] == 0) continue;
+                const float a = s[3] / 255.0f;
+                float c[4];
+                for (int q = 0; q < 3; q++) { const float v = s[q] / 255.0f; c[q] = (v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f)) * a; }
+                c[3] = a;
+                const float x0 = (pen_x + (float)((b.bearing_x + (int)i) * (int)k)) * zoom, y0 = (pen_y + (float)(((int)j - b.bearing_y) * (int)k)) * zoom;
+                const int side = (int)((float)k * zoom);
+                for (int y = 0; y < side; y++)
+                {
+                    for (int x = 0; x < side; x++) memcpy(&expected[((size_t)((int)y0 + y) * target_w + (int)x0 + x) * 4], c, sizeof(c));
+                }
+            }
+        }
+        glyphs++;
+    }
+    TEST_ASSERT_TRUE(glyphs >= 4);
+    (void)sheet, (void)sheet_w;
+
+    fill_with(rgba(1.0f, 1.0f, 1.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_scale(zoom, zoom));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_text(text, (float)ox, (float)oy, kvg_anchor_top_left, scripz_align_left));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
+    float * const got = read_target();
+    kvg_u32 off = 0;
+    for (size_t i = 0; i < (size_t)target_w * target_h * 4; i++)
+    {
+        if (fabsf(got[i] - expected[i]) > 0.02f)
+        {
+            if (off < 6) printf("%s color %g x%g: pixel %d, %d channel %d is %g (expected %g)\n", backend_name, size, zoom, (int)(i / 4) % target_w, (int)(i / 4) / target_w, (int)(i % 4), got[i], expected[i]);
+            off++;
+        }
+    }
+    char message[160];
+    snprintf(message, sizeof(message), "%s: color font at %g, x%g: %u channels off", backend_name, size, zoom, off);
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, off, message);
+    free(got);
+    free(expected);
+    free(text_buffer);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+void test_color_pixel_text(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    kvg_size png_len;
+    void * const png = read_asset("texture-ui/UI.png", &png_len);
+    hwotf_size need = 0;
+    hwotf_u8 * sheet;
+    hwotf_u32 w, h;
+    TEST_ASSERT_EQUAL(hwotf_alloc, hwotf_decode_png(png, png_len, KVG_NULL, 0, &need, &sheet, &w, &h));
+    void * const pixels = malloc(need);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_decode_png(png, png_len, pixels, need, &need, &sheet, &w, &h));
+    free(png);
+    hwotf_u32 cps[256], n = 0;
+    for (hwotf_u32 c = 29; c <= 126; c++) cps[n++] = c;
+    hwotf_bitmap_glyph_in glyphs[256];
+    hwotf_u32 count = 0;
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_grid_sheet_glyphs(&(hwotf_grid_sheet){
+        .pixels = sheet, .width = (hwotf_u16)w, .height = (hwotf_u16)h, .channels = 4,
+        .x = 770, .y = 2, .cell_width = 10, .cell_height = 13, .columns = 25, .baseline = 9,
+        .codepoints = cps, .codepoint_count = n, .spacing = 1,
+    }, glyphs, 256, &count));
+    const hwotf_u8 * const pages[1] = { sheet };
+    const hwotf_bitmap_font_in in = {
+        .family = "UI Sheet", .line_height = 13, .base = 9, .glyphs = glyphs, .glyph_count = count,
+        .pages = pages, .page_count = 1, .page_width = (hwotf_u16)w, .page_height = (hwotf_u16)h, .page_channels = 4,
+    };
+    hwotf_size size = 0;
+    TEST_ASSERT_EQUAL(hwotf_alloc, hwotf_build_bitmap_font(&in, KVG_NULL, 0, &size));
+    void * const font = malloc(size);
+    TEST_ASSERT_EQUAL(hwotf_ok, hwotf_build_bitmap_font(&in, font, size, &size));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_add_font(font, size));
+    free(font);
+    no_stroke();
+    for (int k = 1; k <= 3; k++) color_text_case(sheet, w, 13.0f * (float)k, 1.0f, 5, 3);
+    color_text_case(sheet, w, 13.0f, 2.0f, 4, 2);
+    free(pixels);
+}
+
 // every glyph entry resolved now has its mask: live, where it says
 static void check_resolved_entries(void)
 {
@@ -4558,6 +4691,7 @@ static void run_coarse_tests(void)
     RUN_TEST(test_perspective);
     RUN_TEST(test_wind_runs);
     RUN_TEST(test_pixel_text);
+    RUN_TEST(test_color_pixel_text);
 }
 
 int main(void)
@@ -4632,6 +4766,7 @@ int main(void)
         RUN_TEST(test_text_resolved_masks);
         RUN_TEST(test_text_glyph_fallbacks);
         RUN_TEST(test_pixel_text);
+        RUN_TEST(test_color_pixel_text);
         RUN_TEST(test_coarse_textures);
         RUN_TEST(test_end_frame_coarse_reruns);
         RUN_TEST(test_analytic_takes_no_alphas);
