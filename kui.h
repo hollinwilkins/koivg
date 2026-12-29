@@ -685,6 +685,9 @@ KUI_EXPORT void kui_force_state(kui * ui, kui_el el, kvg_bool hover, kvg_bool ac
 // lines: a grid's columns' and rows'), whether its flow's a row, whether
 // it's a grid
 KUI_EXPORT kvg_bool kui_box_model(const kui * ui, kui_el el, float padding[4], float gaps[2], kvg_bool * row, kvg_bool * grid);
+// whether its parent lays it out by anchors (display: anchor), and its rect
+// there (anchors, pivot, offsets: layz's; rect may be NULL)
+KUI_EXPORT kvg_bool kui_anchored(const kui * ui, kui_el el, layz_rect * rect);
 // a grid's tracks as laid out: their sizes (its columns', then its rows',
 // up to cap), how many of each; 0: not a grid
 KUI_EXPORT kvg_u32 kui_grid_tracks(const kui * ui, kui_el el, float * sizes, kvg_u32 cap, kvg_u32 * columns_n, kvg_u32 * rows_n);
@@ -5516,6 +5519,18 @@ KUI_EXPORT kvg_bool kui_box_model(const kui * const ui, const kui_el el, float p
     if (gaps != NULL) gaps[0] = n->gap, gaps[1] = n->line_gap;
     if (row != NULL) *row = n->direction == layz_direction_row;
     if (grid != NULL) *grid = n->grid != NULL;
+    return kvg_true;
+}
+
+KUI_EXPORT kvg_bool kui_anchored(const kui * const ui, const kui_el el, layz_rect * const rect)
+{
+    const kui__element * const e = kui__get(ui, el);
+    if (e == NULL || e->parent == NULL || e->parent->node.mode != layz_layout_anchor) return kvg_false;
+    if (rect != NULL)
+    {
+        if (e->rect != NULL) *rect = *e->rect;
+        else KVG_MEMSET(rect, 0, sizeof(*rect));
+    }
     return kvg_true;
 }
 

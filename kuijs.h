@@ -3686,11 +3686,11 @@ static void kuijs__preview_classify(kuijs__preview * const p, const float k)
     const kui_el sel = kuijs__preview_selected(p);
     float pad[4], gaps[2];
     kvg_bool row = kvg_true, grid = kvg_false;
-    if (sel == 0u || !kui_box_model(p->ui, sel, pad, gaps, &row, &grid)) return;
-    const layz_bounds b = kui_bounds(p->ui, sel);
     const float x = p->drag_x, y = p->drag_y, near = 6.0f / k;
+    if (sel == 0u || !kui_box_model(p->ui, sel, pad, gaps, &row, &grid)) goto other;
+    const layz_bounds b = kui_bounds(p->ui, sel);
     if (x >= b.max.x - near && x <= b.max.x + near && y >= b.max.y - near && y <= b.max.y + near) { snprintf(p->handle, sizeof(p->handle), "size"); return; }
-    if (x < b.min.x || x > b.max.x || y < b.min.y || y > b.max.y) return;
+    if (x < b.min.x || x > b.max.x || y < b.min.y || y > b.max.y) goto other;
     if (grid)
     {
         float sizes[64];
@@ -3729,6 +3729,16 @@ static void kuijs__preview_classify(kuijs__preview * const p, const float k)
             prev = c;
         }
     }
+other:
+    // (what it began on, in an anchor parent: moved by its offsets)
+    for (kui_el el = kui_hit(p->ui, x, y); el != 0u; el = kui_parent(p->ui, el))
+    {
+        int built = 0;
+        for (size_t i = 0; i < p->built_n && !built; i++) built = p->built[i].el == el;
+        if (!built) continue;
+        if (kui_anchored(p->ui, el, NULL)) snprintf(p->handle, sizeof(p->handle), "anchor");
+        return;
+    }
 }
 
 // N.previewBoxModel(id, node): its first element's box model ({ padding:
@@ -3763,6 +3773,64 @@ static JSValue kuijs__n_preview_box_model(JSContext * ctx, JSValueConst self, in
     JS_SetPropertyStr(ctx, o, "columns", ca);
     JS_SetPropertyStr(ctx, o, "rows", ra);
     return o;
+}
+
+// N.previewAnchor(id, node): its first element's rect in an anchor parent
+// ({ anchorMin, anchorMax, pivot, offsetMin, offsetMax: [x, y] each };
+// null: not in one)
+static JSValue kuijs__n_preview_anchor(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kuijs * const js = kuijs__of(ctx);
+    int32_t id = -1;
+    JS_ToInt32(ctx, &id, KUIJS__ARG(0));
+    kuijs__preview * const p = kuijs__preview_of(js, id);
+    const unsigned node = kuijs__edit_u32(ctx, KUIJS__ARG(1));
+    kui_el el = 0u;
+    for (size_t i = 0; p != NULL && p->ui != NULL && i < p->built_n && el == 0u; i++) if (p->built[i].node == node) el = p->built[i].el;
+    layz_rect r;
+    if (el == 0u || !kui_anchored(p->ui, el, &r)) return JS_NULL;
+    JSValue o = JS_NewObject(ctx);
+    const struct { const char * name; layz_point v; } parts[] = {
+        { "anchorMin", r.anchor_min }, { "anchorMax", r.anchor_max }, { "pivot", r.pivot }, { "offsetMin", r.offset_min }, { "offsetMax", r.offset_max },
+    };
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
+    {
+        JSValue a = JS_NewArray(ctx);
+        JS_SetPropertyUint32(ctx, a, 0, JS_NewFloat64(ctx, parts[i].v.x));
+        JS_SetPropertyUint32(ctx, a, 1, JS_NewFloat64(ctx, parts[i].v.y));
+        JS_SetPropertyStr(ctx, o, parts[i].name, a);
+    }
+    return o;
+}
+
+// N.editDownload(name, text): the text given the page's viewer as a file
+// to save (the web: a download); false where there's no page (native)
+static JSValue kuijs__n_edit_download(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+#ifdef __EMSCRIPTEN__
+    const char * const name = JS_ToCString(ctx, KUIJS__ARG(0));
+    const char * const text = JS_ToCString(ctx, KUIJS__ARG(1));
+    if (name != NULL && text != NULL)
+    {
+        EM_ASM({
+            const blob = new Blob([UTF8ToString($1)], { type: "text/plain" });
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            a.download = UTF8ToString($0);
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+        }, name, text);
+    }
+    if (name != NULL) JS_FreeCString(ctx, name);
+    if (text != NULL) JS_FreeCString(ctx, text);
+    return JS_NewBool(ctx, name != NULL && text != NULL);
+#else
+    (void)argc, (void)argv;
+    return JS_FALSE;
+#endif
 }
 
 // N.previewDrag(id): its drag this update: null, or { phase: "start",
@@ -3966,6 +4034,8 @@ static JSValue kuijs__n_preview(JSContext * ctx, JSValueConst self, int argc, JS
         JS_FreeCString(ctx, name);
         return JS_ThrowOutOfMemory(ctx);
     }
+    // (its text not selected by the editor's drags over it)
+    if (p->hash == 0u) (void)kui_add_rules_once(p->ui, 0x6b756970726576ull, ":root { user-select: none; }");
     p->doc = at;
     p->root = c >= 0 ? doc->components[c]->root : KUILAYOUT_NONE;
     p->selected = kuijs__edit_u32(ctx, KUIJS__ARG(3));
@@ -4111,6 +4181,8 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("previewDrag", 1, kuijs__n_preview_drag),
     JS_CFUNC_DEF("previewBox", 2, kuijs__n_preview_box),
     JS_CFUNC_DEF("previewBoxModel", 2, kuijs__n_preview_box_model),
+    JS_CFUNC_DEF("previewAnchor", 2, kuijs__n_preview_anchor),
+    JS_CFUNC_DEF("editDownload", 2, kuijs__n_edit_download),
     JS_CFUNC_DEF("previewDrop", 5, kuijs__n_preview_drop),
 };
 

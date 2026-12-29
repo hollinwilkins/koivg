@@ -253,7 +253,8 @@ function Editor() {
   const onDrag = (id, drag) => attempt(setError, () => {
     if (drag.phase === "start") {
       const moved = drag.handle ? picked : drag.node || picked;
-      dragging.current = { node: moved, handle: drag.handle, box: N.previewBox(id, moved), model: N.previewBoxModel(id, moved) };
+      dragging.current = { node: moved, handle: drag.handle, box: N.previewBox(id, moved), model: N.previewBoxModel(id, moved),
+        anchor: N.previewAnchor(id, moved) };
       if (moved && moved !== picked) setPicked(moved);
       return;
     }
@@ -263,6 +264,8 @@ function Editor() {
       if (!d.handle) N.previewDrop(id, drag.x, drag.y, d.node, true);
       return;
     }
+    // (in an anchor parent: moved by its offsets (both, so a stretched one
+    // keeps its size), not in the tree)
     dragging.current = null;
     const found = pathTo(tree, d.node);
     const target = found ? found[found.length - 1] : null;
@@ -303,6 +306,14 @@ function Editor() {
       N.editSetAttr(doc, d.node, "style", styleWith(target, { [key]: JSON.stringify(list.join(" ")) }));
       return;
     }
+    if (d.handle === "anchor" && d.anchor) {
+      if (Math.abs(dx) + Math.abs(dy) < 2) return;
+      const pair = (v) => JSON.stringify(Math.round(v[0] + dx) + "px " + Math.round(v[1] + dy) + "px");
+      // (offset-max only where it's stretched: else it's its size's)
+      const a = d.anchor, stretched = a.anchorMin[0] !== a.anchorMax[0] || a.anchorMin[1] !== a.anchorMax[1];
+      N.editSetAttr(doc, d.node, "style", styleWith(target, stretched ? { offsetMin: pair(a.offsetMin), offsetMax: pair(a.offsetMax) } : { offsetMin: pair(a.offsetMin) }));
+      return;
+    }
     if (Math.abs(dx) + Math.abs(dy) < 4) return;
     const drop = N.previewDrop(id, drag.x, drag.y, d.node, false);
     if (drop && drop.parent !== d.node) N.editMove(doc, d.node, drop.parent, drop.index);
@@ -319,6 +330,11 @@ function Editor() {
         </text>
         <button class="tool" disabled={!N.editHistory(doc, "canUndo")} onClick={() => N.editHistory(doc, "undo")}>Undo</button>
         <button class="tool" disabled={!N.editHistory(doc, "canRedo")} onClick={() => N.editHistory(doc, "redo")}>Redo</button>
+        {/* (the web: its file given the viewer to keep, as Save keeps it only in the page) */}
+        <button class="tool" onClick={() => attempt(setError, () => {
+          if (!N.editDownload(file.split("/").pop(), N.editText(doc))) setError("Download is the web's: Save writes the file here");
+          else if (Object.keys(hosts).length > 0) N.editDownload(hostFile.split("/").pop(), JSON.stringify(hosts, null, 2) + "\n");
+        })}>Download</button>
         <button class="tool" onClick={() => attempt(setError, () => {
           // (plain JSX beside it: name.jsx, no longer the layout editor's)
           const out = file.replace(/\.kui\.jsx$/, "") + ".jsx";

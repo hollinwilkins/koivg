@@ -1123,6 +1123,73 @@ static void test_layout_dragging(void)
     rmdir(dir);
 }
 
+// a drag on a child of an anchor parent: moved by its offsets (its rect's,
+// N.previewAnchor), not in the tree
+static void test_layout_anchor_drag(void)
+{
+    char dir[] = "/tmp/kuilayout-anchor-XXXXXX";
+    TEST_ASSERT_NOT_NULL(mkdtemp(dir));
+    char file[256], app[4096];
+    snprintf(file, sizeof(file), "%s/hud.kui.jsx", dir);
+    write_text(file,
+        "import { layout } from \"kui/layout\";\n"
+        "\n"
+        "export const Hud = layout({\n"
+        "  css: `.hud { display: anchor; width: 400px; height: 300px; } .p { offset-min: 10px 10px; width: 50px; height: 40px; }`,\n"
+        "  render: () => (\n"
+        "    <box class=\"hud\">\n"
+        "      <box class=\"p\" id=\"p\" />\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n");
+    snprintf(app, sizeof(app),
+        "import { mount, useRef } from 'kui';\n"
+        "import * as N from 'kui:native';\n"
+        "const doc = N.editOpen('%s');\n"
+        "globalThis.log = [];\n"
+        "function App() {\n"
+        "  const d = useRef(null);\n"
+        "  N.preview(0, doc, 'Hud', 0);\n"
+        "  const drag = N.previewDrag(0);\n"
+        "  if (drag && drag.phase === 'start') { d.current = { node: drag.node, anchor: N.previewAnchor(0, drag.node) }; log.push(drag.handle + ':' + JSON.stringify(d.current.anchor.offsetMin)); }\n"
+        "  if (drag && drag.phase === 'end' && d.current) {\n"
+        "    const dx = drag.x - drag.fromX, dy = drag.y - drag.fromY, o = d.current.anchor.offsetMin;\n"
+        "    N.editSetAttr(doc, d.current.node, 'style', '{ offsetMin: \"' + Math.round(o[0] + dx) + 'px ' + Math.round(o[1] + dy) + 'px\" }');\n"
+        "    log.push('end');\n"
+        "  }\n"
+        "  return <box><canvas id='pv' paint='kuilayout-preview' data='0' draggable style={{ width: 400, height: 300 }} /><text id='r'>{log.join(',')}</text></box>;\n"
+        "}\n"
+        "mount(<App />);\n", file);
+    load(app);
+    frame(NULL);
+    kuijs__preview * const p = &js->previews[0];
+    p->el = kui_find(ui, "pv");
+    p->w = 400.0f, p->h = 300.0f;
+    frame(NULL);
+    frame(NULL);
+    float bx, by, bw, bh;
+    kui_paint_box(ui, p->el, &bx, &by, &bw, &bh);
+    layz_input in = { .mouse = { bx + 30.0f, by + 30.0f } };
+    frame(&in);
+    in.buttons = layz_button_left;
+    frame(&in);
+    for (int i = 1; i <= 5; i++)
+    {
+        in.mouse.x += 4.0f, in.mouse.y += 1.0f;
+        frame(&in);
+    }
+    in.buttons = 0;
+    for (int i = 0; i < 3; i++) frame(&in);
+    TEST_ASSERT_EQUAL_STRING("anchor:[10,10],end", text_of("r"));
+    for (int i = 0; i < 2; i++) frame(NULL);
+    // (its preview's p at its new offsets)
+    const layz_bounds b = kui_bounds(p->ui, kui_find(p->ui, "p"));
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, b.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(15.0f, b.min.y);
+    unlink(file);
+    rmdir(dir);
+}
+
 static void test_textarea(void)
 {
     load(
@@ -1390,6 +1457,7 @@ int main(void)
     RUN_TEST(test_layouts);
     RUN_TEST(test_layout_editing);
     RUN_TEST(test_layout_dragging);
+    RUN_TEST(test_layout_anchor_drag);
     RUN_TEST(test_textarea);
     RUN_TEST(test_rich_text);
     RUN_TEST(test_canvas);
