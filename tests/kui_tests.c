@@ -3090,6 +3090,44 @@ static void test_cursor(void)
     stop_shaping(api);
 }
 
+// an element's box as laid out (kui_box_model), a grid's tracks
+// (kui_grid_tracks), states forced on (kui_force_state: its :hover style)
+static void test_box_model_and_forced_states(void)
+{
+    kui_add_rules(ui, ".g { display: grid; grid-template-columns: 50px 1fr; grid-template-rows: 20px 30px; gap: 4px 6px; padding: 3px 5px; width: 200px; }"
+        " .h { width: 10px; height: 10px; } .h:hover { width: 40px; } .h:active { width: 60px; }");
+    const kui_el g = add(kui_root(ui), "box", "g");
+    for (int i = 0; i < 4; i++) add(g, "box", NULL);
+    const kui_el h = add(kui_root(ui), "box", "h");
+    update(NULL);
+    float pad[4], gaps[2];
+    kvg_bool row = kvg_false, grid = kvg_false;
+    TEST_ASSERT_TRUE(kui_box_model(ui, g, pad, gaps, &row, &grid));
+    TEST_ASSERT_TRUE(grid);
+    TEST_ASSERT_EQUAL_FLOAT(5.0f, pad[0]);
+    TEST_ASSERT_EQUAL_FLOAT(3.0f, pad[1]);
+    float sizes[8];
+    kvg_u32 cols = 0, rows = 0;
+    TEST_ASSERT_EQUAL_UINT32(4u, kui_grid_tracks(ui, g, sizes, 8, &cols, &rows));
+    TEST_ASSERT_EQUAL_UINT32(2u, cols);
+    TEST_ASSERT_EQUAL_UINT32(2u, rows);
+    TEST_ASSERT_EQUAL_FLOAT(50.0f, sizes[0]);
+    // (200 less 10 of padding, 50 and a 6 gap: the fr's 134)
+    TEST_ASSERT_EQUAL_FLOAT(200.0f - 10.0f - 50.0f - gaps[0], sizes[1]);
+    TEST_ASSERT_EQUAL_FLOAT(20.0f, sizes[2]);
+    TEST_ASSERT_EQUAL_FLOAT(30.0f, sizes[3]);
+    TEST_ASSERT_EQUAL_UINT32(0u, kui_grid_tracks(ui, h, sizes, 8, &cols, &rows));
+    kui_force_state(ui, h, kvg_true, kvg_false);
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(40.0f, width_of(h));
+    kui_force_state(ui, h, kvg_true, kvg_true);
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(60.0f, width_of(h));
+    kui_force_state(ui, h, kvg_false, kvg_false);
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, width_of(h));
+}
+
 /* ---- layouts (kuilayout.h's runtime) ---- */
 
 static const char * const layout_text =
@@ -3246,6 +3284,7 @@ int main(void)
     RUN_TEST(test_transforms);
     RUN_TEST(test_part_pools);
     RUN_TEST(test_layout_runtime);
+    RUN_TEST(test_box_model_and_forced_states);
     RUN_TEST(test_transform_transitions);
     RUN_TEST(test_transformed_text_hit);
     RUN_TEST(test_cascade);

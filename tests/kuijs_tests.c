@@ -973,6 +973,7 @@ static void test_layout_dragging(void)
         "import { layout } from \"kui/layout\";\n"
         "\n"
         "export const Row = layout({\n"
+        "  css: `#b:hover { min-width: 90px; }`,\n"
         "  render: () => (\n"
         "    <box style={{ gap: 10, padding: 10 }}>\n"
         "      <box id=\"a\" style={{ width: 50, height: 20 }} />\n"
@@ -989,7 +990,8 @@ static void test_layout_dragging(void)
         "function App() {\n"
         "  const [picked, setPicked] = useState(0);\n"
         "  const d = useRef(null);\n"
-        "  N.preview(0, doc, 'Row', picked);\n"
+        "  N.preview(0, doc, 'Row', picked, undefined, undefined, globalThis.forced || '');\n"
+        "  globalThis.model = (id) => JSON.stringify(N.previewBoxModel(0, id));\n"
         "  const drag = N.previewDrag(0);\n"
         "  if (drag) {\n"
         "    if (drag.phase === 'start') {\n"
@@ -998,8 +1000,8 @@ static void test_layout_dragging(void)
         "      log.push('start:' + drag.handle);\n"
         "    } else if (drag.phase === 'end' && d.current) {\n"
         "      const c = d.current;\n"
-        "      if (c.handle) N.editSetAttr(doc, c.node, 'style', '{ width: ' + Math.round(c.box.width + drag.x - drag.fromX) + ', height: ' + Math.round(c.box.height + drag.y - drag.fromY) + ' }');\n"
-        "      else { const drop = N.previewDrop(0, drag.x, drag.y, c.node, false); N.editMove(doc, c.node, drop.parent, drop.index); }\n"
+        "      if (c.handle === 'size') N.editSetAttr(doc, c.node, 'style', '{ width: ' + Math.round(c.box.width + drag.x - drag.fromX) + ', height: ' + Math.round(c.box.height + drag.y - drag.fromY) + ' }');\n"
+        "      else if (c.handle === '') { const drop = N.previewDrop(0, drag.x, drag.y, c.node, false); N.editMove(doc, c.node, drop.parent, drop.index); }\n"
         "      d.current = null;\n"
         "      log.push('end');\n"
         "    }\n"
@@ -1029,11 +1031,13 @@ static void test_layout_dragging(void)
     {
         in.mouse.x = bx + 35.0f + 25.0f * (float)i;
         frame(&in);
+        // (a pause, held: still the one drag)
+        if (i == 4) for (int k = 0; k < 4; k++) frame(&in);
     }
     // (released: the drag's end seen a frame after the update that has it)
     in.buttons = 0;
     for (int i = 0; i < 3; i++) frame(&in);
-    TEST_ASSERT_EQUAL_STRING("\"b\"\"c\"\"a\"|start:false,end", text_of("r"));
+    TEST_ASSERT_EQUAL_STRING("\"b\"\"c\"\"a\"|start:,end", text_of("r"));
     // the first (b now) picked; a drag from its handle (its bottom right:
     // 60, 30) 30 right and 10 down: 80 by 30
     JSValue tree = JS_Eval(js->ctx, "tree().children[0].id", 21, "<test>", JS_EVAL_TYPE_GLOBAL);
@@ -1056,12 +1060,57 @@ static void test_layout_dragging(void)
     }
     in.buttons = 0;
     for (int i = 0; i < 3; i++) frame(&in);
-    TEST_ASSERT_NOT_NULL(strstr(text_of("r"), "start:true,end"));
+    TEST_ASSERT_NOT_NULL(strstr(text_of("r"), "start:size,end"));
     JSValue style = JS_Eval(js->ctx, "tree().children[0].attrs[1][1]", 30, "<test>", JS_EVAL_TYPE_GLOBAL);
     const char * const s = JS_ToCString(js->ctx, style);
     TEST_ASSERT_EQUAL_STRING("{ width: 80, height: 30 }", s);
     JS_FreeCString(js->ctx, s);
     JS_FreeValue(js->ctx, style);
+    // its root picked: its box model (padding 10, gap 10, a row); a drag
+    // on its left padding, and one between its first two children: what
+    // they began on
+    JSValue root = JS_Eval(js->ctx, "tree().id", 9, "<test>", JS_EVAL_TYPE_GLOBAL);
+    int32_t root_id = 0;
+    JS_ToInt32(js->ctx, &root_id, root);
+    JS_FreeValue(js->ctx, root);
+    snprintf(call, sizeof(call), "select(%d)", root_id);
+    JS_FreeValue(js->ctx, JS_Eval(js->ctx, call, strlen(call), "<test>", JS_EVAL_TYPE_GLOBAL));
+    frame(NULL);
+    frame(NULL);
+    snprintf(call, sizeof(call), "model(%d)", root_id);
+    JSValue model = JS_Eval(js->ctx, call, strlen(call), "<test>", JS_EVAL_TYPE_GLOBAL);
+    const char * const m = JS_ToCString(js->ctx, model);
+    TEST_ASSERT_EQUAL_STRING("{\"padding\":[10,10,10,10],\"gaps\":[10,10],\"row\":true,\"grid\":false,\"columns\":[],\"rows\":[]}", m);
+    JS_FreeCString(js->ctx, m);
+    JS_FreeValue(js->ctx, model);
+    const float starts[2][2] = { { 5.0f, 20.0f }, { 95.0f, 15.0f } };
+    for (int d = 0; d < 2; d++)
+    {
+        in = (layz_input){ .mouse = { bx + starts[d][0], by + starts[d][1] } };
+        frame(&in);
+        in.buttons = layz_button_left;
+        frame(&in);
+        for (int i = 1; i <= 5; i++)
+        {
+            in.mouse.x += 3.0f;
+            frame(&in);
+        }
+        in.buttons = 0;
+        for (int i = 0; i < 3; i++) frame(&in);
+    }
+    TEST_ASSERT_NOT_NULL(strstr(text_of("r"), "start:padding-left,end,start:gap,end"));
+    // a state forced on the selection: its :hover style (b, 80 wide, 90
+    // hovered) in the preview's kui
+    snprintf(call, sizeof(call), "select(%d)", b_id);
+    JS_FreeValue(js->ctx, JS_Eval(js->ctx, call, strlen(call), "<test>", JS_EVAL_TYPE_GLOBAL));
+    JS_FreeValue(js->ctx, JS_Eval(js->ctx, "globalThis.forced = 'hover'", 27, "<test>", JS_EVAL_TYPE_GLOBAL));
+    for (int i = 0; i < 3; i++) frame(NULL);
+    const layz_bounds hb = kui_bounds(js->previews[0].ui, kui_find(js->previews[0].ui, "b"));
+    TEST_ASSERT_EQUAL_FLOAT(90.0f, hb.max.x - hb.min.x);
+    JS_FreeValue(js->ctx, JS_Eval(js->ctx, "globalThis.forced = ''", 22, "<test>", JS_EVAL_TYPE_GLOBAL));
+    for (int i = 0; i < 3; i++) frame(NULL);
+    const layz_bounds nb = kui_bounds(js->previews[0].ui, kui_find(js->previews[0].ui, "b"));
+    TEST_ASSERT_EQUAL_FLOAT(80.0f, nb.max.x - nb.min.x);
     unlink(file);
     rmdir(dir);
 }

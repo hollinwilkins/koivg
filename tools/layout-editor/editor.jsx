@@ -56,11 +56,14 @@ addRules(`
 .tool.small { padding: 1px 6px; font-size: 11px; }
 .variants { flex-direction: column; gap: 6px; width: grow; }
 .strip { gap: 12px; flex-wrap: wrap; }
+.edit.size { width: 150px; flex-grow: 0; }
 .pins { flex-direction: column; gap: 2px; }
 .tool.pin { width: 22px; height: 18px; padding: 0; justify-content: center; font-size: 10px; }
 `);
 
+// preview sizes to start with, and presets to add
 const SIZES = [[640, 360], [360, 560]];
+const PRESETS = [[1280, 720], [640, 360], [960, 540], [390, 844], [360, 560], [768, 1024], [320, 180]];
 const SMALL = [320, 180];
 
 // (a node's path from the root: the node last; null: not there)
@@ -93,15 +96,18 @@ function Layer({ node, depth, picked, onPick }) {
   );
 }
 
-function Preview({ id, doc, component, size, picked, props, hosts, title, onPick, onDrag }) {
-  N.preview(id, doc, component, picked || 0, props, hosts);
+function Preview({ id, doc, component, size, picked, props, hosts, title, state, onPick, onDrag, onRemove }) {
+  N.preview(id, doc, component, picked || 0, props, hosts, state);
   const hit = N.previewClicked(id);
   if (hit !== 0 && hit !== picked) onPick(hit);
   const drag = N.previewDrag(id);
   if (drag !== null) onDrag(id, drag);
   return (
     <box class="frame">
-      <text class="label">{title}</text>
+      <box class="row">
+        <text class="label">{title}</text>
+        {onRemove ? <button class="tool small" onClick={onRemove}>x</button> : null}
+      </box>
       <canvas class="canvas" paint="kuilayout-preview" data={String(id)} draggable style={{ width: size[0], height: size[1] }} />
     </box>
   );
@@ -150,6 +156,10 @@ function Editor() {
   const names = N.editComponents(doc);
   const [component, setComponent] = useState(names[names.length - 1]);
   const [picked, setPicked] = useState(0);
+  // previews' sizes (editable), the selection's state forced in them
+  const [sizes, setSizes] = useState(SIZES);
+  const [forced, setForced] = useState("");
+  const [sizeText, setSizeText] = useState("");
   const [tab, setTab] = useState("inspector");
   const [error, setError] = useState(null);
   const [hosts, setHosts] = useState(() => {
@@ -230,7 +240,7 @@ function Editor() {
   const onDrag = (id, drag) => attempt(setError, () => {
     if (drag.phase === "start") {
       const moved = drag.handle ? picked : drag.node || picked;
-      dragging.current = { node: moved, handle: drag.handle, box: N.previewBox(id, moved) };
+      dragging.current = { node: moved, handle: drag.handle, box: N.previewBox(id, moved), model: N.previewBoxModel(id, moved) };
       if (moved && moved !== picked) setPicked(moved);
       return;
     }
@@ -244,12 +254,32 @@ function Editor() {
     const found = pathTo(tree, d.node);
     const target = found ? found[found.length - 1] : null;
     if (!target || target.kind !== "element") return;
-    if (d.handle && d.box) {
-      const w = Math.max(0, Math.round(d.box.width + drag.x - drag.fromX)), h = Math.max(0, Math.round(d.box.height + drag.y - drag.fromY));
-      N.editSetAttr(doc, d.node, "style", styleWith(target, { width: String(w), height: String(h) }));
+    const dx = drag.x - drag.fromX, dy = drag.y - drag.fromY;
+    const px = (v) => String(Math.max(0, Math.round(v)));
+    const m = d.model;
+    if (d.handle === "size" && d.box) {
+      N.editSetAttr(doc, d.node, "style", styleWith(target, { width: px(d.box.width + dx), height: px(d.box.height + dy) }));
       return;
     }
-    if (Math.abs(drag.x - drag.fromX) + Math.abs(drag.y - drag.fromY) < 4) return;
+    if (d.handle.startsWith("padding-") && m) {
+      const side = d.handle.slice(8);
+      const now = { left: m.padding[0] + dx, top: m.padding[1] + dy, right: m.padding[2] - dx, bottom: m.padding[3] - dy };
+      N.editSetAttr(doc, d.node, "style", styleWith(target, { ["padding" + side[0].toUpperCase() + side.slice(1)]: px(now[side]) }));
+      return;
+    }
+    if (d.handle === "gap" && m) {
+      N.editSetAttr(doc, d.node, "style", styleWith(target, { gap: px(m.gaps[0] + (m.row ? dx : dy)) }));
+      return;
+    }
+    if ((d.handle.startsWith("column:") || d.handle.startsWith("row:")) && m) {
+      // (its tracks as laid out, the one dragged wider or narrower: all in px)
+      const columns = d.handle.startsWith("column:");
+      const i = Number(d.handle.split(":")[1]);
+      const tracks = (columns ? m.columns : m.rows).map((t, k) => Math.max(0, Math.round(k === i ? t + (columns ? dx : dy) : t)));
+      N.editSetAttr(doc, d.node, "style", styleWith(target, { [columns ? "gridTemplateColumns" : "gridTemplateRows"]: JSON.stringify(tracks.map((t) => t + "px").join(" ")) }));
+      return;
+    }
+    if (Math.abs(dx) + Math.abs(dy) < 4) return;
     const drop = N.previewDrop(id, drag.x, drag.y, d.node, false);
     if (drop && drop.parent !== d.node) N.editMove(doc, d.node, drop.parent, drop.index);
   });
@@ -293,23 +323,44 @@ function Editor() {
           {tree ? <Layer node={tree} depth={0} picked={picked} onPick={setPicked} /> : null}
         </box>
         <box class="previews">
-          {[SIZES[0]].map((size) => (
-            <Preview key={0} id={0} doc={doc} component={component} size={size} picked={picked} props={samples} hosts={hostValues}
-              title={size[0] + " x " + size[1]} onPick={setPicked} onDrag={onDrag} />
+          <box class="row">
+            <text class="heading">SIZES</text>
+            <input key={"size:" + sizes.length} class="edit size" defaultValue="" placeholder="800 x 600 (Enter)" onSubmit={(e) => {
+              const m = /^\s*(\d+)\s*[x, ]\s*(\d+)\s*$/.exec(e.value);
+              if (m) setSizes([...sizes, [Number(m[1]), Number(m[2])]]);
+            }} />
+            <select class="bind" value="" onChange={(e) => { if (e.value !== "") setSizes([...sizes, e.value.split("x").map(Number)]); }}>
+              <option value="">preset...</option>
+              {PRESETS.map((p) => <option key={p.join("x")} value={p.join("x")}>{p[0] + " x " + p[1]}</option>)}
+            </select>
+            <text class="heading">STATE</text>
+            <select class="bind" value={forced} onChange={(e) => setForced(e.value)}>
+              <option value="">as is</option>
+              <option value="hover">:hover</option>
+              <option value="active">:active</option>
+            </select>
+          </box>
+          {sizes.slice(0, 1).map((size, i) => (
+            <Preview key={"s" + i} id={i} doc={doc} component={component} size={size} picked={picked} props={samples} hosts={hostValues}
+              state={forced} title={size[0] + " x " + size[1]} onPick={setPicked} onDrag={onDrag}
+              onRemove={sizes.length > 1 ? () => setSizes(sizes.filter((_, j) => j !== i)) : null} />
           ))}
           {variants.length > 0 ? (
             <box class="variants">
               <text class="heading">VARIANTS</text>
               <box class="strip">
-                {variants.slice(0, 24).map((v, i) => (
-                  <Preview key={v.title} id={2 + i} doc={doc} component={component} size={SMALL} picked={picked} props={v.props} hosts={hostValues}
-                    title={v.title} onPick={setPicked} onDrag={onDrag} />
+                {variants.slice(0, 16).map((v, i) => (
+                  <Preview key={v.title} id={16 + i} doc={doc} component={component} size={SMALL} picked={picked} props={v.props} hosts={hostValues}
+                    state={forced} title={v.title} onPick={setPicked} onDrag={onDrag} />
                 ))}
               </box>
             </box>
           ) : null}
-          <Preview key={1} id={1} doc={doc} component={component} size={SIZES[1]} picked={picked} props={samples} hosts={hostValues}
-            title={SIZES[1][0] + " x " + SIZES[1][1]} onPick={setPicked} onDrag={onDrag} />
+          {sizes.slice(1, 16).map((size, j) => (
+            <Preview key={"s" + (j + 1)} id={j + 1} doc={doc} component={component} size={size} picked={picked} props={samples} hosts={hostValues}
+              state={forced} title={size[0] + " x " + size[1]} onPick={setPicked} onDrag={onDrag}
+              onRemove={() => setSizes(sizes.filter((_, k) => k !== j + 1))} />
+          ))}
         </box>
         <box class="side right">
           <box class="tabs">

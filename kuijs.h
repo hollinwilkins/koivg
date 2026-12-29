@@ -3466,7 +3466,12 @@ typedef struct kuijs__preview
     // a drag in it: going on, from where (its layout's space), on the
     // selection's resize handle; where a drop would go (a line drawn; w or
     // h 0: none)
-    int dragging, handle;
+    // (handle: what it began on: "size" (the selection's corner),
+    // "padding-left" (and top, right, bottom: its padding's bands), "gap"
+    // (between its children), "column:i" or "row:i" (a grid's track's far
+    // edge), "" (anything else: a move))
+    int dragging;
+    char handle[24];
     float drag_x, drag_y;
     // (where it was last pressed: a drag begins there)
     float last_x, last_y;
@@ -3547,6 +3552,59 @@ static void kuijs__preview_paint(kui * const ui, const kui_el el, const float wi
         // (its resize handle: its bottom right corner)
         (void)kvg_draw_rect(x1 - 4.0f, y1 - 4.0f, 8.0f, 8.0f);
     }
+    // (its first element's padding (green), gaps between its children
+    // (purple), a grid's tracks' edges (purple lines))
+    kui_el sel = 0u;
+    for (size_t i = 0; p->selected != 0u && i < p->built_n && sel == 0u; i++) if (p->built[i].node == p->selected) sel = p->built[i].el;
+    float pad[4], gaps[2];
+    kvg_bool row = kvg_true, grid = kvg_false;
+    if (sel != 0u && kui_box_model(p->ui, sel, pad, gaps, &row, &grid))
+    {
+        const layz_bounds b = kui_bounds(p->ui, sel);
+        const float x0 = vx + k * b.min.x, y0 = vy + k * b.min.y, x1 = vx + k * b.max.x, y1 = vy + k * b.max.y;
+        (void)kvg_set_fill_color((kvg_color){ .c = { 0.20f, 0.75f, 0.35f, 0.25f } });
+        if (pad[0] > 0.0f) (void)kvg_draw_rect(x0, y0, k * pad[0], y1 - y0);
+        if (pad[2] > 0.0f) (void)kvg_draw_rect(x1 - k * pad[2], y0, k * pad[2], y1 - y0);
+        if (pad[1] > 0.0f) (void)kvg_draw_rect(x0 + k * pad[0], y0, x1 - x0 - k * (pad[0] + pad[2]), k * pad[1]);
+        if (pad[3] > 0.0f) (void)kvg_draw_rect(x0 + k * pad[0], y1 - k * pad[3], x1 - x0 - k * (pad[0] + pad[2]), k * pad[3]);
+        (void)kvg_set_fill_color((kvg_color){ .c = { 0.55f, 0.35f, 0.95f, 0.30f } });
+        if (grid)
+        {
+            float sizes[64];
+            kvg_u32 cols = 0, rows = 0;
+            const kvg_u32 n = kui_grid_tracks(p->ui, sel, sizes, 64, &cols, &rows);
+            float at = b.min.x + pad[0];
+            for (kvg_u32 c = 0; c < cols && c < n; c++)
+            {
+                at += sizes[c];
+                (void)kvg_draw_rect(vx + k * at - 1.0f, y0 + k * pad[1], 2.0f, y1 - y0 - k * (pad[1] + pad[3]));
+                at += gaps[0];
+            }
+            at = b.min.y + pad[1];
+            for (kvg_u32 r = 0; r < rows && cols + r < n; r++)
+            {
+                at += sizes[cols + r];
+                (void)kvg_draw_rect(x0 + k * pad[0], vy + k * at - 1.0f, x1 - x0 - k * (pad[0] + pad[2]), 2.0f);
+                at += gaps[1];
+            }
+        }
+        else if (gaps[0] > 0.0f)
+        {
+            kui_el prev = 0u;
+            for (kui_el c = kui_first_child(p->ui, sel); c != 0u; c = kui_next_sibling(p->ui, c))
+            {
+                if (prev != 0u)
+                {
+                    const layz_bounds a = kui_bounds(p->ui, prev), d = kui_bounds(p->ui, c);
+                    if (row && d.min.x > a.max.x) (void)kvg_draw_rect(vx + k * a.max.x, vy + k * (a.min.y < d.min.y ? a.min.y : d.min.y), k * (d.min.x - a.max.x),
+                        k * ((a.max.y > d.max.y ? a.max.y : d.max.y) - (a.min.y < d.min.y ? a.min.y : d.min.y)));
+                    else if (!row && d.min.y > a.max.y) (void)kvg_draw_rect(vx + k * (a.min.x < d.min.x ? a.min.x : d.min.x), vy + k * a.max.y,
+                        k * ((a.max.x > d.max.x ? a.max.x : d.max.x) - (a.min.x < d.min.x ? a.min.x : d.min.x)), k * (d.min.y - a.max.y));
+                }
+                prev = c;
+            }
+        }
+    }
     if (p->drop[2] > 0.0f || p->drop[3] > 0.0f)
     {
         (void)kvg_set_fill_color((kvg_color){ .c = { 0.96f, 0.45f, 0.10f, 1.0f } });
@@ -3587,6 +3645,99 @@ static int kuijs__preview_box(const kuijs__preview * const p, const unsigned nod
     return 0;
 }
 
+// (the selection's first element)
+static kui_el kuijs__preview_selected(const kuijs__preview * const p)
+{
+    for (size_t i = 0; p->selected != 0u && i < p->built_n; i++) if (p->built[i].node == p->selected) return p->built[i].el;
+    return 0u;
+}
+
+// (what a drag began on, from where it was pressed: see handle)
+static void kuijs__preview_classify(kuijs__preview * const p, const float k)
+{
+    p->handle[0] = '\0';
+    const kui_el sel = kuijs__preview_selected(p);
+    float pad[4], gaps[2];
+    kvg_bool row = kvg_true, grid = kvg_false;
+    if (sel == 0u || !kui_box_model(p->ui, sel, pad, gaps, &row, &grid)) return;
+    const layz_bounds b = kui_bounds(p->ui, sel);
+    const float x = p->drag_x, y = p->drag_y, near = 6.0f / k;
+    if (x >= b.max.x - near && x <= b.max.x + near && y >= b.max.y - near && y <= b.max.y + near) { snprintf(p->handle, sizeof(p->handle), "size"); return; }
+    if (x < b.min.x || x > b.max.x || y < b.min.y || y > b.max.y) return;
+    if (grid)
+    {
+        float sizes[64];
+        kvg_u32 cols = 0, rows = 0;
+        const kvg_u32 n = kui_grid_tracks(p->ui, sel, sizes, 64, &cols, &rows);
+        float at = b.min.x + pad[0];
+        for (kvg_u32 c = 0; c < cols && c < n; c++)
+        {
+            at += sizes[c];
+            if (x >= at - near && x <= at + near) { snprintf(p->handle, sizeof(p->handle), "column:%u", c); return; }
+            at += gaps[0];
+        }
+        at = b.min.y + pad[1];
+        for (kvg_u32 r = 0; r < rows && cols + r < n; r++)
+        {
+            at += sizes[cols + r];
+            if (y >= at - near && y <= at + near) { snprintf(p->handle, sizeof(p->handle), "row:%u", r); return; }
+            at += gaps[1];
+        }
+    }
+    if (x < b.min.x + pad[0]) { snprintf(p->handle, sizeof(p->handle), "padding-left"); return; }
+    if (x > b.max.x - pad[2]) { snprintf(p->handle, sizeof(p->handle), "padding-right"); return; }
+    if (y < b.min.y + pad[1]) { snprintf(p->handle, sizeof(p->handle), "padding-top"); return; }
+    if (y > b.max.y - pad[3]) { snprintf(p->handle, sizeof(p->handle), "padding-bottom"); return; }
+    // (between two of its children, along its flow)
+    if (!grid && gaps[0] > 0.0f)
+    {
+        kui_el prev = 0u;
+        for (kui_el c = kui_first_child(p->ui, sel); c != 0u; c = kui_next_sibling(p->ui, c))
+        {
+            if (prev != 0u)
+            {
+                const layz_bounds a = kui_bounds(p->ui, prev), d = kui_bounds(p->ui, c);
+                if ((row && x >= a.max.x && x <= d.min.x) || (!row && y >= a.max.y && y <= d.min.y)) { snprintf(p->handle, sizeof(p->handle), "gap"); return; }
+            }
+            prev = c;
+        }
+    }
+}
+
+// N.previewBoxModel(id, node): its first element's box model ({ padding:
+// [left, top, right, bottom], gaps: [flow, lines], row, grid, columns:
+// [sizes], rows: [sizes] }; null: not built)
+static JSValue kuijs__n_preview_box_model(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kuijs * const js = kuijs__of(ctx);
+    int32_t id = -1;
+    JS_ToInt32(ctx, &id, KUIJS__ARG(0));
+    kuijs__preview * const p = kuijs__preview_of(js, id);
+    const unsigned node = kuijs__edit_u32(ctx, KUIJS__ARG(1));
+    kui_el el = 0u;
+    for (size_t i = 0; p != NULL && p->ui != NULL && i < p->built_n && el == 0u; i++) if (p->built[i].node == node) el = p->built[i].el;
+    float pad[4], gaps[2];
+    kvg_bool row = kvg_true, grid = kvg_false;
+    if (el == 0u || !kui_box_model(p->ui, el, pad, gaps, &row, &grid)) return JS_NULL;
+    JSValue o = JS_NewObject(ctx);
+    JSValue pa = JS_NewArray(ctx), ga = JS_NewArray(ctx), ca = JS_NewArray(ctx), ra = JS_NewArray(ctx);
+    for (int i = 0; i < 4; i++) JS_SetPropertyUint32(ctx, pa, (uint32_t)i, JS_NewFloat64(ctx, pad[i]));
+    for (int i = 0; i < 2; i++) JS_SetPropertyUint32(ctx, ga, (uint32_t)i, JS_NewFloat64(ctx, gaps[i]));
+    float sizes[64];
+    kvg_u32 cols = 0, rows = 0;
+    const kvg_u32 n = kui_grid_tracks(p->ui, el, sizes, 64, &cols, &rows);
+    for (kvg_u32 c = 0; c < cols && c < n; c++) JS_SetPropertyUint32(ctx, ca, c, JS_NewFloat64(ctx, sizes[c]));
+    for (kvg_u32 r = 0; r < rows && cols + r < n; r++) JS_SetPropertyUint32(ctx, ra, r, JS_NewFloat64(ctx, sizes[cols + r]));
+    JS_SetPropertyStr(ctx, o, "padding", pa);
+    JS_SetPropertyStr(ctx, o, "gaps", ga);
+    JS_SetPropertyStr(ctx, o, "row", JS_NewBool(ctx, row));
+    JS_SetPropertyStr(ctx, o, "grid", JS_NewBool(ctx, grid));
+    JS_SetPropertyStr(ctx, o, "columns", ca);
+    JS_SetPropertyStr(ctx, o, "rows", ra);
+    return o;
+}
+
 // N.previewDrag(id): its drag this update: null, or { phase: "start",
 // "move" or "end", x, y (its layout's space, now), fromX, fromY, node (the
 // node under where it began), handle (begun on the selection's resize
@@ -3610,12 +3761,11 @@ static JSValue kuijs__n_preview_drag(JSContext * ctx, JSValueConst self, int arg
         kui_view(p->ui, &vx, &vy, &k);
         p->dragging = 1;
         p->drag_x = p->last_x, p->drag_y = p->last_y;
-        layz_bounds b;
-        p->handle = p->selected != 0u && kuijs__preview_box(p, p->selected, &b) &&
-            p->drag_x >= b.max.x - 8.0f / k && p->drag_x <= b.max.x + 8.0f / k && p->drag_y >= b.max.y - 8.0f / k && p->drag_y <= b.max.y + 8.0f / k;
+        kuijs__preview_classify(p, k);
         phase = "start";
     }
-    else if (dragged) phase = "move";
+    // (going on while it's held: a pause isn't its end)
+    else if (p->dragging && (dragged || kui_active(js->ui, p->el))) phase = "move";
     else if (p->dragging)
     {
         p->dragging = 0;
@@ -3632,7 +3782,7 @@ static JSValue kuijs__n_preview_drag(JSContext * ctx, JSValueConst self, int arg
     JS_SetPropertyStr(ctx, o, "fromX", JS_NewFloat64(ctx, p->drag_x));
     JS_SetPropertyStr(ctx, o, "fromY", JS_NewFloat64(ctx, p->drag_y));
     JS_SetPropertyStr(ctx, o, "node", JS_NewUint32(ctx, kuijs__preview_node(p, kui_hit(p->ui, p->drag_x, p->drag_y))));
-    JS_SetPropertyStr(ctx, o, "handle", JS_NewBool(ctx, p->handle));
+    JS_SetPropertyStr(ctx, o, "handle", JS_NewString(ctx, p->handle));
     return o;
 }
 
@@ -3756,10 +3906,12 @@ static int kuijs__preview_host(void * const userdata, const char * const path, k
     return 1;
 }
 
-// N.preview(id, doc, component, selected, props, hosts): preview id's kui
-// built from the component (props: an object of its props; undefined: its
-// samples; hosts: { binding: { field: value } }, its host's) and laid out at
-// its element's size
+// N.preview(id, doc, component, selected, props, hosts, state): preview
+// id's kui built from the component (props: an object of its props;
+// undefined: its samples; hosts: { binding: { field: value } }, its host's;
+// state: "hover" or "active" forced on the selection's elements) and laid
+// out at its element's size, the pointer over its element its input (live
+// :hover and :active)
 static JSValue kuijs__n_preview(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
     (void)self;
@@ -3805,7 +3957,25 @@ static JSValue kuijs__n_preview(JSContext * ctx, JSValueConst self, int argc, JS
     kuilayout_value_free(doc, &samples);
     kuilayout_value_free(doc, &e.hosts);
     JS_FreeCString(ctx, name);
-    (void)kui_update(p->ui, NULL, 1.0f / 60.0f, p->w, p->h);
+    // (its selection's state forced)
+    const char * const state = argc > 6 && JS_IsString(argv[6]) ? JS_ToCString(ctx, argv[6]) : NULL;
+    const kvg_bool hover = state != NULL && strcmp(state, "hover") == 0, active = state != NULL && strcmp(state, "active") == 0;
+    if (state != NULL) JS_FreeCString(ctx, state);
+    for (size_t i = 0; i < p->built_n; i++)
+        kui_force_state(p->ui, p->built[i].el, p->built[i].node == p->selected && hover, p->built[i].node == p->selected && active);
+    // (the app's pointer over its element: its input, in its area's space)
+    layz_input in;
+    memset(&in, 0, sizeof(in));
+    in.mouse = (layz_point){ -1e6f, -1e6f };
+    layz_point pointer;
+    if (p->el != 0u && kui_hovered(js->ui, p->el) && kui_pointer(js->ui, &pointer))
+    {
+        float bx, by, bw, bh;
+        kui_paint_box(js->ui, p->el, &bx, &by, &bw, &bh);
+        in.mouse = (layz_point){ pointer.x - bx, pointer.y - by };
+        if (kui_active(js->ui, p->el)) in.buttons = layz_button_left;
+    }
+    (void)kui_update(p->ui, &in, 1.0f / 60.0f, p->w, p->h);
     const kvg_u64 hash = kui_draw_hash(p->ui) ^ (kvg_u64)p->selected * 0x9e3779b97f4a7c15ull;
     if (hash != p->hash && p->el != 0u) kui_repaint(js->ui, p->el);
     p->hash = hash;
@@ -3823,7 +3993,8 @@ static JSValue kuijs__n_preview_clicked(JSContext * ctx, JSValueConst self, int 
     int32_t id = -1;
     JS_ToInt32(ctx, &id, KUIJS__ARG(0));
     kuijs__preview * const p = kuijs__preview_of(js, id);
-    if (p == NULL || p->ui == NULL || p->el == 0u || kui_clicked(js->ui, p->el) <= 0) return JS_NewUint32(ctx, 0);
+    // (a drag's release isn't a click: it's the drag's)
+    if (p == NULL || p->ui == NULL || p->el == 0u || p->dragging || kui_clicked(js->ui, p->el) <= 0) return JS_NewUint32(ctx, 0);
     layz_point at;
     if (!kui_pointer(js->ui, &at)) return JS_NewUint32(ctx, 0);
     float x, y, w, h, vx, vy, k;
@@ -3907,10 +4078,11 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("editPartValue", 3, kuijs__n_edit_part_value),
     JS_CFUNC_DEF("editReadFile", 1, kuijs__n_edit_read_file),
     JS_CFUNC_DEF("editWriteFile", 2, kuijs__n_edit_write_file),
-    JS_CFUNC_DEF("preview", 6, kuijs__n_preview),
+    JS_CFUNC_DEF("preview", 7, kuijs__n_preview),
     JS_CFUNC_DEF("previewClicked", 1, kuijs__n_preview_clicked),
     JS_CFUNC_DEF("previewDrag", 1, kuijs__n_preview_drag),
     JS_CFUNC_DEF("previewBox", 2, kuijs__n_preview_box),
+    JS_CFUNC_DEF("previewBoxModel", 2, kuijs__n_preview_box_model),
     JS_CFUNC_DEF("previewDrop", 5, kuijs__n_preview_drop),
 };
 

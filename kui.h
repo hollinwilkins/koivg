@@ -677,6 +677,17 @@ KUI_EXPORT kvg_bool kui_focused(const kui * ui, kui_el el);
 // whether it was dragged in the last update, and how far (delta, if not
 // NULL)
 KUI_EXPORT kvg_bool kui_dragged(const kui * ui, kui_el el, layz_point * delta);
+// its :hover and :active styles forced on (as if hovered or pressed; an
+// editor's preview), with what input gives it
+KUI_EXPORT void kui_force_state(kui * ui, kui_el el, kvg_bool hover, kvg_bool active);
+// its box as laid out (after kui_update): its padding (left, top, right,
+// bottom), its gaps (between its children along its flow, and between its
+// lines: a grid's columns' and rows'), whether its flow's a row, whether
+// it's a grid
+KUI_EXPORT kvg_bool kui_box_model(const kui * ui, kui_el el, float padding[4], float gaps[2], kvg_bool * row, kvg_bool * grid);
+// a grid's tracks as laid out: their sizes (its columns', then its rows',
+// up to cap), how many of each; 0: not a grid
+KUI_EXPORT kvg_u32 kui_grid_tracks(const kui * ui, kui_el el, float * sizes, kvg_u32 cap, kvg_u32 * columns_n, kvg_u32 * rows_n);
 
 #endif // KUI_H
 
@@ -887,6 +898,8 @@ typedef struct kui__element
     kvg_u32 * classes;
     kvg_u32 classes_n, classes_cap;
     kvg_u32 state;
+    // (kui_force_state's: states styled as if input gave them)
+    kvg_u32 forced;
     struct kui__element * parent, * first, * last, * next, * prev;
     // its text, and scripz's of it (made again when it or its font changes)
     char * text;
@@ -2753,7 +2766,7 @@ static kvg_bool kui__compound_matches(const kui__compound * const c, const kui__
 {
     if (c->tag != 0u && c->tag != e->tag) return kvg_false;
     if (c->id != 0u && c->id != e->id) return kvg_false;
-    if ((c->states & e->state) != c->states) return kvg_false;
+    if ((c->states & (e->state | e->forced)) != c->states) return kvg_false;
     for (kvg_u32 i = 0; i < c->classes_n; i++) if (!kui__has_class_atom(e, c->classes[i])) return kvg_false;
     return kvg_true;
 }
@@ -5482,6 +5495,44 @@ KUI_EXPORT kui_el kui_hit(const kui * const ui, const float x, const float y)
 }
 
 KUI_EXPORT kvg_bool kui_hovered(const kui * const ui, const kui_el el) { return kui__state_is(ui, el, KUI__HOVER); }
+
+KUI_EXPORT void kui_force_state(kui * const ui, const kui_el el, const kvg_bool hover, const kvg_bool active)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL) return;
+    const kvg_u32 forced = (hover ? KUI__HOVER : 0u) | (active ? KUI__ACTIVE : 0u);
+    if (forced == e->forced) return;
+    e->forced = forced;
+    kui__dirty(e);
+}
+
+KUI_EXPORT kvg_bool kui_box_model(const kui * const ui, const kui_el el, float padding[4], float gaps[2], kvg_bool * const row,
+    kvg_bool * const grid)
+{
+    const kui__element * const e = kui__get(ui, el);
+    if (e == NULL) return kvg_false;
+    const layz_node * const n = &e->node;
+    if (padding != NULL) padding[0] = n->padding.left, padding[1] = n->padding.top, padding[2] = n->padding.right, padding[3] = n->padding.bottom;
+    if (gaps != NULL) gaps[0] = n->gap, gaps[1] = n->line_gap;
+    if (row != NULL) *row = n->direction == layz_direction_row;
+    if (grid != NULL) *grid = n->grid != NULL;
+    return kvg_true;
+}
+
+KUI_EXPORT kvg_u32 kui_grid_tracks(const kui * const ui, const kui_el el, float * const sizes, const kvg_u32 cap, kvg_u32 * const columns_n,
+    kvg_u32 * const rows_n)
+{
+    const kui__element * const e = kui__get(ui, el);
+    if (columns_n != NULL) *columns_n = 0u;
+    if (rows_n != NULL) *rows_n = 0u;
+    if (e == NULL || e->node.grid == NULL || e->node.grid->sizes == NULL) return 0u;
+    const layz_grid * const g = e->node.grid;
+    const kvg_u32 n = g->columns_used + g->rows_used;
+    for (kvg_u32 i = 0; i < n && i < cap; i++) sizes[i] = g->sizes[i].size;
+    if (columns_n != NULL) *columns_n = g->columns_used;
+    if (rows_n != NULL) *rows_n = g->rows_used;
+    return n;
+}
 KUI_EXPORT kvg_bool kui_active(const kui * const ui, const kui_el el) { return kui__state_is(ui, el, KUI__ACTIVE); }
 KUI_EXPORT kvg_bool kui_focused(const kui * const ui, const kui_el el) { return kui__state_is(ui, el, KUI__FOCUS); }
 
