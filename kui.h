@@ -6350,13 +6350,14 @@ static kvg_bool kui__fill_clip(const char * const text, const layz_bounds b, kvg
         return kvg_true;
     }
     // (radial: a pie from its centre, its directions in degrees, y down:
-    // 0 right, 90 down; clockwise increasing)
-    float cx = x + 0.5f * w, cy = y + 0.5f * h, start, range;
+    // 0 right, 90 down; clockwise increasing; its angles UGUI's, each
+    // quarter's square to its box: 45 its corner)
+    float cx = x + 0.5f * w, cy = y + 0.5f * h, start, range, sx = 0.5f * w, sy = 0.5f * h;
     if (kui__word_is(m, mn, "radial90"))
     {
         // (from a corner: its inward direction, the quarter about it)
         const kvg_bool top = KUI__ORIGIN("top-left") || KUI__ORIGIN("top-right"), right = KUI__ORIGIN("top-right") || KUI__ORIGIN("bottom-right");
-        cx = right ? x + w : x, cy = top ? y : y + h;
+        cx = right ? x + w : x, cy = top ? y : y + h, sx = w, sy = h;
         const float in = right ? (top ? 135.0f : 225.0f) : (top ? 45.0f : 315.0f);
         range = 90.0f, start = ccw ? in + 45.0f : in - 45.0f;
     }
@@ -6364,9 +6365,10 @@ static kvg_bool kui__fill_clip(const char * const text, const layz_bounds b, kvg
     {
         // (from an edge's middle: the half inward of it)
         float in = 270.0f;
+        sy = h;
         if (KUI__ORIGIN("top")) cy = y, in = 90.0f;
-        else if (KUI__ORIGIN("left")) cx = x, in = 0.0f;
-        else if (KUI__ORIGIN("right")) cx = x + w, in = 180.0f;
+        else if (KUI__ORIGIN("left")) cx = x, in = 0.0f, sx = w, sy = 0.5f * h;
+        else if (KUI__ORIGIN("right")) cx = x + w, in = 180.0f, sx = w, sy = 0.5f * h;
         else cy = y + h;
         range = 180.0f, start = ccw ? in + 90.0f : in - 90.0f;
     }
@@ -6378,14 +6380,16 @@ static kvg_bool kui__fill_clip(const char * const text, const layz_bounds b, kvg
     else return kvg_false;
     #undef KUI__ORIGIN
     // (its arc far outside the box: the chords between its points outside it too)
-    const float r = 2.0f * (w + h), sweep = (ccw ? -range : range) * amount;
+    const float r = 4.0f, sweep = (ccw ? -range : range) * amount;
     const int steps = 2 + (int)((sweep < 0.0f ? -sweep : sweep) / 10.0f);
     kvg_begin_clip();
     kvg_move_to(cx, cy);
     for (int i = 0; i <= steps; i++)
     {
         const float a = (start + sweep * (float)i / (float)steps) * 0.017453292f;
-        kvg_line_to(cx + r * KVG_COSF(a), cy + r * KVG_SINF(a));
+        // (its direction's tangent as UGUI's: at most 1 a quarter's side)
+        const float c = KVG_COSF(a), sn = KVG_SINF(a);
+        kvg_line_to(cx + r * sx * c, cy + r * sy * sn);
     }
     kvg_close();
     kvg_end_clip();
