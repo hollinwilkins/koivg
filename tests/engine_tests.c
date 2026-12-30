@@ -334,6 +334,52 @@ static void test_sprites(void)
     for (int i = 0; i < 2; i++) koim_texture_destroy(&natives[i]);
 }
 
+// a sprite set of a compressed texture (BC1: Unity's on a Mac), drawn from
+// it in place: 8 x 8, its blocks red above, green below
+static void test_compressed_sprites(void)
+{
+    errors = 0;
+    koi_set_context(engine);
+    if (koi_format_supported(KOI_FORMAT_BC1_RGBA_UNORM) != KOI_SUCCESS)
+    {
+        printf("engine_tests: no BC1 here, skipped\n");
+        return;
+    }
+    // (BC1: two 565 colours, both red or both green, every texel colour 0)
+    static const unsigned char blocks[4][8] = {
+        { 0x00, 0xf8, 0x00, 0xf8, 0, 0, 0, 0 }, { 0x00, 0xf8, 0x00, 0xf8, 0, 0, 0, 0 },
+        { 0xe0, 0x07, 0xe0, 0x07, 0, 0, 0, 0 }, { 0xe0, 0x07, 0xe0, 0x07, 0, 0, 0, 0 },
+    };
+    koim_texture native;
+    TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koim_texture_create(koim_texture_desc(.format = 130 /* MTLPixelFormatBC1_RGBA */, .width = 8, .height = 8,
+        .usage = 1 /* MTLTextureUsageShaderRead */), &native));
+    koi_texture * t = NULL;
+    TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koi_texture_from_koim(&native, &t));
+    TEST_ASSERT_EQUAL_INT(KOI_FORMAT_BC1_RGBA_UNORM, koi_texture_get_desc(t).format);
+    TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koi_texture_write(t, 0u, 0u, blocks, 0u));
+    koi_texture_destroy(t);
+    TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koi_device_synchronize());
+
+    kue_app * const app = kue_create("assets/ui/packed.jsx", 0);
+    static const char source[] =
+        "import { mount, addRules } from 'kui';\n"
+        "addRules('.top { width: 16px; height: 8px; background-image: sprite(art.packed, top); }"
+        " .bottom { width: 16px; height: 8px; background-image: sprite(art.packed, bottom); }');\n"
+        "mount(<box style={{ flexDirection: 'column', padding: 4 }}><box class='top' /><box class='bottom' /></box>);\n";
+    kue_set_file(app, "assets/ui/packed.jsx", source, sizeof(source) - 1u);
+    void * texture = native.texture;
+    kue_set_sprites(app, "art.packed", "top: 0 0 8 4; bottom: 0 4 8 4;", &texture, 1u, KUE_SPRITES_NEAREST);
+    draw(app, 0.0);
+    draw(app, 0.016);
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(10u, 6u));
+    TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(10u, 14u));
+    TEST_ASSERT_EQUAL_INT(0, errors);
+    kue_destroy(app);
+    kue_collect();
+    koi_set_context(engine);
+    koim_texture_destroy(&native);
+}
+
 static void test_errors(void)
 {
     errors = 0;
@@ -373,6 +419,7 @@ int main(void)
     RUN_TEST(test_layout_hosts);
     RUN_TEST(test_files);
     RUN_TEST(test_sprites);
+    RUN_TEST(test_compressed_sprites);
     RUN_TEST(test_errors);
     const int failed = UNITY_END();
     kue_shutdown();

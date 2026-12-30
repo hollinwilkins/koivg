@@ -522,6 +522,14 @@ static void scene_tiger(const float t)
     tiger_draw(&tiger_doc, 0.0f, 0.0f, HARNESS_SIZE, 0.0f, kvg_false);
 }
 
+// the tiger turning about its centre (0.5 rad a second), filling the
+// target: a frame's coverage never a last frame's (no cache keeps it)
+static void scene_tiger_spin(const float t)
+{
+    if (!tiger_load(&tiger_doc)) return;
+    tiger_draw(&tiger_doc, 0.0f, 0.0f, HARNESS_SIZE, t * 0.5f, kvg_false);
+}
+
 // the tiger recorded once as a scene (its viewBox from (0, 0) to (size, size)),
 // appended for each of the sixteen
 static kvg_scene * tiger_scene;
@@ -610,6 +618,7 @@ static void scene_paris_scene(const float t)
 
 const harness_scene harness_tiger_scenes[] = {
     { "tiger", "the Ghostscript tiger (--svg), filling the target", scene_tiger },
+    { "tiger-spin", "the tiger turning about its centre, filling the target", scene_tiger_spin },
     { "tigers", "sixteen tigers, turning", scene_tigers },
     { "tiger-layer", "the tiger in a layer (all of it coarse)", scene_tiger_layer },
     { "tiger-winds", "the tiger's fills as cached wind shapes", scene_tiger_winds },
