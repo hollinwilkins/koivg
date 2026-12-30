@@ -420,6 +420,44 @@ static void test_size(void)
     kue_collect();
 }
 
+// the keys an app takes (kue_takes_key: the rest its engine's, Cmd+Q):
+// the shortcuts it asks for; a text field focused, its typing and edits,
+// not the engine's menus
+static void test_keys(void)
+{
+    errors = 0;
+    kue_app * const app = kue_create("assets/ui/keys.jsx", 0);
+    static const char source[] =
+        "import { mount, pressed } from 'kui';\n"
+        "function App() {\n"
+        "  pressed('mod+z');\n"
+        "  return <box><input id='name' style={{ width: 40, height: 16 }} /></box>;\n"
+        "}\n"
+        "mount(<App />);\n";
+    kue_set_file(app, "assets/ui/keys.jsx", source, sizeof(source) - 1u);
+    double t = 0.0;
+    draw(app, t);
+    draw(app, t += 0.016);
+    // (Cmd: 8; Ctrl: 2)
+    TEST_ASSERT_EQUAL_INT(1, kue_takes_key(app, KUI_KEY_Z, 8u));
+    TEST_ASSERT_EQUAL_INT(1, kue_takes_key(app, KUI_KEY_Z, 2u));
+    TEST_ASSERT_EQUAL_INT(0, kue_takes_key(app, 'Q', 8u));
+    TEST_ASSERT_EQUAL_INT(0, kue_takes_key(app, 'P', 8u));
+    TEST_ASSERT_EQUAL_INT(0, kue_takes_key(app, 'B', 0u));
+    // the input clicked: its typing, its copy, still not Cmd+Q
+    kue_pointer(app, 10.0f, 8.0f, 1u);
+    kue_pointer(app, 10.0f, 8.0f, 0u);
+    draw(app, t += 0.016);
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_INT(1, kue_takes_key(app, 'B', 0u));
+    TEST_ASSERT_EQUAL_INT(1, kue_takes_key(app, KUI_KEY_C, 8u));
+    TEST_ASSERT_EQUAL_INT(1, kue_takes_key(app, KUI_KEY_LEFT, 8u));
+    TEST_ASSERT_EQUAL_INT(0, kue_takes_key(app, 'Q', 8u));
+    TEST_ASSERT_EQUAL_INT(0, errors);
+    kue_destroy(app);
+    kue_collect();
+}
+
 // a sprite set of a compressed texture (BC1: Unity's on a Mac), drawn from
 // it in place: 8 x 8, its blocks red above, green below
 static void test_compressed_sprites(void)
@@ -508,6 +546,7 @@ int main(void)
     RUN_TEST(test_compressed_sprites);
     RUN_TEST(test_fills);
     RUN_TEST(test_size);
+    RUN_TEST(test_keys);
     RUN_TEST(test_errors);
     const int failed = UNITY_END();
     kue_shutdown();

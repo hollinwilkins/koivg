@@ -135,6 +135,10 @@ KUE_EXPORT void kue_mods(kue_app * app, unsigned mods);
 // (or dragging in it: the engine's to leave it), its last error ("" none)
 KUE_EXPORT const char * kue_cursor(kue_app * app);
 KUE_EXPORT int kue_wants_pointer(kue_app * app);
+// whether the app takes a key (kue_key's key and mods) as its last frame
+// left it: a text field focused, something focused, a shortcut it asked
+// for (kui_keys_take's); 0: the engine's own (its menus: Cmd+Q)
+KUE_EXPORT int kue_takes_key(kue_app * app, unsigned key, unsigned mods);
 KUE_EXPORT size_t kue_error(kue_app * app, char * buffer, size_t capacity);
 // frames drawn
 KUE_EXPORT unsigned kue_frames(kue_app * app);
@@ -182,6 +186,8 @@ struct kue_app
     size_t data_n;
     float scale;
     unsigned width, height;
+    // its last frame's keys (kue_takes_key's)
+    kui_keys taken;
     double time;
     int destroyed;
     // hosts' values to push (locked), and what's for the engine (locked):
@@ -800,6 +806,15 @@ KUE_EXPORT const char * kue_cursor(kue_app * const app)
     return name;
 }
 
+KUE_EXPORT int kue_takes_key(kue_app * const app, const unsigned key, const unsigned mods)
+{
+    if (app == NULL) return 0;
+    pthread_mutex_lock(&app->lock);
+    const int takes = kui_keys_take(&app->taken, key, mods);
+    pthread_mutex_unlock(&app->lock);
+    return takes;
+}
+
 KUE_EXPORT int kue_wants_pointer(kue_app * const app)
 {
     if (app == NULL) return 0;
@@ -1160,6 +1175,8 @@ KUE_EXPORT int kue_draw(kue_app * const app, koi_texture * const texture)
     else if (app->captured == 0 && (in.buttons & ~app->held) != 0u) app->captured = over != 0u && over != kui_root(app->ui);
     app->held = in.buttons;
     const int wants = (over != 0u && over != kui_root(app->ui)) || app->captured;
+    kui_keys taken;
+    kui_get_keys(app->ui, &taken);
 
     kvg_set_viewport(0u, 0u, (kvg_u32)w, (kvg_u32)h);
     kvg_clear((kvg_color){ .c = { 0.0f, 0.0f, 0.0f, 0.0f } });
@@ -1183,6 +1200,7 @@ KUE_EXPORT int kue_draw(kue_app * const app, koi_texture * const texture)
     pthread_mutex_lock(&app->lock);
     snprintf(app->cursor, sizeof(app->cursor), "%s", cursor != NULL ? cursor : "default");
     app->wants = wants;
+    app->taken = taken;
     if (ok) app->frames++;
     pthread_mutex_unlock(&app->lock);
     return ok;

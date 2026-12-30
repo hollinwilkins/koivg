@@ -337,6 +337,21 @@ typedef enum kui_colors_enum
 // for its undo)
 KUI_EXPORT kvg_u32 kui_pressed(const kui * ui, kvg_u32 key, kvg_u32 mods);
 
+// which keys the last update's state takes (an engine's: the rest its own,
+// its menus' Cmd+Q, Cmd+P): a text field focused (its typing, moves and
+// edits), something focused (Tab, Enter, Space, arrows), text selected
+// (its copy), the shortcuts asked for (kui_pressed's, as the last frame
+// asked them). Its state copied (kui_get_keys), it's asked from any thread
+// (kui_keys_take)
+typedef struct kui_keys
+{
+    kvg_bool typing, focused, selected;
+    kvg_u32 asked_n;
+    layz_key asked[32];
+} kui_keys;
+KUI_EXPORT void kui_get_keys(const kui * ui, kui_keys * keys);
+KUI_EXPORT kvg_bool kui_keys_take(const kui_keys * keys, kvg_u32 key, kvg_u32 mods);
+
 // style properties (longhands; shorthands parse into them)
 typedef enum kui_prop_enum
 {
@@ -1164,6 +1179,10 @@ struct kui
     // input: kui_pressed's
     layz_key pressed[16];
     kvg_u32 pressed_n;
+    // the shortcuts kui_pressed was asked for since the last update, and
+    // through it (kui_get_keys')
+    layz_key asking[32], asked[32];
+    kvg_u32 asking_n, asked_n;
     // whether a size-class spec was ever set (the pass skipped until then)
     kvg_bool size_specs;
     // atoms: interned strings (index + 1), and their hash table
@@ -8612,6 +8631,10 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
     if (ui == NULL || ui->stack_n > 0u) return kui_error;
     ui->updates++;
     ui->pressed_n = 0u;
+    // (the last frame's asked shortcuts: kui_get_keys')
+    KVG_MEMCPY(ui->asked, ui->asking, sizeof(layz_key) * ui->asking_n);
+    ui->asked_n = ui->asking_n;
+    ui->asking_n = 0u;
     const float step = dt > 0.0f ? dt : 0.0f;
     const kvg_bool resized = width != ui->area[0] || height != ui->area[1];
     ui->area[0] = width;
@@ -8762,8 +8785,51 @@ KUI_EXPORT kvg_u32 kui_pressed(const kui * const ui, const kvg_u32 key, const kv
 {
     kvg_u32 n = 0;
     const kvg_u32 all = KUI_MOD_SHIFT | KUI_MOD_CONTROL | KUI_MOD_ALT | KUI_MOD_SUPER;
+    // (asked for: a key its app takes)
+    if (ui != NULL)
+    {
+        kui * const u = (kui *)ui;
+        kvg_bool known = kvg_false;
+        for (kvg_u32 k = 0; k < u->asking_n && !known; k++) known = u->asking[k].key == key && u->asking[k].mods == (mods & all);
+        if (!known && u->asking_n < 32u) u->asking[u->asking_n++] = (layz_key){ .key = key, .mods = mods & all };
+    }
     for (kvg_u32 k = 0; ui != NULL && k < ui->pressed_n; k++) n += ui->pressed[k].key == key && (ui->pressed[k].mods & all) == (mods & all);
     return n;
+}
+
+KUI_EXPORT void kui_get_keys(const kui * const ui, kui_keys * const keys)
+{
+    if (keys == NULL) return;
+    KVG_MEMSET(keys, 0, sizeof(*keys));
+    if (ui == NULL) return;
+    keys->typing = kui__input_focused(ui);
+    keys->focused = ui->input != NULL && layz_focused(ui->input) != 0u;
+    keys->selected = ui->sel_anchor_el != 0u;
+    keys->asked_n = ui->asked_n;
+    KVG_MEMCPY(keys->asked, ui->asked, sizeof(layz_key) * ui->asked_n);
+}
+
+KUI_EXPORT kvg_bool kui_keys_take(const kui_keys * const keys, const kvg_u32 key, const kvg_u32 mods)
+{
+    if (keys == NULL) return kvg_false;
+    const kvg_u32 all = KUI_MOD_SHIFT | KUI_MOD_CONTROL | KUI_MOD_ALT | KUI_MOD_SUPER;
+    const kvg_bool command = (mods & (KUI_MOD_CONTROL | KUI_MOD_SUPER)) != 0u;
+    const kvg_bool moves = key == KUI_KEY_LEFT || key == KUI_KEY_RIGHT || key == KUI_KEY_UP || key == KUI_KEY_DOWN || key == KUI_KEY_HOME ||
+        key == KUI_KEY_END || key == KUI_KEY_BACKSPACE || key == KUI_KEY_DELETE;
+    // (a text field's: its typing and moves; with Cmd or Ctrl its edits
+    // and moves by words and lines, not the rest: the engine's menus)
+    if (keys->typing)
+    {
+        if (!command) return kvg_true;
+        return moves || key == KUI_KEY_A || key == KUI_KEY_C || key == KUI_KEY_X || key == KUI_KEY_V || key == KUI_KEY_Z || key == KUI_KEY_Y;
+    }
+    if (keys->selected && command && (key == KUI_KEY_C || key == KUI_KEY_A)) return kvg_true;
+    // (focus moved, a focused element pressed)
+    if (!command && key == KUI_KEY_TAB) return kvg_true;
+    if (keys->focused && !command && (key == KUI_KEY_ENTER || key == KUI_KEY_SPACE || moves)) return kvg_true;
+    for (kvg_u32 k = 0; k < keys->asked_n; k++)
+        if (keys->asked[k].key == key && keys->asked[k].mods == (mods & all)) return kvg_true;
+    return kvg_false;
 }
 
 KUI_EXPORT kui_cursor kui_get_cursor(const kui * const ui)
