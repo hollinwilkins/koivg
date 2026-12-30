@@ -1,0 +1,176 @@
+// kui_engine.h: an app drawn into a Metal texture on a program's own device
+// and queue (an engine's), its input, data and errors
+
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "unity.h"
+#include "unity_internals.h"
+
+#define KOIVG_IMPLEMENTATION
+#define MEMS_IMPLEMENTATION
+#define HWDS_IMPLEMENTATION
+#define HWRP_IMPLEMENTATION
+#define WINDZ_IMPLEMENTATION
+#define SCRIPZ_IMPLEMENTATION
+#define KB_TEXT_SHAPE_IMPLEMENTATION
+#define HWOTF_IMPLEMENTATION
+#define HWOTF_WRITER
+#define LAYZ_IMPLEMENTATION
+#define ANIMZ_IMPLEMENTATION
+#define KUI_IMPLEMENTATION
+#define KUIJS_IMPLEMENTATION
+#define KUI_ENGINE_IMPLEMENTATION
+
+#include "koivg.h"
+#include "layz.h"
+#include "kui.h"
+#include "kuijs.h"
+#include "kui_engine.h"
+
+#define W 64u
+#define H 48u
+
+// the engine's: its context (its device and queue) and its texture
+static koi_context * engine;
+static koim_texture native;
+static koi_texture * target;
+
+static char * read_all(const char * const path, size_t * const len)
+{
+    FILE * const f = fopen(path, "rb");
+    if (f == NULL) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char * const bytes = (char *)malloc((size_t)n);
+    if (bytes != NULL && fread(bytes, 1, (size_t)n, f) != (size_t)n) n = 0;
+    fclose(f);
+    *len = (size_t)n;
+    return bytes;
+}
+
+static int errors;
+static void on_log(void * const user, const int level, const char * const message)
+{
+    (void)user;
+    if (level >= 2) errors++;
+    printf("log %d: %s\n", level, message);
+}
+
+void setUp(void) {}
+void tearDown(void) {}
+
+// the texture's pixel at (x, y) as 0xRRGGBBAA (it's BGRA), read on the
+// engine's context
+static unsigned pixel(const unsigned x, const unsigned y)
+{
+    static unsigned char rgba[W * H * 4u];
+    koi_set_context(engine);
+    TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koi_texture_read(target, 0u, 0u, rgba, 0u));
+    const unsigned char * const p = rgba + (y * W + x) * 4u;
+    return (unsigned)p[2] << 24 | (unsigned)p[1] << 16 | (unsigned)p[0] << 8 | p[3];
+}
+
+static int draw(kue_app * const app, const double t)
+{
+    kue_set_time(app, t);
+    return kue_draw_metal(app, native.texture);
+}
+
+static void test_draw(void)
+{
+    kue_app * const app = kue_create("tests/assets/engine/app.jsx", 0);
+    TEST_ASSERT_NOT_NULL(app);
+    TEST_ASSERT_EQUAL_INT(1, draw(app, 0.0));
+    TEST_ASSERT_EQUAL_UINT32(1u, kue_frames(app));
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(20u, 20u));
+    // (cleared transparent around it)
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(62u, 44u));
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(5u, 5u));
+
+    // hovered: the app's, its cursor
+    kue_pointer(app, 20.0f, 20.0f, 0u);
+    draw(app, 0.016);
+    TEST_ASSERT_EQUAL_INT(1, kue_wants_pointer(app));
+    TEST_ASSERT_EQUAL_STRING("pointer", kue_cursor(app));
+    // (pressed and released between frames: a click)
+    kue_pointer(app, 20.0f, 20.0f, 1u);
+    kue_pointer(app, 20.0f, 20.0f, 0u);
+    draw(app, 0.032);
+    // (released the next; the app told the one after, built again the next)
+    draw(app, 0.040);
+    draw(app, 0.044);
+    draw(app, 0.048);
+    TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(20u, 20u));
+    // (past the app's elements: the engine's)
+    kue_pointer(app, 62.0f, 44.0f, 0u);
+    draw(app, 0.064);
+    TEST_ASSERT_EQUAL_INT(0, kue_wants_pointer(app));
+
+    // its data
+    static const char json[] = "{\"color\": \"#0000ff\"}";
+    kue_set_data(app, json, sizeof(json) - 1u);
+    draw(app, 0.080);
+    TEST_ASSERT_EQUAL_HEX32(0x0000ffffu, pixel(20u, 20u));
+
+    // scaled: laid out at half the texture's pixels, drawn twice as large
+    // (the pointer off it: not hovered, at its own color; clicked, it has
+    // the focus: its ring at its edges)
+    kue_set_scale(app, 2.0f);
+    kue_pointer(app, 2.0f, 2.0f, 0u);
+    draw(app, 0.096);
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(15u, 15u));
+    TEST_ASSERT_EQUAL_HEX32(0x0000ffffu, pixel(32u, 32u));
+    TEST_ASSERT_EQUAL_HEX32(0x0000ffffu, pixel(60u, 40u));
+    TEST_ASSERT_EQUAL_INT(0, errors);
+    kue_destroy(app);
+    kue_collect();
+}
+
+static void test_errors(void)
+{
+    errors = 0;
+    kue_app * const app = kue_create("tests/assets/engine/missing.jsx", 0);
+    draw(app, 0.0);
+    char error[256];
+    TEST_ASSERT_TRUE(kue_error(app, error, sizeof(error)) > 0u);
+    TEST_ASSERT_NOT_NULL(strstr(error, "missing.jsx"));
+    TEST_ASSERT_TRUE(errors > 0);
+    kue_destroy(app);
+    kue_collect();
+}
+
+int main(void)
+{
+    if (koim_init(&engine) != KOI_SUCCESS)
+    {
+        printf("engine_tests: no Metal device, skipped\n");
+        return 0;
+    }
+    koi_set_context(engine);
+    if (koim_texture_create(koim_texture_desc(.format = 81 /* MTLPixelFormatBGRA8Unorm_sRGB */, .width = W, .height = H), &native) != KOI_SUCCESS ||
+        koi_texture_from_koim(&native, &target) != KOI_SUCCESS)
+    {
+        printf("engine_tests: no texture (%s)\n", koi_get_error_string());
+        return 1;
+    }
+    size_t ttf_n = 0u;
+    char * const ttf = read_all("tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf", &ttf_n);
+    kue_configure(256u, 256u, ttf, ttf_n, "Open Sans");
+    free(ttf);
+    kue_set_log(on_log, NULL);
+    kue_set_metal_device(koim_context_get_device(engine), koim_context_get_queue(engine));
+
+    UNITY_BEGIN();
+    RUN_TEST(test_draw);
+    RUN_TEST(test_errors);
+    const int failed = UNITY_END();
+    kue_shutdown();
+    koi_set_context(engine);
+    koi_texture_destroy(target);
+    koim_texture_destroy(&native);
+    koi_context_destroy(engine);
+    return failed;
+}

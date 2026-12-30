@@ -1,0 +1,731 @@
+// Copyright (C) 2026 Hollin Wilkins
+// SPDX-License-Identifier: Zlib
+
+#ifndef KUI_ENGINE_H
+#define KUI_ENGINE_H
+
+/*
+
+kui_engine.h v0.1.0 - kui JSX apps drawn into a game engine's textures
+by Hollin Wilkins
+
+WHAT DOES THIS LIBRARY DO?
+    Hosts kui JSX apps (kuijs.h) in a game engine with a thread of its own
+    for drawing (Unity's render thread, Godot's rendering server): koivg on
+    the engine's own GPU device and queue, each app drawn into a texture the
+    engine owns, which the engine shows (premultiplied alpha) where it
+    likes. The engine's main thread makes apps and gives them their input,
+    data, scale and time; the drawing thread opens them, runs them (kuijs,
+    then kui_update) and draws them, so an app's JS runs there too. Plain C
+    with handles, for an engine's bindings (C#'s P/Invoke).
+
+USING IT
+    // any thread, once: koivg's largest frame and its default font
+    kue_configure(4096, 4096, ttf, ttf_len, "Open Sans");
+    // the drawing thread, with the engine's device (before the first draw)
+    kue_set_metal_device(device, queue);
+
+    kue_app * app = kue_create("ui/hud.jsx");     // any thread
+    kue_pointer(app, x, y, buttons);              // any thread
+    kue_set_time(app, seconds);                   // any thread
+    kue_draw_metal(app, texture);                 // the drawing thread
+    kue_destroy(app);                             // any thread
+
+    A draw runs the app's frame and draws it into texture, its size the
+    app's in pixels (kue_set_scale's pixels a px), cleared transparent:
+    submitted to koi's queue (the engine's), ahead of anything the engine
+    commits after it. An app opens at its first draw; a destroyed one closes
+    at the next draw of any app (or kue_collect). Its errors go to
+    kue_set_log's function (on the thread that met them) and kue_error.
+
+    Coordinates are the texture's pixels from its top left; keys are kui's
+    codes (KUI_KEY_*: GLFW's), modifiers GLFW's bits (1 Shift, 2 Control,
+    4 Alt, 8 Super).
+
+COMPILING & LINKING
+    In one C file, after koivg's, layz's, kui's and kuijs's implementations
+    (built with KOI_METAL):
+        #define KUI_ENGINE_IMPLEMENTATION
+        #include "kui_engine.h"
+    pthreads (Windows' threads later, with D3D12).
+
+*/
+
+#include <stddef.h>
+
+#ifndef KUE_EXPORT
+#   define KUE_EXPORT
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct kue_app kue_app;
+
+// a message for the engine's log: level 0 info, 1 warning, 2 error
+typedef void (* kue_log_fn)(void * user, int level, const char * message);
+
+// koivg's settings, before its start (the first draw): its largest frame
+// (textures past it cut off) and its default font (ttf copied; family: its
+// name for CSS's font-family)
+KUE_EXPORT int kue_configure(unsigned max_width, unsigned max_height, const void * ttf, size_t ttf_len, const char * family);
+KUE_EXPORT void kue_set_log(kue_log_fn log, void * user);
+// koivg's device: the engine's (id<MTLDevice>, id<MTLCommandQueue>); on
+// the drawing thread, before the first draw
+KUE_EXPORT int kue_set_metal_device(void * device, void * queue);
+// koivg stopped (apps closed first), on the drawing thread: the engine's
+// device going away
+KUE_EXPORT void kue_shutdown(void);
+
+// an app by its .jsx file (its @font-face and imports relative to it);
+// watch: its files' changes load it again
+KUE_EXPORT kue_app * kue_create(const char * path, int watch);
+KUE_EXPORT void kue_destroy(kue_app * app);
+// its data: JSON (useData() in the app), taken at its next frame
+KUE_EXPORT void kue_set_data(kue_app * app, const char * json, size_t len);
+// pixels a px (1: the texture's pixels; 2: laid out at half its size)
+KUE_EXPORT void kue_set_scale(kue_app * app, float scale);
+// the engine's clock (seconds): frames' times from it
+KUE_EXPORT void kue_set_time(kue_app * app, double seconds);
+
+// input (any thread): the pointer (buttons: bit 0 left, 1 right, 2 middle;
+// a press and release between frames still a click), the wheel's delta (px),
+// a key's press (action 0), repeat (1) or release (2), text typed, the
+// modifiers held
+KUE_EXPORT void kue_pointer(kue_app * app, float x, float y, unsigned buttons);
+KUE_EXPORT void kue_wheel(kue_app * app, float dx, float dy);
+KUE_EXPORT void kue_key(kue_app * app, unsigned key, unsigned mods, int action);
+KUE_EXPORT void kue_text(kue_app * app, unsigned codepoint);
+KUE_EXPORT void kue_mods(kue_app * app, unsigned mods);
+
+// what the last frame says (any thread): kui's cursor's name ("default",
+// "pointer", "text", ...), whether the pointer's over the app's elements
+// (or dragging in it: the engine's to leave it), its last error ("" none)
+KUE_EXPORT const char * kue_cursor(kue_app * app);
+KUE_EXPORT int kue_wants_pointer(kue_app * app);
+KUE_EXPORT size_t kue_error(kue_app * app, char * buffer, size_t capacity);
+// frames drawn
+KUE_EXPORT unsigned kue_frames(kue_app * app);
+
+// the drawing thread: the app's frame into texture (koi's, or Metal's
+// id<MTLTexture>); 0 failed
+#ifdef KOI_H
+KUE_EXPORT int kue_draw(kue_app * app, koi_texture * texture);
+#endif
+KUE_EXPORT int kue_draw_metal(kue_app * app, void * texture);
+// destroyed apps closed
+KUE_EXPORT void kue_collect(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // KUI_ENGINE_H
+
+#ifdef KUI_ENGINE_IMPLEMENTATION
+#ifndef KUI_ENGINE_IMPLEMENTED
+#define KUI_ENGINE_IMPLEMENTED
+
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#define KUE__KEYS 64
+#define KUE__WATCH 64
+
+struct kue_app
+{
+    kue_app * next;
+    pthread_mutex_t lock;
+    // the engine's (locked)
+    float mouse_x, mouse_y;
+    unsigned buttons, pressed, mods;
+    float wheel_x, wheel_y;
+    layz_key keys[KUE__KEYS];
+    unsigned keys_n;
+    char * data;
+    size_t data_n;
+    float scale;
+    double time;
+    int destroyed;
+    // the last frame's (locked)
+    char cursor[32];
+    int wants;
+    char error[512];
+    unsigned frames;
+    // the drawing thread's
+    char * path;
+    char dir[1024];
+    int watch, opened, failed, captured;
+    unsigned held;
+    kui * ui;
+    kuijs * js;
+    double last;
+    long long seen[KUE__WATCH];
+};
+
+static struct
+{
+    pthread_mutex_t lock;
+    kue_app * apps;
+    unsigned max_w, max_h;
+    void * ttf;
+    size_t ttf_n;
+    char family[128];
+    kue_log_fn log;
+    void * log_user;
+    void * device, * queue;
+    koi_context * context;
+    kvg_api * api;
+    int started, failed;
+} kue__g = { .lock = PTHREAD_MUTEX_INITIALIZER, .max_w = 4096u, .max_h = 4096u };
+
+static void kue__say(kue_app * const app, const int level, const char * const format, ...)
+{
+    char message[512];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+    if (app != NULL && level >= 2)
+    {
+        pthread_mutex_lock(&app->lock);
+        snprintf(app->error, sizeof(app->error), "%s", message);
+        pthread_mutex_unlock(&app->lock);
+    }
+    if (kue__g.log != NULL) kue__g.log(kue__g.log_user, level, message);
+    else fprintf(stderr, "kui_engine: %s\n", message);
+}
+
+KUE_EXPORT int kue_configure(const unsigned max_width, const unsigned max_height, const void * const ttf, const size_t ttf_len, const char * const family)
+{
+    pthread_mutex_lock(&kue__g.lock);
+    const int ok = !kue__g.started;
+    if (ok)
+    {
+        if (max_width > 0u) kue__g.max_w = max_width;
+        if (max_height > 0u) kue__g.max_h = max_height;
+        free(kue__g.ttf);
+        kue__g.ttf = NULL, kue__g.ttf_n = 0u;
+        if (ttf != NULL && ttf_len > 0u && (kue__g.ttf = malloc(ttf_len)) != NULL)
+        {
+            memcpy(kue__g.ttf, ttf, ttf_len);
+            kue__g.ttf_n = ttf_len;
+        }
+        snprintf(kue__g.family, sizeof(kue__g.family), "%s", family != NULL ? family : "");
+    }
+    pthread_mutex_unlock(&kue__g.lock);
+    return ok;
+}
+
+KUE_EXPORT void kue_set_log(const kue_log_fn log, void * const user)
+{
+    kue__g.log = log, kue__g.log_user = user;
+}
+
+KUE_EXPORT int kue_set_metal_device(void * const device, void * const queue)
+{
+    if (kue__g.started) return kue__g.device == device;
+    kue__g.device = device, kue__g.queue = queue;
+    return device != NULL;
+}
+
+// koivg on the engine's device, current on this thread (its start the
+// first time)
+static int kue__begin(void)
+{
+    if (kue__g.failed) return 0;
+    if (kue__g.started)
+    {
+        koi_set_context(kue__g.context);
+        kvg_set_api(kue__g.api);
+        return 1;
+    }
+    pthread_mutex_lock(&kue__g.lock);
+    kue__g.started = 1;
+    pthread_mutex_unlock(&kue__g.lock);
+    kue__g.failed = 1;
+#ifdef KOI_METAL
+    if (kue__g.device == NULL || koim_context_create(kue__g.device, kue__g.queue, &kue__g.context) != KOI_SUCCESS)
+    {
+        kue__say(NULL, 2, "koi's Metal context failed (%s)", koi_get_error_string());
+        return 0;
+    }
+#else
+    kue__say(NULL, 2, "no engine device for this build (Metal only)");
+    return 0;
+#endif
+    koi_set_context(kue__g.context);
+    const kvg_options options = {
+        .max_dimensions = { .x = (kvg_u32)kue__g.max_w, .y = (kvg_u32)kue__g.max_h },
+        .backend = kvg_backend_koi,
+        .max_filter_layers = 8,
+        .fonts_options = { .capacity = (scripz_size)32 << 20 },
+    };
+    if (kvg_api_init_alloc(&kue__g.api, &options, &mems_system_allocator) != kvg_ok)
+    {
+        kue__say(NULL, 2, "koivg's start failed (%s)", koi_get_error_string());
+        return 0;
+    }
+    kvg_set_api(kue__g.api);
+    if (kue__g.ttf != NULL && kvg_add_font(kue__g.ttf, (kvg_size)kue__g.ttf_n) != kvg_ok) kue__say(NULL, 2, "the default font failed to load");
+    if (kue__g.family[0] != '\0') kvg_set_default_font_family(kue__g.family);
+    kue__g.failed = 0;
+    return 1;
+}
+
+static long long kue__modified(const char * const path)
+{
+    struct stat st;
+    if (path == NULL || stat(path, &st) != 0) return 0;
+#if defined(__APPLE__)
+    const long long ns = (long long)st.st_mtimespec.tv_sec * 1000000000ll + st.st_mtimespec.tv_nsec;
+#elif defined(__linux__)
+    const long long ns = (long long)st.st_mtim.tv_sec * 1000000000ll + st.st_mtim.tv_nsec;
+#else
+    const long long ns = (long long)st.st_mtime * 1000000000ll;
+#endif
+    return ns ^ (long long)st.st_size << 1;
+}
+
+static char * kue__read(const char * const path, size_t * const len)
+{
+    FILE * const f = fopen(path, "rb");
+    if (f == NULL) return NULL;
+    fseek(f, 0, SEEK_END);
+    const long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char * const bytes = n >= 0 ? (char *)malloc((size_t)n + 1u) : NULL;
+    if (bytes != NULL && fread(bytes, 1, (size_t)n, f) != (size_t)n)
+    {
+        free(bytes);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    if (bytes != NULL) bytes[n] = '\0';
+    if (len != NULL) *len = (size_t)n;
+    return bytes;
+}
+
+// kui's files (@font-face, @sprites): relative to the app's folder, else as given
+static void * kue__load_file(void * const user, const char * const path, kvg_size * const len)
+{
+    const kue_app * const app = (const kue_app *)user;
+    size_t n = 0;
+    char * bytes = NULL;
+    if (path[0] != '/' && app->dir[0] != '\0')
+    {
+        char full[2048];
+        snprintf(full, sizeof(full), "%s/%s", app->dir, path);
+        bytes = kue__read(full, &n);
+    }
+    if (bytes == NULL) bytes = kue__read(path, &n);
+    if (bytes != NULL) *len = (kvg_size)n;
+    return bytes;
+}
+
+static void kue__free_file(void * const user, void * const data)
+{
+    (void)user;
+    free(data);
+}
+
+KUE_EXPORT kue_app * kue_create(const char * const path, const int watch)
+{
+    if (path == NULL) return NULL;
+    kue_app * const app = (kue_app *)calloc(1, sizeof(kue_app));
+    if (app == NULL) return NULL;
+    const size_t n = strlen(path);
+    if ((app->path = (char *)malloc(n + 1u)) == NULL)
+    {
+        free(app);
+        return NULL;
+    }
+    memcpy(app->path, path, n + 1u);
+    const char * const slash = strrchr(path, '/');
+    snprintf(app->dir, sizeof(app->dir), "%.*s", slash != NULL ? (int)(slash - path) : 0, path);
+    pthread_mutex_init(&app->lock, NULL);
+    app->watch = watch;
+    app->scale = 1.0f;
+    app->time = -1.0;
+    app->last = -1.0;
+    snprintf(app->cursor, sizeof(app->cursor), "default");
+    pthread_mutex_lock(&kue__g.lock);
+    app->next = kue__g.apps;
+    kue__g.apps = app;
+    pthread_mutex_unlock(&kue__g.lock);
+    return app;
+}
+
+KUE_EXPORT void kue_destroy(kue_app * const app)
+{
+    if (app == NULL) return;
+    pthread_mutex_lock(&app->lock);
+    app->destroyed = 1;
+    pthread_mutex_unlock(&app->lock);
+}
+
+KUE_EXPORT void kue_set_data(kue_app * const app, const char * const json, const size_t len)
+{
+    if (app == NULL) return;
+    char * const copy = (char *)malloc(len + 1u);
+    if (copy == NULL) return;
+    memcpy(copy, json, len);
+    copy[len] = '\0';
+    pthread_mutex_lock(&app->lock);
+    free(app->data);
+    app->data = copy, app->data_n = len;
+    pthread_mutex_unlock(&app->lock);
+}
+
+KUE_EXPORT void kue_set_scale(kue_app * const app, const float scale)
+{
+    if (app == NULL || !(scale > 0.0f)) return;
+    pthread_mutex_lock(&app->lock);
+    app->scale = scale;
+    pthread_mutex_unlock(&app->lock);
+}
+
+KUE_EXPORT void kue_set_time(kue_app * const app, const double seconds)
+{
+    if (app == NULL) return;
+    pthread_mutex_lock(&app->lock);
+    app->time = seconds;
+    pthread_mutex_unlock(&app->lock);
+}
+
+KUE_EXPORT void kue_pointer(kue_app * const app, const float x, const float y, const unsigned buttons)
+{
+    if (app == NULL) return;
+    pthread_mutex_lock(&app->lock);
+    app->mouse_x = x, app->mouse_y = y;
+    app->pressed |= buttons & ~app->buttons;
+    app->buttons = buttons & 7u;
+    pthread_mutex_unlock(&app->lock);
+}
+
+KUE_EXPORT void kue_wheel(kue_app * const app, const float dx, const float dy)
+{
+    if (app == NULL) return;
+    pthread_mutex_lock(&app->lock);
+    app->wheel_x += dx, app->wheel_y += dy;
+    pthread_mutex_unlock(&app->lock);
+}
+
+static void kue__push(kue_app * const app, const layz_key key)
+{
+    pthread_mutex_lock(&app->lock);
+    if (app->keys_n < KUE__KEYS) app->keys[app->keys_n++] = key;
+    pthread_mutex_unlock(&app->lock);
+}
+
+KUE_EXPORT void kue_key(kue_app * const app, const unsigned key, const unsigned mods, const int action)
+{
+    if (app == NULL) return;
+    kue__push(app, (layz_key){
+        // (Tab moves the focus as layz's)
+        .key = key == KUI_KEY_TAB ? LAYZ_KEY_TAB : (layz_u32)key,
+        .mods = (layz_u32)mods & 15u,
+        .action = action == 1 ? layz_key_repeat : action == 2 ? layz_key_release : layz_key_press,
+    });
+}
+
+KUE_EXPORT void kue_text(kue_app * const app, const unsigned codepoint)
+{
+    if (app == NULL || codepoint == 0u) return;
+    kue__push(app, (layz_key){ .codepoint = codepoint });
+}
+
+KUE_EXPORT void kue_mods(kue_app * const app, const unsigned mods)
+{
+    if (app == NULL) return;
+    pthread_mutex_lock(&app->lock);
+    app->mods = mods & 15u;
+    pthread_mutex_unlock(&app->lock);
+}
+
+KUE_EXPORT const char * kue_cursor(kue_app * const app)
+{
+    // (names are kui's constants: the copy's only for the lock)
+    static __thread char name[32];
+    if (app == NULL) return "default";
+    pthread_mutex_lock(&app->lock);
+    memcpy(name, app->cursor, sizeof(name));
+    pthread_mutex_unlock(&app->lock);
+    return name;
+}
+
+KUE_EXPORT int kue_wants_pointer(kue_app * const app)
+{
+    if (app == NULL) return 0;
+    pthread_mutex_lock(&app->lock);
+    const int wants = app->wants;
+    pthread_mutex_unlock(&app->lock);
+    return wants;
+}
+
+KUE_EXPORT size_t kue_error(kue_app * const app, char * const buffer, const size_t capacity)
+{
+    if (app == NULL) return 0u;
+    pthread_mutex_lock(&app->lock);
+    const size_t n = strlen(app->error);
+    if (buffer != NULL && capacity > 0u) snprintf(buffer, capacity, "%s", app->error);
+    pthread_mutex_unlock(&app->lock);
+    return n;
+}
+
+KUE_EXPORT unsigned kue_frames(kue_app * const app)
+{
+    if (app == NULL) return 0u;
+    pthread_mutex_lock(&app->lock);
+    const unsigned frames = app->frames;
+    pthread_mutex_unlock(&app->lock);
+    return frames;
+}
+
+static void kue__close(kue_app * const app)
+{
+    if (app->js != NULL) kuijs_deinit(app->js);
+    if (app->ui != NULL) kui_deinit(app->ui);
+    app->js = NULL, app->ui = NULL;
+}
+
+static int kue__open(kue_app * const app)
+{
+    app->opened = 1;
+    const kui_options options = { .load_file = kue__load_file, .free_file = kue__free_file, .file_userdata = app };
+    if (kui_init(&app->ui, &options) != kui_ok || kuijs_init(&app->js, app->ui, NULL) != kuijs_ok)
+    {
+        kue__say(app, 2, "%s: kui failed to start", app->path);
+        kue__close(app);
+        return 0;
+    }
+    if (kuijs_load(app->js, app->path) != kuijs_ok) kue__say(app, 2, "%s: %s", app->path, kuijs_last_error(app->js));
+    for (unsigned i = 0; i < KUE__WATCH && kuijs_file(app->js, i) != NULL; i++) app->seen[i] = kue__modified(kuijs_file(app->js, i));
+    if (kui_load_fonts(app->ui) != kui_ok) kue__say(app, 1, "%s: an @font-face's font failed to load", app->path);
+    if (kui_load_sprites(app->ui) != kui_ok) kue__say(app, 1, "%s: an @sprites rule's sprites failed to load", app->path);
+    return 1;
+}
+
+static void kue__free(kue_app * const app)
+{
+    kue__close(app);
+    pthread_mutex_destroy(&app->lock);
+    free(app->data);
+    free(app->path);
+    free(app);
+}
+
+KUE_EXPORT void kue_collect(void)
+{
+    if (!kue__begin()) return;
+    pthread_mutex_lock(&kue__g.lock);
+    kue_app * dead = NULL;
+    for (kue_app ** at = &kue__g.apps; *at != NULL;)
+    {
+        kue_app * const app = *at;
+        pthread_mutex_lock(&app->lock);
+        const int destroyed = app->destroyed;
+        pthread_mutex_unlock(&app->lock);
+        if (!destroyed)
+        {
+            at = &app->next;
+            continue;
+        }
+        *at = app->next;
+        app->next = dead;
+        dead = app;
+    }
+    pthread_mutex_unlock(&kue__g.lock);
+    // (koivg's work with their sprites done before they go)
+    if (dead != NULL) koi_device_synchronize();
+    while (dead != NULL)
+    {
+        kue_app * const next = dead->next;
+        kue__free(dead);
+        dead = next;
+    }
+}
+
+KUE_EXPORT void kue_shutdown(void)
+{
+    if (kue__g.started && !kue__g.failed)
+    {
+        koi_set_context(kue__g.context);
+        kvg_set_api(kue__g.api);
+        koi_device_synchronize();
+    }
+    pthread_mutex_lock(&kue__g.lock);
+    kue_app * apps = kue__g.apps;
+    kue__g.apps = NULL;
+    pthread_mutex_unlock(&kue__g.lock);
+    // (apps not destroyed stay the engine's, closed: they open again on a
+    // new device)
+    kue_app * keep = NULL;
+    while (apps != NULL)
+    {
+        kue_app * const next = apps->next;
+        if (apps->destroyed) kue__free(apps);
+        else
+        {
+            kue__close(apps);
+            apps->opened = 0;
+            apps->next = keep, keep = apps;
+        }
+        apps = next;
+    }
+    if (kue__g.api != NULL) kvg_api_deinit_alloc(kue__g.api, &mems_system_allocator);
+    kvg_set_api(NULL);
+    if (kue__g.context != NULL) koi_context_destroy(kue__g.context);
+    koi_set_context(NULL);
+    pthread_mutex_lock(&kue__g.lock);
+    kue__g.apps = keep;
+    kue__g.api = NULL, kue__g.context = NULL;
+    kue__g.device = NULL, kue__g.queue = NULL;
+    kue__g.started = 0, kue__g.failed = 0;
+    pthread_mutex_unlock(&kue__g.lock);
+}
+
+#ifdef KOI_H
+KUE_EXPORT int kue_draw(kue_app * const app, koi_texture * const texture)
+{
+    if (app == NULL || texture == NULL) return 0;
+    kue_collect();
+    if (!kue__begin()) return 0;
+    if (!app->opened && !kue__open(app)) app->failed = 1;
+    if (app->failed) return 0;
+
+    // the input since the last frame
+    layz_key keys[KUE__KEYS];
+    layz_input in = { 0 };
+    char * data = NULL;
+    size_t data_n = 0u;
+    pthread_mutex_lock(&app->lock);
+    in.mouse = (layz_point){ app->mouse_x, app->mouse_y };
+    in.buttons = app->buttons | app->pressed;
+    app->pressed = 0u;
+    in.wheel = (layz_point){ app->wheel_x, app->wheel_y };
+    app->wheel_x = app->wheel_y = 0.0f;
+    memcpy(keys, app->keys, sizeof(layz_key) * app->keys_n);
+    in.keys = keys, in.keys_n = (layz_u32)app->keys_n;
+    app->keys_n = 0u;
+    in.mods = app->mods;
+    data = app->data, data_n = app->data_n;
+    app->data = NULL;
+    const float scale = app->scale;
+    const double now = app->time;
+    pthread_mutex_unlock(&app->lock);
+    // (in px: the texture's pixels over the scale)
+    in.mouse.x /= scale, in.mouse.y /= scale;
+    in.wheel.x /= scale, in.wheel.y /= scale;
+    const float dt = now < 0.0 || app->last < 0.0 || now < app->last ? 0.0f : (float)(now - app->last);
+    app->last = now;
+
+    if (data != NULL)
+    {
+        if (kuijs_set_data(app->js, data, data_n) != kuijs_ok) kue__say(app, 2, "%s's data: %s", app->path, kuijs_last_error(app->js));
+        free(data);
+    }
+    if (app->watch)
+    {
+        int changed = 0;
+        for (unsigned i = 0; i < KUE__WATCH && kuijs_file(app->js, i) != NULL; i++)
+        {
+            const long long m = kue__modified(kuijs_file(app->js, i));
+            if (m != app->seen[i] && app->seen[i] != 0) changed = 1;
+            app->seen[i] = m;
+        }
+        if (changed && kuijs_reload(app->js) != kuijs_ok) kue__say(app, 2, "%s", kuijs_last_error(app->js));
+        else if (changed) kue__say(app, 0, "%s: reloaded", app->path);
+    }
+
+    const koi_texture_desc d = koi_texture_get_desc(texture);
+    const unsigned w = d.width < kue__g.max_w ? d.width : kue__g.max_w;
+    const unsigned h = d.height < kue__g.max_h ? d.height : kue__g.max_h;
+    if (w == 0u || h == 0u) return 0;
+    const unsigned frames = app->frames;
+    if (kuijs_frame(app->js) != kuijs_ok && frames < 3u) kue__say(app, 2, "%s", kuijs_last_error(app->js));
+    kui_update(app->ui, &in, dt, (float)w / scale, (float)h / scale);
+    const char * const cursor = kui_cursor_name(kui_get_cursor(app->ui));
+    // (over an element, or a press begun over one still held)
+    const kui_el over = kui_hit(app->ui, in.mouse.x, in.mouse.y);
+    if (in.buttons == 0u) app->captured = 0;
+    else if (app->captured == 0 && (in.buttons & ~app->held) != 0u) app->captured = over != 0u && over != kui_root(app->ui);
+    app->held = in.buttons;
+    const int wants = (over != 0u && over != kui_root(app->ui)) || app->captured;
+
+    kvg_set_viewport(0u, 0u, (kvg_u32)w, (kvg_u32)h);
+    kvg_clear((kvg_color){ .c = { 0.0f, 0.0f, 0.0f, 0.0f } });
+    int ok = kvg_begin_frame() == kvg_ok;
+    if (ok)
+    {
+        kvg_push_scope();
+        kvg_scale(scale, scale);
+        kui_draw(app->ui);
+        kvg_pop_scope();
+        ok = kvg_end_frame() == kvg_ok;
+    }
+    // (an _SRGB texture encodes itself; else the sRGB curve, as an 8-bit
+    // UNORM's shown: a gamma pipeline's)
+    const int srgb = d.format == KOI_FORMAT_RGBA8_UNORM_SRGB || d.format == KOI_FORMAT_BGRA8_UNORM_SRGB;
+    const int wide = d.format == KOI_FORMAT_RGBA16_FLOAT || d.format == KOI_FORMAT_RGBA32_FLOAT;
+    const kvg_texture target = { .texture = texture };
+    if (ok) ok = kvg_encode(&target, srgb || wide ? kvg_encoding_linear : kvg_encoding_srgb) == kvg_ok;
+    if (!ok) kue__say(app, 2, "%s: frame %u failed (%s)", app->path, frames, koi_get_error_string());
+
+    pthread_mutex_lock(&app->lock);
+    snprintf(app->cursor, sizeof(app->cursor), "%s", cursor != NULL ? cursor : "default");
+    app->wants = wants;
+    if (ok) app->frames++;
+    pthread_mutex_unlock(&app->lock);
+    return ok;
+}
+#endif
+
+#ifdef KOI_METAL
+#include <objc/message.h>
+#include <objc/runtime.h>
+
+static unsigned long kue__objc_ulong(void * const object, const char * const selector)
+{
+    return ((unsigned long (*)(void *, SEL))objc_msgSend)(object, sel_registerName(selector));
+}
+
+KUE_EXPORT int kue_draw_metal(kue_app * const app, void * const texture)
+{
+    if (app == NULL || texture == NULL || !kue__begin()) return 0;
+    const koim_texture native = {
+        .texture = texture,
+        .format = kue__objc_ulong(texture, "pixelFormat"),
+        .width = (uint32_t)kue__objc_ulong(texture, "width"),
+        .height = (uint32_t)kue__objc_ulong(texture, "height"),
+        .layers = (uint32_t)kue__objc_ulong(texture, "arrayLength"),
+        .mip_levels = (uint32_t)kue__objc_ulong(texture, "mipmapLevelCount"),
+        .samples = (uint32_t)kue__objc_ulong(texture, "sampleCount"),
+    };
+    koi_texture * wrapped = NULL;
+    if (koi_texture_from_koim(&native, &wrapped) != KOI_SUCCESS)
+    {
+        kue__say(app, 2, "%s: the texture can't be drawn into (%s)", app->path, koi_get_error_string());
+        return 0;
+    }
+    const int ok = kue_draw(app, wrapped);
+    koi_texture_destroy(wrapped);
+    return ok;
+}
+#else
+KUE_EXPORT int kue_draw_metal(kue_app * const app, void * const texture)
+{
+    (void)texture;
+    kue__say(app, 2, "no Metal in this build");
+    return 0;
+}
+#endif
+
+#endif // KUI_ENGINE_IMPLEMENTED
+#endif // KUI_ENGINE_IMPLEMENTATION
