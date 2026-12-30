@@ -298,10 +298,11 @@ static void test_sprites(void)
         "import { mount, addRules } from 'kui';\n"
         "addRules('.top { width: 16px; height: 8px; background-image: sprite(art.ui, top); }"
         " .bottom { width: 16px; height: 8px; background-image: sprite(art.ui, bottom); }"
-        " .tinted { width: 16px; height: 8px; background-image: sprite(art.ui, top); tint: #000000; }');\n"
-        "mount(<box style={{ flexDirection: 'column', padding: 4 }}><box class='top' /><box class='bottom' /><box class='tinted' /></box>);\n";
+        " .tinted { width: 16px; height: 8px; background-image: sprite(art.ui, top); tint: #000000; }"
+        " .stretched { width: 16px; height: 16px; background-image: sprite(art.ui, all); background-size: 100% 100%; background-repeat: no-repeat; }');\n"
+        "mount(<box style={{ flexDirection: 'column', padding: 4 }}><box class='top' /><box class='bottom' /><box class='tinted' /><box class='stretched' /></box>);\n";
     kue_set_file(app, "assets/ui/art.jsx", source, sizeof(source) - 1u);
-    static const char body[] = "top: 0 0 8 4; bottom: 0 4 8 4;";
+    static const char body[] = "top: 0 0 8 4; bottom: 0 4 8 4; all: 0 0 8 8;";
     void * texture = natives[0].texture;
     kue_set_sprites(app, "art.ui", body, &texture, 1u, 0);
     double t = 0.0;
@@ -311,6 +312,9 @@ static void test_sprites(void)
     TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(10u, 14u));
     // tinted (-kui-tint: an engine's tinted image's): its red times black
     TEST_ASSERT_EQUAL_HEX32(0x000000ffu, pixel(10u, 22u));
+    // stretched (background-size: 100% 100%): its 8 x 8 over 16 x 16
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(10u, 30u));
+    TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(10u, 42u));
     // bottom up: flipped as drawn
     texture = natives[1].texture;
     kue_set_sprites(app, "art.ui", body, &texture, 1u, KUE_SPRITES_FLIP_Y);
@@ -355,6 +359,37 @@ static void test_sprites(void)
     kue_collect();
     koi_set_context(engine);
     for (int i = 0; i < 2; i++) koim_texture_destroy(&natives[i]);
+}
+
+// -kui-fill (UGUI's filled images): a box half filled from the left, a
+// quarter round from its top clockwise, half from the bottom; none
+static void test_fills(void)
+{
+    errors = 0;
+    kue_app * const app = kue_create("assets/ui/fills.jsx", 0);
+    static const char source[] =
+        "import { mount } from 'kui';\n"
+        "const box = (color, fill, h) => <box style={{ width: 32, height: h, background: color, fill }} />;\n"
+        "mount(<box style={{ flexDirection: 'column' }}>\n"
+        "  <box>{box('#ff0000', 'horizontal 0.5', 32)}{box('#0000ff', 'radial360 0.25 top', 32)}</box>\n"
+        "  <box>{box('#00ff00', 'vertical 0.5 bottom', 16)}{box('#ff0000', 'radial90 0 bottom-left', 16)}</box>\n"
+        "</box>);\n";
+    kue_set_file(app, "assets/ui/fills.jsx", source, sizeof(source) - 1u);
+    double t = 0.0;
+    draw(app, t);
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(8u, 16u));
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(24u, 16u));
+    TEST_ASSERT_EQUAL_HEX32(0x0000ffffu, pixel(56u, 8u));
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(40u, 8u));
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(56u, 24u));
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(40u, 24u));
+    TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(8u, 44u));
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(8u, 36u));
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(48u, 40u));
+    TEST_ASSERT_EQUAL_INT(0, errors);
+    kue_destroy(app);
+    kue_collect();
 }
 
 // a sprite set of a compressed texture (BC1: Unity's on a Mac), drawn from
@@ -443,6 +478,7 @@ int main(void)
     RUN_TEST(test_files);
     RUN_TEST(test_sprites);
     RUN_TEST(test_compressed_sprites);
+    RUN_TEST(test_fills);
     RUN_TEST(test_errors);
     const int failed = UNITY_END();
     kue_shutdown();

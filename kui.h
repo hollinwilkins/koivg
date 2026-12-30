@@ -168,7 +168,15 @@ STYLES
         passes through it to what's under it, a game's HUD box over the
         screen; auto; inherited), -kui-tint or tint (a colour its sprites are
         multiplied by: background-image's, border-image's, a <sprite>'s, a
-        <bar>'s; an engine's tinted image, UGUI's Image colour)
+        <bar>'s; an engine's tinted image, UGUI's Image colour),
+        background-size (auto, cover, contain, or a width and a height: px
+        or percents; 100% 100% a sprite stretched over its box),
+        -kui-fill or fill (<method> <amount> [<origin>] [counterclockwise]:
+        its background, border and sprites drawn only where filled, UGUI's
+        filled images: horizontal from left or right, vertical from bottom
+        or top, radial90 from a corner (bottom-left ...), radial180 from an
+        edge's middle, radial360 about its centre from an edge; amount 0
+        to 1)
         transition: <what> <duration> [<ease>], ...: what (background,
             color, border, border-color, border-width, border-radius,
             box-shadow, opacity, width, height, all) eases from what's
@@ -356,7 +364,7 @@ typedef enum kui_prop_enum
     kui_prop_background_image, kui_prop_background_repeat, kui_prop_border_image, kui_prop_pixel_root, kui_prop_scale_root,
     kui_prop_anchor_min, kui_prop_anchor_max, kui_prop_pivot, kui_prop_offset_min, kui_prop_offset_max,
     kui_prop_transform, kui_prop_transform_origin, kui_prop_perspective, kui_prop_perspective_origin, kui_prop_backface_visibility,
-    kui_prop_pointer_events, kui_prop_tint,
+    kui_prop_pointer_events, kui_prop_tint, kui_prop_background_size, kui_prop_fill,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -868,6 +876,10 @@ typedef struct kui__style
     // <sprite>'s, a <bar>'s) colour multiplied by it (tinted: set)
     kvg_color tint;
     kvg_bool tinted;
+    // background-size (its text: NULL auto) and -kui-fill (its text: NULL
+    // none), read as it's drawn
+    const char * background_size;
+    const char * fill;
     // -kui-pixel-root (the root's): its base size (0: none);
     // -kui-scale-root (the root's): its design size (0: none), match and
     // mode
@@ -1694,7 +1706,7 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
 // -kui- prefix or without it: name without it made the prefixed one's
 static const char * const kui__own_names[] = {
     "-kui-anchor-min", "-kui-anchor-max", "-kui-pivot", "-kui-offset-min", "-kui-offset-max", "-kui-pixel-root", "-kui-pixel-unit",
-    "-kui-scale-root", "-kui-tint",
+    "-kui-scale-root", "-kui-tint", "-kui-fill",
     "-kui-glyph-grid", "-kui-glyph-origin", "-kui-glyph-baseline", "-kui-glyph-columns", "-kui-glyph-codes", "-kui-glyph-spacing",
 };
 
@@ -1882,12 +1894,15 @@ static kvg_bool kui__parse_decl(kui * const ui, const char * name, kvg_size name
         if (vn > 0u) add[add_n++] = (kui_decl){ prop, KUI_STRING(kui__atom_string(ui, kui__atom_n(ui, v, vn, kvg_true))) };
     }
     else if (kui__word_is(name, name_n, "background-image") || kui__word_is(name, name_n, "border-image") ||
-        kui__word_is(name, name_n, "-kui-pixel-root") || kui__word_is(name, name_n, "-kui-scale-root"))
+        kui__word_is(name, name_n, "-kui-pixel-root") || kui__word_is(name, name_n, "-kui-scale-root") ||
+        kui__word_is(name, name_n, "background-size") || kui__word_is(name, name_n, "-kui-fill"))
     {
-        // (sprite(set, name) and its keywords, or a base or a design size:
-        // read as it's styled)
-        const kui_prop prop = name_n == 16u ? kui_prop_background_image : kui__word_is(name, name_n, "-kui-pixel-root") ? kui_prop_pixel_root :
-            kui__word_is(name, name_n, "-kui-scale-root") ? kui_prop_scale_root : kui_prop_border_image;
+        // (sprite(set, name) and its keywords, a base or a design size, a
+        // background's size, a fill: read as it's styled or drawn)
+        const kui_prop prop = kui__word_is(name, name_n, "background-image") ? kui_prop_background_image :
+            kui__word_is(name, name_n, "-kui-pixel-root") ? kui_prop_pixel_root : kui__word_is(name, name_n, "-kui-scale-root") ? kui_prop_scale_root :
+            kui__word_is(name, name_n, "background-size") ? kui_prop_background_size : kui__word_is(name, name_n, "-kui-fill") ? kui_prop_fill :
+            kui_prop_border_image;
         const char * v = value;
         kvg_size vn = value_n;
         while (vn > 0u && kui__space(*v)) v++, vn--;
@@ -4234,6 +4249,8 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
         up != NULL ? up->pixelated : (ui->options.base_width > 0.0f && ui->options.base_height > 0.0f) || s->pixel_root[0] > 0.0f;
     s->background_image = v[kui_prop_background_image].unit == kui_unit_string ? v[kui_prop_background_image].string : NULL;
     s->border_image = v[kui_prop_border_image].unit == kui_unit_string ? v[kui_prop_border_image].string : NULL;
+    s->background_size = v[kui_prop_background_size].unit == kui_unit_string ? v[kui_prop_background_size].string : NULL;
+    s->fill = v[kui_prop_fill].unit == kui_unit_string ? v[kui_prop_fill].string : NULL;
     s->tinted = v[kui_prop_tint].unit == kui_unit_color;
     s->tint = s->tinted ? v[kui_prop_tint].color : (kvg_color){ .c = { 1.0f, 1.0f, 1.0f, 1.0f } };
     s->background_repeat = !(v[kui_prop_background_repeat].unit == kui_unit_keyword && v[kui_prop_background_repeat].keyword == kui_keyword_no_repeat);
@@ -6242,6 +6259,139 @@ static void kui__draw_slices(const struct kui__sprites * const s, const kvg_u32 
     kui__draw_pieces(s, pieces, n, pixelated, o, tint);
 }
 
+// background-size: auto (the sprite's), cover, contain, or a width and a
+// height (px or a percent of the box; one: the height by the sprite's
+// aspect)
+static void kui__background_size(const char * const text, const float w, const float h, const float sw, const float sh,
+    float * const tw, float * const th)
+{
+    *tw = sw, *th = sh;
+    if (text == NULL || !(sw > 0.0f) || !(sh > 0.0f)) return;
+    const char * p = text;
+    const char * const end = text + KVG_STRLEN(text);
+    while (p < end && kui__space(*p)) p++;
+    if (kui__strncmp(p, "cover", 5) == 0 || kui__strncmp(p, "contain", 7) == 0)
+    {
+        const float kx = w / sw, ky = h / sh;
+        const float k = p[2] == 'v' ? (kx > ky ? kx : ky) : (kx < ky ? kx : ky);
+        *tw = sw * k, *th = sh * k;
+        return;
+    }
+    float v[2] = { -1.0f, -1.0f };
+    for (int i = 0; i < 2 && p < end; i++)
+    {
+        while (p < end && kui__space(*p)) p++;
+        if (kui__strncmp(p, "auto", 4) == 0) { p += 4; continue; }
+        const char * after = NULL;
+        const float x = kui__number(p, end, &after);
+        if (after == NULL) break;
+        p = after;
+        if (p < end && *p == '%') v[i] = x * 0.01f * (i == 0 ? w : h), p++;
+        else
+        {
+            v[i] = x;
+            if (p + 1 < end && p[0] == 'p' && p[1] == 'x') p += 2;
+        }
+    }
+    if (v[0] >= 0.0f && v[1] >= 0.0f) *tw = v[0], *th = v[1];
+    else if (v[0] >= 0.0f) *tw = v[0], *th = v[0] * sh / sw;
+    else if (v[1] >= 0.0f) *th = v[1], *tw = v[1] * sw / sh;
+}
+
+// -kui-fill: <method> <amount> [<origin>] [counterclockwise], UGUI's filled
+// image: its drawing clipped to the part filled (horizontal: from the left
+// or right; vertical: from the bottom or top; radial90 from a corner,
+// radial180 from an edge's middle, radial360 from its centre, starting
+// toward its origin, clockwise or not). 0: nothing drawn (false); 1 or
+// none: no clip (false, *clip false); else a clip pushed (true)
+static kvg_bool kui__fill_clip(const char * const text, const layz_bounds b, kvg_bool * const draw)
+{
+    *draw = kvg_true;
+    if (text == NULL) return kvg_false;
+    const char * p = text;
+    const char * const end = text + KVG_STRLEN(text);
+    const char * words[4];
+    kvg_size lens[4];
+    int n = 0;
+    while (p < end && n < 4)
+    {
+        while (p < end && kui__space(*p)) p++;
+        if (p >= end) break;
+        words[n] = p;
+        while (p < end && !kui__space(*p)) p++;
+        lens[n] = (kvg_size)(p - words[n]);
+        n++;
+    }
+    if (n < 2) return kvg_false;
+    const char * after = NULL;
+    float amount = kui__number(words[1], words[1] + lens[1], &after);
+    if (after == NULL || amount >= 1.0f) return kvg_false;
+    if (!(amount > 0.0f)) { *draw = kvg_false; return kvg_false; }
+    kvg_bool ccw = kvg_false;
+    const char * origin = NULL;
+    kvg_size origin_n = 0;
+    for (int i = 2; i < n; i++)
+    {
+        if (kui__word_is(words[i], lens[i], "counterclockwise") || kui__word_is(words[i], lens[i], "ccw")) ccw = kvg_true;
+        else origin = words[i], origin_n = lens[i];
+    }
+    #define KUI__ORIGIN(w) (origin != NULL && kui__word_is(origin, origin_n, w))
+    const float x = b.min.x, y = b.min.y, w = b.max.x - b.min.x, h = b.max.y - b.min.y;
+    const char * const m = words[0];
+    const kvg_size mn = lens[0];
+    if (kui__word_is(m, mn, "horizontal"))
+    {
+        kvg_clip_rect(KUI__ORIGIN("right") ? x + w * (1.0f - amount) : x, y, w * amount, h);
+        return kvg_true;
+    }
+    if (kui__word_is(m, mn, "vertical"))
+    {
+        kvg_clip_rect(x, KUI__ORIGIN("top") ? y : y + h * (1.0f - amount), w, h * amount);
+        return kvg_true;
+    }
+    // (radial: a pie from its centre, its directions in degrees, y down:
+    // 0 right, 90 down; clockwise increasing)
+    float cx = x + 0.5f * w, cy = y + 0.5f * h, start, range;
+    if (kui__word_is(m, mn, "radial90"))
+    {
+        // (from a corner: its inward direction, the quarter about it)
+        const kvg_bool top = KUI__ORIGIN("top-left") || KUI__ORIGIN("top-right"), right = KUI__ORIGIN("top-right") || KUI__ORIGIN("bottom-right");
+        cx = right ? x + w : x, cy = top ? y : y + h;
+        const float in = right ? (top ? 135.0f : 225.0f) : (top ? 45.0f : 315.0f);
+        range = 90.0f, start = ccw ? in + 45.0f : in - 45.0f;
+    }
+    else if (kui__word_is(m, mn, "radial180"))
+    {
+        // (from an edge's middle: the half inward of it)
+        float in = 270.0f;
+        if (KUI__ORIGIN("top")) cy = y, in = 90.0f;
+        else if (KUI__ORIGIN("left")) cx = x, in = 0.0f;
+        else if (KUI__ORIGIN("right")) cx = x + w, in = 180.0f;
+        else cy = y + h;
+        range = 180.0f, start = ccw ? in + 90.0f : in - 90.0f;
+    }
+    else if (kui__word_is(m, mn, "radial360"))
+    {
+        range = 360.0f;
+        start = KUI__ORIGIN("right") ? 0.0f : KUI__ORIGIN("top") ? 270.0f : KUI__ORIGIN("left") ? 180.0f : 90.0f;
+    }
+    else return kvg_false;
+    #undef KUI__ORIGIN
+    // (its arc far outside the box: the chords between its points outside it too)
+    const float r = 2.0f * (w + h), sweep = (ccw ? -range : range) * amount;
+    const int steps = 2 + (int)((sweep < 0.0f ? -sweep : sweep) / 10.0f);
+    kvg_begin_clip();
+    kvg_move_to(cx, cy);
+    for (int i = 0; i <= steps; i++)
+    {
+        const float a = (start + sweep * (float)i / (float)steps) * 0.017453292f;
+        kvg_line_to(cx + r * KVG_COSF(a), cy + r * KVG_SINF(a));
+    }
+    kvg_close();
+    kvg_end_clip();
+    return kvg_true;
+}
+
 // its background-image (a sprite: tiled from its top left, or once) and
 // border-image (a sprite's nine-slice: its fill keyword's, tile, stretch or
 // round)
@@ -6262,16 +6412,21 @@ static void kui__draw_sprite_style(kui * const ui, const kui__element * const e,
             spritez_piece pieces[512];
             spritez_size n = 0;
             const float sw = (float)sp->rect.w, sh = (float)sp->rect.h;
-            for (float y = 0.0f; y < h && n < 512u; y += sh)
-            {
-                for (float x = 0.0f; x < w && n < 512u; x += sw)
+            // (each tile's size: background-size's, else the sprite's)
+            float tw = sw, th = sh;
+            kui__background_size(s->background_size, w, h, sw, sh, &tw, &th);
+            if (tw > 0.0f && th > 0.0f)
+                for (float y = 0.0f; y < h && n < 512u; y += th)
                 {
-                    const float pw = w - x < sw ? w - x : sw, ph = h - y < sh ? h - y : sh;
-                    pieces[n++] = (spritez_piece){ sp->image, sp->rect.x, sp->rect.y, pw, ph, b.min.x + x, b.min.y + y, pw, ph };
+                    for (float x = 0.0f; x < w && n < 512u; x += tw)
+                    {
+                        // (a tile cut at the box's edge: as much of the sprite)
+                        const float pw = w - x < tw ? w - x : tw, ph = h - y < th ? h - y : th;
+                        pieces[n++] = (spritez_piece){ sp->image, sp->rect.x, sp->rect.y, pw * sw / tw, ph * sh / th, b.min.x + x, b.min.y + y, pw, ph };
+                        if (!s->background_repeat) break;
+                    }
                     if (!s->background_repeat) break;
                 }
-                if (!s->background_repeat) break;
-            }
             kui__draw_pieces(set, pieces, n, s->pixelated, o, tint);
         }
     }
@@ -8964,8 +9119,11 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
         if (o < 1.0f) kvg_set_layer_opacity(o);
         kvg_pop_clip();
     }
-    kui__fill_rounded(b, s->radii, kui__faded(s->background, o));
-    if (s->border_width > 0.0f && s->border_color.c[3] > 0.0f)
+    // (-kui-fill: its drawing clipped to the part filled)
+    kvg_bool drawn = kvg_true;
+    const kvg_bool fill_clip = kui__fill_clip(s->fill, b, &drawn);
+    if (drawn) kui__fill_rounded(b, s->radii, kui__faded(s->background, o));
+    if (drawn && s->border_width > 0.0f && s->border_color.c[3] > 0.0f)
     {
         // a ring: its edge to the border's inside
         const float w = s->border_width;
@@ -8980,8 +9138,9 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
         kvg_set_fill_color(kui__faded(s->border_color, o));
         kvg_draw_blur(&ring);
     }
-    if (s->background_image != NULL || s->border_image != NULL) kui__draw_sprite_style(ui, e, b, o);
-    if (n->vtable == &kui__sprite_kind) kui__draw_sprite(ui, e, o);
+    if (drawn && (s->background_image != NULL || s->border_image != NULL)) kui__draw_sprite_style(ui, e, b, o);
+    if (drawn && n->vtable == &kui__sprite_kind) kui__draw_sprite(ui, e, o);
+    if (fill_clip) kvg_pop_clip();
     struct kui__painter own;
     const struct kui__painter * const painter = kui__painter_of(ui, e, &own);
     if (painter != NULL)
@@ -9105,6 +9264,8 @@ KUI_EXPORT kvg_u64 kui_draw_hash(const kui * const ui)
         KUI__MIX(h, s->background_image);
         KUI__MIX(h, s->border_image);
         KUI__MIX(h, s->tinted);
+        KUI__MIX(h, s->background_size);
+        KUI__MIX(h, s->fill);
         KUI__MIX(h, s->tint);
         if (n->vtable == &kui__sprite_kind)
         {
