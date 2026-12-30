@@ -11,10 +11,11 @@
 // file (and its host.json) as it's edited (no Save), watch opens it again
 // when its text changes underneath (VS Code's custom editor: the document's
 // text its); hosts: its hosts' fields and samples given by the host (an
-// engine's types: Unity's C#), host.json neither read nor written;
+// engine's types: Unity's C#; given again, taken: a running game's values),
+// host.json neither read nor written;
 // shortcuts: its own undo and redo keys even when autosaving (a host whose
 // undo isn't the document's).
-import { mount, useState, useRef, useData, addRules, pressed } from "kui";
+import { mount, useState, useRef, useEffect, useData, addRules, pressed } from "kui";
 import * as N from "kui:native";
 import { Inspector, Interface, Data, attempt, styleWith } from "./panels.jsx";
 
@@ -190,6 +191,12 @@ function Editor() {
     const text = N.editReadFile(hostFile);
     try { return text ? JSON.parse(text) : {}; } catch (e) { return {}; }
   });
+  // (given by the host again: its new fields and samples, a running game's
+  // values say; the panel's edits to them kept only till then)
+  const givenHosts = hosted.hosts ? JSON.stringify(hosted.hosts) : null;
+  useEffect(() => {
+    if (givenHosts !== null) setHosts(JSON.parse(givenHosts));
+  }, [givenHosts]);
   // (given by the host: its types' as they are now, not this file's)
   const writeHosts = () => {
     if (!hosted.hosts && Object.keys(hosts).length > 0) N.editWriteFile(hostFile, JSON.stringify(hosts, null, 2) + "\n");
