@@ -32,9 +32,11 @@ if (KOIVG_ENGINE_D3D11 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   )
 
   target_compile_definitions(engine_tests_d3d11 PRIVATE ENGINE_TESTS_D3D11)
-  # (koicc: Direct3D 11 among Koi's backends, its device code for it)
-  target_compile_options(engine_tests_d3d11 PRIVATE "--koi-backends=vulkan,cpu,d3d11")
-  target_link_options(engine_tests_d3d11 PRIVATE "--koi-backends=vulkan,cpu,d3d11")
+  # (koicc: Direct3D 11 among Koi's backends, its device code for it;
+  # lenient, d3d11?: kernels it can't run (the segmented sort's subgroup
+  # ones: SM 5.0 has none) left off it, koivg choosing by its limits)
+  target_compile_options(engine_tests_d3d11 PRIVATE "--koi-backends=vulkan,cpu,d3d11?")
+  target_link_options(engine_tests_d3d11 PRIVATE "--koi-backends=vulkan,cpu,d3d11?")
   target_include_directories(engine_tests_d3d11 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../integrations/engine")
   target_link_libraries(engine_tests_d3d11 PRIVATE unity koivg_headers kuijs_deps)
 endif()
