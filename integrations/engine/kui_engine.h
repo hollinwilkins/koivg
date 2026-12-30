@@ -23,12 +23,13 @@ USING IT
     // any thread, once: koivg's largest frame and its default font
     kue_configure(4096, 4096, ttf, ttf_len, "Open Sans");
     // the drawing thread, with the engine's device (before the first draw)
-    kue_set_metal_device(device, queue);
+    kue_set_metal_device(device, queue);      // or kue_set_d3d11_device
 
     kue_app * app = kue_create("ui/hud.jsx");     // any thread
     kue_pointer(app, x, y, buttons);              // any thread
     kue_set_time(app, seconds);                   // any thread
-    kue_draw_metal(app, texture);                 // the drawing thread
+    kue_draw_metal(app, texture);                 // the drawing thread (or
+                                                  // kue_draw_d3d11)
     kue_destroy(app);                             // any thread
 
     A draw runs the app's frame and draws it into texture, its size the
@@ -44,7 +45,8 @@ USING IT
 
 COMPILING & LINKING
     In one C file, after koivg's, layz's, kui's and kuijs's implementations
-    (built with KOI_METAL):
+    (built with KOI_METAL, or KOI_D3D11: koicc's --koi-backends naming
+    d3d11; on Linux, through DXVK):
         #define KUI_ENGINE_IMPLEMENTATION
         #include "kui_engine.h"
     pthreads (Windows' threads later, with D3D12).
@@ -74,6 +76,10 @@ KUE_EXPORT void kue_set_log(kue_log_fn log, void * user);
 // koivg's device: the engine's (id<MTLDevice>, id<MTLCommandQueue>); on
 // the drawing thread, before the first draw
 KUE_EXPORT int kue_set_metal_device(void * device, void * queue);
+// or the engine's Direct3D 11 device (ID3D11Device, its immediate
+// ID3D11DeviceContext: Unity's IUnityGraphicsD3D11's): koi records on that
+// context in order, never flushing or presenting
+KUE_EXPORT int kue_set_d3d11_device(void * device, void * context);
 // koivg stopped (apps closed first), on the drawing thread: the engine's
 // device going away
 KUE_EXPORT void kue_shutdown(void);
@@ -155,6 +161,9 @@ KUE_EXPORT unsigned kue_frames(kue_app * app);
 KUE_EXPORT int kue_draw(kue_app * app, koi_texture * texture);
 #endif
 KUE_EXPORT int kue_draw_metal(kue_app * app, void * texture);
+// into a Direct3D 11 texture (ID3D11Texture2D: Unity's GetNativeTexturePtr),
+// a render target; a typeless one viewed as sRGB (srgb) or UNORM
+KUE_EXPORT int kue_draw_d3d11(kue_app * app, void * texture, int srgb);
 // destroyed apps closed
 KUE_EXPORT void kue_collect(void);
 
@@ -244,7 +253,10 @@ static struct
     char family[128];
     kue_log_fn log;
     void * log_user;
+    // the engine's device: Metal's (device, queue) or Direct3D 11's
+    // (device, its context): kind 1 or 2
     void * device, * queue;
+    int kind;
     koi_context * context;
     kvg_api * api;
     int started, failed;
@@ -296,7 +308,14 @@ KUE_EXPORT void kue_set_log(const kue_log_fn log, void * const user)
 KUE_EXPORT int kue_set_metal_device(void * const device, void * const queue)
 {
     if (kue__g.started) return kue__g.device == device;
-    kue__g.device = device, kue__g.queue = queue;
+    kue__g.device = device, kue__g.queue = queue, kue__g.kind = 1;
+    return device != NULL;
+}
+
+KUE_EXPORT int kue_set_d3d11_device(void * const device, void * const context)
+{
+    if (kue__g.started) return kue__g.device == device;
+    kue__g.device = device, kue__g.queue = context, kue__g.kind = 2;
     return device != NULL;
 }
 
@@ -315,16 +334,19 @@ static int kue__begin(void)
     kue__g.started = 1;
     pthread_mutex_unlock(&kue__g.lock);
     kue__g.failed = 1;
+    koi_result made = KOI_ERROR_UNSUPPORTED;
 #ifdef KOI_METAL
-    if (kue__g.device == NULL || koim_context_create(kue__g.device, kue__g.queue, &kue__g.context) != KOI_SUCCESS)
+    if (kue__g.kind == 1 && kue__g.device != NULL) made = koim_context_create(kue__g.device, kue__g.queue, &kue__g.context);
+#endif
+#ifdef KOI_D3D11
+    if (kue__g.kind == 2 && kue__g.device != NULL) made = koid11_context_create(kue__g.device, kue__g.queue, &kue__g.context);
+#endif
+    if (made != KOI_SUCCESS)
     {
-        kue__say(NULL, 2, "koi's Metal context failed (%s)", koi_get_error_string());
+        kue__say(NULL, 2, kue__g.device == NULL ? "no engine device set (kue_set_metal_device, kue_set_d3d11_device)" :
+            "koi's context on the engine's device failed (%s)", koi_get_error_string());
         return 0;
     }
-#else
-    kue__say(NULL, 2, "no engine device for this build (Metal only)");
-    return 0;
-#endif
     koi_set_context(kue__g.context);
     const kvg_options options = {
         .max_dimensions = { .x = (kvg_u32)kue__g.max_w, .y = (kvg_u32)kue__g.max_h },
@@ -1126,7 +1148,7 @@ KUE_EXPORT void kue_shutdown(void)
     pthread_mutex_lock(&kue__g.lock);
     kue__g.apps = keep;
     kue__g.api = NULL, kue__g.context = NULL;
-    kue__g.device = NULL, kue__g.queue = NULL;
+    kue__g.device = NULL, kue__g.queue = NULL, kue__g.kind = 0;
     kue__g.started = 0, kue__g.failed = 0;
     pthread_mutex_unlock(&kue__g.lock);
 }
@@ -1265,7 +1287,7 @@ static unsigned long kue__objc_ulong(void * const object, const char * const sel
 }
 
 // a native texture (id<MTLTexture>) as koi's (NULL: it can't be)
-static koi_texture * kue__wrap(void * const texture)
+static koi_texture * kue__wrap_metal(void * const texture)
 {
     if (texture == NULL) return NULL;
     const koim_texture native = {
@@ -1284,7 +1306,7 @@ static koi_texture * kue__wrap(void * const texture)
 KUE_EXPORT int kue_draw_metal(kue_app * const app, void * const texture)
 {
     if (app == NULL || texture == NULL || !kue__begin()) return 0;
-    koi_texture * const wrapped = kue__wrap(texture);
+    koi_texture * const wrapped = kue__wrap_metal(texture);
     if (wrapped == NULL)
     {
         kue__say(app, 2, "%s: the texture can't be drawn into (%s)", app->path, koi_get_error_string());
@@ -1295,12 +1317,6 @@ KUE_EXPORT int kue_draw_metal(kue_app * const app, void * const texture)
     return ok;
 }
 #else
-static koi_texture * kue__wrap(void * const texture)
-{
-    (void)texture;
-    return NULL;
-}
-
 KUE_EXPORT int kue_draw_metal(kue_app * const app, void * const texture)
 {
     (void)texture;
@@ -1308,6 +1324,82 @@ KUE_EXPORT int kue_draw_metal(kue_app * const app, void * const texture)
     return 0;
 }
 #endif
+
+#ifdef KOI_D3D11
+// a Direct3D 11 texture's format as koi's: its own (typed), else its
+// family's (typeless) as sRGB or UNORM; -1 none koivg draws or samples
+static int kue__d3d11_format(void * const resource, const int srgb)
+{
+    // (ID3D11Texture2D::GetDesc, its vtable's 11th: IUnknown's 3,
+    // ID3D11DeviceChild's 4, ID3D11Resource's 3; its desc's 5th word the
+    // DXGI_FORMAT)
+    unsigned desc[16] = { 0 };
+    void (* const get_desc)(void *, unsigned *) = (void (*)(void *, unsigned *))(*(void ***)resource)[10];
+    get_desc(resource, desc);
+    switch (desc[4])
+    {
+        case 27u: return srgb ? KOI_FORMAT_RGBA8_UNORM_SRGB : KOI_FORMAT_RGBA8_UNORM;
+        case 28u: return KOI_FORMAT_RGBA8_UNORM;
+        case 29u: return KOI_FORMAT_RGBA8_UNORM_SRGB;
+        case 90u: return srgb ? KOI_FORMAT_BGRA8_UNORM_SRGB : KOI_FORMAT_BGRA8_UNORM;
+        case 87u: return KOI_FORMAT_BGRA8_UNORM;
+        case 91u: return KOI_FORMAT_BGRA8_UNORM_SRGB;
+        case 70u: return srgb ? KOI_FORMAT_BC1_RGBA_UNORM_SRGB : KOI_FORMAT_BC1_RGBA_UNORM;
+        case 71u: return KOI_FORMAT_BC1_RGBA_UNORM;
+        case 72u: return KOI_FORMAT_BC1_RGBA_UNORM_SRGB;
+        case 76u: return srgb ? KOI_FORMAT_BC3_RGBA_UNORM_SRGB : KOI_FORMAT_BC3_RGBA_UNORM;
+        case 77u: return KOI_FORMAT_BC3_RGBA_UNORM;
+        case 78u: return KOI_FORMAT_BC3_RGBA_UNORM_SRGB;
+        case 97u: return srgb ? KOI_FORMAT_BC7_RGBA_UNORM_SRGB : KOI_FORMAT_BC7_RGBA_UNORM;
+        case 98u: return KOI_FORMAT_BC7_RGBA_UNORM;
+        case 99u: return KOI_FORMAT_BC7_RGBA_UNORM_SRGB;
+        default: return -1;
+    }
+}
+
+static koi_texture * kue__wrap_d3d11(void * const resource, const int srgb)
+{
+    if (resource == NULL) return NULL;
+    const int format = kue__d3d11_format(resource, srgb);
+    koi_texture * wrapped = NULL;
+    return format >= 0 && koi_texture_from_koid11(resource, (koi_format)format, &wrapped) == KOI_SUCCESS ? wrapped : NULL;
+}
+
+KUE_EXPORT int kue_draw_d3d11(kue_app * const app, void * const texture, const int srgb)
+{
+    if (app == NULL || texture == NULL || !kue__begin()) return 0;
+    koi_texture * const wrapped = kue__wrap_d3d11(texture, srgb);
+    if (wrapped == NULL)
+    {
+        kue__say(app, 2, "%s: the texture can't be drawn into (%s)", app->path, koi_get_error_string());
+        return 0;
+    }
+    const int ok = kue_draw(app, wrapped);
+    koi_texture_destroy(wrapped);
+    return ok;
+}
+#else
+KUE_EXPORT int kue_draw_d3d11(kue_app * const app, void * const texture, const int srgb)
+{
+    (void)texture, (void)srgb;
+    kue__say(app, 2, "no Direct3D 11 in this build");
+    return 0;
+}
+#endif
+
+// an engine's texture (its device's kind's) as koi's, a sprite set's:
+// typeless ones sampled as sRGB (sprites' colors as their images')
+static koi_texture * kue__wrap(void * const texture)
+{
+#ifdef KOI_METAL
+    if (kue__g.kind == 1) return kue__wrap_metal(texture);
+#endif
+#ifdef KOI_D3D11
+    if (kue__g.kind == 2) return kue__wrap_d3d11(texture, 1);
+#endif
+    (void)texture;
+    return NULL;
+}
 
 #endif // KUI_ENGINE_IMPLEMENTED
 #endif // KUI_ENGINE_IMPLEMENTATION

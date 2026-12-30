@@ -1,5 +1,7 @@
-// kui_engine.h: an app drawn into a Metal texture on a program's own device
-// and queue (an engine's), its input, data and errors
+// kui_engine.h: an app drawn into an engine's texture on its own device
+// (Metal's device and queue; or, built with ENGINE_TESTS_D3D11, Direct3D
+// 11's device and immediate context, through DXVK on Linux), its input,
+// data and errors
 
 #include <stdlib.h>
 #include <stdio.h>
@@ -34,8 +36,97 @@
 
 // the engine's: its context (its device and queue) and its texture
 static koi_context * engine;
-static koim_texture native;
 static koi_texture * target;
+
+// ---- the engine's device and textures: Metal's or Direct3D 11's
+
+#if defined(ENGINE_TESTS_D3D11) && !defined(KOI_D3D11)
+#error "ENGINE_TESTS_D3D11 needs Koi's Direct3D 11 backend (koicc --koi-backends=...,d3d11)"
+#endif
+
+// a texture of the engine's: its target (BGRA8 sRGB), a sprite sheet's
+// (RGBA8) or a compressed one's (BC1)
+enum { native_target, native_rgba8, native_bc1 };
+typedef struct native_texture
+{
+#ifdef ENGINE_TESTS_D3D11
+    koid11_texture x;
+#else
+    koim_texture m;
+#endif
+} native_texture;
+
+static native_texture native;
+
+static koi_result engine_start(void)
+{
+#ifdef ENGINE_TESTS_D3D11
+    return koid11_init(&engine);
+#else
+    return koim_init(&engine);
+#endif
+}
+
+static void engine_give_device(void)
+{
+#ifdef ENGINE_TESTS_D3D11
+    kue_set_d3d11_device(koid11_context_get_device(engine), koid11_context_get_context(engine));
+#else
+    kue_set_metal_device(koim_context_get_device(engine), koim_context_get_queue(engine));
+#endif
+}
+
+static koi_result native_create(native_texture * const t, const int kind, const unsigned w, const unsigned h)
+{
+#ifdef ENGINE_TESTS_D3D11
+    // (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, R8G8B8A8_UNORM, BC1_UNORM)
+    const unsigned format = kind == native_target ? 91u : kind == native_rgba8 ? 28u : 71u;
+    return koid11_texture_create(koid11_texture_desc(.format = format, .width = w, .height = h), &t->x);
+#else
+    // (MTLPixelFormatBGRA8Unorm_sRGB, RGBA8Unorm, BC1_RGBA; BC1 read only)
+    const unsigned format = kind == native_target ? 81u : kind == native_rgba8 ? 70u : 130u;
+    return koim_texture_create(koim_texture_desc(.format = format, .width = w, .height = h, .usage = kind == native_bc1 ? 1u : 0u), &t->m);
+#endif
+}
+
+// its native handle: an id<MTLTexture> or an ID3D11Texture2D
+static void * native_handle(native_texture * const t)
+{
+#ifdef ENGINE_TESTS_D3D11
+    return t->x.resource;
+#else
+    return t->m.texture;
+#endif
+}
+
+static koi_result native_wrap(native_texture * const t, const int kind, koi_texture ** const out)
+{
+#ifdef ENGINE_TESTS_D3D11
+    return koi_texture_from_koid11(t->x.resource, kind == native_target ? KOI_FORMAT_BGRA8_UNORM_SRGB :
+        kind == native_rgba8 ? KOI_FORMAT_RGBA8_UNORM : KOI_FORMAT_BC1_RGBA_UNORM, out);
+#else
+    (void)kind;
+    return koi_texture_from_koim(&t->m, out);
+#endif
+}
+
+static void native_destroy(native_texture * const t)
+{
+#ifdef ENGINE_TESTS_D3D11
+    koid11_texture_destroy(&t->x);
+#else
+    koim_texture_destroy(&t->m);
+#endif
+}
+
+static int draw_into(kue_app * const app, native_texture * const t)
+{
+#ifdef ENGINE_TESTS_D3D11
+    return kue_draw_d3d11(app, native_handle(t), 1);
+#else
+    return kue_draw_metal(app, native_handle(t));
+#endif
+}
 
 static char * read_all(const char * const path, size_t * const len)
 {
@@ -77,7 +168,7 @@ static unsigned pixel(const unsigned x, const unsigned y)
 static int draw(kue_app * const app, const double t)
 {
     kue_set_time(app, t);
-    return kue_draw_metal(app, native.texture);
+    return draw_into(app, &native);
 }
 
 static void test_draw(void)
@@ -281,13 +372,13 @@ static void test_sprites(void)
             p[0] = y < 4 ? 255 : 0, p[1] = y < 4 ? 0 : 255, p[2] = 0, p[3] = 255;
             memcpy(up + ((7 - y) * 8 + x) * 4, p, 4);
         }
-    koim_texture natives[2];
+    native_texture natives[2];
     koi_set_context(engine);
     for (int i = 0; i < 2; i++)
     {
-        TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koim_texture_create(koim_texture_desc(.format = 70 /* MTLPixelFormatRGBA8Unorm */, .width = 8, .height = 8), &natives[i]));
+        TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, native_create(&natives[i], native_rgba8, 8u, 8u));
         koi_texture * t = NULL;
-        TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koi_texture_from_koim(&natives[i], &t));
+        TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, native_wrap(&natives[i], native_rgba8, &t));
         TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koi_texture_write(t, 0u, 0u, i == 0 ? down : up, 0u));
         koi_texture_destroy(t);
     }
@@ -303,7 +394,7 @@ static void test_sprites(void)
         "mount(<box style={{ flexDirection: 'column', padding: 4 }}><box class='top' /><box class='bottom' /><box class='tinted' /><box class='stretched' /></box>);\n";
     kue_set_file(app, "assets/ui/art.jsx", source, sizeof(source) - 1u);
     static const char body[] = "top: 0 0 8 4; bottom: 0 4 8 4; all: 0 0 8 8;";
-    void * texture = natives[0].texture;
+    void * texture = native_handle(&natives[0]);
     kue_set_sprites(app, "art.ui", body, &texture, 1u, 0);
     double t = 0.0;
     TEST_ASSERT_EQUAL_INT(1, draw(app, t));
@@ -316,7 +407,7 @@ static void test_sprites(void)
     TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(10u, 30u));
     TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(10u, 42u));
     // bottom up: flipped as drawn
-    texture = natives[1].texture;
+    texture = native_handle(&natives[1]);
     kue_set_sprites(app, "art.ui", body, &texture, 1u, KUE_SPRITES_FLIP_Y);
     draw(app, t += 0.016);
     TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(10u, 6u));
@@ -358,7 +449,7 @@ static void test_sprites(void)
     kue_destroy(blink);
     kue_collect();
     koi_set_context(engine);
-    for (int i = 0; i < 2; i++) koim_texture_destroy(&natives[i]);
+    for (int i = 0; i < 2; i++) native_destroy(&natives[i]);
 }
 
 // -kui-fill (UGUI's filled images): a box half filled from the left, a
@@ -529,11 +620,10 @@ static void test_compressed_sprites(void)
         { 0x00, 0xf8, 0x00, 0xf8, 0, 0, 0, 0 }, { 0x00, 0xf8, 0x00, 0xf8, 0, 0, 0, 0 },
         { 0xe0, 0x07, 0xe0, 0x07, 0, 0, 0, 0 }, { 0xe0, 0x07, 0xe0, 0x07, 0, 0, 0, 0 },
     };
-    koim_texture native;
-    TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koim_texture_create(koim_texture_desc(.format = 130 /* MTLPixelFormatBC1_RGBA */, .width = 8, .height = 8,
-        .usage = 1 /* MTLTextureUsageShaderRead */), &native));
+    native_texture packed;
+    TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, native_create(&packed, native_bc1, 8u, 8u));
     koi_texture * t = NULL;
-    TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koi_texture_from_koim(&native, &t));
+    TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, native_wrap(&packed, native_bc1, &t));
     TEST_ASSERT_EQUAL_INT(KOI_FORMAT_BC1_RGBA_UNORM, koi_texture_get_desc(t).format);
     TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koi_texture_write(t, 0u, 0u, blocks, 0u));
     koi_texture_destroy(t);
@@ -546,7 +636,7 @@ static void test_compressed_sprites(void)
         " .bottom { width: 16px; height: 8px; background-image: sprite(art.packed, bottom); }');\n"
         "mount(<box style={{ flexDirection: 'column', padding: 4 }}><box class='top' /><box class='bottom' /></box>);\n";
     kue_set_file(app, "assets/ui/packed.jsx", source, sizeof(source) - 1u);
-    void * texture = native.texture;
+    void * texture = native_handle(&packed);
     kue_set_sprites(app, "art.packed", "top: 0 0 8 4; bottom: 0 4 8 4;", &texture, 1u, KUE_SPRITES_NEAREST);
     draw(app, 0.0);
     draw(app, 0.016);
@@ -556,7 +646,7 @@ static void test_compressed_sprites(void)
     kue_destroy(app);
     kue_collect();
     koi_set_context(engine);
-    koim_texture_destroy(&native);
+    native_destroy(&packed);
 }
 
 static void test_errors(void)
@@ -574,14 +664,13 @@ static void test_errors(void)
 
 int main(void)
 {
-    if (koim_init(&engine) != KOI_SUCCESS)
+    if (engine_start() != KOI_SUCCESS)
     {
-        printf("engine_tests: no Metal device, skipped\n");
+        printf("engine_tests: no engine device (%s), skipped\n", koi_get_error_string());
         return 0;
     }
     koi_set_context(engine);
-    if (koim_texture_create(koim_texture_desc(.format = 81 /* MTLPixelFormatBGRA8Unorm_sRGB */, .width = W, .height = H), &native) != KOI_SUCCESS ||
-        koi_texture_from_koim(&native, &target) != KOI_SUCCESS)
+    if (native_create(&native, native_target, W, H) != KOI_SUCCESS || native_wrap(&native, native_target, &target) != KOI_SUCCESS)
     {
         printf("engine_tests: no texture (%s)\n", koi_get_error_string());
         return 1;
@@ -591,7 +680,7 @@ int main(void)
     kue_configure(256u, 256u, ttf, ttf_n, "Open Sans");
     free(ttf);
     kue_set_log(on_log, NULL);
-    kue_set_metal_device(koim_context_get_device(engine), koim_context_get_queue(engine));
+    engine_give_device();
 
     UNITY_BEGIN();
     RUN_TEST(test_draw);
@@ -608,7 +697,7 @@ int main(void)
     kue_shutdown();
     koi_set_context(engine);
     koi_texture_destroy(target);
-    koim_texture_destroy(&native);
+    native_destroy(&native);
     koi_context_destroy(engine);
     return failed;
 }

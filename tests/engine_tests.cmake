@@ -1,14 +1,40 @@
-# kui_engine.h (integrations/engine) on Metal
-add_executable(
-  engine_tests
-  engine_tests.c
-)
+# kui_engine.h (integrations/engine): on Metal (macOS), and with
+# KOIVG_ENGINE_D3D11 on Direct3D 11 through DXVK (Linux; koicc's
+# tools/fetch-deps.sh d3d11 first): the same tests, the engine's device and
+# textures Direct3D 11's
+if (APPLE)
+  add_executable(
+    engine_tests
+    engine_tests.c
+  )
 
-add_test(
-  NAME engine_tests
-  COMMAND engine_tests
-  WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-)
+  add_test(
+    NAME engine_tests
+    COMMAND engine_tests
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  )
 
-target_include_directories(engine_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../integrations/engine")
-target_link_libraries(engine_tests PRIVATE unity koivg_headers kuijs_deps)
+  target_include_directories(engine_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../integrations/engine")
+  target_link_libraries(engine_tests PRIVATE unity koivg_headers kuijs_deps)
+endif()
+
+option(KOIVG_ENGINE_D3D11 "engine_tests_d3d11: kui_engine.h on Direct3D 11 through DXVK (Linux)" OFF)
+if (KOIVG_ENGINE_D3D11 AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(
+    engine_tests_d3d11
+    engine_tests.c
+  )
+
+  add_test(
+    NAME engine_tests_d3d11
+    COMMAND engine_tests_d3d11
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  )
+
+  target_compile_definitions(engine_tests_d3d11 PRIVATE ENGINE_TESTS_D3D11)
+  # (koicc: Direct3D 11 among Koi's backends, its device code for it)
+  target_compile_options(engine_tests_d3d11 PRIVATE "--koi-backends=vulkan,cpu,d3d11")
+  target_link_options(engine_tests_d3d11 PRIVATE "--koi-backends=vulkan,cpu,d3d11")
+  target_include_directories(engine_tests_d3d11 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../integrations/engine")
+  target_link_libraries(engine_tests_d3d11 PRIVATE unity koivg_headers kuijs_deps)
+endif()
