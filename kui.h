@@ -166,7 +166,9 @@ STYLES
         crosshair | ew-resize | ns-resize | nwse-resize | nesw-resize;
         inherited: kui_get_cursor's), pointer-events (none: the pointer
         passes through it to what's under it, a game's HUD box over the
-        screen; auto; inherited)
+        screen; auto; inherited), -kui-tint or tint (a colour its sprites are
+        multiplied by: background-image's, border-image's, a <sprite>'s, a
+        <bar>'s; an engine's tinted image, UGUI's Image colour)
         transition: <what> <duration> [<ease>], ...: what (background,
             color, border, border-color, border-width, border-radius,
             box-shadow, opacity, width, height, all) eases from what's
@@ -354,7 +356,7 @@ typedef enum kui_prop_enum
     kui_prop_background_image, kui_prop_background_repeat, kui_prop_border_image, kui_prop_pixel_root, kui_prop_scale_root,
     kui_prop_anchor_min, kui_prop_anchor_max, kui_prop_pivot, kui_prop_offset_min, kui_prop_offset_max,
     kui_prop_transform, kui_prop_transform_origin, kui_prop_perspective, kui_prop_perspective_origin, kui_prop_backface_visibility,
-    kui_prop_pointer_events,
+    kui_prop_pointer_events, kui_prop_tint,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -862,6 +864,10 @@ typedef struct kui__style
     const char * background_image;
     const char * border_image;
     kvg_bool background_repeat;
+    // -kui-tint: its sprites' (background-image's, border-image's, a
+    // <sprite>'s, a <bar>'s) colour multiplied by it (tinted: set)
+    kvg_color tint;
+    kvg_bool tinted;
     // -kui-pixel-root (the root's): its base size (0: none);
     // -kui-scale-root (the root's): its design size (0: none), match and
     // mode
@@ -1670,7 +1676,7 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
     { "user-select", kui_prop_user_select }, { "cursor", kui_prop_cursor }, { "pointer-events", kui_prop_pointer_events },
     // pixel art: text on its pixel grid (and images sampled nearest), and
     // an outline pixel font's grid where it isn't found (font units)
-    { "image-rendering", kui_prop_image_rendering }, { "-kui-pixel-unit", kui_prop_pixel_unit },
+    { "image-rendering", kui_prop_image_rendering }, { "-kui-pixel-unit", kui_prop_pixel_unit }, { "-kui-tint", kui_prop_tint },
     { "perspective", kui_prop_perspective }, { "backface-visibility", kui_prop_backface_visibility },
     { "background-repeat", kui_prop_background_repeat },
     { "font-style", kui_prop_font_style }, { "text-decoration", kui_prop_text_decoration },
@@ -1688,7 +1694,7 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
 // -kui- prefix or without it: name without it made the prefixed one's
 static const char * const kui__own_names[] = {
     "-kui-anchor-min", "-kui-anchor-max", "-kui-pivot", "-kui-offset-min", "-kui-offset-max", "-kui-pixel-root", "-kui-pixel-unit",
-    "-kui-scale-root",
+    "-kui-scale-root", "-kui-tint",
     "-kui-glyph-grid", "-kui-glyph-origin", "-kui-glyph-baseline", "-kui-glyph-columns", "-kui-glyph-codes", "-kui-glyph-spacing",
 };
 
@@ -4228,6 +4234,8 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
         up != NULL ? up->pixelated : (ui->options.base_width > 0.0f && ui->options.base_height > 0.0f) || s->pixel_root[0] > 0.0f;
     s->background_image = v[kui_prop_background_image].unit == kui_unit_string ? v[kui_prop_background_image].string : NULL;
     s->border_image = v[kui_prop_border_image].unit == kui_unit_string ? v[kui_prop_border_image].string : NULL;
+    s->tinted = v[kui_prop_tint].unit == kui_unit_color;
+    s->tint = s->tinted ? v[kui_prop_tint].color : (kvg_color){ .c = { 1.0f, 1.0f, 1.0f, 1.0f } };
     s->background_repeat = !(v[kui_prop_background_repeat].unit == kui_unit_keyword && v[kui_prop_background_repeat].keyword == kui_keyword_no_repeat);
     s->pixel_unit = v[kui_prop_pixel_unit].unit == kui_unit_number ? v[kui_prop_pixel_unit].number : up != NULL ? up->pixel_unit : 0.0f;
     const kui_value * const pe = &v[kui_prop_pointer_events];
@@ -6198,7 +6206,8 @@ static float kui__sprite_height(const layz_node * const n, void * const userdata
 }
 
 // spritez's pieces drawn from a set's image (nearest where it's pixelated)
-static void kui__draw_pieces(const struct kui__sprites * const s, const spritez_piece * const pieces, const spritez_size n, const kvg_bool pixelated, const float o)
+static void kui__draw_pieces(const struct kui__sprites * const s, const spritez_piece * const pieces, const spritez_size n, const kvg_bool pixelated, const float o,
+    const kvg_tint * const tint)
 {
     kvg_image_piece kp[64];
     const kvg_quality q = pixelated ? kvg_quality_nearest : kvg_quality_medium;
@@ -6214,15 +6223,15 @@ static void kui__draw_pieces(const struct kui__sprites * const s, const spritez_
             i++;
         }
         if (image < s->set->images_n && s->textures != NULL)
-            kvg_draw_texture_pieces(&s->textures[image], kp, k, s->textures[image].quality == kvg_quality_nearest ? kvg_quality_nearest : q, NULL, s->flip);
-        else if (image < s->set->images_n) kvg_draw_image_pieces(s->images[image], kp, k, q, NULL);
+            kvg_draw_texture_pieces(&s->textures[image], kp, k, s->textures[image].quality == kvg_quality_nearest ? kvg_quality_nearest : q, tint, s->flip);
+        else if (image < s->set->images_n) kvg_draw_image_pieces(s->images[image], kp, k, q, tint);
     }
     kvg_pop_scope();
 }
 
 // a sprite's nine-slice into a box, by fill (0xff: its own), its centre or not
 static void kui__draw_slices(const struct kui__sprites * const s, const kvg_u32 sprite, const layz_bounds b, const kvg_u32 fill,
-    const kvg_bool center, const kvg_bool pixelated, const float o)
+    const kvg_bool center, const kvg_bool pixelated, const float o, const kvg_tint * const tint)
 {
     const spritez_sprite * const sp = spritez_get_sprite(s->set, sprite);
     if (sp == NULL) return;
@@ -6230,7 +6239,7 @@ static void kui__draw_slices(const struct kui__sprites * const s, const kvg_u32 
     const spritez_fill f = fill == 0xffu ? (spritez_fill)sp->fill : (spritez_fill)fill;
     spritez_size n = spritez_nine_slice_with(s->set, sprite, b.min.x, b.min.y, b.max.x - b.min.x, b.max.y - b.min.y, f, center, pieces, 512);
     if (n > 512u) n = 512u;
-    kui__draw_pieces(s, pieces, n, pixelated, o);
+    kui__draw_pieces(s, pieces, n, pixelated, o, tint);
 }
 
 // its background-image (a sprite: tiled from its top left, or once) and
@@ -6241,6 +6250,8 @@ static void kui__draw_sprite_style(kui * const ui, const kui__element * const e,
     const kui__style * const s = &e->shown;
     kvg_u32 sprite = SPRITEZ_NONE;
     const char * words = NULL;
+    const kvg_tint tinted = { kvg_tint_multiply, s->tint };
+    const kvg_tint * const tint = s->tinted ? &tinted : NULL;
     const struct kui__sprites * set = kui__sprite_ref(ui, s->background_image, &sprite, &words);
     if (set != NULL)
     {
@@ -6261,7 +6272,7 @@ static void kui__draw_sprite_style(kui * const ui, const kui__element * const e,
                 }
                 if (!s->background_repeat) break;
             }
-            kui__draw_pieces(set, pieces, n, s->pixelated, o);
+            kui__draw_pieces(set, pieces, n, s->pixelated, o, tint);
         }
     }
     set = kui__sprite_ref(ui, s->border_image, &sprite, &words);
@@ -6280,7 +6291,7 @@ static void kui__draw_sprite_style(kui * const ui, const kui__element * const e,
             else if (kui__word_is(word, n, "stretch")) fill = spritez_fill_stretch;
             else if (kui__word_is(word, n, "round")) fill = spritez_fill_round;
         }
-        kui__draw_slices(set, sprite, b, fill, center, s->pixelated, o);
+        kui__draw_slices(set, sprite, b, fill, center, s->pixelated, o, tint);
     }
 }
 
@@ -6292,6 +6303,8 @@ static void kui__draw_sprite(kui * const ui, const kui__element * const e, const
     float x, y, w, h;
     kui__paint_box(e, &x, &y, &w, &h);
     const kvg_bool pixelated = e->shown.pixelated;
+    const kvg_tint tinted = { kvg_tint_multiply, e->shown.tint };
+    const kvg_tint * const tint = e->shown.tinted ? &tinted : NULL;
     kvg_u32 sprite = SPRITEZ_NONE;
     if (e->tag == ui->tag_sprite)
     {
@@ -6304,11 +6317,11 @@ static void kui__draw_sprite(kui * const ui, const kui__element * const e, const
             sp->image, sp->rect.x, sp->rect.y, sp->rect.w, sp->rect.h,
             x + kx * (float)sp->offset_x, y + ky * (float)sp->offset_y, kx * (float)sp->rect.w, ky * (float)sp->rect.h,
         };
-        kui__draw_pieces(s, &piece, 1u, pixelated, o);
+        kui__draw_pieces(s, &piece, 1u, pixelated, o, tint);
         return;
     }
     const struct kui__sprites * const track = kui__sprite_ref(ui, e->bar_track != 0u ? kui__atom_string(ui, e->bar_track) : NULL, &sprite, NULL);
-    if (track != NULL) kui__draw_slices(track, sprite, e->drawn, 0xffu, kvg_true, pixelated, o);
+    if (track != NULL) kui__draw_slices(track, sprite, e->drawn, 0xffu, kvg_true, pixelated, o, tint);
     const struct kui__sprites * const fill = kui__sprite_ref(ui, e->bar_fill != 0u ? kui__atom_string(ui, e->bar_fill) : NULL, &sprite, NULL);
     const spritez_sprite * const sp = fill != NULL ? spritez_get_sprite(fill->set, sprite) : NULL;
     if (sp == NULL || !(w > 0.0f) || !(h > 0.0f)) return;
@@ -6316,14 +6329,14 @@ static void kui__draw_sprite(kui * const ui, const kui__element * const e, const
     if (!(cut > 0.0f)) return;
     if (sp->slice_l + sp->slice_r > 0u)
     {
-        kui__draw_slices(fill, sprite, (layz_bounds){ { x, y }, { x + cut, y + h } }, spritez_fill_stretch, kvg_true, pixelated, o);
+        kui__draw_slices(fill, sprite, (layz_bounds){ { x, y }, { x + cut, y + h } }, spritez_fill_stretch, kvg_true, pixelated, o, tint);
         return;
     }
     // (no insets: its left part, as much of it as its value's)
     const float src = (float)(kvg_u32)(e->bar_value * (float)sp->rect.w + 0.5f);
     if (!(src > 0.0f)) return;
     const spritez_piece piece = { sp->image, sp->rect.x, sp->rect.y, src, sp->rect.h, x, y, cut, h };
-    kui__draw_pieces(fill, &piece, 1u, pixelated, o);
+    kui__draw_pieces(fill, &piece, 1u, pixelated, o, tint);
 }
 
 static void kui__select_width(const layz_node * const n, void * const userdata, float * const min, float * const width)
@@ -9091,6 +9104,8 @@ KUI_EXPORT kvg_u64 kui_draw_hash(const kui * const ui)
         KUI__MIX(h, n->layz__.flags);
         KUI__MIX(h, s->background_image);
         KUI__MIX(h, s->border_image);
+        KUI__MIX(h, s->tinted);
+        KUI__MIX(h, s->tint);
         if (n->vtable == &kui__sprite_kind)
         {
             kvg_u32 sprite = SPRITEZ_NONE;

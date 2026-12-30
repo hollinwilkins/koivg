@@ -268,7 +268,7 @@ static void test_files(void)
 
 // a sprite set of the engine's textures (a host's field's: art.ui), drawn
 // from them in place: its rows top down, then bottom up (Unity's), the
-// same; a nine-slice's border-image
+// same; a nine-slice's border-image; one tinted
 static void test_sprites(void)
 {
     errors = warnings = 0;
@@ -297,8 +297,9 @@ static void test_sprites(void)
     static const char source[] =
         "import { mount, addRules } from 'kui';\n"
         "addRules('.top { width: 16px; height: 8px; background-image: sprite(art.ui, top); }"
-        " .bottom { width: 16px; height: 8px; background-image: sprite(art.ui, bottom); }');\n"
-        "mount(<box style={{ flexDirection: 'column', padding: 4 }}><box class='top' /><box class='bottom' /></box>);\n";
+        " .bottom { width: 16px; height: 8px; background-image: sprite(art.ui, bottom); }"
+        " .tinted { width: 16px; height: 8px; background-image: sprite(art.ui, top); tint: #000000; }');\n"
+        "mount(<box style={{ flexDirection: 'column', padding: 4 }}><box class='top' /><box class='bottom' /><box class='tinted' /></box>);\n";
     kue_set_file(app, "assets/ui/art.jsx", source, sizeof(source) - 1u);
     static const char body[] = "top: 0 0 8 4; bottom: 0 4 8 4;";
     void * texture = natives[0].texture;
@@ -308,6 +309,8 @@ static void test_sprites(void)
     draw(app, t += 0.016);
     TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(10u, 6u));
     TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(10u, 14u));
+    // tinted (-kui-tint: an engine's tinted image's): its red times black
+    TEST_ASSERT_EQUAL_HEX32(0x000000ffu, pixel(10u, 22u));
     // bottom up: flipped as drawn
     texture = natives[1].texture;
     kue_set_sprites(app, "art.ui", body, &texture, 1u, KUE_SPRITES_FLIP_Y);
