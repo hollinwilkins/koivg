@@ -129,6 +129,113 @@ static void test_draw(void)
     kue_collect();
 }
 
+static void click(kue_app * const app, const float x, const float y, double * const t)
+{
+    kue_pointer(app, x, y, 0u);
+    draw(app, *t += 0.016);
+    kue_pointer(app, x, y, 1u);
+    kue_pointer(app, x, y, 0u);
+    // (pressed, released, the app told, built again)
+    for (int i = 0; i < 4; i++) draw(app, *t += 0.016);
+}
+
+static size_t take(kue_app * const app, char * const out, const size_t cap)
+{
+    const size_t n = kue_take(app, out, cap);
+    TEST_ASSERT_TRUE(n < cap);
+    return n;
+}
+
+// a layout's component as the app: its props a host's, its host's fields
+// bound, a set taken by the engine (kept over a push from before the
+// engine had it, dropped once it has), its events
+static void test_layout_hosts(void)
+{
+    errors = 0;
+    kue_app * const app = kue_create_layout("tests/assets/engine/card.kui.jsx", "Card", "panel", 0);
+    TEST_ASSERT_NOT_NULL(app);
+    static const char red[] = "{\"color\": \"#ff0000\", \"level\": 2}";
+    static const char green[] = "{\"color\": \"#00ff00\", \"level\": 2}";
+    static const char blue[] = "{\"color\": \"#0000ff\", \"level\": 2}";
+    kue_set_host(app, "player", red, sizeof(red) - 1u, 0u);
+    kue_set_host(app, "panel", "{\"size\": 40}", 12u, 0u);
+    double t = 0.0;
+    TEST_ASSERT_EQUAL_INT(1, draw(app, t));
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(20u, 20u));
+    char out[512];
+    take(app, out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("{\"sets\":[],\"events\":[]}", out);
+
+    click(app, 20.0f, 20.0f, &t);
+    TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(30u, 30u));
+    // (too small: nothing taken)
+    TEST_ASSERT_TRUE(kue_take(app, out, 8u) > 8u);
+    take(app, out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("{\"sets\":[{\"seq\":1,\"host\":\"player\",\"fields\":{\"color\":\"#00ff00\"}}],\"events\":[]}", out);
+
+    // the engine's push from before it had the set: the set over it
+    kue_set_host(app, "player", red, sizeof(red) - 1u, 0u);
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(30u, 30u));
+    // it has it, then changes it: its own
+    kue_set_host(app, "player", green, sizeof(green) - 1u, 1u);
+    draw(app, t += 0.016);
+    kue_set_host(app, "player", blue, sizeof(blue) - 1u, 1u);
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_HEX32(0x0000ffffu, pixel(30u, 30u));
+
+    // an event the layout doesn't handle: the engine's
+    click(app, 55.0f, 15.0f, &t);
+    take(app, out, sizeof(out));
+    TEST_ASSERT_EQUAL_STRING("{\"sets\":[],\"events\":[[\"poke\",[7]]]}", out);
+
+    // its props from the panel's host
+    kue_set_host(app, "panel", "{\"size\": 20}", 12u, 0u);
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_HEX32(0x0000ffffu, pixel(20u, 30u));
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(45u, 30u));
+    TEST_ASSERT_EQUAL_INT(0, errors);
+    kue_destroy(app);
+    kue_collect();
+}
+
+// the engine's files (its assets): the app, its import, a layout file, none
+// on the disk; an import given again, the app loaded again
+static void test_files(void)
+{
+    errors = 0;
+    kue_app * const app = kue_create("assets/ui/app.jsx", 0);
+    static const char main[] =
+        "import { mount } from 'kui';\n"
+        "import { color } from './part.js';\n"
+        "import { Tile } from './tile.kui.jsx';\n"
+        "mount(<box style={{ padding: 10 }}><Tile shade={color} /></box>);\n";
+    static const char tile[] =
+        "import { layout, props } from \"kui/layout\";\n"
+        "export const Tile = layout({\n"
+        "  props: props({ shade: \"color\" }, { shade: \"#000000\" }),\n"
+        "  render: ({ shade }) => <box style={{ width: 40, height: 40, background: shade }} />,\n"
+        "});\n";
+    static const char red[] = "export const color = '#ff0000';\n";
+    static const char green[] = "export const color = '#00ff00';\n";
+    kue_set_file(app, "assets/ui/app.jsx", main, sizeof(main) - 1u);
+    kue_set_file(app, "assets/ui/tile.kui.jsx", tile, sizeof(tile) - 1u);
+    kue_set_file(app, "assets/ui/part.js", red, sizeof(red) - 1u);
+    double t = 0.0;
+    TEST_ASSERT_EQUAL_INT(1, draw(app, t));
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(20u, 20u));
+    // (the same again: nothing; another: loaded again)
+    kue_set_file(app, "assets/ui/part.js", red, sizeof(red) - 1u);
+    draw(app, t += 0.016);
+    kue_set_file(app, "assets/ui/part.js", green, sizeof(green) - 1u);
+    draw(app, t += 0.016);
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(20u, 20u));
+    TEST_ASSERT_EQUAL_INT(0, errors);
+    kue_destroy(app);
+    kue_collect();
+}
+
 static void test_errors(void)
 {
     errors = 0;
@@ -165,6 +272,8 @@ int main(void)
 
     UNITY_BEGIN();
     RUN_TEST(test_draw);
+    RUN_TEST(test_layout_hosts);
+    RUN_TEST(test_files);
     RUN_TEST(test_errors);
     const int failed = UNITY_END();
     kue_shutdown();

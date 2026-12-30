@@ -239,6 +239,11 @@ typedef struct kuijs_options
     // console.log's and errors' text (NULL: stdout and stderr)
     void (*print)(void * userdata, const char * text, int is_error);
     void * userdata;
+    // files (scripts, layout files, their imports): one's bytes and their
+    // length (NULL: none, then the disk's), freed with free_file (an
+    // engine's assets; NULL: the disk's alone)
+    void * (*read_file)(void * userdata, const char * path, size_t * len);
+    void (*free_file)(void * userdata, void * bytes);
 } kuijs_options;
 
 KUIJS_EXPORT kuijs_result kuijs_init(kuijs ** js, kui * ui, const kuijs_options * options);
@@ -439,6 +444,21 @@ KUIJS_EXPORT int kuijs_changed(const kuijs * js, const char * name, const char *
 // across kuijs_reload; NULL: none). A JSON error: kuijs_error (the data as
 // it was), its text kuijs_last_error's.
 KUIJS_EXPORT kuijs_result kuijs_set_data(kuijs * js, const char * json, size_t len);
+
+// A host of JSON (an engine's object, its fields by the engine's own rules:
+// Unity's JsonUtility, say): useHost(name) reads its value's fields, and its
+// set changes them at the frame's end, as a bound host's. The program
+// pushes it whole when it changes (kept across kuijs_reload).
+// kuijs_host_merge: fields (a JSON object's) over its value (sets the
+// program hasn't taken in yet, over a value pushed before it had).
+KUIJS_EXPORT kuijs_result kuijs_host_json(kuijs * js, const char * name, const char * json, size_t len);
+KUIJS_EXPORT kuijs_result kuijs_host_merge(kuijs * js, const char * name, const char * json, size_t len);
+// what frames set of a JSON host's fields since it was last asked: a JSON
+// object of them (malloc's: free it), NULL none
+KUIJS_EXPORT char * kuijs_host_sets(kuijs * js, const char * name);
+// the events the app emitted (emit(name, ...args), "kui"'s) since it was
+// last asked: JSON, [[name, [args...]], ...] (malloc's), NULL none
+KUIJS_EXPORT char * kuijs_take_events(kuijs * js);
 
 // an app by its name (a runner's argument, as kuiapp's: chart, chart.jsx or chart.json):
 // *app name, or name.jsx when name's neither a .jsx nor a file (name.json:
@@ -1503,7 +1523,10 @@ static const char kuijs__runtime_js[] =
     "  let view = hosts.get(name);\n"
     "  if (view !== undefined) return view;\n"
     "  const index = N.hostIndex(name);\n"
-    "  if (index < 0) throw new Error(`no host state named \"${name}\" (kuijs_bind)`);\n"
+    "  if (index < 0) {\n"
+    "    if (jsonHosts[name] !== undefined) return jsonHostOf(name);\n"
+    "    throw new Error(`no host state named \"${name}\" (kuijs_bind, kuijs_host_json)`);\n"
+    "  }\n"
     "  const fields = N.hostFields(index);\n"
     "  view = {};\n"
     "  fields.forEach((field, i) => {\n"
@@ -1528,6 +1551,38 @@ static const char kuijs__runtime_js[] =
     "    },\n"
     "  });\n"
     "  hosts.set(name, Object.freeze(view));\n"
+    "  return view;\n"
+    "}\n"
+    "\n"
+    "// JSON hosts (kuijs_host_json: an engine's objects): their values by name,\n"
+    "// their sets this frame, and the sets the program takes (kuijs_host_sets)\n"
+    "// (the tables may be the program's already: pushed before the app ran)\n"
+    "const jsonHosts = (globalThis.__kuiJsonHosts || (globalThis.__kuiJsonHosts = {}));\n"
+    "const jsonPending = new Map();\n"
+    "const jsonSets = (globalThis.__kuiJsonSets || (globalThis.__kuiJsonSets = {}));\n"
+    "\n"
+    "// a JSON host's view: its value's fields as they are now (it's replaced\n"
+    "// whole as the program pushes it), and set as any host's\n"
+    "function jsonHostOf(name) {\n"
+    "  const value = () => {\n"
+    "    const v = jsonHosts[name];\n"
+    "    return v !== null && typeof v === \"object\" ? v : {};\n"
+    "  };\n"
+    "  const set = (changes) => {\n"
+    "    let sets = jsonPending.get(name);\n"
+    "    if (sets === undefined) jsonPending.set(name, (sets = {}));\n"
+    "    if (typeof changes === \"function\") changes = changes({ ...value(), ...sets });\n"
+    "    Object.assign(sets, changes);\n"
+    "  };\n"
+    "  const view = new Proxy({}, {\n"
+    "    get: (_, k) => (k === \"set\" ? set : value()[k]),\n"
+    "    has: (_, k) => k === \"set\" || k in value(),\n"
+    "    ownKeys: () => Object.keys(value()),\n"
+    "    getOwnPropertyDescriptor: (_, k) =>\n"
+    "      typeof k === \"string\" && k in value() ? { value: value()[k], enumerable: true, configurable: true, writable: false } : undefined,\n"
+    "    set: () => false,\n"
+    "  });\n"
+    "  hosts.set(name, view);\n"
     "  return view;\n"
     "}\n"
     "\n"
@@ -1557,6 +1612,8 @@ static const char kuijs__runtime_js[] =
     "      event: (event, args) => {\n"
     "        const handler = props[\"on\" + event[0].toUpperCase() + event.slice(1)];\n"
     "        if (typeof handler === \"function\") handler(...args);\n"
+    "        // (onEvent: every event its handler has none for, as (name, args))\n"
+    "        else if (typeof props.onEvent === \"function\") props.onEvent(event, args);\n"
     "      },\n"
     "      slot: (slot) => {\n"
     "        const children = flatten([props.children], []);\n"
@@ -1575,7 +1632,28 @@ static const char kuijs__runtime_js[] =
     "  for (const [index, fields] of sets) {\n"
     "    for (const [i, value] of fields) N.hostWrite(index, i, value);\n"
     "  }\n"
+    "  // (a JSON host's into its value, and kept for the program)\n"
+    "  for (const [name, fields] of jsonPending) {\n"
+    "    const v = jsonHosts[name];\n"
+    "    if (v !== null && typeof v === \"object\") Object.assign(v, fields);\n"
+    "    jsonSets[name] = Object.assign(jsonSets[name] || {}, fields);\n"
+    "  }\n"
+    "  jsonPending.clear();\n"
     "};\n"
+    "\n"
+    "// (kuijs_host_merge: fields over a JSON host's value)\n"
+    "globalThis.__kuiJsonMerge = function merge(name, fields) {\n"
+    "  const v = jsonHosts[name];\n"
+    "  if (v !== null && typeof v === \"object\" && fields !== null && typeof fields === \"object\") Object.assign(v, fields);\n"
+    "};\n"
+    "\n"
+    "// events for the program (emit), as kuijs_take_events gives them\n"
+    "const emitted = (globalThis.__kuiEmitted || (globalThis.__kuiEmitted = []));\n"
+    "\n"
+    "// an event for the program (an engine's: kuijs_take_events), its arguments JSON's\n"
+    "export function emit(name, ...args) {\n"
+    "  emitted.push([String(name), args]);\n"
+    "}\n"
     "\n"
     "// (a binding bound again: its view made again)\n"
     "globalThis.__kuiHostForget = function forget(name) {\n"
@@ -1868,6 +1946,9 @@ struct kuijs
     // the app's data (kuijs_set_data's JSON)
     char * data;
     size_t data_len;
+    // JSON hosts' last values pushed (kuijs_host_json), for a reload
+    struct kuijs__json_host { char * name, * json; size_t len; } * json_hosts;
+    size_t json_hosts_n, json_hosts_cap;
     kvgjs * kvg;
     struct kuijs__canvas * canvases;
     size_t canvases_n, canvases_cap;
@@ -1946,7 +2027,7 @@ static char * kuijs__strdup(const char * const s)
     return d;
 }
 
-static char * kuijs__read(const char * const path, size_t * const len)
+static char * kuijs__read_disk(const char * const path, size_t * const len)
 {
     FILE * const f = fopen(path, "rb");
     if (f == NULL) return NULL;
@@ -1964,6 +2045,25 @@ static char * kuijs__read(const char * const path, size_t * const len)
     fclose(f);
     if (len != NULL) *len = (size_t)n;
     return s;
+}
+
+// a file's text (0-ended; malloc's): the program's read_file's, else the disk's
+static char * kuijs__read(const kuijs * const js, const char * const path, size_t * const len)
+{
+    if (js != NULL && js->options.read_file != NULL)
+    {
+        size_t n = 0;
+        void * const bytes = js->options.read_file(js->options.userdata, path, &n);
+        if (bytes != NULL)
+        {
+            char * const s = (char *)malloc(n + 1);
+            if (s != NULL) memcpy(s, bytes, n), s[n] = '\0';
+            if (js->options.free_file != NULL) js->options.free_file(js->options.userdata, bytes);
+            if (s != NULL && len != NULL) *len = n;
+            return s;
+        }
+    }
+    return kuijs__read_disk(path, len);
 }
 
 static void kuijs__print(kuijs * const js, const char * const text, const int is_error)
@@ -2820,7 +2920,7 @@ static int kuijs__layout_load(kuijs * const js, JSContext * const ctx, const cha
     while (at < js->layouts_n && strcmp(js->layouts[at].file, file) != 0) at++;
     if (at < js->layouts_n && !again) return (int)at;
     size_t len = 0;
-    char * const text = kuijs__read(file, &len);
+    char * const text = kuijs__read(js, file, &len);
     if (text == NULL)
     {
         JS_ThrowReferenceError(ctx, "can't load layout '%s'", file);
@@ -3478,7 +3578,7 @@ static JSValue kuijs__n_edit_read_file(JSContext * ctx, JSValueConst self, int a
     const char * const path = JS_ToCString(ctx, KUIJS__ARG(0));
     if (path == NULL) return JS_EXCEPTION;
     size_t len = 0;
-    char * const text = kuijs__read(path, &len);
+    char * const text = kuijs__read(kuijs__of(ctx), path, &len);
     JS_FreeCString(ctx, path);
     if (text == NULL) return JS_NULL;
     JSValue s = JS_NewStringLen(ctx, text, len);
@@ -5229,7 +5329,7 @@ static JSModuleDef * kuijs__load_module(JSContext * ctx, const char * name, void
     const size_t name_n = strlen(name);
     if (name_n > 8u && strcmp(name + name_n - 8u, ".kui.jsx") == 0) return kuijs__layout_module(ctx, name);
     size_t len = 0;
-    char * const source = kuijs__read(name, &len);
+    char * const source = kuijs__read(kuijs__of(ctx), name, &len);
     if (source == NULL)
     {
         JS_ThrowReferenceError(ctx, "can't load module '%s'", name);
@@ -5505,6 +5605,12 @@ KUIJS_EXPORT void kuijs_deinit(kuijs * const js)
         free(js->bindings[i].fields);
     }
     free(js->bindings);
+    for (size_t i = 0; i < js->json_hosts_n; i++)
+    {
+        free(js->json_hosts[i].name);
+        free(js->json_hosts[i].json);
+    }
+    free(js->json_hosts);
     free(js->entry);
     free(js->entry_source);
     free(js->data);
@@ -5550,7 +5656,7 @@ KUIJS_EXPORT kuijs_result kuijs_load(kuijs * const js, const char * const path)
 {
     if (js == NULL || path == NULL) return kuijs_error;
     size_t len = 0;
-    char * const source = kuijs__read(path, &len);
+    char * const source = kuijs__read(js, path, &len);
     // (its own file first, for kuijs_file)
     if (source != NULL) (void)kuijs__file_id(js, path);
     if (source == NULL)
@@ -5646,6 +5752,130 @@ KUIJS_EXPORT void kuijs_find_app(const char * const name, const char ** const ap
     if (kuijs__exists(data_buf)) *data = data_buf;
 }
 
+// json parsed into the global object's table[name] (merge: through
+// __kuiJsonMerge, over what's there)
+static kuijs_result kuijs__json_into(kuijs * const js, const char * const table, const char * const name, const char * const json, const size_t len, const int merge)
+{
+    char * const text = (char *)malloc(len + 1);
+    if (text == NULL) return kuijs_alloc;
+    memcpy(text, json, len);
+    text[len] = '\0';
+    JSValue v = JS_ParseJSON(js->ctx, text, len, "<host>");
+    free(text);
+    if (JS_IsException(v))
+    {
+        kuijs__exception(js);
+        return kuijs_error;
+    }
+    JSValue global = JS_GetGlobalObject(js->ctx);
+    kuijs_result r = kuijs_ok;
+    if (merge)
+    {
+        JSValue fn = JS_GetPropertyStr(js->ctx, global, "__kuiJsonMerge");
+        JSValue args[2] = { JS_NewString(js->ctx, name), v };
+        JSValue out = JS_IsFunction(js->ctx, fn) ? JS_Call(js->ctx, fn, JS_UNDEFINED, 2, args) : JS_UNDEFINED;
+        if (JS_IsException(out)) kuijs__exception(js), r = kuijs_error;
+        JS_FreeValue(js->ctx, out);
+        JS_FreeValue(js->ctx, args[0]);
+        JS_FreeValue(js->ctx, v);
+        JS_FreeValue(js->ctx, fn);
+    }
+    else
+    {
+        // (the table made here when the runtime hasn't run yet)
+        JSValue t = JS_GetPropertyStr(js->ctx, global, table);
+        if (!JS_IsObject(t))
+        {
+            JS_FreeValue(js->ctx, t);
+            t = JS_NewObject(js->ctx);
+            JS_SetPropertyStr(js->ctx, global, table, JS_DupValue(js->ctx, t));
+        }
+        JS_SetPropertyStr(js->ctx, t, name, v);
+        JS_FreeValue(js->ctx, t);
+    }
+    JS_FreeValue(js->ctx, global);
+    return r;
+}
+
+KUIJS_EXPORT kuijs_result kuijs_host_json(kuijs * const js, const char * const name, const char * const json, const size_t len)
+{
+    if (js == NULL || js->ctx == NULL || name == NULL || json == NULL) return kuijs_error;
+    const kuijs_result r = kuijs__json_into(js, "__kuiJsonHosts", name, json, len, 0);
+    if (r != kuijs_ok) return r;
+    // (kept for a reload)
+    struct kuijs__json_host * h = NULL;
+    for (size_t i = 0; i < js->json_hosts_n && h == NULL; i++) if (strcmp(js->json_hosts[i].name, name) == 0) h = &js->json_hosts[i];
+    if (h == NULL)
+    {
+        if (js->json_hosts_n == js->json_hosts_cap)
+        {
+            const size_t cap = js->json_hosts_cap > 0 ? js->json_hosts_cap * 2 : 4;
+            struct kuijs__json_host * const grown = (struct kuijs__json_host *)realloc(js->json_hosts, cap * sizeof(*grown));
+            if (grown == NULL) return kuijs_alloc;
+            js->json_hosts = grown, js->json_hosts_cap = cap;
+        }
+        char * const n = kuijs__strdup(name);
+        if (n == NULL) return kuijs_alloc;
+        h = &js->json_hosts[js->json_hosts_n++];
+        *h = (struct kuijs__json_host){ .name = n };
+    }
+    char * const copy = (char *)malloc(len + 1);
+    if (copy == NULL) return kuijs_alloc;
+    memcpy(copy, json, len);
+    copy[len] = '\0';
+    free(h->json);
+    h->json = copy, h->len = len;
+    return kuijs_ok;
+}
+
+KUIJS_EXPORT kuijs_result kuijs_host_merge(kuijs * const js, const char * const name, const char * const json, const size_t len)
+{
+    if (js == NULL || js->ctx == NULL || name == NULL || json == NULL) return kuijs_error;
+    return kuijs__json_into(js, NULL, name, json, len, 1);
+}
+
+// table's value at key (or the array itself: key NULL) as JSON, emptied
+static char * kuijs__take_json(kuijs * const js, const char * const table, const char * const key)
+{
+    if (js == NULL || js->ctx == NULL) return NULL;
+    JSValue global = JS_GetGlobalObject(js->ctx);
+    JSValue t = JS_GetPropertyStr(js->ctx, global, table);
+    JSValue v = key != NULL ? JS_GetPropertyStr(js->ctx, t, key) : JS_DupValue(js->ctx, t);
+    char * out = NULL;
+    int64_t n = 0;
+    const int some = key != NULL ? JS_IsObject(v) : (JS_GetLength(js->ctx, v, &n) == 0 && n > 0);
+    if (some)
+    {
+        JSValue text = JS_JSONStringify(js->ctx, v, JS_UNDEFINED, JS_UNDEFINED);
+        size_t len = 0;
+        const char * const s = JS_IsString(text) ? JS_ToCStringLen(js->ctx, &len, text) : NULL;
+        if (s != NULL && (out = (char *)malloc(len + 1)) != NULL) memcpy(out, s, len + 1);
+        if (s != NULL) JS_FreeCString(js->ctx, s);
+        JS_FreeValue(js->ctx, text);
+        if (key != NULL)
+        {
+            JSAtom atom = JS_NewAtom(js->ctx, key);
+            JS_DeleteProperty(js->ctx, t, atom, 0);
+            JS_FreeAtom(js->ctx, atom);
+        }
+        else JS_SetPropertyStr(js->ctx, t, "length", JS_NewInt32(js->ctx, 0));
+    }
+    JS_FreeValue(js->ctx, v);
+    JS_FreeValue(js->ctx, t);
+    JS_FreeValue(js->ctx, global);
+    return out;
+}
+
+KUIJS_EXPORT char * kuijs_host_sets(kuijs * const js, const char * const name)
+{
+    return name != NULL ? kuijs__take_json(js, "__kuiJsonSets", name) : NULL;
+}
+
+KUIJS_EXPORT char * kuijs_take_events(kuijs * const js)
+{
+    return kuijs__take_json(js, "__kuiEmitted", NULL);
+}
+
 KUIJS_EXPORT kuijs_result kuijs_set_data(kuijs * const js, const char * const json, const size_t len)
 {
     if (js == NULL || js->ctx == NULL) return kuijs_error;
@@ -5660,6 +5890,8 @@ KUIJS_EXPORT kuijs_result kuijs_set_data(kuijs * const js, const char * const js
     return kuijs_ok;
 }
 
+static kuijs_result kuijs__json_into(kuijs * js, const char * table, const char * name, const char * json, size_t len, int merge);
+
 KUIJS_EXPORT kuijs_result kuijs_reload(kuijs * const js)
 {
     if (js == NULL || js->entry == NULL) return kuijs_error;
@@ -5667,6 +5899,8 @@ KUIJS_EXPORT kuijs_result kuijs_reload(kuijs * const js)
     const kuijs_result r = kuijs__start(js);
     if (r != kuijs_ok) return r;
     if (js->data != NULL && kuijs__apply_data(js, js->data, js->data_len) != kuijs_ok) return kuijs_error;
+    for (size_t i = 0; i < js->json_hosts_n; i++)
+        if (kuijs__json_into(js, "__kuiJsonHosts", js->json_hosts[i].name, js->json_hosts[i].json, js->json_hosts[i].len, 0) != kuijs_ok) return kuijs_error;
     return js->entry_source != NULL ? kuijs_load_source(js, js->entry, js->entry_source) : kuijs_load(js, js->entry);
 }
 

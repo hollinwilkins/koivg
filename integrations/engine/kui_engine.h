@@ -82,8 +82,25 @@ KUE_EXPORT void kue_shutdown(void);
 // watch: its files' changes load it again
 KUE_EXPORT kue_app * kue_create(const char * path, int watch);
 KUE_EXPORT void kue_destroy(kue_app * app);
+// a layout file's component (.kui.jsx: kuilayout.h's) as the app: its
+// props a host's fields (props_host; NULL: its samples), its events
+// emitted (kue_take) when the layout doesn't handle them
+KUE_EXPORT kue_app * kue_create_layout(const char * path, const char * component, const char * props_host, int watch);
+// a file of the app's (its script, layout files, imports, fonts: an
+// engine's assets), read before the disk's; one it's read already, given
+// again: the app loaded again at its next frame
+KUE_EXPORT void kue_set_file(kue_app * app, const char * path, const void * bytes, size_t len);
 // its data: JSON (useData() in the app), taken at its next frame
 KUE_EXPORT void kue_set_data(kue_app * app, const char * json, size_t len);
+// a host's value (JSON: useHost(name), a layout's host bindings), taken at
+// its next frame; applied: the last set (kue_take's seq) the engine has
+// written into the value, the later ones kept over it
+KUE_EXPORT void kue_set_host(kue_app * app, const char * name, const char * json, size_t len, unsigned applied);
+// what the app did for the engine since the last take, as JSON:
+// {"sets":[{"seq":n,"host":"player","fields":{...}}...],"events":[["pick",[2]]...]}
+// into buffer (its length returned; past capacity: nothing taken, the
+// length it needs returned)
+KUE_EXPORT size_t kue_take(kue_app * app, char * buffer, size_t capacity);
 // pixels a px (1: the texture's pixels; 2: laid out at half its size)
 KUE_EXPORT void kue_set_scale(kue_app * app, float scale);
 // the engine's clock (seconds): frames' times from it
@@ -152,12 +169,25 @@ struct kue_app
     float scale;
     double time;
     int destroyed;
+    // hosts' values to push (locked), and what's for the engine (locked):
+    // sets' and events' JSON items, comma-separated
+    struct kue__host { char * name, * json; size_t len; unsigned applied; int pushed; } * hosts;
+    unsigned hosts_n, hosts_cap;
+    struct kue__text { char * s; size_t n, cap; } out_sets, out_events;
+    // the engine's files (locked): read since given (read), one read given
+    // again (files_changed)
+    struct kue__file { char * path, * bytes; size_t len; int read; } * files;
+    unsigned files_n, files_cap;
+    int files_changed;
     // the last frame's (locked)
     char cursor[32];
     int wants;
     char error[512];
     unsigned frames;
-    // the drawing thread's
+    // the drawing thread's: sets not yet in the engine's values (by seq)
+    struct kue__set { unsigned seq; char * host, * json; } * sets;
+    unsigned sets_n, sets_cap, seq;
+    char * source;
     char * path;
     char dir[1024];
     int watch, opened, failed, captured;
@@ -313,11 +343,51 @@ static char * kue__read(const char * const path, size_t * const len)
 }
 
 // kui's files (@font-face, @sprites): relative to the app's folder, else as given
+// a copy of the engine's file at path (NULL: none), marked read
+static char * kue__file(kue_app * const app, const char * const path, size_t * const len)
+{
+    char * copy = NULL;
+    pthread_mutex_lock(&app->lock);
+    for (unsigned i = 0; i < app->files_n; i++)
+    {
+        struct kue__file * const f = &app->files[i];
+        if (strcmp(f->path, path) != 0) continue;
+        if ((copy = (char *)malloc(f->len + 1u)) != NULL)
+        {
+            memcpy(copy, f->bytes, f->len);
+            copy[f->len] = '\0';
+            *len = f->len;
+            f->read = 1;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&app->lock);
+    return copy;
+}
+
+// kuijs's files: the engine's, else the disk's
+static void * kue__read_script(void * const user, const char * const path, size_t * const len)
+{
+    return kue__file((kue_app *)user, path, len);
+}
+
 static void * kue__load_file(void * const user, const char * const path, kvg_size * const len)
 {
-    const kue_app * const app = (const kue_app *)user;
+    kue_app * const app = (kue_app *)user;
     size_t n = 0;
     char * bytes = NULL;
+    // (the engine's: as given, else beside the app)
+    if ((bytes = kue__file(app, path, &n)) == NULL && path[0] != '/' && app->dir[0] != '\0')
+    {
+        char full[2048];
+        snprintf(full, sizeof(full), "%s/%s", app->dir, path);
+        bytes = kue__file(app, full, &n);
+    }
+    if (bytes != NULL)
+    {
+        *len = (kvg_size)n;
+        return bytes;
+    }
     if (path[0] != '/' && app->dir[0] != '\0')
     {
         char full[2048];
@@ -362,11 +432,162 @@ KUE_EXPORT kue_app * kue_create(const char * const path, const int watch)
     return app;
 }
 
+// s quoted for JS (JSON's string rules)
+static void kue__quote(char * const out, const size_t cap, const char * const s)
+{
+    size_t n = 0;
+    if (n < cap) out[n++] = '"';
+    for (const char * c = s; *c != '\0' && n + 7 < cap; c++)
+    {
+        if (*c == '"' || *c == '\\') out[n++] = '\\', out[n++] = *c;
+        else if ((unsigned char)*c < 0x20u) n += (size_t)snprintf(out + n, cap - n, "\\u%04x", (unsigned)*c);
+        else out[n++] = *c;
+    }
+    if (n < cap) out[n++] = '"';
+    out[n < cap ? n : cap - 1] = '\0';
+}
+
+KUE_EXPORT kue_app * kue_create_layout(const char * const path, const char * const component, const char * const props_host, const int watch)
+{
+    if (path == NULL || component == NULL) return NULL;
+    // (a name for JS: letters, digits, _ and $)
+    for (const char * c = component; *c != '\0'; c++)
+        if (!(*c == '_' || *c == '$' || (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (c != component && *c >= '0' && *c <= '9'))) return NULL;
+    char file[2200], host[600], props[700], source[4096];
+    kue__quote(file, sizeof(file), path);
+    kue__quote(host, sizeof(host), props_host != NULL ? props_host : "");
+    if (props_host != NULL) snprintf(props, sizeof(props), "useHost(%s)", host);
+    else snprintf(props, sizeof(props), "{}");
+    snprintf(source, sizeof(source),
+        "import { mount, useHost, emit } from \"kui\";\n"
+        "import { %s } from %s;\n"
+        "function Root() {\n"
+        "  const props = %s;\n"
+        "  return <%s {...props} onEvent={(name, args) => emit(name, ...args)} />;\n"
+        "}\n"
+        "mount(<Root />);\n",
+        component, file, props, component);
+    kue_app * const app = kue_create(path, watch);
+    if (app == NULL) return NULL;
+    const size_t n = strlen(source);
+    if ((app->source = (char *)malloc(n + 1u)) == NULL)
+    {
+        kue_destroy(app);
+        return NULL;
+    }
+    memcpy(app->source, source, n + 1u);
+    return app;
+}
+
+KUE_EXPORT void kue_set_host(kue_app * const app, const char * const name, const char * const json, const size_t len, const unsigned applied)
+{
+    if (app == NULL || name == NULL || json == NULL) return;
+    char * const copy = (char *)malloc(len + 1u);
+    if (copy == NULL) return;
+    memcpy(copy, json, len);
+    copy[len] = '\0';
+    pthread_mutex_lock(&app->lock);
+    struct kue__host * h = NULL;
+    for (unsigned i = 0; i < app->hosts_n && h == NULL; i++) if (strcmp(app->hosts[i].name, name) == 0) h = &app->hosts[i];
+    if (h == NULL && app->hosts_n == app->hosts_cap)
+    {
+        const unsigned cap = app->hosts_cap > 0u ? app->hosts_cap * 2u : 4u;
+        struct kue__host * const grown = (struct kue__host *)realloc(app->hosts, cap * sizeof(*grown));
+        if (grown != NULL) app->hosts = grown, app->hosts_cap = cap;
+    }
+    char * const n = h == NULL && app->hosts_n < app->hosts_cap ? (char *)malloc(strlen(name) + 1u) : NULL;
+    if (h == NULL && n != NULL)
+    {
+        memcpy(n, name, strlen(name) + 1u);
+        h = &app->hosts[app->hosts_n++];
+        *h = (struct kue__host){ .name = n };
+    }
+    if (h != NULL)
+    {
+        free(h->json);
+        h->json = copy, h->len = len, h->applied = applied, h->pushed = 0;
+    }
+    else free(copy);
+    pthread_mutex_unlock(&app->lock);
+}
+
+static void kue__append(struct kue__text * const t, const char * const s, const size_t n)
+{
+    if (n == 0u) return;
+    const size_t need = t->n + n + 2u;
+    if (need > t->cap)
+    {
+        const size_t cap = need * 2u;
+        char * const grown = (char *)realloc(t->s, cap);
+        if (grown == NULL) return;
+        t->s = grown, t->cap = cap;
+    }
+    if (t->n > 0u) t->s[t->n++] = ',';
+    memcpy(t->s + t->n, s, n);
+    t->n += n;
+    t->s[t->n] = '\0';
+}
+
+KUE_EXPORT size_t kue_take(kue_app * const app, char * const buffer, const size_t capacity)
+{
+    if (app == NULL) return 0u;
+    pthread_mutex_lock(&app->lock);
+    const size_t need = strlen("{\"sets\":[],\"events\":[]}") + app->out_sets.n + app->out_events.n;
+    if (buffer != NULL && need < capacity)
+    {
+        snprintf(buffer, capacity, "{\"sets\":[%s],\"events\":[%s]}",
+            app->out_sets.s != NULL ? app->out_sets.s : "", app->out_events.s != NULL ? app->out_events.s : "");
+        app->out_sets.n = app->out_events.n = 0u;
+        if (app->out_sets.s != NULL) app->out_sets.s[0] = '\0';
+        if (app->out_events.s != NULL) app->out_events.s[0] = '\0';
+    }
+    pthread_mutex_unlock(&app->lock);
+    return need;
+}
+
 KUE_EXPORT void kue_destroy(kue_app * const app)
 {
     if (app == NULL) return;
     pthread_mutex_lock(&app->lock);
     app->destroyed = 1;
+    pthread_mutex_unlock(&app->lock);
+}
+
+KUE_EXPORT void kue_set_file(kue_app * const app, const char * const path, const void * const bytes, const size_t len)
+{
+    if (app == NULL || path == NULL || (bytes == NULL && len > 0u)) return;
+    char * const copy = (char *)malloc(len + 1u);
+    char * const name = (char *)malloc(strlen(path) + 1u);
+    if (copy == NULL || name == NULL)
+    {
+        free(copy), free(name);
+        return;
+    }
+    if (len > 0u) memcpy(copy, bytes, len);
+    copy[len] = '\0';
+    memcpy(name, path, strlen(path) + 1u);
+    pthread_mutex_lock(&app->lock);
+    struct kue__file * f = NULL;
+    for (unsigned i = 0; i < app->files_n && f == NULL; i++) if (strcmp(app->files[i].path, path) == 0) f = &app->files[i];
+    if (f != NULL)
+    {
+        // (the same again: nothing)
+        const int same = f->len == len && memcmp(f->bytes, copy, len) == 0;
+        if (!same && f->read) app->files_changed = 1;
+        free(f->bytes), free(name);
+        f->bytes = copy, f->len = len;
+    }
+    else
+    {
+        if (app->files_n == app->files_cap)
+        {
+            const unsigned cap = app->files_cap > 0u ? app->files_cap * 2u : 8u;
+            struct kue__file * const grown = (struct kue__file *)realloc(app->files, cap * sizeof(*grown));
+            if (grown != NULL) app->files = grown, app->files_cap = cap;
+        }
+        if (app->files_n < app->files_cap) app->files[app->files_n++] = (struct kue__file){ .path = name, .bytes = copy, .len = len };
+        else free(copy), free(name);
+    }
     pthread_mutex_unlock(&app->lock);
 }
 
@@ -490,22 +711,114 @@ KUE_EXPORT unsigned kue_frames(kue_app * const app)
 
 static void kue__close(kue_app * const app)
 {
+    for (unsigned i = 0; i < app->sets_n; i++) free(app->sets[i].host), free(app->sets[i].json);
+    app->sets_n = 0u;
     if (app->js != NULL) kuijs_deinit(app->js);
     if (app->ui != NULL) kui_deinit(app->ui);
     app->js = NULL, app->ui = NULL;
+}
+
+// hosts pushed since the last frame into the app, the sets the engine
+// hasn't written into them yet over them
+static void kue__push_hosts(kue_app * const app)
+{
+    // (said after the lock: kue__say takes it)
+    char failed[512] = "";
+    pthread_mutex_lock(&app->lock);
+    for (unsigned i = 0; i < app->hosts_n; i++)
+    {
+        struct kue__host * const h = &app->hosts[i];
+        if (h->pushed || h->json == NULL) continue;
+        h->pushed = 1;
+        if (kuijs_host_json(app->js, h->name, h->json, h->len) != kuijs_ok)
+        {
+            snprintf(failed, sizeof(failed), "%s: the host %s: %s", app->path, h->name, kuijs_last_error(app->js));
+            continue;
+        }
+        // (its sets the engine has: dropped; the others again)
+        unsigned kept = 0u;
+        for (unsigned k = 0; k < app->sets_n; k++)
+        {
+            struct kue__set * const set = &app->sets[k];
+            if (strcmp(set->host, h->name) == 0 && set->seq <= h->applied)
+            {
+                free(set->host), free(set->json);
+                continue;
+            }
+            if (strcmp(set->host, h->name) == 0) kuijs_host_merge(app->js, set->host, set->json, strlen(set->json));
+            app->sets[kept++] = *set;
+        }
+        app->sets_n = kept;
+    }
+    pthread_mutex_unlock(&app->lock);
+    if (failed[0] != '\0') kue__say(app, 2, "%s", failed);
+}
+
+// the frame's sets and events, for the engine
+static void kue__take_out(kue_app * const app)
+{
+    pthread_mutex_lock(&app->lock);
+    for (unsigned i = 0; i < app->hosts_n; i++)
+    {
+        char * const fields = kuijs_host_sets(app->js, app->hosts[i].name);
+        if (fields == NULL) continue;
+        const unsigned seq = ++app->seq;
+        char head[700], name[600];
+        kue__quote(name, sizeof(name), app->hosts[i].name);
+        const int n = snprintf(head, sizeof(head), "{\"seq\":%u,\"host\":%s,\"fields\":", seq, name);
+        const size_t fn = strlen(fields);
+        char * const item = (char *)malloc((size_t)n + fn + 2u);
+        if (item != NULL)
+        {
+            memcpy(item, head, (size_t)n);
+            memcpy(item + n, fields, fn);
+            item[(size_t)n + fn] = '}';
+            kue__append(&app->out_sets, item, (size_t)n + fn + 1u);
+            free(item);
+        }
+        // (kept over its pushes till the engine says it has it)
+        if (app->sets_n == app->sets_cap)
+        {
+            const unsigned cap = app->sets_cap > 0u ? app->sets_cap * 2u : 8u;
+            struct kue__set * const grown = (struct kue__set *)realloc(app->sets, cap * sizeof(*grown));
+            if (grown != NULL) app->sets = grown, app->sets_cap = cap;
+        }
+        char * const host = (char *)malloc(strlen(app->hosts[i].name) + 1u);
+        if (app->sets_n < app->sets_cap && host != NULL)
+        {
+            memcpy(host, app->hosts[i].name, strlen(app->hosts[i].name) + 1u);
+            app->sets[app->sets_n++] = (struct kue__set){ .seq = seq, .host = host, .json = fields };
+        }
+        else free(host), free(fields);
+    }
+    char * const events = kuijs_take_events(app->js);
+    // ([a,b]: its items)
+    if (events != NULL && strlen(events) > 2u) kue__append(&app->out_events, events + 1, strlen(events) - 2u);
+    free(events);
+    pthread_mutex_unlock(&app->lock);
 }
 
 static int kue__open(kue_app * const app)
 {
     app->opened = 1;
     const kui_options options = { .load_file = kue__load_file, .free_file = kue__free_file, .file_userdata = app };
-    if (kui_init(&app->ui, &options) != kui_ok || kuijs_init(&app->js, app->ui, NULL) != kuijs_ok)
+    const kuijs_options js_options = { .userdata = app, .read_file = kue__read_script, .free_file = kue__free_file };
+    if (kui_init(&app->ui, &options) != kui_ok || kuijs_init(&app->js, app->ui, &js_options) != kuijs_ok)
     {
         kue__say(app, 2, "%s: kui failed to start", app->path);
         kue__close(app);
         return 0;
     }
-    if (kuijs_load(app->js, app->path) != kuijs_ok) kue__say(app, 2, "%s: %s", app->path, kuijs_last_error(app->js));
+    // (a layout's component: its root's source, named beside it)
+    app->seq = 0u;
+    pthread_mutex_lock(&app->lock);
+    for (unsigned i = 0; i < app->hosts_n; i++) app->hosts[i].pushed = 0;
+    pthread_mutex_unlock(&app->lock);
+    kue__push_hosts(app);
+    char root[1100];
+    snprintf(root, sizeof(root), "%s%s.root.jsx", app->dir, app->dir[0] != '\0' ? "/" : "");
+    const kuijs_result loaded = app->source != NULL ? kuijs_load_source(app->js, root, app->source) : kuijs_load(app->js, app->path);
+    if (loaded != kuijs_ok) kue__say(app, 2, "%s: %s", app->path, kuijs_last_error(app->js));
     for (unsigned i = 0; i < KUE__WATCH && kuijs_file(app->js, i) != NULL; i++) app->seen[i] = kue__modified(kuijs_file(app->js, i));
     if (kui_load_fonts(app->ui) != kui_ok) kue__say(app, 1, "%s: an @font-face's font failed to load", app->path);
     if (kui_load_sprites(app->ui) != kui_ok) kue__say(app, 1, "%s: an @sprites rule's sprites failed to load", app->path);
@@ -516,6 +829,14 @@ static void kue__free(kue_app * const app)
 {
     kue__close(app);
     pthread_mutex_destroy(&app->lock);
+    for (unsigned i = 0; i < app->hosts_n; i++) free(app->hosts[i].name), free(app->hosts[i].json);
+    free(app->hosts);
+    for (unsigned i = 0; i < app->sets_n; i++) free(app->sets[i].host), free(app->sets[i].json);
+    free(app->sets);
+    free(app->out_sets.s), free(app->out_events.s);
+    for (unsigned i = 0; i < app->files_n; i++) free(app->files[i].path), free(app->files[i].bytes);
+    free(app->files);
+    free(app->source);
     free(app->data);
     free(app->path);
     free(app);
@@ -643,13 +964,22 @@ KUE_EXPORT int kue_draw(kue_app * const app, koi_texture * const texture)
         if (changed && kuijs_reload(app->js) != kuijs_ok) kue__say(app, 2, "%s", kuijs_last_error(app->js));
         else if (changed) kue__say(app, 0, "%s: reloaded", app->path);
     }
+    // (the engine's files given again)
+    pthread_mutex_lock(&app->lock);
+    const int given = app->files_changed;
+    app->files_changed = 0;
+    pthread_mutex_unlock(&app->lock);
+    if (given && kuijs_reload(app->js) != kuijs_ok) kue__say(app, 2, "%s", kuijs_last_error(app->js));
+    else if (given) kue__say(app, 0, "%s: reloaded", app->path);
 
     const koi_texture_desc d = koi_texture_get_desc(texture);
     const unsigned w = d.width < kue__g.max_w ? d.width : kue__g.max_w;
     const unsigned h = d.height < kue__g.max_h ? d.height : kue__g.max_h;
     if (w == 0u || h == 0u) return 0;
     const unsigned frames = app->frames;
+    kue__push_hosts(app);
     if (kuijs_frame(app->js) != kuijs_ok && frames < 3u) kue__say(app, 2, "%s", kuijs_last_error(app->js));
+    kue__take_out(app);
     kui_update(app->ui, &in, dt, (float)w / scale, (float)h / scale);
     const char * const cursor = kui_cursor_name(kui_get_cursor(app->ui));
     // (over an element, or a press begun over one still held)

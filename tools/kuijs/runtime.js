@@ -375,7 +375,10 @@ function hostOf(name) {
   let view = hosts.get(name);
   if (view !== undefined) return view;
   const index = N.hostIndex(name);
-  if (index < 0) throw new Error(`no host state named "${name}" (kuijs_bind)`);
+  if (index < 0) {
+    if (jsonHosts[name] !== undefined) return jsonHostOf(name);
+    throw new Error(`no host state named "${name}" (kuijs_bind, kuijs_host_json)`);
+  }
   const fields = N.hostFields(index);
   view = {};
   fields.forEach((field, i) => {
@@ -400,6 +403,38 @@ function hostOf(name) {
     },
   });
   hosts.set(name, Object.freeze(view));
+  return view;
+}
+
+// JSON hosts (kuijs_host_json: an engine's objects): their values by name,
+// their sets this frame, and the sets the program takes (kuijs_host_sets)
+// (the tables may be the program's already: pushed before the app ran)
+const jsonHosts = (globalThis.__kuiJsonHosts || (globalThis.__kuiJsonHosts = {}));
+const jsonPending = new Map();
+const jsonSets = (globalThis.__kuiJsonSets || (globalThis.__kuiJsonSets = {}));
+
+// a JSON host's view: its value's fields as they are now (it's replaced
+// whole as the program pushes it), and set as any host's
+function jsonHostOf(name) {
+  const value = () => {
+    const v = jsonHosts[name];
+    return v !== null && typeof v === "object" ? v : {};
+  };
+  const set = (changes) => {
+    let sets = jsonPending.get(name);
+    if (sets === undefined) jsonPending.set(name, (sets = {}));
+    if (typeof changes === "function") changes = changes({ ...value(), ...sets });
+    Object.assign(sets, changes);
+  };
+  const view = new Proxy({}, {
+    get: (_, k) => (k === "set" ? set : value()[k]),
+    has: (_, k) => k === "set" || k in value(),
+    ownKeys: () => Object.keys(value()),
+    getOwnPropertyDescriptor: (_, k) =>
+      typeof k === "string" && k in value() ? { value: value()[k], enumerable: true, configurable: true, writable: false } : undefined,
+    set: () => false,
+  });
+  hosts.set(name, view);
   return view;
 }
 
@@ -429,6 +464,8 @@ export function __layout(doc, name) {
       event: (event, args) => {
         const handler = props["on" + event[0].toUpperCase() + event.slice(1)];
         if (typeof handler === "function") handler(...args);
+        // (onEvent: every event its handler has none for, as (name, args))
+        else if (typeof props.onEvent === "function") props.onEvent(event, args);
       },
       slot: (slot) => {
         const children = flatten([props.children], []);
@@ -447,7 +484,28 @@ globalThis.__kuiHostFlush = function flush() {
   for (const [index, fields] of sets) {
     for (const [i, value] of fields) N.hostWrite(index, i, value);
   }
+  // (a JSON host's into its value, and kept for the program)
+  for (const [name, fields] of jsonPending) {
+    const v = jsonHosts[name];
+    if (v !== null && typeof v === "object") Object.assign(v, fields);
+    jsonSets[name] = Object.assign(jsonSets[name] || {}, fields);
+  }
+  jsonPending.clear();
 };
+
+// (kuijs_host_merge: fields over a JSON host's value)
+globalThis.__kuiJsonMerge = function merge(name, fields) {
+  const v = jsonHosts[name];
+  if (v !== null && typeof v === "object" && fields !== null && typeof fields === "object") Object.assign(v, fields);
+};
+
+// events for the program (emit), as kuijs_take_events gives them
+const emitted = (globalThis.__kuiEmitted || (globalThis.__kuiEmitted = []));
+
+// an event for the program (an engine's: kuijs_take_events), its arguments JSON's
+export function emit(name, ...args) {
+  emitted.push([String(name), args]);
+}
 
 // (a binding bound again: its view made again)
 globalThis.__kuiHostForget = function forget(name) {

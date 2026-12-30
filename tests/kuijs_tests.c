@@ -998,6 +998,93 @@ static void test_pressed_shortcuts(void)
     TEST_ASSERT_EQUAL_STRING("undo,undo,redo,esc", text_of("r"));
 }
 
+// JSON hosts (an engine's objects): read by useHost and by a layout's
+// bindings, lists and objects too; sets at the frame's end, taken as JSON;
+// the program's merge over a value pushed again; events emitted, and a
+// layout's unhandled ones through onEvent; kept across a reload
+static void test_json_hosts(void)
+{
+    char dir[] = "/tmp/kuijs-json-XXXXXX";
+    TEST_ASSERT_NOT_NULL(mkdtemp(dir));
+    char file[256], app[2048];
+    snprintf(file, sizeof(file), "%s/card.kui.jsx", dir);
+    write_text(file,
+        "import { layout, props, events, hosts } from \"kui/layout\";\n"
+        "\n"
+        "export const Card = layout({\n"
+        "  props: props({ title: \"string\" }, { title: \"T\" }),\n"
+        "  events: events({ heal: [\"number\"] }),\n"
+        "  hosts: hosts([\"player\"]),\n"
+        "  render: ({ title }) => (\n"
+        "    <box>\n"
+        "      <text id=\"name\">{player.name}</text>\n"
+        "      <button id=\"heal\" style={{ width: 40, height: 20 }} onClick={heal(5)}>Heal</button>\n"
+        "      <button id=\"rename\" style={{ width: 40, height: 20 }} onClick={set(player.name, \"Ash\")}>R</button>\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n");
+    snprintf(app, sizeof(app),
+        "import { mount, useHost, emit } from 'kui';\n"
+        "import { Card } from '%s';\n"
+        "function App() {\n"
+        "  const p = useHost('player');\n"
+        "  return (\n"
+        "    <box>\n"
+        "      <text id='items'>{p.items.join(',')}|{p.stats.hp}|{Object.keys(p).join(',')}</text>\n"
+        "      <button id='bump' style={{ width: 40, height: 20 }} onClick={() => { p.set({ level: p.level + 1 }); emit('bumped', p.level, 'x'); }}>B</button>\n"
+        "      <Card title='t' onEvent={(name, args) => emit('card:' + name, ...args)} />\n"
+        "    </box>\n"
+        "  );\n"
+        "}\n"
+        "mount(<App />);\n", file);
+    static const char player[] = "{\"name\": \"Wren\", \"level\": 3, \"items\": [\"Sword\", \"Bow\"], \"stats\": {\"hp\": 7}}";
+    // (pushed before the app's loaded)
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_host_json(js, "player", player, sizeof(player) - 1u));
+    load(app);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("Sword,Bow|7|name,level,items,stats", text_of("items"));
+    TEST_ASSERT_EQUAL_STRING("Wren", text_of("name"));
+    TEST_ASSERT_NULL(kuijs_host_sets(js, "player"));
+    TEST_ASSERT_NULL(kuijs_take_events(js));
+
+    click("bump");
+    char * sets = kuijs_host_sets(js, "player");
+    TEST_ASSERT_EQUAL_STRING("{\"level\":4}", sets);
+    free(sets);
+    // (taken: gone)
+    TEST_ASSERT_NULL(kuijs_host_sets(js, "player"));
+    char * events = kuijs_take_events(js);
+    TEST_ASSERT_EQUAL_STRING("[[\"bumped\",[3,\"x\"]]]", events);
+    free(events);
+
+    // a layout's set and its event (none handled: onEvent's)
+    click("rename");
+    sets = kuijs_host_sets(js, "player");
+    TEST_ASSERT_EQUAL_STRING("{\"name\":\"Ash\"}", sets);
+    free(sets);
+    TEST_ASSERT_EQUAL_STRING("Ash", text_of("name"));
+    click("heal");
+    events = kuijs_take_events(js);
+    TEST_ASSERT_EQUAL_STRING("[[\"card:heal\",[5]]]", events);
+    free(events);
+
+    // pushed again from before the program took the set in: merged over
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_host_json(js, "player", player, sizeof(player) - 1u));
+    static const char unseen[] = "{\"name\": \"Ash\"}";
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_host_merge(js, "player", unseen, sizeof(unseen) - 1u));
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("Ash", text_of("name"));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_error, kuijs_host_json(js, "player", "{oops", 5u));
+
+    // reloaded: the last pushed
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_reload(js));
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("Wren", text_of("name"));
+    TEST_ASSERT_EQUAL_STRING("Sword,Bow|7|name,level,items,stats", text_of("items"));
+    unlink(file);
+    rmdir(dir);
+}
+
 // a drag with nothing picked: the nearest box at or above where it began
 // (a panel's, begun on its text or a use in it), or what's placed by
 // anchors itself (a button), never the component's root
@@ -1636,6 +1723,7 @@ int main(void)
     RUN_TEST(test_input);
     RUN_TEST(test_select);
     RUN_TEST(test_host_state);
+    RUN_TEST(test_json_hosts);
     RUN_TEST(test_layouts);
     RUN_TEST(test_layout_editing);
     RUN_TEST(test_pressed_shortcuts);
