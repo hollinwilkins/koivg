@@ -46,7 +46,7 @@ USING IT
 COMPILING & LINKING
     In one C file, after koivg's, layz's, kui's and kuijs's implementations
     (built with KOI_METAL, or KOI_D3D11: koicc's --koi-backends naming
-    d3d11; on Linux, through DXVK):
+    d3d11; on Linux, through DXVK; koivg there hybrid, its draws alone):
         #define KUI_ENGINE_IMPLEMENTATION
         #include "kui_engine.h"
     pthreads (Windows' threads later, with D3D12).
@@ -54,6 +54,13 @@ COMPILING & LINKING
 */
 
 #include <stddef.h>
+
+// koivg's backend: hybrid on Direct3D 11 (the CPU's front end, the device's
+// draws: no kernels, SM 5.0's limits and its compiles none of its), koi's
+// elsewhere; KUE_HYBRID 1: hybrid on any device
+#ifndef KUE_HYBRID
+#   define KUE_HYBRID 0
+#endif
 
 #ifndef KUE_EXPORT
 #   define KUE_EXPORT
@@ -350,7 +357,7 @@ static int kue__begin(void)
     koi_set_context(kue__g.context);
     const kvg_options options = {
         .max_dimensions = { .x = (kvg_u32)kue__g.max_w, .y = (kvg_u32)kue__g.max_h },
-        .backend = kvg_backend_koi,
+        .backend = KUE_HYBRID || kue__g.kind == 2 ? kvg_backend_hybrid : kvg_backend_koi,
         .max_filter_layers = 8,
         .fonts_options = { .capacity = (scripz_size)32 << 20 },
     };

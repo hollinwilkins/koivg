@@ -16,6 +16,22 @@ if (APPLE)
 
   target_include_directories(engine_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../integrations/engine")
   target_link_libraries(engine_tests PRIVATE unity koivg_headers kuijs_deps)
+
+  # (the same on koivg's hybrid backend, Direct3D 11's: its draws alone)
+  add_executable(
+    engine_tests_hybrid
+    engine_tests.c
+  )
+
+  add_test(
+    NAME engine_tests_hybrid
+    COMMAND engine_tests_hybrid
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+  )
+
+  target_compile_definitions(engine_tests_hybrid PRIVATE KUE_HYBRID=1)
+  target_include_directories(engine_tests_hybrid PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../integrations/engine")
+  target_link_libraries(engine_tests_hybrid PRIVATE unity koivg_headers kuijs_deps)
 endif()
 
 option(KOIVG_ENGINE_D3D11 "engine_tests_d3d11: kui_engine.h on Direct3D 11 through DXVK (Linux)" OFF)
