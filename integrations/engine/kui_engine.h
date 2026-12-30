@@ -117,6 +117,12 @@ KUE_EXPORT void kue_set_scale(kue_app * app, float scale);
 // the part of the texture it draws (pixels from its top left; 0: all of
 // it): a window's size in a texture kept larger as it's resized
 KUE_EXPORT void kue_set_size(kue_app * app, unsigned width, unsigned height);
+// a plane seen through a camera: the app laid out at width by height px and
+// drawn through h (a homography by rows, as kvg_projection's: its px onto
+// the texture's pixels; only where w > 0), the pointer (the texture's
+// pixels) mapped back through it; at the texture's pixels' resolution (a
+// panel on a quad in a game's world, its pixels the screen's). NULL: none
+KUE_EXPORT void kue_set_projection(kue_app * app, const float * h, unsigned width, unsigned height);
 // the engine's clock (seconds): frames' times from it
 KUE_EXPORT void kue_set_time(kue_app * app, double seconds);
 
@@ -186,6 +192,10 @@ struct kue_app
     size_t data_n;
     float scale;
     unsigned width, height;
+    // its projection (kue_set_projection's), its size
+    int projected;
+    float projection[9];
+    unsigned projected_w, projected_h;
     // its last frame's keys (kue_takes_key's)
     kui_keys taken;
     double time;
@@ -737,6 +747,32 @@ KUE_EXPORT void kue_set_size(kue_app * const app, const unsigned width, const un
     pthread_mutex_unlock(&app->lock);
 }
 
+KUE_EXPORT void kue_set_projection(kue_app * const app, const float * const h, const unsigned width, const unsigned height)
+{
+    if (app == NULL) return;
+    pthread_mutex_lock(&app->lock);
+    app->projected = h != NULL && width > 0u && height > 0u;
+    if (app->projected) memcpy(app->projection, h, sizeof(app->projection));
+    app->projected_w = width, app->projected_h = height;
+    pthread_mutex_unlock(&app->lock);
+}
+
+// (a point through a homography's inverse: 0 where it's behind it)
+static int kue__unproject(const float * const h, const float x, const float y, float * const ox, float * const oy)
+{
+    // (the inverse's rows: the adjugate's, its determinant's scale cancels)
+    const float a = h[4] * h[8] - h[5] * h[7], b = h[2] * h[7] - h[1] * h[8], c = h[1] * h[5] - h[2] * h[4];
+    const float d = h[5] * h[6] - h[3] * h[8], e = h[0] * h[8] - h[2] * h[6], f = h[2] * h[3] - h[0] * h[5];
+    const float g = h[3] * h[7] - h[4] * h[6], k = h[1] * h[6] - h[0] * h[7], l = h[0] * h[4] - h[1] * h[3];
+    const float det = h[0] * a + h[1] * d + h[2] * g;
+    if (det == 0.0f) return 0;
+    const float u = a * x + b * y + c, v = d * x + e * y + f, w = g * x + k * y + l;
+    // (w's sign as the plane's, in front of the camera)
+    if (w == 0.0f || (w / det) <= 0.0f) return 0;
+    *ox = u / w, *oy = v / w;
+    return 1;
+}
+
 KUE_EXPORT void kue_set_time(kue_app * const app, const double seconds)
 {
     if (app == NULL) return;
@@ -1123,10 +1159,16 @@ KUE_EXPORT int kue_draw(kue_app * const app, koi_texture * const texture)
     app->data = NULL;
     const float scale = app->scale;
     const unsigned want_w = app->width, want_h = app->height;
+    const int projected = app->projected;
+    float projection[9];
+    memcpy(projection, app->projection, sizeof(projection));
+    const unsigned projected_w = app->projected_w, projected_h = app->projected_h;
     const double now = app->time;
     pthread_mutex_unlock(&app->lock);
     // (in px: the texture's pixels over the scale)
-    in.mouse.x /= scale, in.mouse.y /= scale;
+    // (projected: the texture's pixels back onto its plane; behind it, away)
+    if (projected && !kue__unproject(projection, in.mouse.x, in.mouse.y, &in.mouse.x, &in.mouse.y)) in.mouse = (layz_point){ -1.0e6f, -1.0e6f };
+    else if (!projected) in.mouse.x /= scale, in.mouse.y /= scale;
     in.wheel.x /= scale, in.wheel.y /= scale;
     const float dt = now < 0.0 || app->last < 0.0 || now < app->last ? 0.0f : (float)(now - app->last);
     app->last = now;
@@ -1167,7 +1209,7 @@ KUE_EXPORT int kue_draw(kue_app * const app, koi_texture * const texture)
     kue__apply_sprites(app);
     if (kuijs_frame(app->js) != kuijs_ok && frames < 3u) kue__say(app, 2, "%s", kuijs_last_error(app->js));
     kue__take_out(app);
-    kui_update(app->ui, &in, dt, (float)w / scale, (float)h / scale);
+    kui_update(app->ui, &in, dt, projected ? (float)projected_w : (float)w / scale, projected ? (float)projected_h : (float)h / scale);
     const char * const cursor = kui_cursor_name(kui_get_cursor(app->ui));
     // (over an element, or a press begun over one still held)
     const kui_el over = kui_hit(app->ui, in.mouse.x, in.mouse.y);
@@ -1184,7 +1226,13 @@ KUE_EXPORT int kue_draw(kue_app * const app, koi_texture * const texture)
     if (ok)
     {
         kvg_push_scope();
-        kvg_scale(scale, scale);
+        if (projected)
+        {
+            kvg_projection p = { .h = { 0 } };
+            memcpy(p.h, projection, sizeof(p.h));
+            kvg_set_projection(&p);
+        }
+        else kvg_scale(scale, scale);
         kui_draw(app->ui);
         kvg_pop_scope();
         ok = kvg_end_frame() == kvg_ok;

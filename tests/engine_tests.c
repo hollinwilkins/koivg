@@ -458,6 +458,47 @@ static void test_keys(void)
     kue_collect();
 }
 
+// a plane through a camera (kue_set_projection): laid out at its own size,
+// drawn through the homography (a third its size, moved; then leaning back,
+// its far edge smaller), the pointer mapped back onto it
+static void test_projection(void)
+{
+    errors = 0;
+    kue_app * const app = kue_create("assets/ui/plane.jsx", 0);
+    static const char source[] =
+        "import { mount } from 'kui';\n"
+        "mount(<box style={{ width: 'grow', height: 'grow', background: '#ff0000', cursor: 'pointer' }} />);\n";
+    kue_set_file(app, "assets/ui/plane.jsx", source, sizeof(source) - 1u);
+    const float h[9] = { 0.3f, 0.0f, 10.0f, 0.0f, 0.3f, 10.0f, 0.0f, 0.0f, 1.0f };
+    kue_set_projection(app, h, 100u, 100u);
+    double t = 0.0;
+    draw(app, t);
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(20u, 20u));
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(38u, 38u));
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(45u, 20u));
+    // (over it: its; past it: not)
+    kue_pointer(app, 20.0f, 20.0f, 0u);
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_INT(1, kue_wants_pointer(app));
+    kue_pointer(app, 45.0f, 20.0f, 0u);
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_INT(0, kue_wants_pointer(app));
+    // leaning back: (x, y) to (x, y) / (1 + y / 100), its bottom edge half
+    // as wide as its top
+    const float lean[9] = { 0.6f, 0.0f, 2.0f, 0.0f, 0.6f, 2.0f, 0.0f, 0.01f, 1.0f };
+    kue_set_projection(app, lean, 100u, 100u);
+    draw(app, t += 0.016);
+    // (its bottom corners at x 32 and y 32: near its top's right, empty below)
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(55u, 4u));
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(40u, 30u));
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(20u, 30u));
+    kue_set_projection(app, NULL, 0u, 0u);
+    TEST_ASSERT_EQUAL_INT(0, errors);
+    kue_destroy(app);
+    kue_collect();
+}
+
 // a sprite set of a compressed texture (BC1: Unity's on a Mac), drawn from
 // it in place: 8 x 8, its blocks red above, green below
 static void test_compressed_sprites(void)
@@ -547,6 +588,7 @@ int main(void)
     RUN_TEST(test_fills);
     RUN_TEST(test_size);
     RUN_TEST(test_keys);
+    RUN_TEST(test_projection);
     RUN_TEST(test_errors);
     const int failed = UNITY_END();
     kue_shutdown();
