@@ -1478,6 +1478,34 @@ static void test_scale_root(void)
 // a pivot, an animation), loaded and registered; refusals told
 // a sprite's src: "set/sprite" both, "set" its set (its sprite kept), ""
 // neither set
+// pointer-events: none: hits pass through to what's under it (a HUD's
+// full-screen box: the root's, the game's), its children inheriting it
+// unless they're auto again
+static void test_pointer_events(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".hud { width: 400px; height: 300px; pointer-events: none; }"
+        ".pane { width: 100px; height: 100px; }"
+        ".go { width: 50px; height: 50px; pointer-events: auto; }"));
+    const kui_el hud = add(kui_root(ui), "box", "hud");
+    const kui_el pane = add(hud, "box", "pane");
+    const kui_el go = add(pane, "box", "go");
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 1.0f / 60.0f, 400.0f, 300.0f));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 1.0f / 60.0f, 400.0f, 300.0f));
+    // (past everything: the root's; on the pane (none, inherited): the
+    // root's; on its button (auto): the button's)
+    TEST_ASSERT_EQUAL_UINT32(kui_root(ui), kui_hit(ui, 300.0f, 200.0f));
+    TEST_ASSERT_EQUAL_UINT32(kui_root(ui), kui_hit(ui, 80.0f, 80.0f));
+    TEST_ASSERT_EQUAL_UINT32(go, kui_hit(ui, 20.0f, 20.0f));
+    // auto again: the hud's own
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui, ".hud.on { pointer-events: auto; }"));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_attr(ui, hud, "class", "hud on"));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 1.0f / 60.0f, 400.0f, 300.0f));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 1.0f / 60.0f, 400.0f, 300.0f));
+    TEST_ASSERT_EQUAL_UINT32(hud, kui_hit(ui, 300.0f, 200.0f));
+    TEST_ASSERT_EQUAL_UINT32(pane, kui_hit(ui, 80.0f, 80.0f));
+}
+
 static void test_sprite_src(void)
 {
     const kui_el el = add(kui_root(ui), "sprite", NULL);
@@ -3545,6 +3573,7 @@ int main(void)
     RUN_TEST(test_sprites);
     RUN_TEST(test_pixel_root);
     RUN_TEST(test_scale_root);
+    RUN_TEST(test_pointer_events);
     RUN_TEST(test_sprite_src);
     RUN_TEST(test_sprite_sheets);
     return UNITY_END();

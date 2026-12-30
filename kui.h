@@ -164,7 +164,9 @@ STYLES
         none in kui's sheet for buttons, selects and options), cursor (auto
         | default | text | pointer | move | grab | grabbing | not-allowed |
         crosshair | ew-resize | ns-resize | nwse-resize | nesw-resize;
-        inherited: kui_get_cursor's)
+        inherited: kui_get_cursor's), pointer-events (none: the pointer
+        passes through it to what's under it, a game's HUD box over the
+        screen; auto; inherited)
         transition: <what> <duration> [<ease>], ...: what (background,
             color, border, border-color, border-width, border-radius,
             box-shadow, opacity, width, height, all) eases from what's
@@ -352,6 +354,7 @@ typedef enum kui_prop_enum
     kui_prop_background_image, kui_prop_background_repeat, kui_prop_border_image, kui_prop_pixel_root, kui_prop_scale_root,
     kui_prop_anchor_min, kui_prop_anchor_max, kui_prop_pivot, kui_prop_offset_min, kui_prop_offset_max,
     kui_prop_transform, kui_prop_transform_origin, kui_prop_perspective, kui_prop_perspective_origin, kui_prop_backface_visibility,
+    kui_prop_pointer_events,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -843,6 +846,9 @@ typedef struct kui__style
     // cursor (inherited): a kui_cursor's + 1 (0: auto)
     kvg_u32 user_select;
     kvg_u32 cursor;
+    // pointer-events (inherited): 1 none (the pointer passes through it to
+    // what's under it: a HUD's full-screen box), 0 auto
+    kvg_u32 pointer_events;
     // image-rendering: pixelated (or crisp-edges), inherited: pixel fonts on
     // their grid, images nearest; -kui-pixel-unit, inherited (0: found)
     kvg_bool pixelated;
@@ -1661,7 +1667,7 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
     { "font-family", kui_prop_font_family }, { "font-weight", kui_prop_font_weight }, { "text-align", kui_prop_text_align },
     { "scrollbar-color", kui_prop_scrollbar_color }, { "caret-color", kui_prop_caret_color },
     { "selection-color", kui_prop_selection_color }, { "placeholder-color", kui_prop_placeholder_color },
-    { "user-select", kui_prop_user_select }, { "cursor", kui_prop_cursor },
+    { "user-select", kui_prop_user_select }, { "cursor", kui_prop_cursor }, { "pointer-events", kui_prop_pointer_events },
     // pixel art: text on its pixel grid (and images sampled nearest), and
     // an outline pixel font's grid where it isn't found (font units)
     { "image-rendering", kui_prop_image_rendering }, { "-kui-pixel-unit", kui_prop_pixel_unit },
@@ -4222,6 +4228,10 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     s->border_image = v[kui_prop_border_image].unit == kui_unit_string ? v[kui_prop_border_image].string : NULL;
     s->background_repeat = !(v[kui_prop_background_repeat].unit == kui_unit_keyword && v[kui_prop_background_repeat].keyword == kui_keyword_no_repeat);
     s->pixel_unit = v[kui_prop_pixel_unit].unit == kui_unit_number ? v[kui_prop_pixel_unit].number : up != NULL ? up->pixel_unit : 0.0f;
+    const kui_value * const pe = &v[kui_prop_pointer_events];
+    s->pointer_events = pe->unit == kui_unit_keyword && (pe->keyword == kui_keyword_none || pe->keyword == kui_keyword_auto) ?
+        (pe->keyword == kui_keyword_none ? 1u : 0u) : up != NULL ? up->pointer_events : 0u;
+    node->pass_through = s->pointer_events != 0u;
     const kui_value * const cu = &v[kui_prop_cursor];
     s->cursor = cu->unit != kui_unit_keyword ? (up != NULL ? up->cursor : 0u) : cu->keyword == kui_keyword_auto ? 0u :
         cu->keyword == kui_keyword_text ? 1u + kui_cursor_text :
