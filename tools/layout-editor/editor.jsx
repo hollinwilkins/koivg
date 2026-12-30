@@ -7,9 +7,13 @@
 // component's props, events, slots, variants, hosts, breakpoints, css),
 // Data (its hosts' fields and samples: name.host.json); undo, redo, save.
 //   kuiapp tools/layout-editor/editor.jsx      (editor.json: the file)
-// Its data: { file, autosave, watch }: autosave writes the file (and its
-// host.json) as it's edited (no Save), watch opens it again when its text
-// changes underneath (VS Code's custom editor: the document's text its).
+// Its data: { file, autosave, watch, hosts, shortcuts }: autosave writes the
+// file (and its host.json) as it's edited (no Save), watch opens it again
+// when its text changes underneath (VS Code's custom editor: the document's
+// text its); hosts: its hosts' fields and samples given by the host (an
+// engine's types: Unity's C#), host.json neither read nor written;
+// shortcuts: its own undo and redo keys even when autosaving (a host whose
+// undo isn't the document's).
 import { mount, useState, useRef, useData, addRules, pressed } from "kui";
 import * as N from "kui:native";
 import { Inspector, Interface, Data, attempt, styleWith } from "./panels.jsx";
@@ -157,7 +161,8 @@ function Editor() {
     throw new Error("no layout file to open (editor.json's file)");
   });
   const { file, doc } = opened;
-  const hosted = { autosave: !!data.autosave, watch: !!data.watch };
+  const hosted = { autosave: !!data.autosave, watch: !!data.watch, hosts: data.hosts && typeof data.hosts === "object" ? data.hosts : null,
+    shortcuts: !!data.shortcuts };
   const hostFile = file.replace(/\.kui\.jsx$/, "") + ".host.json";
   const names = N.editComponents(doc);
   const [component, setComponent] = useState(names[names.length - 1]);
@@ -181,24 +186,29 @@ function Editor() {
   const [tab, setTab] = useState("inspector");
   const [error, setError] = useState(null);
   const [hosts, setHosts] = useState(() => {
+    if (hosted.hosts) return hosted.hosts;
     const text = N.editReadFile(hostFile);
     try { return text ? JSON.parse(text) : {}; } catch (e) { return {}; }
   });
+  // (given by the host: its types' as they are now, not this file's)
+  const writeHosts = () => {
+    if (!hosted.hosts && Object.keys(hosts).length > 0) N.editWriteFile(hostFile, JSON.stringify(hosts, null, 2) + "\n");
+  };
   // (saved: its text (and its hosts') as written; edited: another, even if
   // undone back)
   const [saved, setSaved] = useState(() => N.editText(doc) + JSON.stringify(hosts));
   const save = () => attempt(setError, () => {
     N.editSave(doc, file);
-    if (Object.keys(hosts).length > 0) N.editWriteFile(hostFile, JSON.stringify(hosts, null, 2) + "\n");
+    writeHosts();
     setSaved(N.editText(doc) + JSON.stringify(hosts));
   });
   // (shortcuts, the focus not in a field (a field's undo its own): Cmd or
   // Ctrl with Z undo, with Shift+Z or Y redo, with S save; hosted (VS
   // Code), its own undo and save the document's)
-  if (!hosted.autosave) {
+  if (!hosted.autosave || hosted.shortcuts) {
     if (pressed("mod+z")) N.editHistory(doc, "undo");
     if (pressed("shift+mod+z") || pressed("ctrl+y")) N.editHistory(doc, "redo");
-    if (pressed("mod+s")) save();
+    if (!hosted.autosave && pressed("mod+s")) save();
   }
   const steps = N.editHistory(doc, "steps");
   const clean = N.editText(doc) + JSON.stringify(hosts) === saved;
@@ -260,7 +270,7 @@ function Editor() {
   // (a drag's edits saved when it's let go)
   if (hosted.autosave && dragging.current === null && text !== known.current) {
     N.editSave(doc, file);
-    if (Object.keys(hosts).length > 0) N.editWriteFile(hostFile, JSON.stringify(hosts, null, 2) + "\n");
+    writeHosts();
     known.current = text;
     console.log("kuilayout: saved " + file);
   }
