@@ -51,11 +51,12 @@ static char * read_all(const char * const path, size_t * const len)
     return bytes;
 }
 
-static int errors;
+static int errors, warnings;
 static void on_log(void * const user, const int level, const char * const message)
 {
     (void)user;
     if (level >= 2) errors++;
+    if (level == 1) warnings++;
     printf("log %d: %s\n", level, message);
 }
 
@@ -203,10 +204,11 @@ static void test_layout_hosts(void)
 // on the disk; an import given again, the app loaded again
 static void test_files(void)
 {
-    errors = 0;
+    errors = warnings = 0;
     kue_app * const app = kue_create("assets/ui/app.jsx", 0);
     static const char main[] =
-        "import { mount } from 'kui';\n"
+        "import { mount, addRules } from 'kui';\n"
+        "addRules('@font-face { font-family: \"Given\"; src: url(../fonts/given.ttf); }');\n"
         "import { color } from './part.js';\n"
         "import { Tile } from './tile.kui.jsx';\n"
         "mount(<box style={{ padding: 10 }}><Tile shade={color} /></box>);\n";
@@ -219,8 +221,14 @@ static void test_files(void)
     static const char red[] = "export const color = '#ff0000';\n";
     static const char green[] = "export const color = '#00ff00';\n";
     kue_set_file(app, "assets/ui/app.jsx", main, sizeof(main) - 1u);
-    kue_set_file(app, "assets/ui/tile.kui.jsx", tile, sizeof(tile) - 1u);
+    // (given unnormal: found as normal)
+    kue_set_file(app, "assets/./other/../ui/tile.kui.jsx", tile, sizeof(tile) - 1u);
     kue_set_file(app, "assets/ui/part.js", red, sizeof(red) - 1u);
+    // (an @font-face's file, beside the app's folder)
+    size_t ttf_n = 0u;
+    char * const ttf = read_all("tests/assets/fonts/open-sans/OpenSans[wdth,wght].ttf", &ttf_n);
+    kue_set_file(app, "assets/fonts/given.ttf", ttf, ttf_n);
+    free(ttf);
     double t = 0.0;
     TEST_ASSERT_EQUAL_INT(1, draw(app, t));
     TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(20u, 20u));
@@ -232,6 +240,8 @@ static void test_files(void)
     draw(app, t += 0.016);
     TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(20u, 20u));
     TEST_ASSERT_EQUAL_INT(0, errors);
+    // (its font found)
+    TEST_ASSERT_EQUAL_INT(0, warnings);
     kue_destroy(app);
     kue_collect();
 }

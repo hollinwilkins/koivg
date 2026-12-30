@@ -343,10 +343,38 @@ static char * kue__read(const char * const path, size_t * const len)
 }
 
 // kui's files (@font-face, @sprites): relative to the app's folder, else as given
+// path without its . and .. parts (a/b/../c: a/c; ../a kept), into out
+static void kue__normal(char * const out, const size_t cap, const char * const path)
+{
+    const char * starts[128];
+    size_t lens[128], depth = 0;
+    for (const char * p = path; *p != '\0';)
+    {
+        const char * const slash = strchr(p, '/');
+        const size_t len = slash != NULL ? (size_t)(slash - p) : strlen(p);
+        const int up = len == 2u && p[0] == '.' && p[1] == '.';
+        if (len == 0u || (len == 1u && p[0] == '.')) {}
+        else if (up && depth > 0u && !(lens[depth - 1u] == 2u && strncmp(starts[depth - 1u], "..", 2u) == 0)) depth--;
+        else if (depth < 128u) starts[depth] = p, lens[depth++] = len;
+        p += len + (slash != NULL ? 1u : 0u);
+    }
+    size_t n = 0;
+    if (path[0] == '/' && n + 1u < cap) out[n++] = '/';
+    for (size_t i = 0; i < depth && n + (i > 0u ? 1u : 0u) + lens[i] < cap; i++)
+    {
+        if (i > 0u) out[n++] = '/';
+        memcpy(out + n, starts[i], lens[i]);
+        n += lens[i];
+    }
+    if (cap > 0u) out[n < cap ? n : cap - 1u] = '\0';
+}
+
 // a copy of the engine's file at path (NULL: none), marked read
-static char * kue__file(kue_app * const app, const char * const path, size_t * const len)
+static char * kue__file(kue_app * const app, const char * const given, size_t * const len)
 {
     char * copy = NULL;
+    char path[2048];
+    kue__normal(path, sizeof(path), given);
     pthread_mutex_lock(&app->lock);
     for (unsigned i = 0; i < app->files_n; i++)
     {
@@ -565,7 +593,8 @@ KUE_EXPORT void kue_set_file(kue_app * const app, const char * const path, const
     }
     if (len > 0u) memcpy(copy, bytes, len);
     copy[len] = '\0';
-    memcpy(name, path, strlen(path) + 1u);
+    // (kept normal: looked up so)
+    kue__normal(name, strlen(path) + 1u, path);
     pthread_mutex_lock(&app->lock);
     struct kue__file * f = NULL;
     for (unsigned i = 0; i < app->files_n && f == NULL; i++) if (strcmp(app->files[i].path, path) == 0) f = &app->files[i];

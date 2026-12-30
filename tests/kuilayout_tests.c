@@ -485,6 +485,41 @@ static void test_check(void)
     TEST_ASSERT_EQUAL_UINT(13, problems[3].line);
 }
 
+// game's fields known (an engine's types): score and x; other hosts' not
+static int game_fields(void * const user, const char * const host, const char * const field)
+{
+    (void)user;
+    if (strcmp(host, "game") != 0) return -1;
+    return strcmp(field, "score") == 0 || strcmp(field, "x") == 0 || strcmp(field, "stats") == 0;
+}
+
+// host bindings' fields checked against an engine's types: a missing one
+// (read, set, deep), none for a host whose fields aren't known
+static void test_check_fields(void)
+{
+    parse(
+        "import { layout, hosts } from \"kui/layout\";\n"
+        "\n"
+        "export const A = layout({\n"
+        "  hosts: hosts([\"game\", \"world\"]),\n"
+        "  render: () => (\n"
+        "    <box>\n"
+        "      <text>{game.score} {game.scor} {game.stats.hp} {game.stat.hp} {world.anything}</text>\n"
+        "      <button onClick={set(game.y, 1)} onPress={set(game.x, 2)} />\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n");
+    kuilayout_problem problems[8];
+    TEST_ASSERT_EQUAL_UINT(0, kuilayout_check(doc, problems, 8));
+    const unsigned n = kuilayout_check_fields(doc, game_fields, NULL, problems, 8);
+    for (unsigned i = 0; i < n && i < 8; i++) printf("  %u:%u %s\n", problems[i].line, problems[i].column, problems[i].message);
+    TEST_ASSERT_EQUAL_UINT(3, n);
+    TEST_ASSERT_EQUAL_STRING("'game.scor': game has no field scor", problems[0].message);
+    TEST_ASSERT_EQUAL_STRING("'game.stat.hp': game has no field stat", problems[1].message);
+    TEST_ASSERT_EQUAL_STRING("'game.y': game has no field y", problems[2].message);
+    TEST_ASSERT_EQUAL_UINT(7, problems[0].line);
+}
+
 // out of memory at each allocation in turn: parse and write fail cleanly
 // (all given back), or succeed as they would
 static void test_out_of_memory(void)
@@ -645,6 +680,7 @@ int main(void)
     RUN_TEST(test_out_of_memory);
     RUN_TEST(test_edits_out_of_memory);
     RUN_TEST(test_export);
+    RUN_TEST(test_check_fields);
     RUN_TEST(test_small_files);
     return UNITY_END();
 }

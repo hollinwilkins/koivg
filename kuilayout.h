@@ -277,6 +277,12 @@ KUILAYOUT_EXPORT kuilayout_result kuilayout_export_jsx(const kuilayout_doc * doc
 // what doesn't hold in doc: up to max problems into problems; how many
 // there are
 KUILAYOUT_EXPORT unsigned kuilayout_check(const kuilayout_doc * doc, kuilayout_problem * problems, unsigned max);
+// the same, and its host bindings' fields (player.health) asked of has:
+// 1 a field of the host's, 0 none (a problem), -1 the host's fields
+// unknown (not checked): an engine's types (Unity's C# fields)
+typedef int (*kuilayout_has_field)(void * userdata, const char * host, const char * field);
+KUILAYOUT_EXPORT unsigned kuilayout_check_fields(const kuilayout_doc * doc, kuilayout_has_field has, void * userdata,
+    kuilayout_problem * problems, unsigned max);
 
 // a node by its id (NULL: none)
 KUILAYOUT_EXPORT const kuilayout_node * kuilayout_node_of(const kuilayout_doc * doc, unsigned id);
@@ -3365,6 +3371,8 @@ typedef struct kuilayout__checker
     const kuilayout_component * component;
     kuilayout_problem * problems;
     unsigned max, n;
+    kuilayout_has_field has;
+    void * userdata;
 } kuilayout__checker;
 
 static void kuilayout__problem(kuilayout__checker * const k, const unsigned line, const unsigned column, const char * const format, ...)
@@ -3437,6 +3445,16 @@ static void kuilayout__check_value(kuilayout__checker * const k, const kuilayout
                 kuilayout__problem(k, v->line, v->column, "'%.*s' is no prop or host of %s", (int)n, v->text, c->name);
             else if (!item && dot == NULL && kuilayout__in_list(&c->parts[kuilayout_hosts], v->text, n))
                 kuilayout__problem(k, v->line, v->column, "a host's field, not the host ('%s.field')", v->text);
+            else if (!item && dot != NULL && k->has != NULL && kuilayout__in_list(&c->parts[kuilayout_hosts], v->text, n))
+            {
+                // (its first field: player.stats.hp's stats)
+                char host[64], field[64];
+                const char * const end = dot + 1 + strcspn(dot + 1, ".[");
+                snprintf(host, sizeof(host), "%.*s", (int)n, v->text);
+                snprintf(field, sizeof(field), "%.*s", (int)(end - dot - 1), dot + 1);
+                if (k->has(k->userdata, host, field) == 0)
+                    kuilayout__problem(k, v->line, v->column, "'%s': %s has no field %s", v->text, host, field);
+            }
             break;
         }
         case kuilayout_call:
@@ -3507,8 +3525,14 @@ static void kuilayout__check_node(kuilayout__checker * const k, const unsigned i
 
 KUILAYOUT_EXPORT unsigned kuilayout_check(const kuilayout_doc * const doc, kuilayout_problem * const problems, const unsigned max)
 {
+    return kuilayout_check_fields(doc, NULL, NULL, problems, max);
+}
+
+KUILAYOUT_EXPORT unsigned kuilayout_check_fields(const kuilayout_doc * const doc, const kuilayout_has_field has, void * const userdata,
+    kuilayout_problem * const problems, const unsigned max)
+{
     if (doc == NULL) return 0u;
-    kuilayout__checker k = { .doc = doc, .problems = problems, .max = problems != NULL ? max : 0u };
+    kuilayout__checker k = { .doc = doc, .problems = problems, .max = problems != NULL ? max : 0u, .has = has, .userdata = userdata };
     for (unsigned i = 0; i < doc->components_n; i++)
     {
         k.component = doc->components[i];
