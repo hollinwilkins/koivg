@@ -90,6 +90,14 @@ KUE_EXPORT kue_app * kue_create_layout(const char * path, const char * component
 // engine's assets), read before the disk's; one it's read already, given
 // again: the app loaded again at its next frame
 KUE_EXPORT void kue_set_file(kue_app * app, const char * path, const void * bytes, size_t len);
+// a sprite set of the engine's textures (CSS's sprite(name, sprite), as
+// kui_add_texture_sprites: body @sprites' declarations, rects from its
+// images' top left, "image n"), textures its native ones (id<MTLTexture>;
+// kept by the engine while it's used: set again or dropped (body NULL)
+// first), flags KUE_SPRITES_*; taken at its next frame
+#define KUE_SPRITES_FLIP_Y 1u
+#define KUE_SPRITES_NEAREST 2u
+KUE_EXPORT void kue_set_sprites(kue_app * app, const char * name, const char * body, void * const * textures, unsigned textures_n, unsigned flags);
 // its data: JSON (useData() in the app), taken at its next frame
 KUE_EXPORT void kue_set_data(kue_app * app, const char * json, size_t len);
 // a host's value (JSON: useHost(name), a layout's host bindings), taken at
@@ -179,6 +187,11 @@ struct kue_app
     struct kue__file { char * path, * bytes; size_t len; int read; } * files;
     unsigned files_n, files_cap;
     int files_changed;
+    // sprite sets (locked): given (body, native textures), and wrapped
+    // (the drawing thread's: koi's textures of them, while they're kui's)
+    // (flip: its KUE_SPRITES_* flags)
+    struct kue__sprites { char * name, * body; void ** natives; unsigned n; int flip, given; koi_texture ** wrapped; unsigned wrapped_n; } * sprites;
+    unsigned sprites_n, sprites_cap;
     // the last frame's (locked)
     char cursor[32];
     int wants;
@@ -620,6 +633,43 @@ KUE_EXPORT void kue_set_file(kue_app * const app, const char * const path, const
     pthread_mutex_unlock(&app->lock);
 }
 
+KUE_EXPORT void kue_set_sprites(kue_app * const app, const char * const name, const char * const body, void * const * const textures,
+    const unsigned textures_n, const unsigned flags)
+{
+    if (app == NULL || name == NULL || (body != NULL && (textures == NULL || textures_n == 0u))) return;
+    char * const b = body != NULL ? (char *)malloc(strlen(body) + 1u) : NULL;
+    void ** const natives = body != NULL ? (void **)malloc(textures_n * sizeof(void *)) : NULL;
+    if (body != NULL && (b == NULL || natives == NULL))
+    {
+        free(b), free(natives);
+        return;
+    }
+    if (b != NULL) memcpy(b, body, strlen(body) + 1u), memcpy(natives, textures, textures_n * sizeof(void *));
+    pthread_mutex_lock(&app->lock);
+    struct kue__sprites * s = NULL;
+    for (unsigned i = 0; i < app->sprites_n && s == NULL; i++) if (strcmp(app->sprites[i].name, name) == 0) s = &app->sprites[i];
+    if (s == NULL && app->sprites_n == app->sprites_cap)
+    {
+        const unsigned cap = app->sprites_cap > 0u ? app->sprites_cap * 2u : 4u;
+        struct kue__sprites * const grown = (struct kue__sprites *)realloc(app->sprites, cap * sizeof(*grown));
+        if (grown != NULL) app->sprites = grown, app->sprites_cap = cap;
+    }
+    char * const n = s == NULL && app->sprites_n < app->sprites_cap ? (char *)malloc(strlen(name) + 1u) : NULL;
+    if (s == NULL && n != NULL)
+    {
+        memcpy(n, name, strlen(name) + 1u);
+        s = &app->sprites[app->sprites_n++];
+        *s = (struct kue__sprites){ .name = n };
+    }
+    if (s != NULL)
+    {
+        free(s->body), free(s->natives);
+        s->body = b, s->natives = natives, s->n = body != NULL ? textures_n : 0u, s->flip = (int)flags, s->given = 1;
+    }
+    else free(b), free(natives);
+    pthread_mutex_unlock(&app->lock);
+}
+
 KUE_EXPORT void kue_set_data(kue_app * const app, const char * const json, const size_t len)
 {
     if (app == NULL) return;
@@ -747,6 +797,46 @@ static void kue__close(kue_app * const app)
     app->js = NULL, app->ui = NULL;
 }
 
+static koi_texture * kue__wrap(void * native);
+
+// sprite sets given since the last frame: their textures wrapped (the last
+// ones let go, the GPU done with them), registered with kui
+static void kue__apply_sprites(kue_app * const app)
+{
+    char failed[512] = "";
+    pthread_mutex_lock(&app->lock);
+    for (unsigned i = 0; i < app->sprites_n; i++)
+    {
+        struct kue__sprites * const s = &app->sprites[i];
+        if (!s->given) continue;
+        s->given = 0;
+        if (s->wrapped_n > 0u)
+        {
+            koi_device_synchronize();
+            for (unsigned k = 0; k < s->wrapped_n; k++) if (s->wrapped[k] != NULL) koi_texture_destroy(s->wrapped[k]);
+            free(s->wrapped);
+            s->wrapped = NULL, s->wrapped_n = 0u;
+        }
+        if (s->body == NULL) continue;
+        s->wrapped = (koi_texture **)calloc(s->n, sizeof(koi_texture *));
+        kvg_texture * const textures = (kvg_texture *)calloc(s->n, sizeof(kvg_texture));
+        int ok = s->wrapped != NULL && textures != NULL;
+        for (unsigned k = 0; ok && k < s->n; k++)
+        {
+            s->wrapped[k] = kue__wrap(s->natives[k]);
+            s->wrapped_n = k + 1u;
+            ok = s->wrapped[k] != NULL;
+            textures[k] = (kvg_texture){ .texture = s->wrapped[k],
+                .quality = ((unsigned)s->flip & KUE_SPRITES_NEAREST) != 0u ? kvg_quality_nearest : kvg_quality_medium };
+        }
+        if (ok && kui_add_texture_sprites(app->ui, s->name, s->body, textures, s->n, ((unsigned)s->flip & KUE_SPRITES_FLIP_Y) != 0u) != kui_ok) ok = 0;
+        if (!ok) snprintf(failed, sizeof(failed), "%s: the sprites %s failed (%s)", app->path, s->name, koi_get_error_string());
+        free(textures);
+    }
+    pthread_mutex_unlock(&app->lock);
+    if (failed[0] != '\0') kue__say(app, 2, "%s", failed);
+}
+
 // hosts pushed since the last frame into the app, the sets the engine
 // hasn't written into them yet over them
 static void kue__push_hosts(kue_app * const app)
@@ -842,6 +932,8 @@ static int kue__open(kue_app * const app)
     app->seq = 0u;
     pthread_mutex_lock(&app->lock);
     for (unsigned i = 0; i < app->hosts_n; i++) app->hosts[i].pushed = 0;
+    // (its sprites registered with its new kui)
+    for (unsigned i = 0; i < app->sprites_n; i++) app->sprites[i].given = 1;
     pthread_mutex_unlock(&app->lock);
     kue__push_hosts(app);
     char root[1100];
@@ -865,6 +957,13 @@ static void kue__free(kue_app * const app)
     free(app->out_sets.s), free(app->out_events.s);
     for (unsigned i = 0; i < app->files_n; i++) free(app->files[i].path), free(app->files[i].bytes);
     free(app->files);
+    for (unsigned i = 0; i < app->sprites_n; i++)
+    {
+        struct kue__sprites * const s = &app->sprites[i];
+        for (unsigned k = 0; k < s->wrapped_n; k++) if (s->wrapped[k] != NULL) koi_texture_destroy(s->wrapped[k]);
+        free(s->wrapped), free(s->name), free(s->body), free(s->natives);
+    }
+    free(app->sprites);
     free(app->source);
     free(app->data);
     free(app->path);
@@ -1007,6 +1106,7 @@ KUE_EXPORT int kue_draw(kue_app * const app, koi_texture * const texture)
     if (w == 0u || h == 0u) return 0;
     const unsigned frames = app->frames;
     kue__push_hosts(app);
+    kue__apply_sprites(app);
     if (kuijs_frame(app->js) != kuijs_ok && frames < 3u) kue__say(app, 2, "%s", kuijs_last_error(app->js));
     kue__take_out(app);
     kui_update(app->ui, &in, dt, (float)w / scale, (float)h / scale);
@@ -1055,9 +1155,10 @@ static unsigned long kue__objc_ulong(void * const object, const char * const sel
     return ((unsigned long (*)(void *, SEL))objc_msgSend)(object, sel_registerName(selector));
 }
 
-KUE_EXPORT int kue_draw_metal(kue_app * const app, void * const texture)
+// a native texture (id<MTLTexture>) as koi's (NULL: it can't be)
+static koi_texture * kue__wrap(void * const texture)
 {
-    if (app == NULL || texture == NULL || !kue__begin()) return 0;
+    if (texture == NULL) return NULL;
     const koim_texture native = {
         .texture = texture,
         .format = kue__objc_ulong(texture, "pixelFormat"),
@@ -1068,7 +1169,14 @@ KUE_EXPORT int kue_draw_metal(kue_app * const app, void * const texture)
         .samples = (uint32_t)kue__objc_ulong(texture, "sampleCount"),
     };
     koi_texture * wrapped = NULL;
-    if (koi_texture_from_koim(&native, &wrapped) != KOI_SUCCESS)
+    return koi_texture_from_koim(&native, &wrapped) == KOI_SUCCESS ? wrapped : NULL;
+}
+
+KUE_EXPORT int kue_draw_metal(kue_app * const app, void * const texture)
+{
+    if (app == NULL || texture == NULL || !kue__begin()) return 0;
+    koi_texture * const wrapped = kue__wrap(texture);
+    if (wrapped == NULL)
     {
         kue__say(app, 2, "%s: the texture can't be drawn into (%s)", app->path, koi_get_error_string());
         return 0;
@@ -1078,6 +1186,12 @@ KUE_EXPORT int kue_draw_metal(kue_app * const app, void * const texture)
     return ok;
 }
 #else
+static koi_texture * kue__wrap(void * const texture)
+{
+    (void)texture;
+    return NULL;
+}
+
 KUE_EXPORT int kue_draw_metal(kue_app * const app, void * const texture)
 {
     (void)texture;

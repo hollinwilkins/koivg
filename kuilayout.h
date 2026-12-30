@@ -3955,6 +3955,27 @@ static void kuilayout__attr_text(const kuilayout__scope * const s, const kuilayo
     kuilayout_value_free(s->doc, &x);
 }
 
+// (a sprite's src: an object { set, sprite } (an engine's sprite as its
+// data has it) as "set/sprite"; else its text)
+static void kuilayout__sprite_src(const kuilayout__scope * const s, const kuilayout_value * const v, kuilayout__buf * const b)
+{
+    kuilayout_value x;
+    kuilayout__eval(s, v, &x);
+    const kuilayout_value * set = NULL, * sprite = NULL;
+    for (unsigned i = 0; x.kind == kuilayout_object && i < x.n; i++)
+    {
+        if (strcmp(x.keys[i], "set") == 0) set = &x.items[i];
+        if (strcmp(x.keys[i], "sprite") == 0) sprite = &x.items[i];
+    }
+    if (set != NULL)
+    {
+        kuilayout__put_text(b, set);
+        if (sprite != NULL) kuilayout__puts(b, "/"), kuilayout__put_text(b, sprite);
+    }
+    else kuilayout__put_text(b, &x);
+    kuilayout_value_free(s->doc, &x);
+}
+
 // (the text kids of a text-holding element, read and joined)
 static void kuilayout__children_text(const kuilayout__scope * const s, const kuilayout_node * const n, kuilayout__buf * const b)
 {
@@ -4137,6 +4158,7 @@ static void kuilayout__build_element(const kuilayout__scope * const s, const uns
             kuilayout__style(s, &a->value, &v);
             if (use_style != NULL) kuilayout__puts(&v, "; "), kuilayout__style(s->use, use_style, &v);
         }
+        else if (strcmp(a->name, "src") == 0) kuilayout__sprite_src(s, &a->value, &v);
         else kuilayout__attr_text(s, &a->value, &v);
         if (!v.failed)
         {

@@ -573,6 +573,16 @@ KUI_EXPORT kui_result kui_load_fonts(kui * ui);
 // sprite) and <sprite set=name>; images the koivg image of each of its
 // images (copied)
 KUI_EXPORT kui_result kui_add_sprites(kui * ui, const char * name, const spritez_set * set, const kvg_u32 * images);
+// A sprite set of textures (an engine's: Unity's Sprite Atlases and sliced
+// textures, drawn from its textures in place), as kui_add_sprites: body
+// @sprites' sprite and animation declarations (rects in its images' texels
+// from their top left; "image n" a sprite of the nth, else the first),
+// textures its images (koi's or the CPU's, copied; the textures kept by the
+// caller while the set's used: a texture's quality kvg_quality_nearest,
+// drawn so whatever image-rendering says: Unity's Point filter), flip_y:
+// their rows bottom up (Unity's)
+KUI_EXPORT kui_result kui_add_texture_sprites(kui * ui, const char * name, const char * body, const kvg_texture * textures,
+    kvg_u32 textures_n, kvg_bool flip_y);
 // @sprites rules' sets loaded (kui_options.load_file) and registered (as
 // kui_add_sprites; koivg's api current): src a PNG (a koivg image of it);
 // aseprite an Aseprite export's sprites and tags; and sprites and
@@ -1223,7 +1233,8 @@ struct kui
     struct kui__font_face * faces;
     kvg_u32 faces_n, faces_cap, faces_loaded;
     // sprite sets by name, and their images' koivg images
-    struct kui__sprites { kvg_u32 name; const spritez_set * set; kvg_u32 * images; } * sprite_sets;
+    // (textures: a set of an engine's textures, its set kui's own: owned)
+    struct kui__sprites { kvg_u32 name; const spritez_set * set; kvg_u32 * images; kvg_texture * textures; void * owned; kvg_bool flip; } * sprite_sets;
     kvg_u32 sprite_sets_n, sprite_sets_cap;
     // @sprites rules: their names and bodies, the sets made of them (kui's),
     // and how many are loaded
@@ -2476,7 +2487,7 @@ static kui_result kui__sheet_decls(kui * const ui, const char * const body, spri
         if (kui__word_number(w, wn, &first))
         {
             // a sprite: x y w h [/ t r b l [fill]] [pivot x y]
-            float r[4] = { first, 0, 0, 0 }, inset[4] = { 0, 0, 0, 0 }, pivot[2] = { 0, 0 };
+            float r[4] = { first, 0, 0, 0 }, inset[4] = { 0, 0, 0, 0 }, pivot[2] = { 0, 0 }, image = 0.0f;
             for (int k = 1; k < 4; k++)
             {
                 if (!kui__word(&c, value_end, &w, &wn) || !kui__word_number(w, wn, &r[k])) return kui_error;
@@ -2499,6 +2510,11 @@ static kui_result kui__sheet_decls(kui * const ui, const char * const body, spri
                 else if (kui__word_is(w, wn, "tile")) fill = spritez_fill_tile;
                 else if (kui__word_is(w, wn, "stretch")) fill = spritez_fill_stretch;
                 else if (kui__word_is(w, wn, "round")) fill = spritez_fill_round;
+                else if (kui__word_is(w, wn, "image"))
+                {
+                    if (!kui__word(&c, value_end, &w, &wn) || !kui__word_number(w, wn, &image) || !(image >= 0.0f) ||
+                        (set != NULL && image >= (float)set->images_n)) return kui_error;
+                }
                 else if (kui__word_is(w, wn, "pivot"))
                 {
                     for (int k = 0; k < 2; k++)
@@ -2511,7 +2527,7 @@ static kui_result kui__sheet_decls(kui * const ui, const char * const body, spri
             for (int k = 0; k < 4; k++) if (!(r[k] >= 0.0f && r[k] <= 65535.0f) || !(inset[k] >= 0.0f && inset[k] <= 65535.0f)) return kui_error;
             if (set == NULL) { count->max_sprites++, count->names_capacity += key_n + 1u; continue; }
             const spritez_result sr = spritez_add_sprite(set, &(spritez_sprite_desc){
-                .name = name, .image = 0, .rect = { (spritez_u16)r[0], (spritez_u16)r[1], (spritez_u16)r[2], (spritez_u16)r[3] },
+                .name = name, .image = (spritez_u32)image, .rect = { (spritez_u16)r[0], (spritez_u16)r[1], (spritez_u16)r[2], (spritez_u16)r[3] },
                 .pivot_x = (spritez_i16)pivot[0], .pivot_y = (spritez_i16)pivot[1],
                 .slice_t = (spritez_u16)inset[0], .slice_r = (spritez_u16)inset[1], .slice_b = (spritez_u16)inset[2], .slice_l = (spritez_u16)inset[3],
                 .fill = fill,
@@ -4472,7 +4488,12 @@ KUI_EXPORT void kui_deinit(kui * const ui)
     kui__free(ui, ui->text_styles);
     for (kvg_u32 i = 0; i < ui->faces_n; i++) for (int k = 0; k < 8; k++) kui__free(ui, ui->faces[i].values[k]);
     kui__free(ui, ui->faces);
-    for (kvg_u32 i = 0; i < ui->sprite_sets_n; i++) kui__free(ui, ui->sprite_sets[i].images);
+    for (kvg_u32 i = 0; i < ui->sprite_sets_n; i++)
+    {
+        kui__free(ui, ui->sprite_sets[i].images);
+        kui__free(ui, ui->sprite_sets[i].textures);
+        kui__free(ui, ui->sprite_sets[i].owned);
+    }
     kui__free(ui, ui->sprite_sets);
     // (its @sprites' images, as its text styles: koivg's, while its api is current)
     for (kvg_u32 i = 0; i < ui->sheets_n; i++) if (ui->sheets[i].src != NULL && kvg_get_api() != NULL) (void)kvg_delete_images(1u, &ui->sheets[i].image);
@@ -4949,6 +4970,24 @@ KUI_EXPORT kui_result kui_set_attr(kui * const ui, const kui_el el, const char *
     // (a sprite's and a bar's own: before the rest, a bar's value its own)
     if (e->tag == ui->tag_sprite || e->tag == ui->tag_meter)
     {
+        // (src: "set/sprite", or "set" (its sprite kept): a sprite by both)
+        if (e->tag == ui->tag_sprite && kui__strcmp(name, "src") == 0)
+        {
+            const char * const slash = value != NULL ? strchr(value, '/') : NULL;
+            const kvg_size n = value == NULL ? 0u : slash != NULL ? (kvg_size)(slash - value) : KVG_STRLEN(value);
+            char * const set = n > 0u ? kui__strndup(ui, value, n) : NULL;
+            if (n > 0u && set == NULL) return kui_alloc;
+            const kvg_u32 sa = set != NULL ? kui__atom(ui, set) : 0u;
+            const kvg_u32 na = slash != NULL && slash[1] != '\0' ? kui__atom(ui, slash + 1) : e->sprite_name;
+            kui__free(ui, set);
+            if (sa != e->sprite_set || na != e->sprite_name)
+            {
+                // (a name that's an animation: played from now)
+                if (na != e->sprite_name) e->sprite_start = ui->clock;
+                e->sprite_set = sa, e->sprite_name = na, kui__dirty(e);
+            }
+            return kui_ok;
+        }
         const kvg_u32 a = value != NULL && *value != '\0' ? kui__atom(ui, value) : 0u;
         kvg_u32 * slot = NULL;
         if (kui__strcmp(name, "set") == 0) slot = &e->sprite_set;
@@ -4961,8 +5000,8 @@ KUI_EXPORT kui_result kui_set_attr(kui * const ui, const kui_el el, const char *
             if (*slot != a)
             {
                 *slot = a;
-                // (an animation from its start)
-                if (slot == &e->sprite_anim) e->sprite_start = ui->clock;
+                // (an animation from its start; a name, which may be one)
+                if (slot == &e->sprite_anim || slot == &e->sprite_name) e->sprite_start = ui->clock;
                 kui__dirty(e);
             }
             return kui_ok;
@@ -5945,16 +5984,85 @@ KUI_EXPORT kui_result kui_add_sprites(kui * const ui, const char * const name, c
     if (i == ui->sprite_sets_n)
     {
         if (!kui__grow(ui, (void **)&ui->sprite_sets, &ui->sprite_sets_cap, ui->sprite_sets_n + 1u, sizeof(*ui->sprite_sets))) return kui_alloc;
-        ui->sprite_sets[ui->sprite_sets_n++] = (struct kui__sprites){ a, NULL, NULL };
+        ui->sprite_sets[ui->sprite_sets_n++] = (struct kui__sprites){ a, NULL, NULL, NULL, NULL, kvg_false };
     }
     kvg_u32 * const copy = set->images_n > 0u ? (kvg_u32 *)kui__alloc(ui, set->images_n * sizeof(kvg_u32)) : NULL;
     if (set->images_n > 0u && copy == NULL) return kui_alloc;
     for (kvg_u32 k = 0; k < set->images_n; k++) copy[k] = images[k];
     kui__free(ui, ui->sprite_sets[i].images);
+    kui__free(ui, ui->sprite_sets[i].textures);
+    kui__free(ui, ui->sprite_sets[i].owned);
     ui->sprite_sets[i].set = set;
     ui->sprite_sets[i].images = copy;
+    ui->sprite_sets[i].textures = NULL, ui->sprite_sets[i].owned = NULL, ui->sprite_sets[i].flip = kvg_false;
     // (what's drawn from it: drawn again)
     for (kvg_u32 j = 0; j < ui->options.max_elements; j++) if (ui->elements[j].alive) ui->elements[j].dirty = kvg_true;
+    return kui_ok;
+}
+
+KUI_EXPORT kui_result kui_add_texture_sprites(kui * const ui, const char * const name, const char * const body, const kvg_texture * const textures,
+    const kvg_u32 textures_n, const kvg_bool flip_y)
+{
+    if (ui == NULL || name == NULL || body == NULL || textures == NULL || textures_n == 0u) return kui_error;
+    static char src[1024], aseprite[1024];
+    spritez_set_options count = { .max_images = textures_n, .names_capacity = 64u + 16u * textures_n };
+    kui_result r = kui__sheet_decls(ui, body, NULL, &count, src, aseprite);
+    if (r != kui_ok) return r;
+    if (count.max_sprites == 0u) count.max_sprites = 1u;
+    if (count.max_frames == 0u) count.max_frames = 1u;
+    if (count.max_animations == 0u) count.max_animations = 1u;
+    spritez_size bytes = 0;
+    spritez_set * set = NULL;
+    (void)spritez_set_init(&set, &count, 0, NULL, &bytes);
+    void * const memory = kui__alloc(ui, bytes);
+    kvg_texture * const copy = (kvg_texture *)kui__alloc(ui, textures_n * sizeof(kvg_texture));
+    if (memory == NULL || copy == NULL || spritez_set_init(&set, &count, bytes, memory, &bytes) != spritez_ok)
+    {
+        kui__free(ui, memory), kui__free(ui, copy);
+        return kui_alloc;
+    }
+    // its images: the textures' sizes
+    for (kvg_u32 i = 0; i < textures_n && r == kui_ok; i++)
+    {
+        copy[i] = textures[i];
+        copy[i].transform = NULL, copy[i].rect = NULL, copy[i].tint = NULL;
+        // (its own quality: nearest, else as kui draws it)
+        if (copy[i].quality != kvg_quality_nearest) copy[i].quality = kvg_quality_medium;
+        kvg_u32 w = 0, h = 0;
+        if (textures[i].cpu != NULL) w = textures[i].cpu->width, h = textures[i].cpu->height;
+        else if (textures[i].texture != NULL)
+        {
+            const koi_texture_desc d = koi_texture_get_desc(textures[i].texture);
+            w = d.width, h = d.height;
+        }
+        // (named by its index)
+        char image[12];
+        kvg_u32 at = sizeof(image) - 1u, v = i;
+        image[at] = '\0';
+        do image[--at] = (char)('0' + v % 10u), v /= 10u; while (v > 0u && at > 0u);
+        if (w == 0u || h == 0u || w > 65535u || h > 65535u || spritez_add_image(set, image + at, (spritez_u16)w, (spritez_u16)h, NULL) != spritez_ok) r = kui_error;
+    }
+    if (r == kui_ok) r = kui__sheet_decls(ui, body, set, &count, src, aseprite);
+    kvg_u32 * const none = (kvg_u32 *)kui__alloc(ui, textures_n * sizeof(kvg_u32));
+    if (r == kui_ok && none == NULL) r = kui_alloc;
+    if (r == kui_ok)
+    {
+        for (kvg_u32 i = 0; i < textures_n; i++) none[i] = 0u;
+        r = kui_add_sprites(ui, name, set, none);
+    }
+    kui__free(ui, none);
+    if (r != kui_ok)
+    {
+        kui__free(ui, memory), kui__free(ui, copy);
+        return r;
+    }
+    // (kui_add_sprites made it a set of images: textures now, kui's own)
+    const kvg_u32 a = kui__atom(ui, name);
+    for (kvg_u32 i = 0; i < ui->sprite_sets_n; i++)
+    {
+        if (ui->sprite_sets[i].name != a) continue;
+        ui->sprite_sets[i].textures = copy, ui->sprite_sets[i].owned = memory, ui->sprite_sets[i].flip = flip_y;
+    }
     return kui_ok;
 }
 
@@ -6019,9 +6127,14 @@ static const struct kui__sprites * kui__sprite_now(const kui * const ui, const k
     if (moving != NULL) *moving = kvg_false;
     const struct kui__sprites * const s = e->sprite_set != 0u ? kui__sprites_of(ui, e->sprite_set) : NULL;
     if (s == NULL) return NULL;
-    if (e->sprite_anim != 0u)
+    // (its name no sprite of the set's but an animation: that animation,
+    // played from when it was named: src="walker/walk", an engine's clip)
+    kvg_u32 anim_name = e->sprite_anim;
+    if (anim_name == 0u && e->sprite_name != 0u && spritez_find_sprite(s->set, kui__atom_string(ui, e->sprite_name)) == SPRITEZ_NONE &&
+        spritez_find_animation(s->set, kui__atom_string(ui, e->sprite_name)) != SPRITEZ_NONE) anim_name = e->sprite_name;
+    if (anim_name != 0u)
     {
-        const kvg_u32 a = spritez_find_animation(s->set, kui__atom_string(ui, e->sprite_anim));
+        const kvg_u32 a = spritez_find_animation(s->set, kui__atom_string(ui, anim_name));
         const spritez_animation * const anim = spritez_get_animation(s->set, a);
         if (anim == NULL) return NULL;
         const kvg_u32 duration = spritez_animation_duration(s->set, a);
@@ -6088,7 +6201,9 @@ static void kui__draw_pieces(const struct kui__sprites * const s, const spritez_
             kp[k++] = (kvg_image_piece){ pieces[i].sx, pieces[i].sy, pieces[i].sw, pieces[i].sh, pieces[i].dx, pieces[i].dy, pieces[i].dw, pieces[i].dh };
             i++;
         }
-        if (image < s->set->images_n) kvg_draw_image_pieces(s->images[image], kp, k, q, NULL);
+        if (image < s->set->images_n && s->textures != NULL)
+            kvg_draw_texture_pieces(&s->textures[image], kp, k, s->textures[image].quality == kvg_quality_nearest ? kvg_quality_nearest : q, NULL, s->flip);
+        else if (image < s->set->images_n) kvg_draw_image_pieces(s->images[image], kp, k, q, NULL);
     }
     kvg_pop_scope();
 }

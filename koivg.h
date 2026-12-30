@@ -1775,6 +1775,12 @@ KVG_EXPORT kvg_result kvg_draw_rect(float x, float y, float width, float height)
 // corners land on whole target pixels, so at a whole-number scale k each
 // texel is exactly k by k pixels. A draw a piece.
 KVG_EXPORT kvg_result kvg_draw_image_pieces(kvg_u32 image_id, const kvg_image_piece * pieces, kvg_size n, kvg_quality quality, const kvg_tint * tint);
+// The same from a texture (texture's .texture or .cpu and .layer; an
+// engine's: Unity's sprites drawn from its textures in place), pieces'
+// source rects in its texels from its top left; flip_y: its rows go bottom
+// up (Unity's, OpenGL's), the rects still from its top left.
+KVG_EXPORT kvg_result kvg_draw_texture_pieces(const kvg_texture * texture, const kvg_image_piece * pieces, kvg_size n,
+    kvg_quality quality, const kvg_tint * tint, kvg_bool flip_y);
 KVG_EXPORT kvg_result kvg_draw_blur(const kvg_blur * blur);
 KVG_EXPORT kvg_result kvg_draw_wind(const kvg_wind * wind);
 // The wind's outline as a path (its curves), drawn with the scope's fill and
@@ -14771,6 +14777,61 @@ KVG_EXPORT kvg_result kvg_draw_image_pieces(const kvg_u32 image_id, const kvg_im
             .transform = &texels, .extend_x = kvg_extend_pad, .extend_y = kvg_extend_pad,
             .quality = quality, .image_id = image_id, .tint = tint, .rect = &rect,
         });
+        if (result == kvg_ok) result = kvg_draw_rect(x0, y0, x1 - x0, y1 - y0);
+    }
+    const kvg_result popped = kvg_pop_scope();
+    return result != kvg_ok ? result : popped;
+}
+
+KVG_EXPORT kvg_result kvg_draw_texture_pieces(const kvg_texture * const texture, const kvg_image_piece * const pieces, const kvg_size n,
+    const kvg_quality quality, const kvg_tint * const tint, const kvg_bool flip_y)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() == kvg__api_state_frame);
+    KVG_ENSURE_GUARD(api, kvg_error, texture != KVG_NULL && (pieces != KVG_NULL || n == 0u) && quality <= kvg_quality_high);
+    kvg_u32 tw = 0, th = 0;
+    if (texture->cpu != KVG_NULL) tw = texture->cpu->width, th = texture->cpu->height;
+    else if (texture->texture != KVG_NULL)
+    {
+        const koi_texture_desc d = koi_texture_get_desc(texture->texture);
+        tw = d.width, th = d.height;
+    }
+    KVG_ENSURE_GUARD(api, kvg_error, tw > 0u && th > 0u && tw <= 0xffffu && th <= 0xffffu);
+    if (n == 0u) return kvg_ok;
+    KVG_TRY(kvg_push_scope());
+    kvg_result result = kvg_set_stroke(&(kvg_stroke){0});
+    if (result == kvg_ok) result = kvg_set_fill(kvg_fill_non_zero);
+    // (upright: corners on whole target pixels, as an image's pieces)
+    kvg_transform to_target = kvg__api_get_current_scope()->transform;
+    kvg__api_to_target(api, &to_target);
+    const kvg_bool snap = kvg__transform_bitmap_allowed(&to_target) && !kvg__api_projected(api);
+    for (kvg_size i = 0; i < n && result == kvg_ok; i++)
+    {
+        const kvg_image_piece * const p = &pieces[i];
+        if (!(p->sw > 0.0f) || !(p->sh > 0.0f) || !(p->dw > 0.0f) || !(p->dh > 0.0f)) continue;
+        const float sx0 = floorf(p->sx + 0.5f), sy0 = floorf(p->sy + 0.5f);
+        const float sx1 = floorf(p->sx + p->sw + 0.5f), sy1 = floorf(p->sy + p->sh + 0.5f);
+        KVG_ENSURE_GUARD(api, kvg_error, sx0 >= 0.0f && sy0 >= 0.0f && sx1 <= (float)tw && sy1 <= (float)th);
+        if (!(sx1 > sx0) || !(sy1 > sy0)) continue;
+        float x0 = p->dx, y0 = p->dy, x1 = p->dx + p->dw, y1 = p->dy + p->dh;
+        if (snap)
+        {
+            x0 = (floorf(to_target.c[0] * x0 + to_target.c[4] + 0.5f) - to_target.c[4]) / to_target.c[0];
+            x1 = (floorf(to_target.c[0] * x1 + to_target.c[4] + 0.5f) - to_target.c[4]) / to_target.c[0];
+            y0 = (floorf(to_target.c[3] * y0 + to_target.c[5] + 0.5f) - to_target.c[5]) / to_target.c[3];
+            y1 = (floorf(to_target.c[3] * y1 + to_target.c[5] + 0.5f) - to_target.c[5]) / to_target.c[3];
+            if (!(x1 > x0) || !(y1 > y0)) continue;
+        }
+        // (bottom up: its rows th - sy1 .. th - sy0, drawn upside down)
+        const float ry0 = flip_y ? (float)th - sy1 : sy0, ry1 = flip_y ? (float)th - sy0 : sy1;
+        const kvg_bounds_u16 rect = { { (kvg_u16)sx0, (kvg_u16)ry0 }, { (kvg_u16)sx1, (kvg_u16)ry1 } };
+        const float kx = (x1 - x0) / (sx1 - sx0), ky = (y1 - y0) / (sy1 - sy0);
+        const kvg_transform texels = flip_y ? (kvg_transform){ { kx, 0.0f, 0.0f, -ky, x0, y1 } } : (kvg_transform){ { kx, 0.0f, 0.0f, ky, x0, y0 } };
+        kvg_texture t = *texture;
+        t.transform = &texels, t.rect = &rect, t.quality = quality, t.tint = tint;
+        t.extend_x = kvg_extend_pad, t.extend_y = kvg_extend_pad;
+        result = kvg_set_fill_texture(&t);
         if (result == kvg_ok) result = kvg_draw_rect(x0, y0, x1 - x0, y1 - y0);
     }
     const kvg_result popped = kvg_pop_scope();

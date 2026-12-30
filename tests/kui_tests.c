@@ -1476,6 +1476,22 @@ static void test_scale_root(void)
 
 // @sprites: UI.png's pieces named in CSS (rects, CSS-order insets, a fill,
 // a pivot, an animation), loaded and registered; refusals told
+// a sprite's src: "set/sprite" both, "set" its set (its sprite kept), ""
+// neither set
+static void test_sprite_src(void)
+{
+    const kui_el el = add(kui_root(ui), "sprite", NULL);
+    const kui__element * const e = kui__get(ui, el);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_attr(ui, el, "src", "art.ui/window"));
+    TEST_ASSERT_EQUAL_STRING("art.ui", kui__atom_string(ui, e->sprite_set));
+    TEST_ASSERT_EQUAL_STRING("window", kui__atom_string(ui, e->sprite_name));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_attr(ui, el, "src", "@42"));
+    TEST_ASSERT_EQUAL_STRING("@42", kui__atom_string(ui, e->sprite_set));
+    TEST_ASSERT_EQUAL_STRING("window", kui__atom_string(ui, e->sprite_name));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_attr(ui, el, "src", ""));
+    TEST_ASSERT_EQUAL_UINT32(0u, e->sprite_set);
+}
+
 static void test_sprite_sheets(void)
 {
     kvg_api * const api = start_shaping();
@@ -3529,6 +3545,7 @@ int main(void)
     RUN_TEST(test_sprites);
     RUN_TEST(test_pixel_root);
     RUN_TEST(test_scale_root);
+    RUN_TEST(test_sprite_src);
     RUN_TEST(test_sprite_sheets);
     return UNITY_END();
 }

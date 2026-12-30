@@ -202,6 +202,13 @@ function input(el, props) {
 // <sprite>'s and <bar>'s attributes (kui_set_attr's)
 const SPRITE_ATTRS = ["set", "name", "animation", "speed", "playing", "track", "fill", "value"];
 
+// a sprite's src: "set/sprite", "set", or { set, sprite } (an engine's
+// sprite as its data has it), as kui's "set/sprite"
+function spriteSrc(src) {
+  if (src !== null && typeof src === "object") return src.sprite != null ? `${src.set}/${src.sprite}` : String(src.set);
+  return String(src);
+}
+
 // spans: parts of a text's text in their own styles (rich text)
 const SPANS = new Set(["span", "b", "strong", "i", "em", "u", "s"]);
 
@@ -237,6 +244,7 @@ function element(node) {
   // (a sprite's and a bar's attributes: kui's)
   if (type === "sprite" || type === "bar") {
     for (const a of SPRITE_ATTRS) if (props[a] !== undefined && props[a] !== null) N.setAttr(el, a, String(props[a]));
+    if (type === "sprite" && props.src !== undefined && props.src !== null) N.setAttr(el, "src", spriteSrc(props.src));
   }
   // (breakpoints: kui's size classes, "name: width < 600; ...")
   if (props.sizeClasses !== undefined) N.setSizeClasses(el, props.sizeClasses == null ? "" : String(props.sizeClasses));

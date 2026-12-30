@@ -4017,6 +4017,10 @@ void test_color_pixel_text(void)
 // fraction: snapped), pixel for pixel against nearest sampling done here
 static float srgb_to_linear(const float v) { return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f); }
 
+// (texture: drawn from it, its rows bottom up when flip, else from image)
+static const kvg_texture * pieces_texture;
+static kvg_bool pieces_flip;
+
 static void pieces_case(spritez_set * const sz, const spritez_u32 sprite, const hwotf_u8 * const crop, const int crop_w,
     const kvg_u32 image, const float zoom, const float tx, const float ty, const float w, const float h)
 {
@@ -4028,7 +4032,9 @@ static void pieces_case(spritez_set * const sz, const spritez_u32 sprite, const 
     TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
     TEST_ASSERT_EQUAL(kvg_ok, kvg_translate(tx, ty));
     TEST_ASSERT_EQUAL(kvg_ok, kvg_scale(zoom, zoom));
-    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_image_pieces(image, kp, n, kvg_quality_nearest, KVG_NULL));
+    if (pieces_texture != KVG_NULL)
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_texture_pieces(pieces_texture, kp, n, kvg_quality_nearest, KVG_NULL, pieces_flip));
+    else TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_image_pieces(image, kp, n, kvg_quality_nearest, KVG_NULL));
     TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
     end_frame_cleared();
     TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
@@ -4073,6 +4079,8 @@ static void pieces_case(spritez_set * const sz, const spritez_u32 sprite, const 
 
 void test_image_pieces(void)
 {
+    // (a failed run's left set: drawn from the image again)
+    pieces_texture = KVG_NULL, pieces_flip = kvg_false;
     TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
     kvg_size png_len;
     void * const png = read_asset("texture-ui/UI.png", &png_len);
@@ -4110,6 +4118,36 @@ void test_image_pieces(void)
     pieces_case(sz, fills[2], crop, CW, image, 1.0f, 0.0f, 0.0f, 70.0f, 45.0f);
     pieces_case(sz, fills[0], crop, CW, image, 2.0f, 2.0f, 4.0f, 60.0f, 44.0f);
     pieces_case(sz, fills[0], crop, CW, image, 3.0f, 0.4f, 1.6f, 40.0f, 40.0f);
+    // the same from a texture (an engine's), its rows top down, then
+    // bottom up (Unity's): the same pixels (the GPU's backends)
+    if (kvg_get_backend() == kvg_backend_koi || kvg_get_backend() == kvg_backend_default)
+    {
+        // (the panel's top left corner: not the same upside down, as the
+        // frames' middles are; tiled: a stretch's nearest texel at a tie
+        // differs here from the expected's, images' too)
+        spritez_u32 corner;
+        TEST_ASSERT_EQUAL(spritez_ok, spritez_add_sprite(sz, &(spritez_sprite_desc){
+            .name = "corner", .rect = { 0, 0, 24, 24 }, .slice_l = 8, .slice_t = 8, .slice_r = 8, .slice_b = 8, .fill = spritez_fill_tile,
+        }, &corner));
+
+        static hwotf_u8 flipped[CW * CH * 4];
+        for (int y = 0; y < CH; y++) memcpy(flipped + (size_t)(CH - 1 - y) * CW * 4, crop + (size_t)y * CW * 4, CW * 4);
+        for (int f = 0; f < 2; f++)
+        {
+            koi_texture * t = KVG_NULL;
+            TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_create(koi_texture_desc(.format = KOI_FORMAT_RGBA8_UNORM_SRGB, .width = CW, .height = CH), &t));
+            TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_texture_write(t, 0, 0, f ? flipped : crop, 0));
+            const kvg_texture texture = { .texture = t };
+            pieces_texture = &texture, pieces_flip = f != 0;
+            pieces_case(sz, fills[0], crop, CW, image, 1.0f, 0.0f, 0.0f, 70.0f, 45.0f);
+            pieces_case(sz, corner, crop, CW, image, 1.0f, 0.0f, 0.0f, 70.0f, 45.0f);
+            pieces_case(sz, corner, crop, CW, image, 2.0f, 2.0f, 4.0f, 60.0f, 44.0f);
+            pieces_case(sz, fills[2], crop, CW, image, 3.0f, 0.4f, 1.6f, 40.0f, 40.0f);
+            pieces_texture = KVG_NULL, pieces_flip = kvg_false;
+            TEST_ASSERT_EQUAL(KOI_SUCCESS, koi_device_synchronize());
+            koi_texture_destroy(t);
+        }
+    }
     spritez_set_deinit_alloc(sz, &mems_system_allocator);
 }
 

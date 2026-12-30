@@ -246,6 +246,94 @@ static void test_files(void)
     kue_collect();
 }
 
+// a sprite set of the engine's textures (a host's field's: art.ui), drawn
+// from them in place: its rows top down, then bottom up (Unity's), the
+// same; a nine-slice's border-image
+static void test_sprites(void)
+{
+    errors = warnings = 0;
+    // 8 x 8: red above, green below (rows top down), and the same bottom up
+    static unsigned char down[8 * 8 * 4], up[8 * 8 * 4];
+    for (int y = 0; y < 8; y++)
+        for (int x = 0; x < 8; x++)
+        {
+            unsigned char * const p = down + (y * 8 + x) * 4;
+            p[0] = y < 4 ? 255 : 0, p[1] = y < 4 ? 0 : 255, p[2] = 0, p[3] = 255;
+            memcpy(up + ((7 - y) * 8 + x) * 4, p, 4);
+        }
+    koim_texture natives[2];
+    koi_set_context(engine);
+    for (int i = 0; i < 2; i++)
+    {
+        TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koim_texture_create(koim_texture_desc(.format = 70 /* MTLPixelFormatRGBA8Unorm */, .width = 8, .height = 8), &natives[i]));
+        koi_texture * t = NULL;
+        TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koi_texture_from_koim(&natives[i], &t));
+        TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koi_texture_write(t, 0u, 0u, i == 0 ? down : up, 0u));
+        koi_texture_destroy(t);
+    }
+    // (written: done before the engine's drawing reads them)
+    TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koi_device_synchronize());
+    kue_app * const app = kue_create("assets/ui/art.jsx", 0);
+    static const char source[] =
+        "import { mount, addRules } from 'kui';\n"
+        "addRules('.top { width: 16px; height: 8px; background-image: sprite(art.ui, top); }"
+        " .bottom { width: 16px; height: 8px; background-image: sprite(art.ui, bottom); }');\n"
+        "mount(<box style={{ flexDirection: 'column', padding: 4 }}><box class='top' /><box class='bottom' /></box>);\n";
+    kue_set_file(app, "assets/ui/art.jsx", source, sizeof(source) - 1u);
+    static const char body[] = "top: 0 0 8 4; bottom: 0 4 8 4;";
+    void * texture = natives[0].texture;
+    kue_set_sprites(app, "art.ui", body, &texture, 1u, 0);
+    double t = 0.0;
+    TEST_ASSERT_EQUAL_INT(1, draw(app, t));
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(10u, 6u));
+    TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(10u, 14u));
+    // bottom up: flipped as drawn
+    texture = natives[1].texture;
+    kue_set_sprites(app, "art.ui", body, &texture, 1u, KUE_SPRITES_FLIP_Y);
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(10u, 6u));
+    TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(10u, 14u));
+    TEST_ASSERT_EQUAL_INT(0, errors);
+    kue_destroy(app);
+
+    // sprites as data: a layout's <sprite src={item.icon} />, each icon
+    // { set, sprite } (an engine's sprite: Unity's), 8 x 4 each, stacked
+    kue_app * const icons = kue_create_layout("tests/assets/engine/icons.kui.jsx", "Icons", NULL, 0);
+    kue_set_sprites(icons, "art.ui", body, &texture, 1u, KUE_SPRITES_FLIP_Y | KUE_SPRITES_NEAREST);
+    static const char bag[] = "{\"items\": [{\"icon\": {\"set\": \"art.ui\", \"sprite\": \"bottom\"}}, {\"icon\": {\"set\": \"art.ui\", \"sprite\": \"top\"}}]}";
+    kue_set_host(icons, "bag", bag, sizeof(bag) - 1u, 0u);
+    draw(icons, t += 0.016);
+    draw(icons, t += 0.016);
+    TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(6u, 6u));
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(6u, 10u));
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(14u, 6u));
+    TEST_ASSERT_EQUAL_INT(0, errors);
+    kue_destroy(icons);
+
+    // an animation by its name as a sprite's (an engine's clip): played
+    kue_app * const blink = kue_create("assets/ui/blink.jsx", 0);
+    static const char blinking[] =
+        "import { mount } from 'kui';\n"
+        "mount(<box style={{ padding: 4 }}><sprite src='art.ui/blink' playing /></box>);\n";
+    kue_set_file(blink, "assets/ui/blink.jsx", blinking, sizeof(blinking) - 1u);
+    static const char animated[] = "top: 0 0 8 4; bottom: 0 4 8 4; blink: top 100, bottom 100;";
+    kue_set_sprites(blink, "art.ui", animated, &texture, 1u, KUE_SPRITES_FLIP_Y);
+    t = 10.0;
+    draw(blink, t);
+    draw(blink, t += 0.02);
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(6u, 6u));
+    draw(blink, t += 0.1);
+    TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(6u, 6u));
+    draw(blink, t += 0.1);
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(6u, 6u));
+    TEST_ASSERT_EQUAL_INT(0, errors);
+    kue_destroy(blink);
+    kue_collect();
+    koi_set_context(engine);
+    for (int i = 0; i < 2; i++) koim_texture_destroy(&natives[i]);
+}
+
 static void test_errors(void)
 {
     errors = 0;
@@ -284,6 +372,7 @@ int main(void)
     RUN_TEST(test_draw);
     RUN_TEST(test_layout_hosts);
     RUN_TEST(test_files);
+    RUN_TEST(test_sprites);
     RUN_TEST(test_errors);
     const int failed = UNITY_END();
     kue_shutdown();
