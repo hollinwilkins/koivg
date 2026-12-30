@@ -41823,21 +41823,25 @@ __host__ __device__ static float kvg__encode_srgb_decode(const float v)
 
 // encoded, dithered in the space it's stored in: a destination that
 // encodes as it's written (store_srgb) is dithered after that curve, and
-// what's written is decoded for it to encode again
-__host__ __device__ static float kvg__encode_store(const float v, const unsigned encoding, const float d, const unsigned store_srgb)
+// what's written is decoded for it to encode again. Dithered (levels > 0),
+// it's rounded to a level here: a store rounds a value on a level exactly,
+// one dithered near a step's edge within its tolerance (Direct3D's: 0.6 of
+// one in sRGB; NVIDIA's 254 for a 255 dithered down)
+__host__ __device__ static float kvg__encode_store(const float v, const unsigned encoding, const float d, const float levels, const unsigned store_srgb)
 {
-    const float e = kvg__encode_channel(v, encoding);
-    if (store_srgb == 0u) return e + d;
-    return kvg__encode_srgb_decode(kvg__encode_channel(e, kvg_encoding_srgb) + d);
+    float e = kvg__encode_channel(v, encoding);
+    if (store_srgb != 0u) e = kvg__encode_channel(e, kvg_encoding_srgb);
+    e = levels > 0.0f ? floorf((e + d) * levels + 0.5f) / levels : e + d;
+    return store_srgb != 0u ? kvg__encode_srgb_decode(e) : e;
 }
 
 __host__ __device__ static koi_f32_4 kvg__encode_pixel(const koi_f32_4 c, const unsigned encoding, const unsigned x, const unsigned y, const float levels, const unsigned store_srgb)
 {
     const float d = levels > 0.0f ? kvg__encode_dither(x, y, levels) : 0.0f;
     return koi_f32_4_make(
-        kvg__encode_store(c.x, encoding, d, store_srgb),
-        kvg__encode_store(c.y, encoding, d, store_srgb),
-        kvg__encode_store(c.z, encoding, d, store_srgb),
+        kvg__encode_store(c.x, encoding, d, levels, store_srgb),
+        kvg__encode_store(c.y, encoding, d, levels, store_srgb),
+        kvg__encode_store(c.z, encoding, d, levels, store_srgb),
         c.w
     );
 }
