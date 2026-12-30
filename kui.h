@@ -2303,7 +2303,9 @@ static kui_result kui__load_face(kui * const ui, struct kui__font_face * const f
         kvg_size len = 0;
         void * const data = ui->options.load_file(ui->options.file_userdata, src, &len);
         if (data == NULL) return kui_error;
-        const kvg_result added = kvg_add_font(data, len);
+        // (its family the rule's, as CSS's: a font named otherwise in its
+        // name table is found by the rule's name)
+        const kvg_result added = family != NULL && family[0] != '\0' ? kvg_add_font_as(data, len, family) : kvg_add_font(data, len);
         if (ui->options.free_file != NULL) ui->options.free_file(ui->options.file_userdata, data);
         return added == kvg_ok ? kui_ok : kui_error;
     }

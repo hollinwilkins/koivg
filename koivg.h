@@ -1847,6 +1847,9 @@ typedef kvg_u32 kvg_anchor;
 // text style's id), flow it, then kvg_draw_text draws it with the scope's
 // transform: each span's text style, or the scope's brushes for tag 0.
 KVG_EXPORT kvg_result kvg_add_font(const void * ttf, kvg_size ttf_len);
+// the same under family (CSS's @font-face: its name the rule's, whatever
+// the font's name table says)
+KVG_EXPORT kvg_result kvg_add_font_as(const void * ttf, kvg_size ttf_len, const char * family);
 KVG_EXPORT kvg_result kvg_set_default_font_family(const char * name);
 KVG_EXPORT scripz_api * kvg_get_text_builder(void);
 KVG_EXPORT kvg_result kvg_draw_text(const scripz_text * text, float x, float y, kvg_anchor anchor, scripz_align align);
@@ -18068,6 +18071,15 @@ KVG_EXPORT kvg_result kvg_add_font(const void * const ttf, const kvg_size ttf_le
     KVG_GUARD(api);
     KVG_ENSURE_GUARD(api, kvg_error, ttf != KVG_NULL);
     KVG_ENSURE_GUARD(api, kvg_error, scripz_fonts_add_font(api->fonts, ttf_len, ttf) == scripz_ok);
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_add_font_as(const void * const ttf, const kvg_size ttf_len, const char * const family)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ENSURE_GUARD(api, kvg_error, ttf != KVG_NULL);
+    KVG_ENSURE_GUARD(api, kvg_error, scripz_fonts_add_font_as(api->fonts, ttf_len, ttf, family) == scripz_ok);
     return kvg_ok;
 }
 

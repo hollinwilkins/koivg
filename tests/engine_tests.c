@@ -211,7 +211,7 @@ static void test_files(void)
         "addRules('@font-face { font-family: \"Given\"; src: url(../fonts/given.ttf); }');\n"
         "import { color } from './part.js';\n"
         "import { Tile } from './tile.kui.jsx';\n"
-        "mount(<box style={{ padding: 10 }}><Tile shade={color} /></box>);\n";
+        "mount(<box style={{ padding: 10 }}><Tile shade={color} /><text style={{ fontFamily: 'Given', fontSize: 12, color: '#000000' }}>Hi</text></box>);\n";
     static const char tile[] =
         "import { layout, props } from \"kui/layout\";\n"
         "export const Tile = layout({\n"
@@ -232,6 +232,16 @@ static void test_files(void)
     double t = 0.0;
     TEST_ASSERT_EQUAL_INT(1, draw(app, t));
     TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(20u, 20u));
+    // (its text in the @font-face's family, Given: Open Sans by another
+    // name, found by that name: drawn)
+    unsigned dark = 0;
+    for (unsigned y = 0; y < H; y++)
+        for (unsigned x = 50; x < W; x++)
+        {
+            const unsigned p = pixel(x, y);
+            dark += (p >> 24) < 0x60u && (p >> 16 & 0xffu) < 0x60u && (p >> 8 & 0xffu) < 0x60u && (p & 0xffu) > 0x80u;
+        }
+    TEST_ASSERT_TRUE(dark > 0u);
     // (the same again: nothing; another: loaded again)
     kue_set_file(app, "assets/ui/part.js", red, sizeof(red) - 1u);
     draw(app, t += 0.016);
