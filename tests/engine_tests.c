@@ -392,6 +392,34 @@ static void test_fills(void)
     kue_collect();
 }
 
+// drawn at a size of its own in its texture (kue_set_size: a window's,
+// its texture kept larger): laid out at it, its corner's box there
+static void test_size(void)
+{
+    errors = 0;
+    kue_app * const app = kue_create("assets/ui/size.jsx", 0);
+    static const char source[] =
+        "import { mount } from 'kui';\n"
+        "mount(<box style={{ width: 'grow', height: 'grow', justifyContent: 'end', alignItems: 'end' }}>"
+        "<box style={{ width: 8, height: 8, background: '#00ff00' }} /></box>);\n";
+    kue_set_file(app, "assets/ui/size.jsx", source, sizeof(source) - 1u);
+    double t = 0.0;
+    draw(app, t);
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(W - 4u, H - 4u));
+    kue_set_size(app, 32u, 24u);
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(28u, 20u));
+    // (0: all of it again)
+    kue_set_size(app, 0u, 0u);
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(28u, 20u));
+    TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(W - 4u, H - 4u));
+    TEST_ASSERT_EQUAL_INT(0, errors);
+    kue_destroy(app);
+    kue_collect();
+}
+
 // a sprite set of a compressed texture (BC1: Unity's on a Mac), drawn from
 // it in place: 8 x 8, its blocks red above, green below
 static void test_compressed_sprites(void)
@@ -479,6 +507,7 @@ int main(void)
     RUN_TEST(test_sprites);
     RUN_TEST(test_compressed_sprites);
     RUN_TEST(test_fills);
+    RUN_TEST(test_size);
     RUN_TEST(test_errors);
     const int failed = UNITY_END();
     kue_shutdown();

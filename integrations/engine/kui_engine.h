@@ -114,6 +114,9 @@ KUE_EXPORT void kue_set_host(kue_app * app, const char * name, const char * json
 KUE_EXPORT size_t kue_take(kue_app * app, char * buffer, size_t capacity);
 // pixels a px (1: the texture's pixels; 2: laid out at half its size)
 KUE_EXPORT void kue_set_scale(kue_app * app, float scale);
+// the part of the texture it draws (pixels from its top left; 0: all of
+// it): a window's size in a texture kept larger as it's resized
+KUE_EXPORT void kue_set_size(kue_app * app, unsigned width, unsigned height);
 // the engine's clock (seconds): frames' times from it
 KUE_EXPORT void kue_set_time(kue_app * app, double seconds);
 
@@ -178,6 +181,7 @@ struct kue_app
     char * data;
     size_t data_n;
     float scale;
+    unsigned width, height;
     double time;
     int destroyed;
     // hosts' values to push (locked), and what's for the engine (locked):
@@ -719,6 +723,14 @@ KUE_EXPORT void kue_set_scale(kue_app * const app, const float scale)
     pthread_mutex_unlock(&app->lock);
 }
 
+KUE_EXPORT void kue_set_size(kue_app * const app, const unsigned width, const unsigned height)
+{
+    if (app == NULL) return;
+    pthread_mutex_lock(&app->lock);
+    app->width = width, app->height = height;
+    pthread_mutex_unlock(&app->lock);
+}
+
 KUE_EXPORT void kue_set_time(kue_app * const app, const double seconds)
 {
     if (app == NULL) return;
@@ -1095,6 +1107,7 @@ KUE_EXPORT int kue_draw(kue_app * const app, koi_texture * const texture)
     data = app->data, data_n = app->data_n;
     app->data = NULL;
     const float scale = app->scale;
+    const unsigned want_w = app->width, want_h = app->height;
     const double now = app->time;
     pthread_mutex_unlock(&app->lock);
     // (in px: the texture's pixels over the scale)
@@ -1129,8 +1142,10 @@ KUE_EXPORT int kue_draw(kue_app * const app, koi_texture * const texture)
     else if (given) kue__say(app, 0, "%s: reloaded", app->path);
 
     const koi_texture_desc d = koi_texture_get_desc(texture);
-    const unsigned w = d.width < kue__g.max_w ? d.width : kue__g.max_w;
-    const unsigned h = d.height < kue__g.max_h ? d.height : kue__g.max_h;
+    unsigned w = d.width < kue__g.max_w ? d.width : kue__g.max_w;
+    unsigned h = d.height < kue__g.max_h ? d.height : kue__g.max_h;
+    if (want_w > 0u && want_w < w) w = want_w;
+    if (want_h > 0u && want_h < h) h = want_h;
     if (w == 0u || h == 0u) return 0;
     const unsigned frames = app->frames;
     kue__push_hosts(app);
