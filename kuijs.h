@@ -244,6 +244,10 @@ typedef struct kuijs_options
     // engine's assets; NULL: the disk's alone)
     void * (*read_file)(void * userdata, const char * path, size_t * len);
     void (*free_file)(void * userdata, void * bytes);
+    // whether a file's a layout file whatever its name (an engine's
+    // conversion: Unity's prefab as a layout, import from "./Hud.prefab");
+    // NULL, or 0: by its name (.kui.jsx)
+    int (*is_layout)(void * userdata, const char * path);
 } kuijs_options;
 
 KUIJS_EXPORT kuijs_result kuijs_init(kuijs ** js, kui * ui, const kuijs_options * options);
@@ -5335,7 +5339,10 @@ static JSModuleDef * kuijs__load_module(JSContext * ctx, const char * name, void
 #endif
     // (a layout file: its components, kuilayout.h's)
     const size_t name_n = strlen(name);
-    if (name_n > 8u && strcmp(name + name_n - 8u, ".kui.jsx") == 0) return kuijs__layout_module(ctx, name);
+    const kuijs * const owner = kuijs__of(ctx);
+    if ((name_n > 8u && strcmp(name + name_n - 8u, ".kui.jsx") == 0) ||
+        (owner->options.is_layout != NULL && owner->options.is_layout(owner->options.userdata, name)))
+        return kuijs__layout_module(ctx, name);
     size_t len = 0;
     char * const source = kuijs__read(kuijs__of(ctx), name, &len);
     if (source == NULL)

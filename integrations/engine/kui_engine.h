@@ -90,6 +90,9 @@ KUE_EXPORT kue_app * kue_create_layout(const char * path, const char * component
 // engine's assets), read before the disk's; one it's read already, given
 // again: the app loaded again at its next frame
 KUE_EXPORT void kue_set_file(kue_app * app, const char * path, const void * bytes, size_t len);
+// the same, a layout file whatever its name (an engine's conversion: Unity's
+// prefab as a layout, imported as "./Hud.prefab")
+KUE_EXPORT void kue_set_layout_file(kue_app * app, const char * path, const void * bytes, size_t len);
 // a sprite set of the engine's textures (CSS's sprite(name, sprite), as
 // kui_add_texture_sprites: body @sprites' declarations, rects from its
 // images' top left, "image n"), textures its native ones (id<MTLTexture>;
@@ -184,7 +187,7 @@ struct kue_app
     struct kue__text { char * s; size_t n, cap; } out_sets, out_events;
     // the engine's files (locked): read since given (read), one read given
     // again (files_changed)
-    struct kue__file { char * path, * bytes; size_t len; int read; } * files;
+    struct kue__file { char * path, * bytes; size_t len; int read, layout; } * files;
     unsigned files_n, files_cap;
     int files_changed;
     // sprite sets (locked): given (body, native textures), and wrapped
@@ -406,6 +409,19 @@ static char * kue__file(kue_app * const app, const char * const given, size_t * 
     return copy;
 }
 
+// whether the engine gave path as a layout file
+static int kue__is_layout(void * const user, const char * const given)
+{
+    kue_app * const app = (kue_app *)user;
+    char path[2048];
+    kue__normal(path, sizeof(path), given);
+    int layout = 0;
+    pthread_mutex_lock(&app->lock);
+    for (unsigned i = 0; i < app->files_n; i++) if (strcmp(app->files[i].path, path) == 0) layout = app->files[i].layout;
+    pthread_mutex_unlock(&app->lock);
+    return layout;
+}
+
 // kuijs's files: the engine's, else the disk's
 static void * kue__read_script(void * const user, const char * const path, size_t * const len)
 {
@@ -594,7 +610,19 @@ KUE_EXPORT void kue_destroy(kue_app * const app)
     pthread_mutex_unlock(&app->lock);
 }
 
+static void kue__set_file(kue_app * app, const char * path, const void * bytes, size_t len, int layout);
+
 KUE_EXPORT void kue_set_file(kue_app * const app, const char * const path, const void * const bytes, const size_t len)
+{
+    kue__set_file(app, path, bytes, len, 0);
+}
+
+KUE_EXPORT void kue_set_layout_file(kue_app * const app, const char * const path, const void * const bytes, const size_t len)
+{
+    kue__set_file(app, path, bytes, len, 1);
+}
+
+static void kue__set_file(kue_app * const app, const char * const path, const void * const bytes, const size_t len, const int layout)
 {
     if (app == NULL || path == NULL || (bytes == NULL && len > 0u)) return;
     char * const copy = (char *)malloc(len + 1u);
@@ -617,7 +645,7 @@ KUE_EXPORT void kue_set_file(kue_app * const app, const char * const path, const
         const int same = f->len == len && memcmp(f->bytes, copy, len) == 0;
         if (!same && f->read) app->files_changed = 1;
         free(f->bytes), free(name);
-        f->bytes = copy, f->len = len;
+        f->bytes = copy, f->len = len, f->layout = layout;
     }
     else
     {
@@ -627,7 +655,7 @@ KUE_EXPORT void kue_set_file(kue_app * const app, const char * const path, const
             struct kue__file * const grown = (struct kue__file *)realloc(app->files, cap * sizeof(*grown));
             if (grown != NULL) app->files = grown, app->files_cap = cap;
         }
-        if (app->files_n < app->files_cap) app->files[app->files_n++] = (struct kue__file){ .path = name, .bytes = copy, .len = len };
+        if (app->files_n < app->files_cap) app->files[app->files_n++] = (struct kue__file){ .path = name, .bytes = copy, .len = len, .layout = layout };
         else free(copy), free(name);
     }
     pthread_mutex_unlock(&app->lock);
@@ -921,7 +949,7 @@ static int kue__open(kue_app * const app)
 {
     app->opened = 1;
     const kui_options options = { .load_file = kue__load_file, .free_file = kue__free_file, .file_userdata = app };
-    const kuijs_options js_options = { .userdata = app, .read_file = kue__read_script, .free_file = kue__free_file };
+    const kuijs_options js_options = { .userdata = app, .read_file = kue__read_script, .free_file = kue__free_file, .is_layout = kue__is_layout };
     if (kui_init(&app->ui, &options) != kui_ok || kuijs_init(&app->js, app->ui, &js_options) != kuijs_ok)
     {
         kue__say(app, 2, "%s: kui failed to start", app->path);

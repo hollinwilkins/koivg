@@ -249,6 +249,16 @@ static void test_files(void)
     draw(app, t += 0.016);
     draw(app, t += 0.016);
     TEST_ASSERT_EQUAL_HEX32(0x00ff00ffu, pixel(20u, 20u));
+    // a layout given under another name (an engine's conversion: a prefab's)
+    static const char swapped[] =
+        "import { mount } from 'kui';\n"
+        "import { Tile } from './panel.prefab';\n"
+        "mount(<box style={{ padding: 10 }}><Tile shade='#0000ff' /></box>);\n";
+    kue_set_layout_file(app, "assets/ui/panel.prefab", tile, sizeof(tile) - 1u);
+    kue_set_file(app, "assets/ui/app.jsx", swapped, sizeof(swapped) - 1u);
+    draw(app, t += 0.016);
+    draw(app, t += 0.016);
+    TEST_ASSERT_EQUAL_HEX32(0x0000ffffu, pixel(20u, 20u));
     TEST_ASSERT_EQUAL_INT(0, errors);
     // (its font found)
     TEST_ASSERT_EQUAL_INT(0, warnings);
