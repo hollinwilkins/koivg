@@ -1085,6 +1085,65 @@ static void test_json_hosts(void)
     rmdir(dir);
 }
 
+// a layout's input: its value a host's (controlled), an edit its onChange
+// raised with the value, Enter its onSubmit; a select's too
+static void test_layout_input(void)
+{
+    char dir[] = "/tmp/kuijs-input-XXXXXX";
+    TEST_ASSERT_NOT_NULL(mkdtemp(dir));
+    char file[256], app[2048];
+    snprintf(file, sizeof(file), "%s/form.kui.jsx", dir);
+    write_text(file,
+        "import { layout, events, hosts } from \"kui/layout\";\n"
+        "\n"
+        "export const Form = layout({\n"
+        "  events: events({ rename: [\"string\"], sent: [\"string\"] }),\n"
+        "  hosts: hosts([\"player\"]),\n"
+        "  render: () => (\n"
+        "    <box>\n"
+        "      <input id=\"name\" value={player.name} onChange=\"rename\" onSubmit=\"sent\" style={{ width: 80, height: 20 }} />\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n");
+    snprintf(app, sizeof(app),
+        "import { mount, emit } from 'kui';\n"
+        "import { Form } from '%s';\n"
+        "mount(<Form onEvent={(name, args) => emit(name, ...args)} />);\n", file);
+    static const char player[] = "{\"name\": \"Wren\"}";
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_host_json(js, "player", player, sizeof(player) - 1u));
+    load(app);
+    frame(NULL);
+    const kui_el el = kui_find(ui, "name");
+    TEST_ASSERT_EQUAL_STRING("Wren", kui_get_value(ui, el));
+    TEST_ASSERT_NULL(kuijs_take_events(js));
+    click("name");
+    TEST_ASSERT_TRUE(kui_focused(ui, el));
+    layz_key keys[] = { { .key = KUI_KEY_END, .action = layz_key_press }, { .codepoint = 'a', .action = layz_key_press } };
+    const layz_input in = { .mouse = { -10.0f, -10.0f }, .keys = keys, .keys_n = 2 };
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(kuijs_ok, kuijs_frame(js), kuijs_last_error(js));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in, 1.0f / 60.0f, 400.0f, 300.0f));
+    frame(NULL);
+    char * events = kuijs_take_events(js);
+    TEST_ASSERT_EQUAL_STRING("[[\"rename\",[\"Wrena\"]]]", events);
+    free(events);
+    // (the host's value given: kept)
+    static const char renamed[] = "{\"name\": \"Wrena\"}";
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_host_json(js, "player", renamed, sizeof(renamed) - 1u));
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("Wrena", kui_get_value(ui, el));
+    layz_key enter[] = { { .key = KUI_KEY_ENTER, .action = layz_key_press } };
+    const layz_input in2 = { .mouse = { -10.0f, -10.0f }, .keys = enter, .keys_n = 1 };
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_frame(js));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in2, 1.0f / 60.0f, 400.0f, 300.0f));
+    frame(NULL);
+    events = kuijs_take_events(js);
+    TEST_ASSERT_EQUAL_STRING("[[\"sent\",[\"Wrena\"]]]", events);
+    free(events);
+    unlink(file);
+    rmdir(dir);
+}
+
 // a drag with nothing picked: the nearest box at or above where it began
 // (a panel's, begun on its text or a use in it), or what's placed by
 // anchors itself (a button), never the component's root
@@ -1724,6 +1783,7 @@ int main(void)
     RUN_TEST(test_select);
     RUN_TEST(test_host_state);
     RUN_TEST(test_json_hosts);
+    RUN_TEST(test_layout_input);
     RUN_TEST(test_layouts);
     RUN_TEST(test_layout_editing);
     RUN_TEST(test_pressed_shortcuts);

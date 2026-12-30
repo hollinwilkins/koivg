@@ -72,7 +72,9 @@ THE FORMAT
     properties'), slot (a use's child filling a slot). Handlers (on...): an
     event's name (raised with what it's raised with), event(args), or
     set(host.field, value); a component's events are on + its name
-    (onPress for press).
+    (onPress for press). A kui element's events raise its values: onDrag's
+    dx, dy; an input's, a textarea's or a select's onChange and onSubmit
+    its value (value: controlled, kept until it's edited).
 
     Types (props, events): string, number, bool, color, image, list<T>,
     enum<a|b|c>, or a component's name (its props).
@@ -2975,18 +2977,22 @@ static void kuilayout__js_value(kuilayout__exporter * const x, const kuilayout_v
 }
 
 // (a handler as a JS function: an event raised (its args; by name, on a
-// component's use, what that's raised with; on a kui element, nothing), or
-// a host's field set)
-static void kuilayout__js_handler(kuilayout__exporter * const x, const kuilayout_value * const h, const int use)
+// component's use, what that's raised with; on a kui element, its event's
+// values: onDrag's dx, dy, onChange's and onSubmit's value, else nothing),
+// or a host's field set)
+static void kuilayout__js_handler(kuilayout__exporter * const x, const char * const on, const kuilayout_value * const h, const int use)
 {
     kuilayout__buf * const b = x->b;
     if (h->kind == kuilayout_string)
     {
-        kuilayout__puts(b, use ? "(...args) => " : "() => ");
+        const char * args = use ? "(...args)" : "()";
+        if (!use && strcmp(on, "onDrag") == 0) args = "(e.dx, e.dy)";
+        else if (!use && (strcmp(on, "onChange") == 0 || strcmp(on, "onSubmit") == 0)) args = "(e.value)";
+        kuilayout__puts(b, use ? "(...args) => " : args[1] == 'e' ? "(e) => " : "() => ");
         kuilayout__put_handler_name(b, h->text);
         kuilayout__puts(b, " && ");
         kuilayout__put_handler_name(b, h->text);
-        kuilayout__puts(b, use ? "(...args)" : "()");
+        kuilayout__puts(b, args);
         return;
     }
     if (h->kind != kuilayout_call)
@@ -3080,7 +3086,7 @@ static void kuilayout__js_attrs(kuilayout__exporter * const x, const kuilayout_n
         if (handler)
         {
             kuilayout__puts(b, "={");
-            kuilayout__js_handler(x, &a->value, component);
+            kuilayout__js_handler(x, a->name, &a->value, component);
             kuilayout__putc(b, '}');
             continue;
         }
@@ -4011,6 +4017,17 @@ static void kuilayout__events(const kuilayout__scope * const s, const kuilayout_
             }
             continue;
         }
+        if (strcmp(a->name, "onChange") == 0 || strcmp(a->name, "onSubmit") == 0)
+        {
+            // (an input's, a textarea's, a select's: its value)
+            if (a->name[2] == 'C' ? kui_changed(s->ui, el) : kui_submitted(s->ui, el))
+            {
+                const char * const value = kui_get_value(s->ui, el);
+                const kuilayout_value args[1] = { kuilayout_string_value(value != NULL ? value : "") };
+                kuilayout__handle(s, &a->value, args, 1);
+            }
+            continue;
+        }
         static const struct { const char * name; unsigned kind; } kinds[] = {
             { "onMouseDown", layz_event_press }, { "onMouseUp", layz_event_release }, { "onMouseEnter", layz_event_enter },
             { "onMouseLeave", layz_event_leave }, { "onFocus", layz_event_focus }, { "onBlur", layz_event_blur },
@@ -4022,6 +4039,12 @@ static void kuilayout__events(const kuilayout__scope * const s, const kuilayout_
             if ((happened >> kinds[k].kind) & 1u) kuilayout__handle(s, &a->value, NULL, 0);
         }
     }
+}
+
+// (kui's elements edited: their value)
+static int kuilayout__edits(const char * const tag)
+{
+    return strcmp(tag, "input") == 0 || strcmp(tag, "textarea") == 0 || strcmp(tag, "select") == 0;
 }
 
 // (kui's elements that hold their text)
@@ -4173,6 +4196,12 @@ static void kuilayout__build_element(const kuilayout__scope * const s, const uns
                 kuilayout_value_free(s->doc, &x);
             }
             else if (strcmp(a->name, "placeholder") == 0) (void)kui_set_placeholder(s->ui, el, v.s);
+            else if (strcmp(a->name, "value") == 0 && kuilayout__edits(n->tag))
+            {
+                // (controlled: kept until it's edited; the edit onChange's,
+                // the value next given)
+                if (!kui_changed(s->ui, el)) (void)kui_set_value(s->ui, el, v.s);
+            }
             else (void)kui_set_attr(s->ui, el, a->name, v.s);
         }
         kuilayout__free(s->doc, v.s);
