@@ -1144,6 +1144,38 @@ static void test_layout_input(void)
     rmdir(dir);
 }
 
+// a layout's press: where in its element (0 to 1 across and down)
+static void test_layout_press_at(void)
+{
+    char dir[] = "/tmp/kuijs-press-XXXXXX";
+    TEST_ASSERT_NOT_NULL(mkdtemp(dir));
+    char file[256], app[2048];
+    snprintf(file, sizeof(file), "%s/track.kui.jsx", dir);
+    write_text(file,
+        "import { layout, events } from \"kui/layout\";\n"
+        "\n"
+        "export const Track = layout({\n"
+        "  events: events({ press: [\"number\", \"number\"] }),\n"
+        "  render: () => (\n"
+        "    <box>\n"
+        "      <box id=\"track\" onMouseDown=\"press\" style={{ width: 100, height: 20 }} />\n"
+        "    </box>\n"
+        "  ),\n"
+        "});\n");
+    snprintf(app, sizeof(app),
+        "import { mount, emit } from 'kui';\n"
+        "import { Track } from '%s';\n"
+        "mount(<Track onEvent={(name, args) => emit(name, ...args)} />);\n", file);
+    load(app);
+    frame(NULL);
+    click("track");
+    char * const events = kuijs_take_events(js);
+    TEST_ASSERT_EQUAL_STRING("[[\"press\",[0.5,0.5]]]", events);
+    free(events);
+    unlink(file);
+    rmdir(dir);
+}
+
 // a drag with nothing picked: the nearest box at or above where it began
 // (a panel's, begun on its text or a use in it), or what's placed by
 // anchors itself (a button), never the component's root
@@ -1784,6 +1816,7 @@ int main(void)
     RUN_TEST(test_host_state);
     RUN_TEST(test_json_hosts);
     RUN_TEST(test_layout_input);
+    RUN_TEST(test_layout_press_at);
     RUN_TEST(test_layouts);
     RUN_TEST(test_layout_editing);
     RUN_TEST(test_pressed_shortcuts);

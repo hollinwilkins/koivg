@@ -73,8 +73,10 @@ THE FORMAT
     event's name (raised with what it's raised with), event(args), or
     set(host.field, value); a component's events are on + its name
     (onPress for press). A kui element's events raise its values: onDrag's
-    dx, dy; an input's, a textarea's or a select's onChange and onSubmit
-    its value (value: controlled, kept until it's edited).
+    dx, dy; onMouseDown's and onMouseUp's where in it (x, y: 0 to 1 across
+    and down; the runtime's); an input's, a textarea's or a select's
+    onChange and onSubmit its value (value: controlled, kept until it's
+    edited).
 
     Types (props, events): string, number, bool, color, image, list<T>,
     enum<a|b|c>, or a component's name (its props).
@@ -4036,7 +4038,18 @@ static void kuilayout__events(const kuilayout__scope * const s, const kuilayout_
         {
             if (strcmp(a->name, kinds[k].name) != 0) continue;
             if (!asked) happened = kui_happened(s->ui, el), asked = 1;
-            if ((happened >> kinds[k].kind) & 1u) kuilayout__handle(s, &a->value, NULL, 0);
+            if (!((happened >> kinds[k].kind) & 1u)) continue;
+            // (a press's or a release's: where in it, 0 to 1 across and down)
+            layz_point at;
+            const layz_bounds b = kui_bounds(s->ui, el);
+            if (k < 2u && kui_pointer(s->ui, &at) && b.max.x > b.min.x && b.max.y > b.min.y)
+            {
+                const kuilayout_value args[2] = {
+                    kuilayout_number_value((at.x - b.min.x) / (b.max.x - b.min.x)), kuilayout_number_value((at.y - b.min.y) / (b.max.y - b.min.y)),
+                };
+                kuilayout__handle(s, &a->value, args, 2);
+            }
+            else kuilayout__handle(s, &a->value, NULL, 0);
         }
     }
 }
