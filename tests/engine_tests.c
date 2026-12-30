@@ -493,6 +493,20 @@ static void test_projection(void)
     TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(55u, 4u));
     TEST_ASSERT_EQUAL_HEX32(0u, pixel(40u, 30u));
     TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(20u, 30u));
+    // rounded (30 px corners) and leaning back: its corners cut where they
+    // are in perspective (paths, not blurs drawn by an affine part)
+    static const char rounded[] =
+        "import { mount } from 'kui';\n"
+        "mount(<box style={{ width: 'grow', height: 'grow', background: '#ff0000', borderRadius: 30 }} />);\n";
+    kue_set_file(app, "assets/ui/plane.jsx", rounded, sizeof(rounded) - 1u);
+    draw(app, t += 0.016);
+    draw(app, t += 0.016);
+    // (its bottom right: (95, 95) past its corner's curve, at (30, 30);
+    // (85, 85) in it, at (28, 28); its top left's (2, 2) past, at (3, 3))
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(30u, 30u));
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(28u, 28u));
+    TEST_ASSERT_EQUAL_HEX32(0u, pixel(3u, 3u));
+    TEST_ASSERT_EQUAL_HEX32(0xff0000ffu, pixel(20u, 20u));
     kue_set_projection(app, NULL, 0u, 0u);
     TEST_ASSERT_EQUAL_INT(0, errors);
     kue_destroy(app);

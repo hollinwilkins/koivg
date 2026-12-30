@@ -8871,6 +8871,45 @@ static kvg_bounds kui__kvg_bounds(const layz_bounds b, const float inset)
     return (kvg_bounds){ { b.min.x + inset, b.min.y + inset }, { b.max.x - inset, b.max.y - inset } };
 }
 
+// a rounded rect as a path's subpath (its corners' radii top left, top
+// right, bottom right, bottom left, made to fit as CSS's), clockwise or
+// (reverse: a hole under nonzero) not
+static void kui__rounded_path(const layz_bounds b, const float * const radii, const kvg_bool reverse)
+{
+    const float x0 = b.min.x, y0 = b.min.y, x1 = b.max.x, y1 = b.max.y, w = x1 - x0, h = y1 - y0;
+    float r[4], f = 1.0f;
+    for (int i = 0; i < 4; i++) r[i] = radii[i] > 0.0f ? radii[i] : 0.0f;
+    if (r[0] + r[1] > w) f = kui__minf(f, w / (r[0] + r[1]));
+    if (r[3] + r[2] > w) f = kui__minf(f, w / (r[3] + r[2]));
+    if (r[0] + r[3] > h) f = kui__minf(f, h / (r[0] + r[3]));
+    if (r[1] + r[2] > h) f = kui__minf(f, h / (r[1] + r[2]));
+    for (int i = 0; i < 4; i++) r[i] *= f;
+    // (its corners' points, clockwise from the top edge's start: p0 to p1
+    // the top edge, p1 to p2 the top right's arc, ...; p7 to p0 the top
+    // left's)
+    const float px[8] = { x0 + r[0], x1 - r[1], x1, x1, x1 - r[2], x0 + r[3], x0, x0 };
+    const float py[8] = { y0, y0, y0 + r[1], y1 - r[2], y1, y1, y1 - r[3], y0 + r[0] };
+    // (each arc's radius, the arc from p(2i+1) to p(2i+2))
+    const float rr[4] = { r[1], r[2], r[3], r[0] };
+    kvg_move_to(px[0], py[0]);
+    if (!reverse)
+        for (int i = 0; i < 4; i++)
+        {
+            const int n = (2 * i + 2) % 8;
+            kvg_line_to(px[2 * i + 1], py[2 * i + 1]);
+            kvg_arc_to(px[n], py[n], rr[i], rr[i], 0.0f, kvg_false, kvg_true);
+        }
+    else
+        for (int i = 3; i >= 0; i--)
+        {
+            // (from p(2i+2) back along its arc to p(2i+1), then its edge back)
+            const int n = (2 * i + 2) % 8;
+            if (i < 3) kvg_line_to(px[n], py[n]);
+            kvg_arc_to(px[2 * i + 1], py[2 * i + 1], rr[i], rr[i], 0.0f, kvg_false, kvg_false);
+        }
+    kvg_close();
+}
+
 static void kui__fill_rounded(const layz_bounds b, const float * const r, const kvg_color c)
 {
     if (!(c.c[3] > 0.0f) || !(b.max.x > b.min.x) || !(b.max.y > b.min.y)) return;
@@ -8880,6 +8919,16 @@ static void kui__fill_rounded(const layz_bounds b, const float * const r, const 
     if (!(r[0] > 0.0f) && !(r[1] > 0.0f) && !(r[2] > 0.0f) && !(r[3] > 0.0f))
     {
         kvg_draw_rect(b.min.x, b.min.y, b.max.x - b.min.x, b.max.y - b.min.y);
+        return;
+    }
+    // (in perspective: a path, mapped per pixel; a blur's drawn by the
+    // projection's affine part at its center, its corners off)
+    kvg_projection p;
+    if (kvg_get_projection(&p))
+    {
+        kvg_begin_path();
+        kui__rounded_path(b, r, kvg_false);
+        kvg_end_path();
         return;
     }
     kvg_draw_blur(&(kvg_blur){ .rect = kui__kvg_bounds(b, 0.0f), .radii = { r[0], r[1], r[2], r[3] }, .stddev = KUI__EDGE });
@@ -9206,7 +9255,17 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
             ring.inner_radii[i] = s->radii[i] > w ? s->radii[i] - w : 0.0f;
         }
         kvg_set_fill_color(kui__faded(s->border_color, o));
-        kvg_draw_blur(&ring);
+        // (in perspective: a path, its inside a hole; as kui__fill_rounded's)
+        kvg_projection projected;
+        if (kvg_get_projection(&projected))
+        {
+            const layz_bounds inner = { { b.min.x + w, b.min.y + w }, { b.max.x - w, b.max.y - w } };
+            kvg_begin_path();
+            kui__rounded_path(b, ring.radii, kvg_false);
+            if (inner.max.x > inner.min.x && inner.max.y > inner.min.y) kui__rounded_path(inner, ring.inner_radii, kvg_true);
+            kvg_end_path();
+        }
+        else kvg_draw_blur(&ring);
     }
     if (drawn && (s->background_image != NULL || s->border_image != NULL)) kui__draw_sprite_style(ui, e, b, o);
     if (drawn && n->vtable == &kui__sprite_kind) kui__draw_sprite(ui, e, o);
