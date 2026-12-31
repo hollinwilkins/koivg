@@ -23,13 +23,14 @@ USING IT
     // any thread, once: koivg's largest frame and its default font
     kue_configure(4096, 4096, ttf, ttf_len, "Open Sans");
     // the drawing thread, with the engine's device (before the first draw)
-    kue_set_metal_device(device, queue);      // or _d3d11_, _vulkan_device
+    kue_set_metal_device(device, queue);      // or _d3d11_, _vulkan_, _gl_device
 
     kue_app * app = kue_create("ui/hud.jsx");     // any thread
     kue_pointer(app, x, y, buttons);              // any thread
     kue_set_time(app, seconds);                   // any thread
     kue_draw_metal(app, texture);                 // the drawing thread (or
-                                                  // kue_draw_d3d11, _vulkan)
+                                                  // kue_draw_d3d11, _vulkan,
+                                                  // _gl)
     kue_destroy(app);                             // any thread
 
     A draw runs the app's frame and draws it into texture, its size the
@@ -45,9 +46,9 @@ USING IT
 
 COMPILING & LINKING
     In one C file, after koivg's, layz's, kui's and kuijs's implementations
-    (built with KOI_METAL, KOI_VULKAN, or KOI_D3D11: koicc's --koi-backends
-    naming d3d11; on Linux, through DXVK; koivg there hybrid, its draws
-    alone):
+    (built with KOI_METAL, KOI_VULKAN, KOI_GLES30 (OpenGL ES 3, WebGL 2,
+    desktop OpenGL 3.3), or KOI_D3D11: koicc's --koi-backends naming d3d11;
+    on Linux, through DXVK; koivg on D3D11 and GL hybrid, its draws alone):
         #define KUI_ENGINE_IMPLEMENTATION
         #include "kui_engine.h"
     pthreads (Windows' threads later, with D3D12).
@@ -106,6 +107,18 @@ KUE_EXPORT int kue_set_vulkan_device(void * instance, void * physical_device, vo
 // call); 0: the device can't, or no Vulkan in this build
 KUE_EXPORT int kue_vulkan_needs(void * instance, void * physical_device, const char * const ** extensions, unsigned * extensions_n,
     const void ** features);
+// or the engine's GL context (OpenGL ES 3, WebGL 2: Unity's on the web; or
+// desktop OpenGL 3.3 core), current on the drawing thread whenever kue
+// draws; get_proc its GL loader (NULL: EGL's, or the web's). koi draws on it
+// in order with the engine's GL calls, its state left as koi leaves it
+// (Unity's GL devices take theirs again after a plugin event)
+KUE_EXPORT int kue_set_gl_device(void * get_proc);
+// a GL texture of the engine's: its name, its internal format (GL_RGBA8,
+// GL_SRGB8_ALPHA8: sRGB, encoded as it's stored) and size
+typedef struct kue_gl_texture
+{
+    unsigned name, internal_format, width, height;
+} kue_gl_texture;
 // a Vulkan image of the engine's: its VkImage, a 2D view of it (one mip and
 // layer, in the format it's drawn or sampled as), that view's VkFormat and
 // the image's size; in VK_IMAGE_LAYOUT_GENERAL while koivg uses it (Unity:
@@ -137,7 +150,8 @@ KUE_EXPORT void kue_set_layout_file(kue_app * app, const char * path, const void
 // a sprite set of the engine's textures (CSS's sprite(name, sprite), as
 // kui_add_texture_sprites: body @sprites' declarations, rects from its
 // images' top left, "image n"), textures its native ones (id<MTLTexture>,
-// ID3D11Texture2D, kue_vulkan_image *; kept by the engine while it's used:
+// ID3D11Texture2D, kue_vulkan_image *, kue_gl_texture *; kept by the engine
+// while it's used:
 // set again or dropped (body NULL)
 // first), flags KUE_SPRITES_*; taken at its next frame
 #define KUE_SPRITES_FLIP_Y 1u
@@ -203,6 +217,8 @@ KUE_EXPORT int kue_draw_d3d11(kue_app * app, void * texture, int srgb);
 // into a Vulkan image (a color attachment: its view's format sRGB, encoded
 // as it's stored)
 KUE_EXPORT int kue_draw_vulkan(kue_app * app, const kue_vulkan_image * target);
+// into a GL texture (a color attachment)
+KUE_EXPORT int kue_draw_gl(kue_app * app, const kue_gl_texture * target);
 // destroyed apps closed
 KUE_EXPORT void kue_collect(void);
 
@@ -295,14 +311,16 @@ static struct
     kue_log_fn log;
     void * log_user;
     // the engine's device: Metal's (device, queue), Direct3D 11's (device,
-    // its context) or Vulkan's (device, queue; its instance, physical
-    // device, queue family and what it enabled): kind 1, 2 or 3
+    // its context), Vulkan's (device, queue; its instance, physical device,
+    // queue family and what it enabled) or GL's (its loader as device;
+    // gl_set: given): kind 1, 2, 3 or 4
     void * device, * queue;
     int kind;
     void * vk_instance, * vk_physical;
     unsigned vk_family, vk_extensions_n;
     char vk_extensions[KUE__VK_EXTENSIONS][128];
     const void * vk_features;
+    int gl_set;
     koi_context * context;
     kvg_api * api;
     int started, failed;
@@ -380,6 +398,13 @@ KUE_EXPORT int kue_set_vulkan_device(void * const instance, void * const physica
     return device != NULL && instance != NULL && physical_device != NULL;
 }
 
+KUE_EXPORT int kue_set_gl_device(void * const get_proc)
+{
+    if (kue__g.started) return kue__g.device == get_proc;
+    kue__g.device = get_proc, kue__g.queue = NULL, kue__g.kind = 4, kue__g.gl_set = 1;
+    return 1;
+}
+
 // koivg on the engine's device, current on this thread (its start the
 // first time)
 static int kue__begin(void)
@@ -415,16 +440,19 @@ static int kue__begin(void)
             kue__g.vk_family, &vk, &kue__g.context);
     }
 #endif
+#ifdef KOI_GLES30
+    if (kue__g.kind == 4 && kue__g.gl_set) made = koigles30_init((koigles30_get_proc)kue__g.device, &kue__g.context);
+#endif
     if (made != KOI_SUCCESS)
     {
-        kue__say(NULL, 2, kue__g.device == NULL ? "no engine device set (kue_set_metal_device, _d3d11_, _vulkan_device)" :
+        kue__say(NULL, 2, kue__g.device == NULL && !kue__g.gl_set ? "no engine device set (kue_set_metal_device, _d3d11_, _vulkan_, _gl_device)" :
             "koi's context on the engine's device failed (%s)", koi_get_error_string());
         return 0;
     }
     koi_set_context(kue__g.context);
     const kvg_options options = {
         .max_dimensions = { .x = (kvg_u32)kue__g.max_w, .y = (kvg_u32)kue__g.max_h },
-        .backend = KUE_HYBRID || kue__g.kind == 2 ? kvg_backend_hybrid : kvg_backend_koi,
+        .backend = KUE_HYBRID || kue__g.kind == 2 || kue__g.kind == 4 ? kvg_backend_hybrid : kvg_backend_koi,
         .max_filter_layers = 8,
         .fonts_options = { .capacity = (scripz_size)32 << 20 },
     };
@@ -1222,7 +1250,7 @@ KUE_EXPORT void kue_shutdown(void)
     pthread_mutex_lock(&kue__g.lock);
     kue__g.apps = keep;
     kue__g.api = NULL, kue__g.context = NULL;
-    kue__g.device = NULL, kue__g.queue = NULL, kue__g.kind = 0, kue__g.vk_features = NULL;
+    kue__g.device = NULL, kue__g.queue = NULL, kue__g.kind = 0, kue__g.vk_features = NULL, kue__g.gl_set = 0;
     kue__g.started = 0, kue__g.failed = 0;
     pthread_mutex_unlock(&kue__g.lock);
 }
@@ -1513,6 +1541,42 @@ KUE_EXPORT int kue_draw_vulkan(kue_app * const app, const kue_vulkan_image * con
 }
 #endif
 
+#ifdef KOI_GLES30
+// a GL texture of the engine's as koi's (NULL: it can't be)
+static koi_texture * kue__wrap_gl(const kue_gl_texture * const texture)
+{
+    if (texture == NULL || texture->name == 0u) return NULL;
+    // (GL_UNSIGNED_BYTE: the 8-bit formats it's given)
+    const koigles20_texture native = {
+        .texture = texture->name, .format = texture->internal_format, .type = 0x1401u,
+        .width = texture->width, .height = texture->height, .mip_levels = 1u,
+    };
+    koi_texture * wrapped = NULL;
+    return koi_texture_from_koigles20(&native, &wrapped) == KOI_SUCCESS ? wrapped : NULL;
+}
+
+KUE_EXPORT int kue_draw_gl(kue_app * const app, const kue_gl_texture * const target)
+{
+    if (app == NULL || target == NULL || !kue__begin()) return 0;
+    koi_texture * const wrapped = kue__wrap_gl(target);
+    if (wrapped == NULL)
+    {
+        kue__say(app, 2, "%s: the texture can't be drawn into (%s)", app->path, koi_get_error_string());
+        return 0;
+    }
+    const int ok = kue_draw(app, wrapped);
+    koi_texture_destroy(wrapped);
+    return ok;
+}
+#else
+KUE_EXPORT int kue_draw_gl(kue_app * const app, const kue_gl_texture * const target)
+{
+    (void)target;
+    kue__say(app, 2, "no OpenGL ES in this build");
+    return 0;
+}
+#endif
+
 // an engine's texture (its device's kind's) as koi's, a sprite set's:
 // typeless ones sampled as sRGB (sprites' colors as their images')
 static koi_texture * kue__wrap(void * const texture)
@@ -1525,6 +1589,9 @@ static koi_texture * kue__wrap(void * const texture)
 #endif
 #ifdef KOI_VULKAN
     if (kue__g.kind == 3) return kue__wrap_vulkan((const kue_vulkan_image *)texture);
+#endif
+#ifdef KOI_GLES30
+    if (kue__g.kind == 4) return kue__wrap_gl((const kue_gl_texture *)texture);
 #endif
     (void)texture;
     return NULL;

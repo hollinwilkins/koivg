@@ -1,7 +1,8 @@
 // kui_engine.h: an app drawn into an engine's texture on its own device
 // (Metal's device and queue; or, built with ENGINE_TESTS_D3D11, Direct3D
 // 11's device and immediate context, through DXVK on Linux; or, with
-// ENGINE_TESTS_VULKAN, a Vulkan device the test makes, as an engine does),
+// ENGINE_TESTS_VULKAN, a Vulkan device the test makes, as an engine does; or,
+// with ENGINE_TESTS_GL, a GL 3.3 context of a hidden GLFW window's),
 // its input, data and errors
 
 #include <stdlib.h>
@@ -9,6 +10,10 @@
 #include <string.h>
 #ifdef ENGINE_TESTS_VULKAN
 #   include <dlfcn.h>
+#endif
+#ifdef ENGINE_TESTS_GL
+#   define GLFW_INCLUDE_NONE
+#   include <GLFW/glfw3.h>
 #endif
 
 #include "unity.h"
@@ -50,6 +55,9 @@ static koi_texture * target;
 #if defined(ENGINE_TESTS_VULKAN) && !defined(KOI_VULKAN)
 #error "ENGINE_TESTS_VULKAN needs Koi's Vulkan backend"
 #endif
+#if defined(ENGINE_TESTS_GL) && !defined(KOI_GLES30)
+#error "ENGINE_TESTS_GL needs Koi's OpenGL ES 3 backend"
+#endif
 
 // a texture of the engine's: its target (BGRA8 sRGB), a sprite sheet's
 // (RGBA8) or a compressed one's (BC1)
@@ -62,6 +70,9 @@ typedef struct native_texture
     koiv_texture v;
     // (as the engine gives it to kue)
     kue_vulkan_image image;
+#elif defined(ENGINE_TESTS_GL)
+    koigles20_texture g;
+    kue_gl_texture image;
 #else
     koim_texture m;
 #endif
@@ -129,12 +140,32 @@ static koi_result vulkan_start(void)
 }
 #endif
 
+#ifdef ENGINE_TESTS_GL
+// the engine's GL context: a hidden window's, OpenGL 3.3 core, current on
+// this thread throughout; the engine's Koi context on it for its textures
+static koi_result gl_start(void)
+{
+    if (!glfwInit()) return KOI_ERROR_NO_DEVICE;
+    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GLFW_TRUE);
+    GLFWwindow * const window = glfwCreateWindow(64, 64, "engine_tests_gl", NULL, NULL);
+    if (window == NULL) return KOI_ERROR_NO_DEVICE;
+    glfwMakeContextCurrent(window);
+    return koigles30_init((koigles30_get_proc)glfwGetProcAddress, &engine);
+}
+#endif
+
 static koi_result engine_start(void)
 {
 #if defined(ENGINE_TESTS_D3D11)
     return koid11_init(&engine);
 #elif defined(ENGINE_TESTS_VULKAN)
     return vulkan_start();
+#elif defined(ENGINE_TESTS_GL)
+    return gl_start();
 #else
     return koim_init(&engine);
 #endif
@@ -144,6 +175,8 @@ static void engine_give_device(void)
 {
 #if defined(ENGINE_TESTS_D3D11)
     kue_set_d3d11_device(koid11_context_get_device(engine), koid11_context_get_context(engine));
+#elif defined(ENGINE_TESTS_GL)
+    kue_set_gl_device((void *)glfwGetProcAddress);
 #elif defined(ENGINE_TESTS_VULKAN)
     kue_set_vulkan_device(vk.instance, vk.physical, vk.device, vk.queue, vk.config.queue_family, vk.config.extensions, vk.config.extension_count,
         &vk.config.features);
@@ -162,6 +195,12 @@ static koi_result native_create(native_texture * const t, const int kind, const 
     // (its move to VK_IMAGE_LAYOUT_GENERAL submitted, as an engine's image
     // is in it before kue draws: Unity's AccessTexture)
     return r == KOI_SUCCESS ? koi_device_synchronize() : r;
+#elif defined(ENGINE_TESTS_GL)
+    // (GL_SRGB8_ALPHA8, GL_RGBA8, GL_COMPRESSED_RGBA_S3TC_DXT1_EXT; bytes)
+    const unsigned format = kind == native_target ? 0x8C43u : kind == native_rgba8 ? 0x8058u : 0x83F1u;
+    const koi_result r = koigles20_texture_create(koigles20_texture_desc(.format = format, .type = kind == native_bc1 ? 0u : 0x1401u, .width = w, .height = h, .mip_levels = 1u), &t->g);
+    t->image = (kue_gl_texture){ .name = t->g.texture, .internal_format = format, .width = w, .height = h };
+    return r;
 #elif defined(ENGINE_TESTS_D3D11)
     // (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, R8G8B8A8_UNORM, BC1_UNORM)
     const unsigned format = kind == native_target ? 91u : kind == native_rgba8 ? 28u : 71u;
@@ -177,7 +216,7 @@ static koi_result native_create(native_texture * const t, const int kind, const 
 // kue_vulkan_image *
 static void * native_handle(native_texture * const t)
 {
-#if defined(ENGINE_TESTS_VULKAN)
+#if defined(ENGINE_TESTS_VULKAN) || defined(ENGINE_TESTS_GL)
     return &t->image;
 #elif defined(ENGINE_TESTS_D3D11)
     return t->x.resource;
@@ -191,6 +230,9 @@ static koi_result native_wrap(native_texture * const t, const int kind, koi_text
 #if defined(ENGINE_TESTS_VULKAN)
     (void)kind;
     return koi_texture_from_koiv(&t->v, out);
+#elif defined(ENGINE_TESTS_GL)
+    (void)kind;
+    return koi_texture_from_koigles20(&t->g, out);
 #elif defined(ENGINE_TESTS_D3D11)
     return koi_texture_from_koid11(t->x.resource, kind == native_target ? KOI_FORMAT_BGRA8_UNORM_SRGB :
         kind == native_rgba8 ? KOI_FORMAT_RGBA8_UNORM : KOI_FORMAT_BC1_RGBA_UNORM, out);
@@ -204,6 +246,8 @@ static void native_destroy(native_texture * const t)
 {
 #if defined(ENGINE_TESTS_VULKAN)
     koiv_texture_destroy(&t->v);
+#elif defined(ENGINE_TESTS_GL)
+    koigles20_texture_destroy(&t->g);
 #elif defined(ENGINE_TESTS_D3D11)
     koid11_texture_destroy(&t->x);
 #else
@@ -215,6 +259,8 @@ static int draw_into(kue_app * const app, native_texture * const t)
 {
 #if defined(ENGINE_TESTS_VULKAN)
     return kue_draw_vulkan(app, &t->image);
+#elif defined(ENGINE_TESTS_GL)
+    return kue_draw_gl(app, &t->image);
 #elif defined(ENGINE_TESTS_D3D11)
     return kue_draw_d3d11(app, native_handle(t), 1);
 #else
@@ -248,15 +294,19 @@ static void on_log(void * const user, const int level, const char * const messag
 void setUp(void) {}
 void tearDown(void) {}
 
-// the texture's pixel at (x, y) as 0xRRGGBBAA (it's BGRA), read on the
-// engine's context
+// the texture's pixel at (x, y) as 0xRRGGBBAA (it's BGRA; GL's RGBA: GL ES
+// has no BGRA sRGB format), read on the engine's context
 static unsigned pixel(const unsigned x, const unsigned y)
 {
     static unsigned char rgba[W * H * 4u];
     koi_set_context(engine);
     TEST_ASSERT_EQUAL_INT(KOI_SUCCESS, koi_texture_read(target, 0u, 0u, rgba, 0u));
     const unsigned char * const p = rgba + (y * W + x) * 4u;
+#ifdef ENGINE_TESTS_GL
+    return (unsigned)p[0] << 24 | (unsigned)p[1] << 16 | (unsigned)p[2] << 8 | p[3];
+#else
     return (unsigned)p[2] << 24 | (unsigned)p[1] << 16 | (unsigned)p[0] << 8 | p[3];
+#endif
 }
 
 static int draw(kue_app * const app, const double t)
