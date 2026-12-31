@@ -506,6 +506,32 @@ static kuijs_result eval_js(const char * const expr, char * const out, const siz
 
 // components whose render can't have changed kept, not run: by props (by
 // value, inline closures too), state, hosts' fields, context, events
+// state set by an effect (after the frame's render): the component renders
+// again at the next frame, kept or not
+static void test_effect_state(void)
+{
+    paint_state state = { 1.0f };
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_bind(js, "paint", &state, paint_fields, 1));
+    load(
+        "import { useState, useEffect, useHost, mount } from 'kui';\n"
+        "function Inner() {\n"
+        "  const v = useHost('paint').value;\n"
+        "  const [s, setS] = useState(0);\n"
+        "  useEffect(() => { if (v > 1) setS(v); }, [v]);\n"
+        "  return <text id='inner'>{String(s)}</text>;\n"
+        "}\n"
+        "function Outer() { return <box><Inner /></box>; }\n"
+        "mount(<Outer />);\n");
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("0", text_of("inner"));
+    state.value = 2.0f;
+    frame(NULL);
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("2", text_of("inner"));
+}
+
 static void test_keeps(void)
 {
     paint_state state = { 1.0f };
@@ -1979,6 +2005,7 @@ int main(void)
     RUN_TEST(test_files);
     RUN_TEST(test_hooks_and_lists);
     RUN_TEST(test_keeps);
+    RUN_TEST(test_effect_state);
     RUN_TEST(test_errors);
     RUN_TEST(test_reload);
     RUN_TEST(test_input);

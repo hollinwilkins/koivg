@@ -34,6 +34,9 @@ globalThis.__jsxFragment = Fragment;
 const instances = new Map();
 let seen = new Set();
 let current = null;
+// the component whose output's rendering (its children's parent: a state
+// set in one renders it again, and the components it's in)
+let owner = 0;
 let effects = [];
 const contexts = new Map();
 
@@ -442,8 +445,8 @@ function component(node) {
   let instance = instances.get(id);
   if (instance === undefined) instances.set(id, (instance = { hooks: [], type, props: null, parent: 0, stale: false, rec: null }));
   seen.add(id);
-  instance.parent = current !== null ? current.id : 0;
-  const outer = current, outerRec = rec;
+  instance.parent = owner;
+  const outer = current, outerRec = rec, outerOwner = owner;
   try {
     // (its render as it was: its elements kept)
     if (keeping && instance.rec !== null && !instance.stale && instance.type === type && unchanged(instance, all) && N.componentKeep()) {
@@ -466,6 +469,7 @@ function component(node) {
     const out = type(all);
     current = outer;
     r.untracked = N.untracked() !== calls;
+    owner = id;
     render(out);
     instance.rec = r;
     instance.props = all;
@@ -473,6 +477,7 @@ function component(node) {
   } finally {
     current = outer;
     rec = outerRec;
+    owner = outerOwner;
     N.componentEnd();
   }
 }
