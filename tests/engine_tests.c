@@ -159,7 +159,9 @@ static koi_result native_create(native_texture * const t, const int kind, const 
     const VkFormat format = kind == native_target ? VK_FORMAT_B8G8R8A8_SRGB : kind == native_rgba8 ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
     const koi_result r = koiv_texture_create(koiv_texture_desc(.format = format, .width = w, .height = h), &t->v);
     t->image = (kue_vulkan_image){ .image = (void *)t->v.image, .view = (void *)t->v.view, .format = (unsigned)t->v.format, .width = w, .height = h };
-    return r;
+    // (its move to VK_IMAGE_LAYOUT_GENERAL submitted, as an engine's image
+    // is in it before kue draws: Unity's AccessTexture)
+    return r == KOI_SUCCESS ? koi_device_synchronize() : r;
 #elif defined(ENGINE_TESTS_D3D11)
     // (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, R8G8B8A8_UNORM, BC1_UNORM)
     const unsigned format = kind == native_target ? 91u : kind == native_rgba8 ? 28u : 71u;
