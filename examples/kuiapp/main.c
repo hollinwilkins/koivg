@@ -337,7 +337,8 @@ static int open_app(const app * const a, app_doc * const d)
         const char * const slash = strrchr(a->path, '/');
         snprintf(app_dir, sizeof(app_dir), "%.*s", slash != NULL ? (int)(slash - a->path) : 0, a->path);
     }
-    const kui_options ui_options = { .load_file = load_app_file, .free_file = free_app_file };
+    // (room for scenes of thousands: examples/apps/scenes/perspective.jsx's)
+    const kui_options ui_options = { .load_file = load_app_file, .free_file = free_app_file, .max_elements = 16384u };
     if (kui_init(&d->ui, &ui_options) != kui_ok) return 0;
     if (kuijs_init(&d->js, d->ui, NULL) != kuijs_ok) return 0;
     for (int i = 0; i < a->css_n; i++)
@@ -407,7 +408,7 @@ static void * render(void * const arg)
         .jobs_user = pool,
 #endif
         .cpu_frame_capacity = backend == kvg_backend_cpu ? (kvg_size)512 << 20 : 0,
-        .max_filter_layers = 8,
+        .max_filter_layers = 16,
         .fonts_options = { .capacity = (scripz_size)32 << 20 },
     };
     kvg_api * api = NULL;

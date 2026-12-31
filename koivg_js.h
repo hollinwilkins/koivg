@@ -24,8 +24,10 @@
 //     setFill(FILL_NONE | FILL_NON_ZERO | FILL_EVEN_ODD) setFillColor(color)
 //     setFillLinearGradient(x0, y0, x1, y1, stops, { extend, interpolation })
 //     setFillRadialGradient(x0, y0, r0, x1, y1, r1, stops, { extend, interpolation })
-//     setStroke(width | { width, join, miterLimit, startCap, endCap })
+//     setFillSweepGradient(cx, cy, startAngle, endAngle, stops, { extend, interpolation })
+//     setStroke(width | { width, join, miterLimit, startCap, endCap, dashes, dashOffset })
 //     setStrokeColor(color) setStrokeLinearGradient(...) setStrokeRadialGradient(...)
+//     setStrokeSweepGradient(...)
 //     beginPath() endPath() moveTo(x, y) lineTo(x, y) quadTo(x1, y1, x, y)
 //     cubicTo(x1, y1, x2, y2, x, y) arcTo(x, y, rx, ry, rotation, large, sweep)
 //     close() drawRectangle(w, h) drawSquare(w) drawEllipse(rx, ry)
@@ -51,6 +53,10 @@
 
 #ifndef KVGJS_MAX_STOPS
 #   define KVGJS_MAX_STOPS 32
+#endif
+// a stroke's dashes ([on, off, ...] lengths) at most
+#ifndef KVGJS_MAX_DASHES
+#   define KVGJS_MAX_DASHES 16
 #endif
 
 typedef struct kvgjs kvgjs;
@@ -103,6 +109,7 @@ enum
     kvgjs__begin_path, kvgjs__end_path, kvgjs__move_to, kvgjs__line_to, kvgjs__quad_to, kvgjs__cubic_to,
     kvgjs__arc_to, kvgjs__close, kvgjs__rectangle, kvgjs__square, kvgjs__ellipse, kvgjs__circle,
     kvgjs__rect, kvgjs__blur, kvgjs__clip_rect, kvgjs__pop_clip, kvgjs__hit_id, kvgjs__hit_only,
+    kvgjs__fill_sweep, kvgjs__stroke_sweep,
     // (not ops: helpers)
     kvgjs__srgba, kvgjs__hex,
 };
@@ -117,6 +124,7 @@ static const struct kvgjs__fn { const char * name; int op, args; } kvgjs__fns[] 
     { "setFillLinearGradient", kvgjs__fill_linear, -1 }, { "setFillRadialGradient", kvgjs__fill_radial, -1 },
     { "setStroke", kvgjs__stroke, -1 }, { "setStrokeColor", kvgjs__stroke_color, -1 },
     { "setStrokeLinearGradient", kvgjs__stroke_linear, -1 }, { "setStrokeRadialGradient", kvgjs__stroke_radial, -1 },
+    { "setFillSweepGradient", kvgjs__fill_sweep, -1 }, { "setStrokeSweepGradient", kvgjs__stroke_sweep, -1 },
     { "beginPath", kvgjs__begin_path, 0 }, { "endPath", kvgjs__end_path, 0 },
     { "moveTo", kvgjs__move_to, 2 }, { "lineTo", kvgjs__line_to, 2 }, { "quadTo", kvgjs__quad_to, 4 },
     { "cubicTo", kvgjs__cubic_to, 6 }, { "arcTo", kvgjs__arc_to, 7 }, { "close", kvgjs__close, 0 },
@@ -281,6 +289,13 @@ static JSValue kvgjs__color_value(JSContext * const ctx, const kvg_color c)
     return a;
 }
 
+// a gradient op's numbers before its stops (0: not a gradient's)
+static int kvgjs__gradient_head(const int op)
+{
+    return op == kvgjs__fill_radial || op == kvgjs__stroke_radial ? 6 :
+        op == kvgjs__fill_linear || op == kvgjs__stroke_linear || op == kvgjs__fill_sweep || op == kvgjs__stroke_sweep ? 4 : 0;
+}
+
 // a gradient's stops and options: extend interpolation n (offset r g b a)*n
 static int kvgjs__stops(JSContext * const ctx, kvgjs_recording * const r, JSValueConst stops, JSValueConst options)
 {
@@ -358,10 +373,9 @@ static JSValue kvgjs__call(JSContext * ctx, JSValueConst self, int argc, JSValue
         if (!kvgjs__color(ctx, KVGJS__ARG(0), c)) return JS_ThrowTypeError(ctx, "koivg: a color is [r, g, b, a]");
         for (int k = 0; k < 4 && ok; k++) ok = kvgjs__push(r, c[k]);
     }
-    else if (op == kvgjs__fill_linear || op == kvgjs__stroke_linear || op == kvgjs__fill_radial || op == kvgjs__stroke_radial)
+    else if (kvgjs__gradient_head(op) > 0)
     {
-        const int radial = op == kvgjs__fill_radial || op == kvgjs__stroke_radial;
-        const int numbers = radial ? 6 : 4;
+        const int numbers = kvgjs__gradient_head(op);
         for (int i = 0; i < numbers && ok; i++)
         {
             float f;
@@ -381,7 +395,31 @@ static JSValue kvgjs__call(JSContext * ctx, JSValueConst self, int argc, JSValue
         ok = kvgjs__push(r, width) && kvgjs__push(r, kvgjs__field(ctx, o, "join", (float)kvg_join_miter))
             && kvgjs__push(r, kvgjs__field(ctx, o, "miterLimit", 4.0f))
             && kvgjs__push(r, kvgjs__field(ctx, o, "startCap", (float)kvg_cap_butt))
-            && kvgjs__push(r, kvgjs__field(ctx, o, "endCap", (float)kvg_cap_butt));
+            && kvgjs__push(r, kvgjs__field(ctx, o, "endCap", (float)kvg_cap_butt))
+            && kvgjs__push(r, kvgjs__field(ctx, o, "dashOffset", 0.0f));
+        // (its dashes: how many, then their lengths)
+        JSValue dashes = JS_IsObject(o) ? JS_GetPropertyStr(ctx, o, "dashes") : JS_UNDEFINED;
+        int64_t dn = 0;
+        if (JS_IsArray(dashes) && (JS_GetLength(ctx, dashes, &dn) < 0 || dn > KVGJS_MAX_DASHES))
+        {
+            JS_FreeValue(ctx, dashes);
+            return JS_ThrowTypeError(ctx, "koivg: dashes are [on, off, ...] lengths (at most %d)", KVGJS_MAX_DASHES);
+        }
+        ok = ok && kvgjs__push(r, (float)dn);
+        for (int64_t k = 0; k < dn && ok; k++)
+        {
+            JSValue d = JS_GetPropertyUint32(ctx, dashes, (uint32_t)k);
+            float f;
+            const int number = kvgjs__number(ctx, d, &f) && f >= 0.0f;
+            JS_FreeValue(ctx, d);
+            if (!number)
+            {
+                JS_FreeValue(ctx, dashes);
+                return JS_ThrowTypeError(ctx, "koivg: a dash's length isn't a number");
+            }
+            ok = kvgjs__push(r, f);
+        }
+        JS_FreeValue(ctx, dashes);
     }
     else if (op == kvgjs__blur)
     {
@@ -419,20 +457,46 @@ static JSValue kvgjs__call(JSContext * ctx, JSValueConst self, int argc, JSValue
 
 /* ---- ops drawn ---- */
 
-// (op's argument counts: -1 its own)
+// (op's argument counts: -1 its own, read from its ops: kvgjs__args)
 static int kvgjs__op_args(const int op)
 {
     switch (op)
     {
     case kvgjs__scale: case kvgjs__translate: return 2;
     case kvgjs__fill_color: case kvgjs__stroke_color: return 4;
-    case kvgjs__stroke: return 5;
+    case kvgjs__stroke: return -1;
     case kvgjs__blur: return 10;
-    case kvgjs__fill_linear: case kvgjs__stroke_linear: case kvgjs__fill_radial: case kvgjs__stroke_radial: return -1;
     default:
+        if (kvgjs__gradient_head(op) > 0) return -1;
         for (size_t i = 0; i < KVGJS__FNS; i++) if (kvgjs__fns[i].op == op) return kvgjs__fns[i].args;
         return -2;
     }
+}
+
+// op's argument count at o[i] (its arguments' start) in n ops: -1 not one,
+// or not all there
+static long kvgjs__args(const int op, const float * const o, const size_t i, const size_t n)
+{
+    int args = kvgjs__op_args(op);
+    if (args == -2) return -1;
+    if (op == kvgjs__stroke)
+    {
+        // width join miter start end offset n dashes...
+        if (i + 7u > n) return -1;
+        const size_t dashes = (size_t)o[i + 6u];
+        if (dashes > KVGJS_MAX_DASHES) return -1;
+        args = (int)(7u + dashes);
+    }
+    else if (args == -1)
+    {
+        const size_t head = (size_t)kvgjs__gradient_head(op);
+        if (i + head + 3u > n) return -1;
+        const size_t stops_n = (size_t)o[i + head + 2u];
+        if (stops_n < 1u || stops_n > KVGJS_MAX_STOPS) return -1;
+        args = (int)(head + 3u + 5u * stops_n);
+    }
+    if (i + (size_t)args > n) return -1;
+    return args;
 }
 
 int kvgjs_recording_hits(const kvgjs_recording * const recording)
@@ -442,14 +506,8 @@ int kvgjs_recording_hits(const kvgjs_recording * const recording)
     for (size_t i = 0; i < recording->n;)
     {
         const int op = (int)o[i++];
-        int args = kvgjs__op_args(op);
-        if (args == -2) return 0;
-        if (args == -1)
-        {
-            const size_t head = op == kvgjs__fill_radial || op == kvgjs__stroke_radial ? 6u : 4u;
-            if (i + head + 3u > recording->n) return 0;
-            args = (int)(head + 3u + 5u * (size_t)o[i + head + 2u]);
-        }
+        const long args = kvgjs__args(op, o, i, recording->n);
+        if (args < 0) return 0;
         if (op == kvgjs__hit_id && i < recording->n && o[i] >= 1.0f) return 1;
         i += (size_t)args;
     }
@@ -476,17 +534,8 @@ kvg_result kvgjs_replay_hits(const kvgjs_recording * const recording, const kvg_
     for (size_t i = 0; i < n;)
     {
         const int op = (int)o[i++];
-        int args = kvgjs__op_args(op);
-        if (args == -2) return kvg_error;
-        if (args == -1)
-        {
-            const size_t head = op == kvgjs__fill_radial || op == kvgjs__stroke_radial ? 6u : 4u;
-            if (i + head + 3u > n) return kvg_error;
-            const size_t stops_n = (size_t)o[i + head + 2u];
-            if (stops_n < 1u || stops_n > KVGJS_MAX_STOPS) return kvg_error;
-            args = (int)(head + 3u + 5u * stops_n);
-        }
-        if (i + (size_t)args > n) return kvg_error;
+        const long args = kvgjs__args(op, o, i, n);
+        if (args < 0) return kvg_error;
         const float * const a = o + i;
         i += (size_t)args;
         kvg_result r = kvg_ok;
@@ -525,14 +574,22 @@ kvg_result kvgjs_replay_hits(const kvgjs_recording * const recording, const kvg_
         case kvgjs__fill_color: r = kvg_set_fill_color(kvg_color_rgba(a[0], a[1], a[2], a[3])); break;
         case kvgjs__stroke_color: r = kvg_set_stroke_color(kvg_color_rgba(a[0], a[1], a[2], a[3])); break;
         case kvgjs__stroke:
+        {
+            float dashes[KVGJS_MAX_DASHES];
+            const kvg_size dashes_n = (kvg_size)a[6];
+            for (kvg_size k = 0; k < dashes_n; k++) dashes[k] = a[7 + k];
             r = kvg_set_stroke(&(kvg_stroke){
                 .width = a[0], .join = (kvg_join)a[1], .miter_limit = a[2], .start_cap = (kvg_cap)a[3], .end_cap = (kvg_cap)a[4],
+                .dash_offset = a[5], .dashes_len = dashes_n, .dashes = dashes_n > 0u ? dashes : NULL,
             });
             break;
+        }
         case kvgjs__fill_linear: case kvgjs__stroke_linear: case kvgjs__fill_radial: case kvgjs__stroke_radial:
+        case kvgjs__fill_sweep: case kvgjs__stroke_sweep:
         {
             const int radial = op == kvgjs__fill_radial || op == kvgjs__stroke_radial;
-            const float * const s = a + (radial ? 6 : 4);
+            const int sweep = op == kvgjs__fill_sweep || op == kvgjs__stroke_sweep;
+            const float * const s = a + kvgjs__gradient_head(op);
             const kvg_u32 stops_n = (kvg_u32)s[2];
             for (kvg_u32 k = 0; k < stops_n; k++)
             {
@@ -541,8 +598,13 @@ kvg_result kvgjs_replay_hits(const kvgjs_recording * const recording, const kvg_
             }
             const kvg_stops st = { .len = stops_n, .stops = stops, .interpolation = (kvg_interpolation)s[1] };
             const kvg_extend extend = (kvg_extend)s[0];
-            const int fill = op == kvgjs__fill_linear || op == kvgjs__fill_radial;
-            if (radial)
+            const int fill = op == kvgjs__fill_linear || op == kvgjs__fill_radial || op == kvgjs__fill_sweep;
+            if (sweep)
+            {
+                const kvg_sweep_gradient g = { .extend = extend, .stops = st, .center = { a[0], a[1] }, .start_angle = a[2], .end_angle = a[3] };
+                r = fill ? kvg_set_fill_sweep_gradient(&g) : kvg_set_stroke_sweep_gradient(&g);
+            }
+            else if (radial)
             {
                 const kvg_radial_gradient g = {
                     .extend = extend, .stops = st, .start_center = { a[0], a[1] }, .start_radius = a[2],

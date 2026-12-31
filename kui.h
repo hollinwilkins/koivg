@@ -155,8 +155,16 @@ STYLES
         percents), z above it: what's drawn behind the element, filtered in
         its rounded box, under its background, over what's behind it
         (what it leaves transparent shows that); a frame has koivg's
-        max_filter_layers of them), opacity (multiplied into an element's and its children's
-        colors), font-size, font-family, font-weight, font-style (normal |
+        max_filter_layers of them), filter (none, or backdrop-filter's
+        functions: the element and what's in it drawn into a layer,
+        filtered in the screen's pixels; a blur one of max_filter_layers),
+        mix-blend-mode (normal | multiply | screen | overlay | darken |
+        lighten | color-dodge | color-burn | hard-light | soft-light |
+        difference | exclusion | hue | saturation | color | luminosity: that
+        layer blended so over what's under it), opacity (multiplied into an element's and its children's
+        colors), -webkit-text-stroke (<px> [<color>]; -webkit-text-stroke-width
+        and -color; inherited: its text outlined, its color where unset,
+        filled unless color is transparent), font-size, font-family, font-weight, font-style (normal |
         italic), text-decoration (none | underline | line-through),
         text-align (left | center | right), scrollbar-color, caret-color, selection-color
         (inputs' and texts' selections; inherited), placeholder-color (an
@@ -380,6 +388,7 @@ typedef enum kui_prop_enum
     kui_prop_anchor_min, kui_prop_anchor_max, kui_prop_pivot, kui_prop_offset_min, kui_prop_offset_max,
     kui_prop_transform, kui_prop_transform_origin, kui_prop_perspective, kui_prop_perspective_origin, kui_prop_backface_visibility,
     kui_prop_pointer_events, kui_prop_tint, kui_prop_background_size, kui_prop_fill,
+    kui_prop_filter, kui_prop_mix_blend_mode, kui_prop_text_stroke_width, kui_prop_text_stroke_color,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -540,7 +549,10 @@ KUI_EXPORT layz_bounds kui_bounds(const kui * ui, kui_el el);
 
 // A painter: the app's own koivg drawing on an element (a canvas, say; any
 // element can have one), in its content box: the origin its top left,
-// width by height, clipped to its box and faded with it, over its
+// width by height, faded with it (clipped to its box where it clips:
+// overflow hidden or scroll; else free to draw past it, as CSS's visible
+// overflow: a clip costs, most in perspective, where it's a coverage
+// clip; still in the clips of the elements above it), over its
 // background and border, under its children. It's called in kui_draw, so
 // it paints only when kui is drawn: kui_repaint (or new data) changes
 // kui_draw_hash, for a host drawing only when that changes.
@@ -636,6 +648,8 @@ KUI_EXPORT kvg_u64 kui_draw_hash(const kui * ui);
 KUI_EXPORT layz_bounds kui_draw_bounds(const kui * ui);
 // how many elements are mid-transition (frames still to draw if some are)
 KUI_EXPORT kvg_u32 kui_animating(const kui * ui);
+// its clock: the seconds its updates have stepped (kui_update's dt)
+KUI_EXPORT double kui_get_clock(const kui * ui);
 // the mouse pointer's shape over what's under it (after kui_update), for
 // the host to show: its cursor style's (inherited), auto's text over an
 // input or text that can be selected (and while a selection's dragged),
@@ -850,8 +864,16 @@ typedef struct kui__style
     float radii[4];
     // its shadow's x, y and blur
     float shadow[3];
-    // its backdrop filter's functions (as written; NULL: none)
-    const char * backdrop;
+    // its backdrop filter's functions (as written; NULL: none); its own
+    // filter's (it and what's in it drawn into a layer, filtered), and that
+    // layer's blend mode (mix-blend-mode's: a kvg_mix)
+    const char * backdrop, * filter;
+    kvg_u32 mix;
+    // -webkit-text-stroke (inherited): its text's outline's width (0: none)
+    // and color (its color where unset)
+    float text_stroke;
+    kvg_color text_stroke_color;
+    kvg_bool text_stroke_colored;
     // opacity: its own (its parents' multiplied in as it's drawn)
     float border_width, opacity, font_size, font_weight;
     // its width's and height's (layz_sizing's): value, min and max, and kind
@@ -1711,6 +1733,7 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
     { "perspective", kui_prop_perspective }, { "backface-visibility", kui_prop_backface_visibility },
     { "background-repeat", kui_prop_background_repeat },
     { "font-style", kui_prop_font_style }, { "text-decoration", kui_prop_text_decoration },
+    { "-webkit-text-stroke-width", kui_prop_text_stroke_width }, { "-webkit-text-stroke-color", kui_prop_text_stroke_color },
     { "flex-grow", kui_prop_flex_grow }, { "flex-shrink", kui_prop_flex_shrink }, { "align-self", kui_prop_align_self },
     { "flex-wrap", kui_prop_flex_wrap }, { "align-content", kui_prop_align_content },
     { "row-gap", kui_prop_row_gap }, { "column-gap", kui_prop_column_gap }, { "justify-items", kui_prop_justify_items },
@@ -1928,6 +1951,34 @@ static kvg_bool kui__parse_decl(kui * const ui, const char * name, kvg_size name
         while (vn > 0u && kui__space(v[vn - 1u])) vn--;
         if (kui__word_is(v, vn, "none")) add[add_n++] = (kui_decl){ prop, (kui_value){ .unit = kui_unit_keyword, .keyword = kui_keyword_none } };
         else if (vn > 0u) add[add_n++] = (kui_decl){ prop, KUI_STRING(kui__atom_string(ui, kui__atom_n(ui, v, vn, kvg_true))) };
+    }
+    else if (kui__word_is(name, name_n, "filter") || kui__word_is(name, name_n, "mix-blend-mode"))
+    {
+        // (filter's functions and the blend mode's name read as it's
+        // styled and drawn)
+        const kui_prop prop = kui__word_is(name, name_n, "filter") ? kui_prop_filter : kui_prop_mix_blend_mode;
+        const char * v = value;
+        kvg_size vn = value_n;
+        while (vn > 0u && kui__space(*v)) v++, vn--;
+        while (vn > 0u && kui__space(v[vn - 1u])) vn--;
+        kui_value var;
+        if (kui__word_is(v, vn, "none") || kui__word_is(v, vn, "normal")) add[add_n++] = (kui_decl){ prop, (kui_value){ .unit = kui_unit_keyword, .keyword = kui_keyword_none } };
+        else if (vn > 6u && kui__strncmp(v, "var(--", 6) == 0 && kui__value(ui, v, vn, &var)) add[add_n++] = (kui_decl){ prop, var };
+        else if (vn > 0u) add[add_n++] = (kui_decl){ prop, KUI_STRING(kui__atom_string(ui, kui__atom_n(ui, v, vn, kvg_true))) };
+    }
+    else if (kui__word_is(name, name_n, "-webkit-text-stroke"))
+    {
+        // <px> [<color>]
+        kui_value v[2];
+        kvg_u32 vn = 0;
+        const char * p = value, * t;
+        kvg_size tn;
+        while (vn < 2u && kui__token(&p, end, &t, &tn)) if (kui__value(ui, t, tn, &v[vn])) vn++;
+        for (kvg_u32 i = 0; i < vn; i++)
+        {
+            if (v[i].unit == kui_unit_color) add[add_n++] = (kui_decl){ kui_prop_text_stroke_color, v[i] };
+            else if (v[i].unit == kui_unit_px || v[i].unit == kui_unit_number) add[add_n++] = (kui_decl){ kui_prop_text_stroke_width, v[i] };
+        }
     }
     else if (kui__word_is(name, name_n, "backdrop-filter"))
     {
@@ -3250,6 +3301,18 @@ static void kui__animate(kui * const ui)
 }
 
 // an element's style: its rules' declarations (specificity, then order),
+// mix-blend-mode's name as koivg's mix (normal: unknown or NULL)
+static kvg_u32 kui__mix_mode(const char * const name)
+{
+    static const char * const names[] = {
+        "normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light", "soft-light",
+        "difference", "exclusion", "hue", "saturation", "color", "luminosity",
+    };
+    if (name == NULL) return kvg_mix_normal;
+    for (kvg_u32 i = 0; i < sizeof(names) / sizeof(names[0]); i++) if (kui__word_is(name, KVG_STRLEN(name), names[i])) return i;
+    return kvg_mix_normal;
+}
+
 // its inline ones, inherited where unset, into its layz node and style
 // a grid's track: <px> | <number> | <percent> | <n>fr | auto | min-content |
 // max-content | minmax(<min>, <max>) (min: px or auto; max: px, fr,
@@ -4196,6 +4259,12 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     s->shadow[2] = kui__px(&v[kui_prop_shadow_blur], 0);
     s->shadow_color = v[kui_prop_shadow_color].unit == kui_unit_color ? v[kui_prop_shadow_color].color : clear;
     s->backdrop = v[kui_prop_backdrop_filter].unit == kui_unit_string ? v[kui_prop_backdrop_filter].string : NULL;
+    s->filter = v[kui_prop_filter].unit == kui_unit_string ? v[kui_prop_filter].string : NULL;
+    s->mix = kui__mix_mode(v[kui_prop_mix_blend_mode].unit == kui_unit_string ? v[kui_prop_mix_blend_mode].string : NULL);
+    s->text_stroke = v[kui_prop_text_stroke_width].unit != kui_unit_none ? kui__px(&v[kui_prop_text_stroke_width], 0) : up != NULL ? up->text_stroke : 0.0f;
+    s->text_stroke_colored = v[kui_prop_text_stroke_color].unit == kui_unit_color || (up != NULL && up->text_stroke_colored);
+    s->text_stroke_color = v[kui_prop_text_stroke_color].unit == kui_unit_color ? v[kui_prop_text_stroke_color].color :
+        up != NULL ? up->text_stroke_color : clear;
     s->opacity = v[kui_prop_opacity].unit == kui_unit_number ? v[kui_prop_opacity].number : 1.0f;
     kui__parse_transition(v[kui_prop_transition].unit == kui_unit_string ? v[kui_prop_transition].string : NULL, s);
     s->font_size = v[kui_prop_font_size].unit != kui_unit_none ? kui__px(&v[kui_prop_font_size], 16) : up != NULL ? up->font_size : 16.0f;
@@ -8847,6 +8916,11 @@ KUI_EXPORT kui_cursor kui_get_cursor(const kui * const ui)
     return kui_cursor_text;
 }
 
+KUI_EXPORT double kui_get_clock(const kui * const ui)
+{
+    return ui != NULL ? ui->clock : 0.0;
+}
+
 KUI_EXPORT kvg_u32 kui_animating(const kui * const ui)
 {
     return ui != NULL ? ui->animating : 0u;
@@ -9212,8 +9286,11 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
 {
     const layz_node * const n = &e->node;
     // (under a transform: its box, its clips pushed in their own spaces;
-    // its visible the screen's, for culling)
-    const layz_bounds seen = e->drawn_visible, b = e->drawn, v = layz_world(n, NULL) ? b : seen;
+    // its visible the screen's, for culling: layz's, through its world,
+    // as kui's own is its layout's, wrong where a transform moves it in a
+    // clip of an element above it)
+    const kvg_bool world = layz_world(n, NULL);
+    const layz_bounds seen = world ? n->visible : e->drawn_visible, b = e->drawn, v = world ? b : seen;
     const kui__style * const s = &e->shown;
     const float o = e->alpha;
     if (!(seen.max.x > seen.min.x) || !(seen.max.y > seen.min.y) || !(o > 0.0f)) return;
@@ -9276,14 +9353,17 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
     {
         float x, y, w, h;
         kui__paint_box(e, &x, &y, &w, &h);
-        kvg_clip_rect(kui__maxf(b.min.x, v.min.x), kui__maxf(b.min.y, v.min.y),
+        // (clipped to its box where it clips; else as it is: in its
+        // parents' clips, and its own visible's where that's cut)
+        const kvg_bool own = (n->clip & (layz_clip_x | layz_clip_y)) != 0u;
+        if (own) kvg_clip_rect(kui__maxf(b.min.x, v.min.x), kui__maxf(b.min.y, v.min.y),
             kui__minf(b.max.x, v.max.x) - kui__maxf(b.min.x, v.min.x), kui__minf(b.max.y, v.max.y) - kui__maxf(b.min.y, v.min.y));
         kvg_push_scope();
         kvg_translate(x, y);
         if (o < 1.0f) kvg_set_object_opacity(o);
         painter->painter(ui, kui__handle(ui, e), w, h, painter->userdata);
         kvg_pop_scope();
-        kvg_pop_clip();
+        if (own) kvg_pop_clip();
     }
     if (n->vtable == &kui__input_kind) kui__draw_input(ui, (kui__element *)e, b, o);
     if (n->vtable == &kui__select_kind)
@@ -9322,7 +9402,17 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
             kvg_set_object_opacity(o);
             kvg_set_fill_color(s->color);
         }
+        // (-webkit-text-stroke: outlined, filled unless its color's clear)
+        const kvg_bool stroked = s->text_stroke > 0.0f;
+        if (stroked)
+        {
+            kvg_push_scope();
+            if (!(s->color.c[3] > 0.0f)) kvg_set_fill(kvg_fill_none);
+            kvg_set_stroke(&(kvg_stroke){ .width = s->text_stroke });
+            kvg_set_stroke_color(kui__faded(s->text_stroke_colored ? s->text_stroke_color : s->color, o));
+        }
         kvg_draw_text(e->shaped, b.min.x + n->padding.left, b.min.y + n->padding.top, kvg_anchor_top_left, align);
+        if (stroked) kvg_pop_scope();
         if (rich) kvg_pop_scope();
     }
     if (clipped) kvg_pop_clip();
@@ -9382,6 +9472,10 @@ KUI_EXPORT kvg_u64 kui_draw_hash(const kui * const ui)
         KUI__MIX(h, s->radii);
         KUI__MIX(h, s->shadow);
         KUI__MIX(h, s->shadow_color);
+        KUI__MIX(h, s->filter);
+        KUI__MIX(h, s->mix);
+        KUI__MIX(h, s->text_stroke);
+        KUI__MIX(h, s->text_stroke_color);
         KUI__MIX(h, s->text_align);
         KUI__MIX(h, n->padding);
         KUI__MIX(h, n->vtable);
@@ -9545,6 +9639,34 @@ static void kui__draw_transformed(kui * const ui, const kui__element * const e, 
     kvg_pop_scope();
 }
 
+// (its groups nested at most)
+#define KUI__DRAW_GROUPS 16
+
+// whether n is a, or in it
+static kvg_bool kui__within(const layz_node * n, const layz_node * const a)
+{
+    for (; n != NULL; n = n->parent) if (n == a) return kvg_true;
+    return kvg_false;
+}
+
+// An element with a filter or a blend mode (seen, and not faded out): a
+// layer begun for it and what's in it, filtered (its filter's functions,
+// in the screen's pixels) and blended (mix-blend-mode) as it ends
+static kvg_bool kui__push_group(kui * const ui, const kui__element * const e)
+{
+    const kui__style * const s = &e->shown;
+    if (s->filter == NULL && s->mix == kvg_mix_normal) return kvg_false;
+    if (!(e->alpha > 0.0f)) return kvg_false;
+    kvg_filter filters[KVG_MAX_FILTERS];
+    kui__filter_data filter_data;
+    const kvg_size filters_n = kui__filters(ui, s->filter, s->color, e->drawn, filters, &filter_data);
+    if (filters_n == 0u && s->mix == kvg_mix_normal) return kvg_false;
+    if (kvg_push_layer() != kvg_ok) return kvg_false;
+    if (filters_n > 0u) kvg_set_layer_filters(filters, filters_n);
+    if (s->mix != kvg_mix_normal) kvg_set_layer_mix((kvg_mix)s->mix);
+    return kvg_true;
+}
+
 KUI_EXPORT kui_result kui_draw(kui * const ui)
 {
     if (ui == NULL) return kui_error;
@@ -9564,15 +9686,22 @@ KUI_EXPORT kui_result kui_draw(kui * const ui)
     // elements' worlds after it)
     kvg_transform base;
     kvg_get_transform(&base);
+    // (elements with a filter or a blend mode: a layer each, open while
+    // what's in them is drawn, ended as the walk leaves them)
+    const layz_node * groups[KUI__DRAW_GROUPS];
+    int groups_n = 0;
     layz_iter it;
     layz_iter_init(&it, &ui->root->node);
     for (layz_node * n; (n = layz_iter_next(&it)) != NULL;)
     {
         const kui__element * const e = kui__element_of(n);
+        while (groups_n > 0 && !kui__within(n, groups[groups_n - 1])) kvg_pop_layer(), groups_n--;
+        if (n->vtable != &kui__bar_kind && groups_n < KUI__DRAW_GROUPS && kui__push_group(ui, e)) groups[groups_n++] = n;
         if (layz_world(n, NULL)) kui__draw_transformed(ui, e, &base);
         else if (n->vtable == &kui__bar_kind) kui__draw_bar(e);
         else kui__draw_element(ui, e);
     }
+    while (groups_n > 0) kvg_pop_layer(), groups_n--;
     if (pixel_root) kvg_pop_clip();
     kvg_pop_scope();
     return kui_ok;

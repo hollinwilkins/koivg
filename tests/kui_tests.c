@@ -2492,6 +2492,134 @@ static void draw_frame(kvg_api * const api)
     TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
 }
 
+// a channel of the CPU target's pixel (x, y)
+static float pixel_at(const int x, const int y, const int c)
+{
+    kvg_pixels p;
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_get_target_pixels(&p));
+    return p.data[(kvg_size)y * p.stride + (kvg_size)x * 4u + (kvg_size)c];
+}
+
+// filter and mix-blend-mode: the element and what's in it in a layer,
+// filtered (a blur reaching past its box) and blended (multiply: red over
+// green, black)
+static void test_filter_and_blend(void)
+{
+    kvg_api * const api = start_shaping();
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".ground { position: absolute; left: 0px; top: 0px; width: 64px; height: 64px; background: #00ff00; }"
+        ".blurred { position: absolute; left: 4px; top: 4px; width: 20px; height: 20px; filter: blur(3px); }"
+        ".inner { width: 20px; height: 20px; background: #ff0000; }"
+        ".multiplied { position: absolute; left: 36px; top: 36px; width: 20px; height: 20px; background: #ff0000; mix-blend-mode: multiply; }"
+        ".multiplied.off { mix-blend-mode: normal; }"
+        ".blurred.off { filter: none; }"));
+    const kui_el ground = add(kui_root(ui), "box", "ground");
+    const kui_el blurred = add(ground, "box", "blurred");
+    add(blurred, "box", "inner");
+    const kui_el m = add(ground, "box", "multiplied");
+    update(NULL);
+    TEST_ASSERT_EQUAL_STRING("blur(3px)", style_of(blurred)->filter);
+    TEST_ASSERT_EQUAL_UINT32(kvg_mix_multiply, style_of(m)->mix);
+    TEST_ASSERT_EQUAL_UINT32(kvg_mix_normal, style_of(ground)->mix);
+    draw_frame(api);
+    // (its child's red, blurred past its box's edge at x 24)
+    TEST_ASSERT_TRUE(pixel_at(26, 14, 0) > 0.05f);
+    TEST_ASSERT_TRUE(pixel_at(14, 14, 0) > 0.5f);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, pixel_at(46, 46, 0));
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, pixel_at(46, 46, 1));
+
+    // off: drawn as they are
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_attr(ui, blurred, "class", "blurred off"));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_attr(ui, m, "class", "multiplied off"));
+    update(NULL);
+    TEST_ASSERT_NULL(style_of(blurred)->filter);
+    TEST_ASSERT_EQUAL_UINT32(kvg_mix_normal, style_of(m)->mix);
+    draw_frame(api);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, pixel_at(26, 14, 0));
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f, pixel_at(46, 46, 0));
+    stop_shaping(api);
+}
+
+// -webkit-text-stroke: inherited, its color the text's where it's unset
+static void test_text_stroke(void)
+{
+    kvg_api * const api = start_shaping();
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".outlined { -webkit-text-stroke: 2px #0000ff; color: transparent; }"
+        ".plain { -webkit-text-stroke-width: 1.5px; color: #ff0000; }"));
+    const kui_el box = add(kui_root(ui), "box", "outlined");
+    const kui_el t = add(box, "text", NULL);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_text(ui, t, "Hi"));
+    const kui_el u = add(kui_root(ui), "text", "plain");
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_text(ui, u, "Hi"));
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, style_of(t)->text_stroke);
+    TEST_ASSERT_TRUE(style_of(t)->text_stroke_colored);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, style_of(t)->text_stroke_color.c[2]);
+    TEST_ASSERT_EQUAL_FLOAT(1.5f, style_of(u)->text_stroke);
+    TEST_ASSERT_FALSE(style_of(u)->text_stroke_colored);
+    // (drawn without an error: outlined alone, and outlined and filled)
+    draw_frame(api);
+    stop_shaping(api);
+}
+
+static void paint_past(kui * const at, const kui_el el, const float w, const float h, void * const userdata)
+{
+    (void)at, (void)el, (void)userdata;
+    kvg_set_fill_color((kvg_color){ .c = { 1, 0, 0, 1 } });
+    kvg_draw_rect(-8.0f, -8.0f, w + 16.0f, h + 16.0f);
+}
+
+// a painter drawing past its box: as it is, unless its element clips
+static void test_painter_overflow(void)
+{
+    kvg_api * const api = start_shaping();
+    const kui_el c = add(kui_root(ui), "canvas", NULL);
+    kui_set_style(ui, c, "position: absolute; left: 16px; top: 16px; width: 16px; height: 16px");
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_painter(ui, c, paint_past, NULL));
+    update(NULL);
+    draw_frame(api);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f, pixel_at(12, 20, 0));
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f, pixel_at(20, 20, 0));
+    kui_set_style(ui, c, "position: absolute; left: 16px; top: 16px; width: 16px; height: 16px; overflow: hidden");
+    update(NULL);
+    // (the last frame's cleared away)
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    draw_frame(api);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, pixel_at(12, 20, 0));
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f, pixel_at(20, 20, 0));
+    stop_shaping(api);
+}
+
+// an element a transform moves into its parent's clip (from where it's laid
+// out, outside it): drawn where it's moved to
+static void test_transformed_in_clip(void)
+{
+    kvg_api * const api = start_shaping();
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
+        ".clip { position: absolute; left: 0px; top: 0px; width: 64px; height: 32px; overflow: hidden; flex-direction: column; }"
+        ".spacer { width: 64px; height: 40px; flex-shrink: 0; }"
+        ".moved { width: 64px; height: 20px; flex-shrink: 0; background: #ff0000; transform: translateY(-36px); }"));
+    const kui_el clip = add(kui_root(ui), "box", "clip");
+    add(clip, "box", "spacer");
+    add(clip, "box", "moved");
+    update(NULL);
+    draw_frame(api);
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 1.0f, pixel_at(8, 10, 0));
+    // (and where it's laid out, past the clip: nothing)
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.0f, pixel_at(8, 44, 0));
+    stop_shaping(api);
+}
+
+// kui's clock: its updates' steps
+static void test_clock(void)
+{
+    const double c0 = kui_get_clock(ui);
+    update(NULL);
+    update(NULL);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 2.0f / 60.0f, (float)(kui_get_clock(ui) - c0));
+}
+
 static void test_painter(void)
 {
     kvg_api * const api = start_shaping();
@@ -3554,6 +3682,11 @@ int main(void)
     RUN_TEST(test_select_immediate);
     RUN_TEST(test_select_scrolls);
     RUN_TEST(test_painter);
+    RUN_TEST(test_filter_and_blend);
+    RUN_TEST(test_text_stroke);
+    RUN_TEST(test_painter_overflow);
+    RUN_TEST(test_transformed_in_clip);
+    RUN_TEST(test_clock);
     RUN_TEST(test_color_spaces);
     RUN_TEST(test_flex);
     RUN_TEST(test_flex_wrap);

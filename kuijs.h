@@ -1760,6 +1760,12 @@ static const char kuijs__runtime_js[] =
     "  return globalThis.__kuiData === undefined ? null : globalThis.__kuiData;\n"
     "}\n"
     "\n"
+    "// kui's clock: the seconds its updates have stepped (the host's frames'\n"
+    "// times), for what moves with time (an app renders each frame)\n"
+    "export function useTime() {\n"
+    "  return N.time();\n"
+    "}\n"
+    "\n"
     "// a shortcut pressed in the last update (\"mod+z\", \"shift+mod+z\", \"ctrl+y\",\n"
     "// \"escape\"): mod is Ctrl or Cmd (either), the focus not in an input (its\n"
     "// keys its own); how many times\n"
@@ -2478,6 +2484,12 @@ static JSValue kuijs__n_paint_style(JSContext * ctx, JSValueConst self, int argc
 }
 
 // a CSS color, as koivg's module's ([r, g, b, a], linear; null: not one)
+static JSValue kuijs__n_time(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self, (void)argc, (void)argv;
+    return JS_NewFloat64(ctx, kui_get_clock(kuijs__of(ctx)->ui));
+}
+
 static JSValue kuijs__n_color(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
     (void)self;
@@ -4310,6 +4322,7 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("paintHits", 1, kuijs__n_paint_hits),
     JS_CFUNC_DEF("paintStyle", 1, kuijs__n_paint_style),
     JS_CFUNC_DEF("color", 1, kuijs__n_color),
+    JS_CFUNC_DEF("time", 0, kuijs__n_time),
     JS_CFUNC_DEF("setData", 2, kuijs__n_set_data),
     JS_CFUNC_DEF("changed", 1, kuijs__n_changed),
     JS_CFUNC_DEF("submitted", 1, kuijs__n_submitted),

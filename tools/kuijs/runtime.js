@@ -608,6 +608,12 @@ export function useData() {
   return globalThis.__kuiData === undefined ? null : globalThis.__kuiData;
 }
 
+// kui's clock: the seconds its updates have stepped (the host's frames'
+// times), for what moves with time (an app renders each frame)
+export function useTime() {
+  return N.time();
+}
+
 // a shortcut pressed in the last update ("mod+z", "shift+mod+z", "ctrl+y",
 // "escape"): mod is Ctrl or Cmd (either), the focus not in an input (its
 // keys its own); how many times

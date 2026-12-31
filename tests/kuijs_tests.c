@@ -548,6 +548,61 @@ static void test_js_painters(void)
     TEST_ASSERT_EQUAL_UINT32(0u, (kvg_u32)js->canvases_n);
 }
 
+// dashed strokes and sweep gradients: recorded (a stroke's dashes after
+// its five numbers), replayed into koivg; the clock (useTime)
+static void test_js_dashes_and_sweeps(void)
+{
+    load(
+        "import { mount, useTime } from 'kui';\n"
+        "function App() {\n"
+        "  console.log(`t ${useTime().toFixed(4)}`);\n"
+        "  return <canvas id='c' style={{ width: 64, height: 32 }} paint={({ kvg }) => {\n"
+        "    kvg.setFill(kvg.FILL_NONE);\n"
+        "    kvg.setStroke({ width: 4, dashes: [4, 4], dashOffset: 0 });\n"
+        "    kvg.setStrokeColor([1, 0, 0, 1]);\n"
+        "    kvg.beginPath(); kvg.moveTo(0, 10); kvg.lineTo(32, 10); kvg.endPath();\n"
+        "    kvg.setHitId(3);\n"
+        "    kvg.setStroke(0); kvg.setFill(kvg.FILL_NON_ZERO);\n"
+        "    kvg.setFillSweepGradient(48, 24, 0, 2 * Math.PI, [[0, [1, 0, 0, 1]], [1, [0, 0, 1, 1]]]);\n"
+        "    kvg.drawRect(32, 16, 32, 16);\n"
+        "  }} />;\n"
+        "}\n"
+        "mount(<App />);\n");
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("t 0.0000\nt 0.0167\n", printed);
+    const kuijs__canvas * const c = canvas_of("c");
+    TEST_ASSERT_NOT_NULL(c);
+    // (setFill, then setStroke: width join miter caps offset, 2 dashes)
+    TEST_ASSERT_EQUAL_FLOAT(4.0f, c->drawn.ops[3]);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, c->drawn.ops[9]);
+    TEST_ASSERT_EQUAL_FLOAT(4.0f, c->drawn.ops[10]);
+    // (its ops walked past the dashes and the sweep: its hit id found)
+    TEST_ASSERT_TRUE(kvgjs_recording_hits(&c->drawn));
+
+    const kvg_options options = { .max_dimensions = { .x = 64, .y = 32 }, .backend = kvg_backend_cpu };
+    kvg_api * api = NULL;
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_api_init_alloc(&api, &options, &mems_system_allocator));
+    kvg_set_api(api);
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_begin_frame());
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_draw(ui));
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, api->last_error);
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
+    kvg_pixels p;
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_get_target_pixels(&p));
+    #define AT(x, y, k) p.data[(kvg_size)(y) * p.stride + (kvg_size)(x) * 4u + (k)]
+    // a dash, then a gap
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 1.0f, AT(2, 10, 0));
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 0.0f, AT(6, 10, 0));
+    // the sweep: red just past its start (to the center's right, below it),
+    // bluer most of the way round (above it)
+    TEST_ASSERT_TRUE(AT(62, 26, 0) > AT(62, 26, 2));
+    TEST_ASSERT_TRUE(AT(60, 18, 2) > AT(60, 18, 0));
+    #undef AT
+    kvg_set_api(NULL);
+    kvg_api_deinit_alloc(api, &mems_system_allocator);
+}
+
 static void test_js_hits(void)
 {
     const kvg_options options = { .max_dimensions = { .x = 128, .y = 64 }, .backend = kvg_backend_cpu };
@@ -1830,6 +1885,7 @@ int main(void)
     RUN_TEST(test_data);
     RUN_TEST(test_unitless_styles);
     RUN_TEST(test_js_painters);
+    RUN_TEST(test_js_dashes_and_sweeps);
     RUN_TEST(test_js_hits);
     RUN_TEST(test_js_hover_stands);
     RUN_TEST(test_find_app);
