@@ -1421,6 +1421,37 @@ static void test_sprites(void)
     spritez_set_deinit_alloc(set, &mems_system_allocator);
 }
 
+// -kui-snap: pixel (the root's): boxes on whole device pixels, at the scale
+// the last kui_draw drew at (none before; none with snap: none)
+static void test_snap(void)
+{
+    kvg_api * const api = start_shaping();
+    kui_add_rules(ui, ".snapped { position: absolute; left: 10.3px; top: 7.7px; width: 20.4px; height: 10.1px; }");
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, kui_root(ui), "-kui-snap: pixel"));
+    const kui_el box = add(kui_root(ui), "box", "snapped");
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.0f, 400.0f, 300.0f));
+    layz_bounds b = kui_bounds(ui, box);
+    TEST_ASSERT_EQUAL_FLOAT(10.3f, b.min.x);
+    // drawn at 2x: its edges on half units, the nearest
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_begin_frame());
+    kvg_push_scope();
+    kvg_scale(2.0f, 2.0f);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_draw(ui));
+    kvg_pop_scope();
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.0f, 400.0f, 300.0f));
+    b = kui_bounds(ui, box);
+    TEST_ASSERT_EQUAL_FLOAT(10.5f, b.min.x);
+    TEST_ASSERT_EQUAL_FLOAT(7.5f, b.min.y);
+    TEST_ASSERT_EQUAL_FLOAT(30.5f, b.max.x);
+    TEST_ASSERT_EQUAL_FLOAT(18.0f, b.max.y);
+    // (snap: none, as written without -kui-: as laid out)
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_set_style(ui, kui_root(ui), "snap: none"));
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, NULL, 0.0f, 400.0f, 300.0f));
+    TEST_ASSERT_EQUAL_FLOAT(10.3f, kui_bounds(ui, box).min.x);
+    stop_shaping(api);
+}
+
 static void test_pixel_root(void)
 {
     kui_deinit(ui);
@@ -3783,6 +3814,7 @@ int main(void)
     RUN_TEST(test_cursor);
     RUN_TEST(test_pixel_fonts);
     RUN_TEST(test_sprites);
+    RUN_TEST(test_snap);
     RUN_TEST(test_pixel_root);
     RUN_TEST(test_scale_root);
     RUN_TEST(test_pointer_events);

@@ -102,7 +102,8 @@ STYLES
         -kui-pixel-root: <w>px <h>px (the root's: kui_options.base_width
             and base_height's, a pixel root), -kui-scale-root: <w>px <h>px
             [<match> | expand | shrink] (the root's: kui_options'
-            scale_width, scale_height, scale_match and scale_mode)
+            scale_width, scale_height, scale_match and scale_mode),
+            -kui-snap: pixel | none (the root's: kui_options.snap's)
         display: flex | grid | -kui-anchor (or anchor) | none (-kui-anchor: each child
             by its rect, as Unity UGUI's RectTransform: -kui-anchor-min and
             -kui-anchor-max (fractions or percents of its content box: 0 0
@@ -289,6 +290,11 @@ typedef struct kui_options
     // filling the area, cut along the other)
     float scale_width, scale_height, scale_match;
     kvg_u32 scale_mode;
+    // boxes laid out with their edges on whole device pixels (as the root's
+    // -kui-snap: pixel): crisp, not smeared over two, at the scale kui_draw
+    // last drew at (its kvg transform's); their rounded edges' antialiasing
+    // half a device pixel, not half a unit
+    kvg_bool snap;
     kvg_bool is_initialized;
 } kui_options;
 
@@ -389,6 +395,7 @@ typedef enum kui_prop_enum
     kui_prop_transform, kui_prop_transform_origin, kui_prop_perspective, kui_prop_perspective_origin, kui_prop_backface_visibility,
     kui_prop_pointer_events, kui_prop_tint, kui_prop_background_size, kui_prop_fill,
     kui_prop_filter, kui_prop_mix_blend_mode, kui_prop_text_stroke_width, kui_prop_text_stroke_color,
+    kui_prop_snap,
     kui_prop_count,
 } kui_prop_enum;
 typedef kvg_u32 kui_prop;
@@ -423,6 +430,7 @@ typedef enum kui_keyword_enum
     kui_keyword_crosshair, kui_keyword_ew_resize, kui_keyword_ns_resize, kui_keyword_nwse_resize, kui_keyword_nesw_resize,
     kui_keyword_pixelated, kui_keyword_crisp_edges, kui_keyword_smooth,
     kui_keyword_repeat, kui_keyword_no_repeat, kui_keyword_kui_anchor,
+    kui_keyword_pixel,
 } kui_keyword_enum;
 typedef kvg_u32 kui_keyword;
 
@@ -907,6 +915,8 @@ typedef struct kui__style
     // their grid, images nearest; -kui-pixel-unit, inherited (0: found)
     kvg_bool pixelated;
     float pixel_unit;
+    // -kui-snap: pixel (the root's alone counts: kui_options.snap's)
+    kvg_bool snap;
     // transform (its text, an atom's: NULL none), and its transition's
     // progress (1: shown as it is)
     const char * transform;
@@ -1219,6 +1229,9 @@ struct kui
 {
     mems_allocator allocator;
     kui_options options;
+    // device pixels a unit where the last kui_draw drew (its kvg transform's
+    // scale; 0: not drawn yet), what snapping (-kui-snap: pixel) rounds to
+    float device_scale;
     // its elements' optional parts: a pool a type, each carving chunks
     // (KUI__PART_CHUNK bytes) taken from one list of them (out of
     // chunk_pool, from its allocator; given back at kui_deinit)
@@ -1625,6 +1638,7 @@ static kvg_bool kui__keyword(const char * const s, const kvg_size n, kui_keyword
         "crosshair", "ew-resize", "ns-resize", "nwse-resize", "nesw-resize",
         "pixelated", "crisp-edges", "smooth",
         "repeat", "no-repeat", "-kui-anchor",
+        "pixel",
     };
     // (CSS's start and end: flex-start's and flex-end's; anchor -kui-anchor's)
     if (kui__word_is(s, n, "start")) { *out = kui_keyword_start; return kvg_true; }
@@ -1765,6 +1779,8 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
     // pixel art: text on its pixel grid (and images sampled nearest), and
     // an outline pixel font's grid where it isn't found (font units)
     { "image-rendering", kui_prop_image_rendering }, { "-kui-pixel-unit", kui_prop_pixel_unit }, { "-kui-tint", kui_prop_tint },
+    // the root's: its boxes snapped to device pixels
+    { "-kui-snap", kui_prop_snap },
     { "perspective", kui_prop_perspective }, { "backface-visibility", kui_prop_backface_visibility },
     { "background-repeat", kui_prop_background_repeat },
     { "font-style", kui_prop_font_style }, { "text-decoration", kui_prop_text_decoration },
@@ -1783,7 +1799,7 @@ static const struct { const char * name; kui_prop prop; } kui__props[] = {
 // -kui- prefix or without it: name without it made the prefixed one's
 static const char * const kui__own_names[] = {
     "-kui-anchor-min", "-kui-anchor-max", "-kui-pivot", "-kui-offset-min", "-kui-offset-max", "-kui-pixel-root", "-kui-pixel-unit",
-    "-kui-scale-root", "-kui-tint", "-kui-fill",
+    "-kui-scale-root", "-kui-tint", "-kui-fill", "-kui-snap",
     "-kui-glyph-grid", "-kui-glyph-origin", "-kui-glyph-baseline", "-kui-glyph-columns", "-kui-glyph-codes", "-kui-glyph-spacing",
 };
 
@@ -4370,6 +4386,7 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     const kui_value * const ir = &v[kui_prop_image_rendering];
     s->pixelated = ir->unit == kui_unit_keyword ? (ir->keyword == kui_keyword_pixelated || ir->keyword == kui_keyword_crisp_edges) :
         up != NULL ? up->pixelated : (ui->options.base_width > 0.0f && ui->options.base_height > 0.0f) || s->pixel_root[0] > 0.0f;
+    s->snap = v[kui_prop_snap].unit == kui_unit_keyword && v[kui_prop_snap].keyword == kui_keyword_pixel;
     s->background_image = v[kui_prop_background_image].unit == kui_unit_string ? v[kui_prop_background_image].string : NULL;
     s->border_image = v[kui_prop_border_image].unit == kui_unit_string ? v[kui_prop_border_image].string : NULL;
     s->background_size = v[kui_prop_background_size].unit == kui_unit_string ? v[kui_prop_background_size].string : NULL;
@@ -8850,6 +8867,23 @@ static void kui__view(kui * const ui, const float width, const float height, flo
     *lw = bw, *lh = bh;
 }
 
+// (snapping, -kui-snap: pixel's (the root's) or kui_options.snap's: device
+// pixels a unit as the tree's drawn (a pixel or scale root's scale in it);
+// 0: not snapping, or not drawn yet)
+static float kui__snap_scale(const kui * const ui)
+{
+    const kvg_bool on = ui->options.snap || (ui->root != NULL && ui->root->style.snap);
+    if (!on || !(ui->device_scale > 0.0f)) return 0.0f;
+    return ui->device_scale * (ui->view_scale > 0.0f ? ui->view_scale : 1.0f);
+}
+
+// (boxes on whole device pixels, snapping)
+static void kui__snap(kui * const ui)
+{
+    const float s = kui__snap_scale(ui);
+    if (s > 0.0f) layz_snap(&ui->root->node, s);
+}
+
 KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input, const float dt, const float width, const float height)
 {
     if (ui == NULL || ui->stack_n > 0u) return kui_error;
@@ -8904,6 +8938,7 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
             // (laid out as shown, for input; then again after it)
             kui__animate(ui);
             if (layz_layout(&ui->root->node, lw, lh, ui) != layz_ok) return kui_error;
+            kui__snap(ui);
             ui->updating = kvg_true;
             kui__select_keys(ui, in);
             const kvg_bool typing = in->keys_n > 0u && kui__input_focused(ui);
@@ -8962,6 +8997,7 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
         if (r != kui_ok) return r;
         if (layz_layout(&ui->root->node, lw, lh, ui) != layz_ok) return kui_error;
     }
+    kui__snap(ui);
     // (transforms in their boxes as laid out, and transitions' as they
     // are: worlds placed again where they changed)
     {
@@ -9092,8 +9128,15 @@ static kvg_color kui__faded(kvg_color c, const float opacity)
     return c;
 }
 
-// a sharp edge: a blur this narrow is an antialiased rounded rect
+// a sharp edge: a blur this narrow is an antialiased rounded rect (half a
+// unit; snapping, half a device pixel)
 #define KUI__EDGE 0.5f
+static float kui__snap_scale(const kui * ui);
+static float kui__edge(const kui * const ui)
+{
+    const float s = kui__snap_scale(ui);
+    return s > 1.0f ? KUI__EDGE / s : KUI__EDGE;
+}
 
 static kvg_bounds kui__kvg_bounds(const layz_bounds b, const float inset)
 {
@@ -9139,7 +9182,7 @@ static void kui__rounded_path(const layz_bounds b, const float * const radii, co
     kvg_close();
 }
 
-static void kui__fill_rounded(const layz_bounds b, const float * const r, const kvg_color c)
+static void kui__fill_rounded(const layz_bounds b, const float * const r, const kvg_color c, const float edge)
 {
     if (!(c.c[3] > 0.0f) || !(b.max.x > b.min.x) || !(b.max.y > b.min.y)) return;
     kvg_set_fill_color(c);
@@ -9160,7 +9203,7 @@ static void kui__fill_rounded(const layz_bounds b, const float * const r, const 
         kvg_end_path();
         return;
     }
-    kvg_draw_blur(&(kvg_blur){ .rect = kui__kvg_bounds(b, 0.0f), .radii = { r[0], r[1], r[2], r[3] }, .stddev = KUI__EDGE });
+    kvg_draw_blur(&(kvg_blur){ .rect = kui__kvg_bounds(b, 0.0f), .radii = { r[0], r[1], r[2], r[3] }, .stddev = edge });
 }
 
 // a shaped text that can be drawn (not in error: one whose flow failed
@@ -9454,7 +9497,7 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
         kvg_set_fill_color(kui__faded(s->shadow_color, o));
         kvg_draw_blur(&(kvg_blur){
             .rect = { { b.min.x + s->shadow[0], b.min.y + s->shadow[1] }, { b.max.x + s->shadow[0], b.max.y + s->shadow[1] } },
-            .radii = { s->radii[0], s->radii[1], s->radii[2], s->radii[3] }, .stddev = s->shadow[2] > 0.0f ? s->shadow[2] * 0.5f : KUI__EDGE,
+            .radii = { s->radii[0], s->radii[1], s->radii[2], s->radii[3] }, .stddev = s->shadow[2] > 0.0f ? s->shadow[2] * 0.5f : kui__edge(ui),
         });
     }
     const kvg_bool clipped = v.min.x > b.min.x || v.min.y > b.min.y || v.max.x < b.max.x || v.max.y < b.max.y;
@@ -9465,7 +9508,7 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
     const kvg_size filters_n = kui__filters(ui, s->backdrop, s->color, b, filters, &filter_data);
     if (filters_n > 0u)
     {
-        kvg_clip_blur(&(kvg_blur){ .rect = kui__kvg_bounds(b, 0.0f), .radii = { s->radii[0], s->radii[1], s->radii[2], s->radii[3] }, .stddev = KUI__EDGE });
+        kvg_clip_blur(&(kvg_blur){ .rect = kui__kvg_bounds(b, 0.0f), .radii = { s->radii[0], s->radii[1], s->radii[2], s->radii[3] }, .stddev = kui__edge(ui) });
         kvg_set_layer_backdrop_filters(filters, filters_n);
         if (o < 1.0f) kvg_set_layer_opacity(o);
         kvg_pop_clip();
@@ -9473,13 +9516,13 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
     // (-kui-fill: its drawing clipped to the part filled)
     kvg_bool drawn = kvg_true;
     const kvg_bool fill_clip = kui__fill_clip(s->fill, b, &drawn);
-    if (drawn) kui__fill_rounded(b, s->radii, kui__faded(s->background, o));
+    if (drawn) kui__fill_rounded(b, s->radii, kui__faded(s->background, o), kui__edge(ui));
     if (drawn && s->border_width > 0.0f && s->border_color.c[3] > 0.0f)
     {
         // a ring: its edge to the border's inside
         const float w = s->border_width;
         kvg_blur ring = {
-            .rect = kui__kvg_bounds(b, 0.0f), .stddev = KUI__EDGE, .border = kvg_true, .inner_rect = kui__kvg_bounds(b, w),
+            .rect = kui__kvg_bounds(b, 0.0f), .stddev = kui__edge(ui), .border = kvg_true, .inner_rect = kui__kvg_bounds(b, w),
         };
         for (int i = 0; i < 4; i++)
         {
@@ -9573,7 +9616,7 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
     if (clipped) kvg_pop_clip();
 }
 
-static void kui__draw_bar(const kui__element * const e)
+static void kui__draw_bar(const kui__element * const e, const float edge)
 {
     const layz_node * const bar = &e->bar->node;
     const layz_node * const n = &e->node;
@@ -9585,7 +9628,7 @@ static void kui__draw_bar(const kui__element * const e)
     if (!(v.max.y > v.min.y)) return;
     const layz_bounds inset = { { thumb.min.x + dx + 2.0f, thumb.min.y + dy + 2.0f }, { thumb.max.x + dx - 2.0f, thumb.max.y + dy - 2.0f } };
     const float r[4] = { 3.0f, 3.0f, 3.0f, 3.0f };
-    kui__fill_rounded(inset, r, kui__faded(e->shown.scrollbar_color, e->alpha));
+    kui__fill_rounded(inset, r, kui__faded(e->shown.scrollbar_color, e->alpha), edge);
 }
 
 static kvg_u64 kui__mix(kvg_u64 h, const void * const p, const kvg_size n)
@@ -9788,7 +9831,7 @@ static void kui__draw_transformed(kui * const ui, const kui__element * const e, 
         kvg_clip_rect(x, y, cx ? a->bounds.max.x - a->bounds.min.x : 2.0f * big, cy ? a->bounds.max.y - a->bounds.min.y : 2.0f * big);
     }
     kui__set_world(n, base);
-    if (n->vtable == &kui__bar_kind) kui__draw_bar(e);
+    if (n->vtable == &kui__bar_kind) kui__draw_bar(e, kui__edge(ui));
     else kui__draw_element(ui, e);
     for (int i = 0; i < clips_n; i++) kvg_pop_clip();
     kvg_pop_scope();
@@ -9826,6 +9869,11 @@ KUI_EXPORT kui_result kui_draw(kui * const ui)
 {
     if (ui == NULL) return kui_error;
     kui__mark_selection(ui);
+    // (the scale it's drawn at: device pixels a unit, what snapping rounds to)
+    {
+        kvg_transform t;
+        if (kvg_get_transform(&t) == kvg_ok) ui->device_scale = sqrtf(fabsf(t.c[0] * t.c[3] - t.c[1] * t.c[2]));
+    }
     kvg_push_scope();
     // (a pixel root: at its place and scale, inside its base size; a scale
     // root: at its scale)
@@ -9853,7 +9901,7 @@ KUI_EXPORT kui_result kui_draw(kui * const ui)
         while (groups_n > 0 && !kui__within(n, groups[groups_n - 1])) kvg_pop_layer(), groups_n--;
         if (n->vtable != &kui__bar_kind && groups_n < KUI__DRAW_GROUPS && kui__push_group(ui, e)) groups[groups_n++] = n;
         if (layz_world(n, NULL)) kui__draw_transformed(ui, e, &base);
-        else if (n->vtable == &kui__bar_kind) kui__draw_bar(e);
+        else if (n->vtable == &kui__bar_kind) kui__draw_bar(e, kui__edge(ui));
         else kui__draw_element(ui, e);
     }
     while (groups_n > 0) kvg_pop_layer(), groups_n--;
