@@ -78,6 +78,7 @@ static struct
     VkInstance instance;
     VkPhysicalDevice physical;
     VkDevice device;
+    VkQueue queue;
     koiv_device_config config;
 } vk;
 
@@ -117,8 +118,12 @@ static koi_result vulkan_start(void)
         .enabledExtensionCount = vk.config.extension_count, .ppEnabledExtensionNames = vk.config.extensions,
     };
     if (create_device(vk.physical, &di, NULL, &vk.device) != VK_SUCCESS) return KOI_ERROR_NO_DEVICE;
+    const PFN_vkGetDeviceProcAddr gdpa = (PFN_vkGetDeviceProcAddr)gipa(vk.instance, "vkGetDeviceProcAddr");
+    const PFN_vkGetDeviceQueue get_queue = (PFN_vkGetDeviceQueue)gdpa(vk.device, "vkGetDeviceQueue");
+    get_queue(vk.device, vk.config.queue_family, 0u, &vk.queue);
     const koiv_context_options o = {
         .enabled_extension_count = vk.config.extension_count, .enabled_extensions = vk.config.extensions, .enabled_features = &vk.config.features,
+        .queue = vk.queue,
     };
     return koiv_context_create2(vk.instance, vk.physical, vk.device, vk.config.queue_family, &o, &engine);
 }
@@ -140,7 +145,7 @@ static void engine_give_device(void)
 #if defined(ENGINE_TESTS_D3D11)
     kue_set_d3d11_device(koid11_context_get_device(engine), koid11_context_get_context(engine));
 #elif defined(ENGINE_TESTS_VULKAN)
-    kue_set_vulkan_device(vk.instance, vk.physical, vk.device, vk.config.queue_family, vk.config.extensions, vk.config.extension_count,
+    kue_set_vulkan_device(vk.instance, vk.physical, vk.device, vk.queue, vk.config.queue_family, vk.config.extensions, vk.config.extension_count,
         &vk.config.features);
 #else
     kue_set_metal_device(koim_context_get_device(engine), koim_context_get_queue(engine));

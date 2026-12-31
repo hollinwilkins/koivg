@@ -89,15 +89,16 @@ KUE_EXPORT int kue_set_metal_device(void * device, void * queue);
 // context in order, never flushing or presenting
 KUE_EXPORT int kue_set_d3d11_device(void * device, void * context);
 // or the engine's Vulkan device (Unity's IUnityGraphicsVulkan's): its
-// VkInstance, VkPhysicalDevice and VkDevice, the queue family koi submits
-// on (its queue 0, in order after what the engine submitted before: an
+// VkInstance, VkPhysicalDevice and VkDevice, the VkQueue koi submits on and
+// its family (in order after what the engine submitted before: an
 // engine's own submitted first, as Unity's event flushing its command
-// buffers), and what the device enabled, for koi's optional extensions
+// buffers; the engine not using it from another thread as koi does; NULL:
+// the family's first), and what the device enabled, for koi's optional extensions
 // (extensions copied; features, the pNext chain given to vkCreateDevice,
 // kept till the first draw; NULL: what the physical device has). The
 // device has what koi needs (koiv_device_config_get's: an engine adds it as
 // it makes its device: Unity's vkCreateDevice intercepted)
-KUE_EXPORT int kue_set_vulkan_device(void * instance, void * physical_device, void * device, unsigned queue_family,
+KUE_EXPORT int kue_set_vulkan_device(void * instance, void * physical_device, void * device, void * queue, unsigned queue_family,
     const char * const * extensions, unsigned extensions_n, const void * features);
 // what koi needs on a Vulkan device (koiv_device_config_get's), for an
 // engine making it: the extensions to enable and the features (a pNext
@@ -294,8 +295,8 @@ static struct
     kue_log_fn log;
     void * log_user;
     // the engine's device: Metal's (device, queue), Direct3D 11's (device,
-    // its context) or Vulkan's (device; its instance, physical device,
-    // queue family and what it enabled): kind 1, 2 or 3
+    // its context) or Vulkan's (device, queue; its instance, physical
+    // device, queue family and what it enabled): kind 1, 2 or 3
     void * device, * queue;
     int kind;
     void * vk_instance, * vk_physical;
@@ -364,11 +365,11 @@ KUE_EXPORT int kue_set_d3d11_device(void * const device, void * const context)
     return device != NULL;
 }
 
-KUE_EXPORT int kue_set_vulkan_device(void * const instance, void * const physical_device, void * const device, const unsigned queue_family,
-    const char * const * const extensions, const unsigned extensions_n, const void * const features)
+KUE_EXPORT int kue_set_vulkan_device(void * const instance, void * const physical_device, void * const device, void * const queue,
+    const unsigned queue_family, const char * const * const extensions, const unsigned extensions_n, const void * const features)
 {
     if (kue__g.started) return kue__g.device == device;
-    kue__g.device = device, kue__g.queue = NULL, kue__g.kind = 3;
+    kue__g.device = device, kue__g.queue = queue, kue__g.kind = 3;
     kue__g.vk_instance = instance, kue__g.vk_physical = physical_device, kue__g.vk_family = queue_family;
     kue__g.vk_extensions_n = 0;
     for (unsigned i = 0; i < extensions_n && kue__g.vk_extensions_n < KUE__VK_EXTENSIONS; i++)
@@ -408,6 +409,7 @@ static int kue__begin(void)
         for (unsigned i = 0; i < kue__g.vk_extensions_n; i++) names[i] = kue__g.vk_extensions[i];
         const koiv_context_options vk = {
             .enabled_extension_count = kue__g.vk_extensions_n, .enabled_extensions = names, .enabled_features = kue__g.vk_features,
+            .queue = (VkQueue)kue__g.queue,
         };
         made = koiv_context_create2((VkInstance)kue__g.vk_instance, (VkPhysicalDevice)kue__g.vk_physical, (VkDevice)kue__g.device,
             kue__g.vk_family, &vk, &kue__g.context);
