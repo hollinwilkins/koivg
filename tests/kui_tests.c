@@ -928,6 +928,84 @@ static void test_components(void)
     TEST_ASSERT_EQUAL_UINT32(kui_error, kui_end(ui));
 }
 
+// a card: a component of two elements, one with a child and a component
+// of its own (a counter)
+static void card(const kvg_u64 key, const kvg_bool keep, kvg_bool * const kept)
+{
+    kvg_bool fresh;
+    kui_component_begin(ui, "card", key, 4, &fresh);
+    *kept = keep && kui_component_keep(ui);
+    if (!*kept)
+    {
+        kui_open(ui, "box", "frame", NULL);
+        kui_style(ui, "width: 100px; height: 40px");
+        counter(9, &fresh);
+        kui_close(ui);
+        kui_leaf(ui, "box", "foot", NULL);
+    }
+    kui_component_end(ui);
+}
+
+// a component's elements kept, not made again: in place, after what's new
+// before them, its components' state kept; not after an event in them
+static void test_component_keep(void)
+{
+    kvg_bool kept;
+    kui_begin(ui, 0);
+    card(1, kvg_true, &kept);
+    TEST_ASSERT_FALSE(kept);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_end(ui));
+    const kui__element * const root = ui->root;
+    const kui__element * const frame = root->first;
+    const kui__element * const foot = frame->next;
+    const kui__element * const label = frame->first;
+    TEST_ASSERT_NOT_NULL(label);
+    update(NULL);
+
+    kui_begin(ui, 0);
+    card(1, kvg_true, &kept);
+    TEST_ASSERT_TRUE(kept);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_end(ui));
+    TEST_ASSERT_EQUAL_PTR(frame, root->first);
+    TEST_ASSERT_EQUAL_PTR(foot, frame->next);
+    TEST_ASSERT_EQUAL_PTR(label, frame->first);
+    TEST_ASSERT_TRUE(frame->alive && foot->alive && label->alive);
+
+    // (something new before it: kept after it, in order)
+    kui_begin(ui, 0);
+    kui_leaf(ui, "box", "new", NULL);
+    card(1, kvg_true, &kept);
+    TEST_ASSERT_TRUE(kept);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_end(ui));
+    TEST_ASSERT_EQUAL_PTR(frame, root->first->next);
+    TEST_ASSERT_EQUAL_PTR(foot, frame->next);
+    TEST_ASSERT_NULL(foot->next);
+    update(NULL);
+
+    // (made again: its counter's state as it was, not begun in the two
+    // builds that kept it, not freed: begun a second time, not fresh)
+    kui_begin(ui, 0);
+    kui_leaf(ui, "box", "new", NULL);
+    card(1, kvg_false, &kept);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_end(ui));
+    const kui__instance * c = NULL;
+    for (kvg_u32 i = 0; i < ui->instances_n; i++)
+        if (ui->instances[i].parent != 0u) c = &ui->instances[i];
+    TEST_ASSERT_NOT_NULL(c);
+    TEST_ASSERT_EQUAL_INT(2, ((const counter_state *)c->state)->count);
+    update(NULL);
+
+    // (a press in it: made again)
+    const layz_bounds b = kui_bounds(ui, kui__handle(ui, root->first->next));
+    layz_input in = { .mouse = { 0.5f * (b.min.x + b.max.x), 0.5f * (b.min.y + b.max.y) }, .buttons = layz_button_left };
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_update(ui, &in, 0.0f, 400.0f, 300.0f));
+    kui_begin(ui, 0);
+    kui_leaf(ui, "box", "new", NULL);
+    card(1, kvg_true, &kept);
+    TEST_ASSERT_FALSE(kept);
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_end(ui));
+}
+
 static void test_fmt_and_headless_text(void)
 {
     kui_begin(ui, 0);
@@ -3663,6 +3741,7 @@ int main(void)
     RUN_TEST(test_eases_and_animz);
     RUN_TEST(test_destroyed_mid_transition);
     RUN_TEST(test_components);
+    RUN_TEST(test_component_keep);
     RUN_TEST(test_fmt_and_headless_text);
     RUN_TEST(test_input_typing);
     RUN_TEST(test_input_undo);

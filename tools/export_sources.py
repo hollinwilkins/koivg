@@ -50,13 +50,13 @@ TARGETS = {
     "web": {
         "what": "on the web: WebGL 2 alone",
         "backends": "gles30?,cpu",
-        "defines": ["KOI_NO_WEBGPU", "KOI_NO_GLES20", "KUIJS_NO_FFI"],
+        "defines": ["KOI_NO_WEBGPU", "KOI_NO_GLES20", "KUIJS_NO_FFI", "KUIJS_CLOSURES"],
         "runtime": ".c",
     },
     "android": {
         "what": "on Android: Vulkan, and OpenGL ES 3 where there's no Vulkan",
         "backends": "vulkan,gles30?,cpu",
-        "defines": ["KOI_NO_WEBGPU", "KOI_NO_GLES20", "KUIJS_NO_FFI", "KVG_CPU_POOL"],
+        "defines": ["KOI_NO_WEBGPU", "KOI_NO_GLES20", "KUIJS_NO_FFI", "KUIJS_CLOSURES", "KVG_CPU_POOL"],
         "runtime": ".c",
         # (the NDK's Vulkan headers older than Koi's: koicc's pinned ones,
         # copied in ahead of them)
@@ -65,7 +65,7 @@ TARGETS = {
     "ios": {
         "what": "on iOS: Metal alone",
         "backends": "metal,cpu",
-        "defines": ["KOI_NO_WEBGPU", "KOI_NO_VULKAN", "KOI_NO_GLES20", "KOI_NO_GLES30", "KUIJS_NO_FFI", "KVG_CPU_POOL"],
+        "defines": ["KOI_NO_WEBGPU", "KOI_NO_VULKAN", "KOI_NO_GLES20", "KOI_NO_GLES30", "KUIJS_NO_FFI", "KUIJS_CLOSURES", "KVG_CPU_POOL"],
         "runtime": ".m",
     },
 }
@@ -216,10 +216,13 @@ def main():
     (out / (pre + "impl.c")).write_text(IMPL.format(config=conf))
     # quickjs-ng's sources as .inc (an engine compiles every .c it's given),
     # each built through a file of its own
+    # (quickjs.c with kuijs's look into closures: tools/kuijs/quickjs_kuijs.c)
+    closures = (ROOT / "tools" / "kuijs" / "quickjs_kuijs.c").read_text().replace('#include "quickjs.c"\n', "")
     for q in QJS_SOURCES:
         shutil.copy(QJS / f"{q}.c", out / f"{q}.c.inc")
         (out / f"{pre}qjs_{q}.c").write_text(
-            f'/* quickjs-ng\'s {q}.c (tools/export_sources.py) */\n#define _GNU_SOURCE\n#include "{q}.c.inc"\n')
+            f'/* quickjs-ng\'s {q}.c (tools/export_sources.py) */\n#define _GNU_SOURCE\n#include "{q}.c.inc"\n' +
+            (closures if q == "quickjs" else ""))
     print(f"export_sources: {out} ({a.target})")
 
 

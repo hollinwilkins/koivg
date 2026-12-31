@@ -47,6 +47,25 @@ THE MODULE "kui"
     mount(element): what renders each frame
     useState, useReducer, useRef, useMemo, useCallback, useEffect,
     createContext, useContext: React's
+    useData(), useTime(), pressed("mod+z"): the host's data, kui's clock,
+        a shortcut pressed in the last update
+    renders(): this frame's components { rendered, kept }
+
+KEPT COMPONENTS
+    A component isn't run when its render can't have changed: its elements
+    kept as kui has them (kui_component_keep). It's run when its props
+    aren't as last frame's (compared by value: plain objects and arrays
+    by their contents, JSX's among them; functions by their code and what
+    they close over, so an inline handler over the same values is the
+    same), when its state (or a component's inside it) was set, when a
+    read in it gives what it didn't (a host's field, useData, useTime,
+    bounds, animating, a ref's current, context from outside it, pressed
+    ever), or when something happened in its elements in kui's last update
+    (an event but a scroll, an edit). As React's, a render reads its
+    inputs through these: one that reads what isn't tracked (a global it
+    changes elsewhere) shows it at its next run. The layout editor's
+    natives (edit..., preview...) are untracked: what calls them runs
+    every frame. KUIJS_RENDER_ALL=1 runs every component every frame.
     bounds(el): an element's box { x, y, width, height } at the last update
     addRules(css), animating()
     useHost(name): the host's state bound as name (kuijs_bind): its fields
@@ -1156,7 +1175,14 @@ static const char kuijs__runtime_js[] =
     "// Each frame the mounted element renders again, top to bottom, into kui:\n"
     "// elements (kui's tags) are made or matched by kui (by place among their\n"
     "// siblings, or key), components run with their hooks, and handlers see\n"
-    "// what kui's last update had (a click, a drag) as they render.\n"
+    "// what kui's last update had (a click, a drag) as they render. A component\n"
+    "// whose render can't have changed isn't run: its elements kept as kui has\n"
+    "// them (kui_component_keep). That's one whose props are as last frame's\n"
+    "// (compared by value: objects and arrays by their contents, functions by\n"
+    "// their code and what they close over), whose state (and its components'\n"
+    "// inside it) wasn't set, whose reads (hosts' fields, data, time, keys,\n"
+    "// bounds, context) give what they gave, and in whose elements nothing\n"
+    "// happened in kui's last update.\n"
     "import * as N from \"kui:native\";\n"
     "import * as koivg from \"koivg\";\n"
     "\n"
@@ -1172,18 +1198,58 @@ static const char kuijs__runtime_js[] =
     "\n"
     "/* ---- hooks ---- */\n"
     "\n"
-    "// instances by kui's id for them: their hooks; those rendered this frame\n"
+    "// instances by kui's id for them: { hooks, type, props (its last render's\n"
+    "// or keep's), parent (its component's id; 0 none), stale (its state, or a\n"
+    "// component's inside it, set since it rendered), rec (its last render's\n"
+    "// record) }; those rendered (or kept) this frame\n"
     "const instances = new Map();\n"
     "let seen = new Set();\n"
     "let current = null;\n"
     "let effects = [];\n"
     "const contexts = new Map();\n"
     "\n"
+    "// A render's record, for a frame that keeps it: its components' records\n"
+    "// (kids), painters ([el, entry, ...]), reads ([read, value, ...]: read\n"
+    "// again to compare), context reads ([context, index in its providers,\n"
+    "// value, ...]), the context providers' depths as it began (base), and\n"
+    "// whether it called what isn't tracked (the layout editor's natives:\n"
+    "// rendered every frame)\n"
+    "let rec = null;\n"
+    "function record() {\n"
+    "  return { kids: [], paints: [], reads: [], contexts: [], base: null, untracked: false };\n"
+    "}\n"
+    "\n"
+    "// a value read for what renders (a host's field, the data, the time): its\n"
+    "// record's, to read again\n"
+    "function track(read) {\n"
+    "  const v = read();\n"
+    "  if (rec !== null) rec.reads.push(read, v);\n"
+    "  return v;\n"
+    "}\n"
+    "\n"
+    "// an event's count read (0: none): any but none as if changed, the same\n"
+    "// count twice not the same event\n"
+    "function trackEvent(read) {\n"
+    "  const v = read();\n"
+    "  if (rec !== null) rec.reads.push(() => (read() === 0 ? 0 : Symbol()), v === 0 ? 0 : Symbol());\n"
+    "  return v;\n"
+    "}\n"
+    "\n"
+    "// (its state set: it and the components it's in render again)\n"
+    "function stale(id) {\n"
+    "  for (let i = instances.get(id); i !== undefined && !i.stale; i = instances.get(i.parent)) i.stale = true;\n"
+    "}\n"
+    "\n"
+    "// this frame's components: rendered, kept\n"
+    "let rendered = 0, keptN = 0;\n"
+    "// (KUIJS_RENDER_ALL: none kept)\n"
+    "const keeping = N.keeping();\n"
+    "\n"
     "function slot() {\n"
     "  if (current === null) throw new Error(\"hooks are called in a component, as it renders\");\n"
     "  const hooks = current.hooks;\n"
     "  const i = current.index++;\n"
-    "  if (i >= hooks.length) hooks.push({});\n"
+    "  if (i >= hooks.length) hooks.push({ owner: current.id });\n"
     "  return hooks[i];\n"
     "}\n"
     "\n"
@@ -1192,7 +1258,10 @@ static const char kuijs__runtime_js[] =
     "  if (!(\"value\" in s)) {\n"
     "    s.value = typeof initial === \"function\" ? initial() : initial;\n"
     "    s.set = (next) => {\n"
-    "      s.value = typeof next === \"function\" ? next(s.value) : next;\n"
+    "      const v = typeof next === \"function\" ? next(s.value) : next;\n"
+    "      if (Object.is(v, s.value)) return;\n"
+    "      s.value = v;\n"
+    "      stale(s.owner);\n"
     "    };\n"
     "  }\n"
     "  return [s.value, s.set];\n"
@@ -1203,16 +1272,29 @@ static const char kuijs__runtime_js[] =
     "  if (!(\"value\" in s)) {\n"
     "    s.value = initial;\n"
     "    s.dispatch = (action) => {\n"
-    "      s.value = s.reducer(s.value, action);\n"
+    "      const v = s.reducer(s.value, action);\n"
+    "      if (Object.is(v, s.value)) return;\n"
+    "      s.value = v;\n"
+    "      stale(s.owner);\n"
     "    };\n"
     "  }\n"
     "  s.reducer = reducer;\n"
     "  return [s.value, s.dispatch];\n"
     "}\n"
     "\n"
+    "// (its current read as it renders: what renders again when it changes)\n"
     "export function useRef(initial) {\n"
     "  const s = slot();\n"
-    "  if (!(\"ref\" in s)) s.ref = { current: initial === undefined ? null : initial };\n"
+    "  if (!(\"ref\" in s)) {\n"
+    "    let value = initial === undefined ? null : initial;\n"
+    "    const read = () => value;\n"
+    "    s.ref = Object.defineProperty({}, \"current\", {\n"
+    "      get: () => track(read),\n"
+    "      set: (v) => {\n"
+    "        value = v;\n"
+    "      },\n"
+    "    });\n"
+    "  }\n"
     "  return s.ref;\n"
     "}\n"
     "\n"
@@ -1257,7 +1339,93 @@ static const char kuijs__runtime_js[] =
     "\n"
     "export function useContext(context) {\n"
     "  const stack = contexts.get(context);\n"
-    "  return stack !== undefined && stack.length > 0 ? stack[stack.length - 1] : context.value;\n"
+    "  const n = stack !== undefined ? stack.length : 0;\n"
+    "  const value = n > 0 ? stack[n - 1] : context.value;\n"
+    "  if (rec !== null) rec.contexts.push(context, n - 1, value);\n"
+    "  return value;\n"
+    "}\n"
+    "\n"
+    "// the context providers' depths now\n"
+    "const NO_DEPTHS = new Map();\n"
+    "function depths() {\n"
+    "  if (contexts.size === 0) return NO_DEPTHS;\n"
+    "  const m = new Map();\n"
+    "  for (const [c, stack] of contexts) m.set(c, stack.length);\n"
+    "  return m;\n"
+    "}\n"
+    "\n"
+    "/* ---- what can't have changed ---- */\n"
+    "\n"
+    "// (how deep props are compared: past it, unequal)\n"
+    "const DEPTH = 48;\n"
+    "\n"
+    "// a and b the same as props go: by value for plain objects and arrays (JSX\n"
+    "// elements among them), functions by their code and captures\n"
+    "function same(a, b, d) {\n"
+    "  if (Object.is(a, b)) return true;\n"
+    "  if (typeof a !== typeof b || a === null || b === null || d <= 0) return false;\n"
+    "  if (typeof a === \"function\") {\n"
+    "    const r = N.sameClosure(a, b);\n"
+    "    if (r === true || r === false) return r;\n"
+    "    for (let i = 0; i < r.length; i += 2) if (!same(r[i], r[i + 1], d - 1)) return false;\n"
+    "    return true;\n"
+    "  }\n"
+    "  if (typeof a !== \"object\") return false;\n"
+    "  if (Array.isArray(a)) {\n"
+    "    if (!Array.isArray(b) || a.length !== b.length) return false;\n"
+    "    for (let i = 0; i < a.length; i++) if (!same(a[i], b[i], d - 1)) return false;\n"
+    "    return true;\n"
+    "  }\n"
+    "  const pa = Object.getPrototypeOf(a);\n"
+    "  if ((pa !== Object.prototype && pa !== null) || Object.getPrototypeOf(b) !== pa) return false;\n"
+    "  let n = 0;\n"
+    "  for (const k in a) {\n"
+    "    if (!(k in b) || !same(a[k], b[k], d - 1)) return false;\n"
+    "    n++;\n"
+    "  }\n"
+    "  for (const k in b) n--;\n"
+    "  return n === 0;\n"
+    "}\n"
+    "\n"
+    "// an instance's last render as this one would be: its props the same, its\n"
+    "// subtree's reads reading the same, its contexts (those given from\n"
+    "// outside it) the same\n"
+    "function unchanged(instance, props) {\n"
+    "  if (!same(instance.props, props, DEPTH)) return false;\n"
+    "  const base = instance.rec.base;\n"
+    "  const todo = [instance.rec];\n"
+    "  while (todo.length > 0) {\n"
+    "    const r = todo.pop();\n"
+    "    if (r.untracked) return false;\n"
+    "    const reads = r.reads;\n"
+    "    for (let i = 0; i < reads.length; i += 2) if (!same(reads[i](), reads[i + 1], DEPTH)) return false;\n"
+    "    const cs = r.contexts;\n"
+    "    for (let i = 0; i < cs.length; i += 3) {\n"
+    "      const context = cs[i], at = cs[i + 1];\n"
+    "      const stack = contexts.get(context);\n"
+    "      const n = stack !== undefined ? stack.length : 0;\n"
+    "      if (n !== (base.get(context) || 0)) return false;\n"
+    "      if (at >= 0 && at < n && !same(stack[at], cs[i + 2], DEPTH)) return false;\n"
+    "    }\n"
+    "    for (const k of r.kids) todo.push(k);\n"
+    "  }\n"
+    "  return true;\n"
+    "}\n"
+    "\n"
+    "// a kept instance's: its components seen, its painters painting\n"
+    "function keep(r) {\n"
+    "  const todo = [r];\n"
+    "  while (todo.length > 0) {\n"
+    "    const k = todo.pop();\n"
+    "    for (let i = 0; i < k.paints.length; i += 2) {\n"
+    "      N.paintKeep(k.paints[i]);\n"
+    "      paints.set(k.paints[i], k.paints[i + 1]);\n"
+    "    }\n"
+    "    for (const kid of k.kids) {\n"
+    "      seen.add(kid.id);\n"
+    "      todo.push(kid);\n"
+    "    }\n"
+    "  }\n"
     "}\n"
     "\n"
     "/* ---- rendering ---- */\n"
@@ -1387,7 +1555,9 @@ static const char kuijs__runtime_js[] =
     "  const paint = tag !== undefined ? tag.paint : props.paint;\n"
     "  if (typeof paint === \"function\") {\n"
     "    N.setJsPaint(el);\n"
-    "    paints.set(el, { paint, props, onHit: tag !== undefined ? tag.onHit : undefined });\n"
+    "    const entry = { paint, props, onHit: tag !== undefined ? tag.onHit : undefined };\n"
+    "    paints.set(el, entry);\n"
+    "    if (rec !== null) rec.paints.push(el, entry);\n"
     "  } else if (props.paint !== undefined || type === \"canvas\") N.setPaint(el, props.paint != null ? String(props.paint) : \"\");\n"
     "  if (props.data !== undefined || type === \"canvas\") {\n"
     "    const d = props.data;\n"
@@ -1441,16 +1611,39 @@ static const char kuijs__runtime_js[] =
     "  }\n"
     "  const id = N.componentBegin(type.name || \"component\", keyOf(props));\n"
     "  let instance = instances.get(id);\n"
-    "  if (instance === undefined) instances.set(id, (instance = { hooks: [] }));\n"
+    "  if (instance === undefined) instances.set(id, (instance = { hooks: [], type, props: null, parent: 0, stale: false, rec: null }));\n"
     "  seen.add(id);\n"
-    "  const outer = current;\n"
-    "  current = { hooks: instance.hooks, index: 0, id };\n"
+    "  instance.parent = current !== null ? current.id : 0;\n"
+    "  const outer = current, outerRec = rec;\n"
     "  try {\n"
+    "    // (its render as it was: its elements kept)\n"
+    "    if (keeping && instance.rec !== null && !instance.stale && instance.type === type && unchanged(instance, all) && N.componentKeep()) {\n"
+    "      keep(instance.rec);\n"
+    "      instance.props = all;\n"
+    "      if (outerRec !== null) outerRec.kids.push(instance.rec);\n"
+    "      keptN++;\n"
+    "      return;\n"
+    "    }\n"
+    "    rendered++;\n"
+    "    instance.type = type;\n"
+    "    instance.stale = false;\n"
+    "    instance.rec = null;\n"
+    "    const r = record();\n"
+    "    r.id = id;\n"
+    "    r.base = depths();\n"
+    "    rec = r;\n"
+    "    current = { hooks: instance.hooks, index: 0, id };\n"
+    "    const calls = N.untracked();\n"
     "    const out = type(all);\n"
     "    current = outer;\n"
+    "    r.untracked = N.untracked() !== calls;\n"
     "    render(out);\n"
+    "    instance.rec = r;\n"
+    "    instance.props = all;\n"
+    "    if (outerRec !== null) outerRec.kids.push(r);\n"
     "  } finally {\n"
     "    current = outer;\n"
+    "    rec = outerRec;\n"
     "    N.componentEnd();\n"
     "  }\n"
     "}\n"
@@ -1500,6 +1693,8 @@ static const char kuijs__runtime_js[] =
     "  if (root === null) return;\n"
     "  seen = new Set();\n"
     "  effects = [];\n"
+    "  rendered = 0;\n"
+    "  keptN = 0;\n"
     "  N.begin();\n"
     "  try {\n"
     "    render(root);\n"
@@ -1542,7 +1737,8 @@ static const char kuijs__runtime_js[] =
     "  const fields = N.hostFields(index);\n"
     "  view = {};\n"
     "  fields.forEach((field, i) => {\n"
-    "    Object.defineProperty(view, field, { get: () => N.hostRead(index, i), enumerable: true });\n"
+    "    const read = () => N.hostRead(index, i);\n"
+    "    Object.defineProperty(view, field, { get: () => track(read), enumerable: true });\n"
     "  });\n"
     "  Object.defineProperty(view, \"set\", {\n"
     "    value(changes) {\n"
@@ -1587,7 +1783,7 @@ static const char kuijs__runtime_js[] =
     "    Object.assign(sets, changes);\n"
     "  };\n"
     "  const view = new Proxy({}, {\n"
-    "    get: (_, k) => (k === \"set\" ? set : value()[k]),\n"
+    "    get: (_, k) => (k === \"set\" ? set : track(() => value()[k])),\n"
     "    has: (_, k) => k === \"set\" || k in value(),\n"
     "    ownKeys: () => Object.keys(value()),\n"
     "    getOwnPropertyDescriptor: (_, k) =>\n"
@@ -1756,14 +1952,15 @@ static const char kuijs__runtime_js[] =
     "\n"
     "// the host's data (kuijs_set_data's JSON, parsed; null: none): read as it\n"
     "// renders, so new data shows at the next frame\n"
+    "const readData = () => (globalThis.__kuiData === undefined ? null : globalThis.__kuiData);\n"
     "export function useData() {\n"
-    "  return globalThis.__kuiData === undefined ? null : globalThis.__kuiData;\n"
+    "  return track(readData);\n"
     "}\n"
     "\n"
     "// kui's clock: the seconds its updates have stepped (the host's frames'\n"
     "// times), for what moves with time (an app renders each frame)\n"
     "export function useTime() {\n"
-    "  return N.time();\n"
+    "  return track(N.time);\n"
     "}\n"
     "\n"
     "// a shortcut pressed in the last update (\"mod+z\", \"shift+mod+z\", \"ctrl+y\",\n"
@@ -1773,6 +1970,9 @@ static const char kuijs__runtime_js[] =
     "  up: 265, home: 268, end: 269 };\n"
     "const MODS = { shift: 1, ctrl: 2, control: 2, alt: 4, option: 4, cmd: 8, super: 8, meta: 8 };\n"
     "export function pressed(spec) {\n"
+    "  return trackEvent(() => pressedNow(spec));\n"
+    "}\n"
+    "function pressedNow(spec) {\n"
     "  let mods = 0, mod = false, key = 0;\n"
     "  for (const part of String(spec).toLowerCase().split(\"+\")) {\n"
     "    if (part === \"mod\") mod = true;\n"
@@ -1782,11 +1982,20 @@ static const char kuijs__runtime_js[] =
     "  return mod ? N.pressed(key, mods | 2) + N.pressed(key, mods | 8) : N.pressed(key, mods);\n"
     "}\n"
     "\n"
-    "export const bounds = N.bounds;\n"
+    "export function bounds(el) {\n"
+    "  return track(() => N.bounds(el));\n"
+    "}\n"
     "// style rules (kui's CSS-like text)\n"
     "export const addRules = N.addRules;\n"
     "// elements mid-transition\n"
-    "export const animating = N.animating;\n"
+    "export function animating() {\n"
+    "  return track(N.animating);\n"
+    "}\n"
+    "\n"
+    "// this frame's components: run, and kept (not run: their render as it was)\n"
+    "export function renders() {\n"
+    "  return { rendered, kept: keptN };\n"
+    "}\n"
     "\n";
 // ---- end of runtime.js ----
 
@@ -1955,6 +2164,9 @@ struct kuijs
     size_t adapters_n, adapters_cap, callbacks_n, callbacks_cap;
     // components' ids (kui keeps one in each instance's state)
     unsigned ids;
+    // the layout editor's calls (edit... and preview...: what kuijs's renders
+    // don't track): a component that made one renders every frame
+    unsigned untracked;
     JSClassID function_class, callback_class;
     // the host's state (kuijs_bind)
     struct kuijs__binding * bindings;
@@ -2341,6 +2553,16 @@ static JSValue kuijs__n_set_js_paint(JSContext * ctx, JSValueConst self, int arg
     return JS_UNDEFINED;
 }
 
+// a kept component's canvas: painted this frame, as its render had it
+static JSValue kuijs__n_paint_keep(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    kuijs * const js = kuijs__of(ctx);
+    kuijs__canvas * const c = kuijs__canvas_of(js, kuijs__el(ctx, KUIJS__ARG(0)));
+    if (c == NULL) return kuijs__n_set_js_paint(ctx, self, argc, argv);
+    c->frame = js->frames;
+    return JS_UNDEFINED;
+}
+
 static JSValue kuijs__n_paint_size(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
     (void)self;
@@ -2661,6 +2883,52 @@ static JSValue kuijs__n_component_end(JSContext * ctx, JSValueConst self, int ar
     (void)self, (void)argc, (void)argv;
     kui_component_end(kuijs__of(ctx)->ui);
     return JS_UNDEFINED;
+}
+
+// whether components are kept (kui_component_keep) when their render
+// can't have changed: KUIJS_RENDER_ALL=1 in the environment renders every
+// one every frame (to compare, or to find a render that reads what kuijs
+// doesn't track)
+static JSValue kuijs__n_keeping(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self, (void)argc, (void)argv;
+#ifndef KVG_NO_CRT
+    const char * const all = getenv("KUIJS_RENDER_ALL");
+    if (all != NULL && all[0] != '\0' && all[0] != '0') return JS_FALSE;
+#endif
+    return JS_TRUE;
+}
+
+// the layout editor's calls so far (kuijs's untracked)
+static JSValue kuijs__n_untracked(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self, (void)argc, (void)argv;
+    return JS_NewUint32(ctx, kuijs__of(ctx)->untracked);
+}
+
+// the component begun's elements kept as last built (kui_component_keep)
+static JSValue kuijs__n_component_keep(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self, (void)argc, (void)argv;
+    return JS_NewBool(ctx, kui_component_keep(kuijs__of(ctx)->ui));
+}
+
+#ifdef KUIJS_CLOSURES
+// (tools/kuijs/quickjs_kuijs.c's, built with quickjs.c)
+JSValue kuijs_closures_compare(JSContext * ctx, JSValueConst a, JSValueConst b);
+#endif
+
+// two functions as renders go: true the same, false not, or their captures
+// that differ ([a's, b's, ...]); without KUIJS_CLOSURES only the same one
+// is the same
+static JSValue kuijs__n_same_closure(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+#ifdef KUIJS_CLOSURES
+    return kuijs_closures_compare(ctx, KUIJS__ARG(0), KUIJS__ARG(1));
+#else
+    return JS_NewBool(ctx, JS_IsStrictEqual(ctx, KUIJS__ARG(0), KUIJS__ARG(1)));
+#endif
 }
 
 static JSValue kuijs__n_add_rules(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
@@ -3202,6 +3470,7 @@ static JSValue kuijs__edit_value_text(JSContext * const ctx, const kuilayout_doc
 // isn't the app changing): its index
 static JSValue kuijs__n_edit_open(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     const char * const path = JS_ToCString(ctx, KUIJS__ARG(0));
     if (path == NULL) return JS_EXCEPTION;
@@ -3213,6 +3482,7 @@ static JSValue kuijs__n_edit_open(JSContext * ctx, JSValueConst self, int argc, 
 // N.editComponents(doc): its components' names
 static JSValue kuijs__n_edit_components(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     const kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3270,6 +3540,7 @@ static JSValue kuijs__edit_node(JSContext * const ctx, const kuilayout_doc * con
 // [[name, expression]], children })
 static JSValue kuijs__n_edit_tree(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     const kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3282,6 +3553,7 @@ static JSValue kuijs__n_edit_tree(JSContext * ctx, JSValueConst self, int argc, 
 // N.editSetAttr(doc, node, name, expression or null)
 static JSValue kuijs__n_edit_set_attr(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3304,6 +3576,7 @@ static JSValue kuijs__n_edit_set_attr(JSContext * ctx, JSValueConst self, int ar
 // expression's, its expression's
 static JSValue kuijs__n_edit_set_text(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3329,6 +3602,7 @@ static JSValue kuijs__n_edit_set_text(JSContext * ctx, JSValueConst self, int ar
 // a text (its text) or an expression made and put in: its id
 static JSValue kuijs__n_edit_insert(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3365,6 +3639,7 @@ static JSValue kuijs__n_edit_insert(JSContext * ctx, JSValueConst self, int argc
 // N.editRemove(doc, node), N.editMove(doc, node, parent, index)
 static JSValue kuijs__n_edit_remove(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3373,6 +3648,7 @@ static JSValue kuijs__n_edit_remove(JSContext * ctx, JSValueConst self, int argc
 
 static JSValue kuijs__n_edit_move(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3395,6 +3671,7 @@ static int kuijs__edit_part(JSContext * const ctx, JSValueConst v)
 // N.editPart(doc, component, part): its value's text (css: its css; none: "")
 static JSValue kuijs__n_edit_get_part(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     const kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3410,6 +3687,7 @@ static JSValue kuijs__n_edit_get_part(JSContext * ctx, JSValueConst self, int ar
 // css; "": none)
 static JSValue kuijs__n_edit_set_part(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3439,6 +3717,7 @@ static JSValue kuijs__n_edit_set_part(JSContext * ctx, JSValueConst self, int ar
 // "rename"
 static JSValue kuijs__n_edit_component(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3458,6 +3737,7 @@ static JSValue kuijs__n_edit_component(JSContext * ctx, JSValueConst self, int a
 // "canRedo" (bools); "steps" (a number that changes with each edit)
 static JSValue kuijs__n_edit_history(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3478,6 +3758,7 @@ static JSValue kuijs__n_edit_history(JSContext * ctx, JSValueConst self, int arg
 // N.editCheck(doc): its problems ([{ line, column, message }])
 static JSValue kuijs__n_edit_check(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     const kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3499,6 +3780,7 @@ static JSValue kuijs__n_edit_check(JSContext * ctx, JSValueConst self, int argc,
 // (bindings undefined; an error thrown with its place)
 static JSValue kuijs__n_edit_value(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuijs * const js = kuijs__of(ctx);
     // (a document to read it with: any, else one made for it)
@@ -3523,6 +3805,7 @@ static JSValue kuijs__n_edit_value(JSContext * ctx, JSValueConst self, int argc,
 // N.editExport(doc): it as plain JSX (kuilayout_export_jsx)
 static JSValue kuijs__n_edit_export(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     const kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3537,6 +3820,7 @@ static JSValue kuijs__n_edit_export(JSContext * ctx, JSValueConst self, int argc
 // N.editText(doc): its file's text; N.editSave(doc, path): written there
 static JSValue kuijs__n_edit_text(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     const kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3550,6 +3834,7 @@ static JSValue kuijs__n_edit_text(JSContext * ctx, JSValueConst self, int argc, 
 
 static JSValue kuijs__n_edit_save(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     const kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3571,6 +3856,7 @@ static JSValue kuijs__n_edit_save(JSContext * ctx, JSValueConst self, int argc, 
 // undefined; none: null)
 static JSValue kuijs__n_edit_part_value(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     const kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3584,6 +3870,7 @@ static JSValue kuijs__n_edit_part_value(JSContext * ctx, JSValueConst self, int 
 // N.editSamples(doc, component): its props' samples ({ name: value })
 static JSValue kuijs__n_edit_samples(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     const kuilayout_doc * const doc = kuijs__edit_doc(ctx, KUIJS__ARG(0));
     if (doc == NULL) return JS_EXCEPTION;
@@ -3598,6 +3885,7 @@ static JSValue kuijs__n_edit_samples(JSContext * ctx, JSValueConst self, int arg
 // text): written (the editor's files beside its layout: name.host.json)
 static JSValue kuijs__n_edit_read_file(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     const char * const path = JS_ToCString(ctx, KUIJS__ARG(0));
     if (path == NULL) return JS_EXCEPTION;
@@ -3612,6 +3900,7 @@ static JSValue kuijs__n_edit_read_file(JSContext * ctx, JSValueConst self, int a
 
 static JSValue kuijs__n_edit_write_file(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     const char * const path = JS_ToCString(ctx, KUIJS__ARG(0));
     size_t len = 0;
@@ -3930,6 +4219,7 @@ other:
 // [sizes], rows: [sizes] }; null: not built)
 static JSValue kuijs__n_preview_box_model(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuijs * const js = kuijs__of(ctx);
     int32_t id = -1;
@@ -3964,6 +4254,7 @@ static JSValue kuijs__n_preview_box_model(JSContext * ctx, JSValueConst self, in
 // null: not in one)
 static JSValue kuijs__n_preview_anchor(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuijs * const js = kuijs__of(ctx);
     int32_t id = -1;
@@ -3992,6 +4283,7 @@ static JSValue kuijs__n_preview_anchor(JSContext * ctx, JSValueConst self, int a
 // to save (the web: a download); false where there's no page (native)
 static JSValue kuijs__n_edit_download(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
 #ifdef __EMSCRIPTEN__
     const char * const name = JS_ToCString(ctx, KUIJS__ARG(0));
@@ -4023,6 +4315,7 @@ static JSValue kuijs__n_edit_download(JSContext * ctx, JSValueConst self, int ar
 // handle (what it began on: see kuijs__preview's) }
 static JSValue kuijs__n_preview_drag(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuijs * const js = kuijs__of(ctx);
     int32_t id = -1;
@@ -4071,6 +4364,7 @@ static JSValue kuijs__n_preview_drag(JSContext * ctx, JSValueConst self, int arg
 // space; null: not built)
 static JSValue kuijs__n_preview_box(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuijs * const js = kuijs__of(ctx);
     int32_t id = -1;
@@ -4093,6 +4387,7 @@ static JSValue kuijs__n_preview_box(JSContext * ctx, JSValueConst self, int argc
 // its line drawn there
 static JSValue kuijs__n_preview_drop(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuijs * const js = kuijs__of(ctx);
     int32_t id = -1;
@@ -4195,6 +4490,7 @@ static int kuijs__preview_host(void * const userdata, const char * const path, k
 // :hover and :active)
 static JSValue kuijs__n_preview(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuijs * const js = kuijs__of(ctx);
     int32_t id = -1, at = -1;
@@ -4271,6 +4567,7 @@ static JSValue kuijs__n_preview(JSContext * ctx, JSValueConst self, int argc, JS
 // none)
 static JSValue kuijs__n_preview_clicked(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
+    kuijs__of(ctx)->untracked++;
     (void)self;
     kuijs * const js = kuijs__of(ctx);
     int32_t id = -1;
@@ -4315,6 +4612,7 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("setAttr", 3, kuijs__n_set_attr),
     JS_CFUNC_DEF("setPaint", 2, kuijs__n_set_paint),
     JS_CFUNC_DEF("setJsPaint", 1, kuijs__n_set_js_paint),
+    JS_CFUNC_DEF("paintKeep", 1, kuijs__n_paint_keep),
     JS_CFUNC_DEF("paintSize", 1, kuijs__n_paint_size),
     JS_CFUNC_DEF("paintBegin", 1, kuijs__n_paint_begin),
     JS_CFUNC_DEF("paintEnd", 1, kuijs__n_paint_end),
@@ -4337,6 +4635,10 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("bounds", 1, kuijs__n_bounds),
     JS_CFUNC_DEF("componentBegin", 2, kuijs__n_component_begin),
     JS_CFUNC_DEF("componentEnd", 0, kuijs__n_component_end),
+    JS_CFUNC_DEF("componentKeep", 0, kuijs__n_component_keep),
+    JS_CFUNC_DEF("untracked", 0, kuijs__n_untracked),
+    JS_CFUNC_DEF("keeping", 0, kuijs__n_keeping),
+    JS_CFUNC_DEF("sameClosure", 2, kuijs__n_same_closure),
     JS_CFUNC_DEF("addRules", 1, kuijs__n_add_rules),
     JS_CFUNC_DEF("animating", 0, kuijs__n_animating),
     JS_CFUNC_DEF("hostIndex", 1, kuijs__n_host_index),

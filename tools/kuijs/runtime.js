@@ -4,7 +4,14 @@
 // Each frame the mounted element renders again, top to bottom, into kui:
 // elements (kui's tags) are made or matched by kui (by place among their
 // siblings, or key), components run with their hooks, and handlers see
-// what kui's last update had (a click, a drag) as they render.
+// what kui's last update had (a click, a drag) as they render. A component
+// whose render can't have changed isn't run: its elements kept as kui has
+// them (kui_component_keep). That's one whose props are as last frame's
+// (compared by value: objects and arrays by their contents, functions by
+// their code and what they close over), whose state (and its components'
+// inside it) wasn't set, whose reads (hosts' fields, data, time, keys,
+// bounds, context) give what they gave, and in whose elements nothing
+// happened in kui's last update.
 import * as N from "kui:native";
 import * as koivg from "koivg";
 
@@ -20,18 +27,58 @@ globalThis.__jsxFragment = Fragment;
 
 /* ---- hooks ---- */
 
-// instances by kui's id for them: their hooks; those rendered this frame
+// instances by kui's id for them: { hooks, type, props (its last render's
+// or keep's), parent (its component's id; 0 none), stale (its state, or a
+// component's inside it, set since it rendered), rec (its last render's
+// record) }; those rendered (or kept) this frame
 const instances = new Map();
 let seen = new Set();
 let current = null;
 let effects = [];
 const contexts = new Map();
 
+// A render's record, for a frame that keeps it: its components' records
+// (kids), painters ([el, entry, ...]), reads ([read, value, ...]: read
+// again to compare), context reads ([context, index in its providers,
+// value, ...]), the context providers' depths as it began (base), and
+// whether it called what isn't tracked (the layout editor's natives:
+// rendered every frame)
+let rec = null;
+function record() {
+  return { kids: [], paints: [], reads: [], contexts: [], base: null, untracked: false };
+}
+
+// a value read for what renders (a host's field, the data, the time): its
+// record's, to read again
+function track(read) {
+  const v = read();
+  if (rec !== null) rec.reads.push(read, v);
+  return v;
+}
+
+// an event's count read (0: none): any but none as if changed, the same
+// count twice not the same event
+function trackEvent(read) {
+  const v = read();
+  if (rec !== null) rec.reads.push(() => (read() === 0 ? 0 : Symbol()), v === 0 ? 0 : Symbol());
+  return v;
+}
+
+// (its state set: it and the components it's in render again)
+function stale(id) {
+  for (let i = instances.get(id); i !== undefined && !i.stale; i = instances.get(i.parent)) i.stale = true;
+}
+
+// this frame's components: rendered, kept
+let rendered = 0, keptN = 0;
+// (KUIJS_RENDER_ALL: none kept)
+const keeping = N.keeping();
+
 function slot() {
   if (current === null) throw new Error("hooks are called in a component, as it renders");
   const hooks = current.hooks;
   const i = current.index++;
-  if (i >= hooks.length) hooks.push({});
+  if (i >= hooks.length) hooks.push({ owner: current.id });
   return hooks[i];
 }
 
@@ -40,7 +87,10 @@ export function useState(initial) {
   if (!("value" in s)) {
     s.value = typeof initial === "function" ? initial() : initial;
     s.set = (next) => {
-      s.value = typeof next === "function" ? next(s.value) : next;
+      const v = typeof next === "function" ? next(s.value) : next;
+      if (Object.is(v, s.value)) return;
+      s.value = v;
+      stale(s.owner);
     };
   }
   return [s.value, s.set];
@@ -51,16 +101,29 @@ export function useReducer(reducer, initial) {
   if (!("value" in s)) {
     s.value = initial;
     s.dispatch = (action) => {
-      s.value = s.reducer(s.value, action);
+      const v = s.reducer(s.value, action);
+      if (Object.is(v, s.value)) return;
+      s.value = v;
+      stale(s.owner);
     };
   }
   s.reducer = reducer;
   return [s.value, s.dispatch];
 }
 
+// (its current read as it renders: what renders again when it changes)
 export function useRef(initial) {
   const s = slot();
-  if (!("ref" in s)) s.ref = { current: initial === undefined ? null : initial };
+  if (!("ref" in s)) {
+    let value = initial === undefined ? null : initial;
+    const read = () => value;
+    s.ref = Object.defineProperty({}, "current", {
+      get: () => track(read),
+      set: (v) => {
+        value = v;
+      },
+    });
+  }
   return s.ref;
 }
 
@@ -105,7 +168,93 @@ export function createContext(value) {
 
 export function useContext(context) {
   const stack = contexts.get(context);
-  return stack !== undefined && stack.length > 0 ? stack[stack.length - 1] : context.value;
+  const n = stack !== undefined ? stack.length : 0;
+  const value = n > 0 ? stack[n - 1] : context.value;
+  if (rec !== null) rec.contexts.push(context, n - 1, value);
+  return value;
+}
+
+// the context providers' depths now
+const NO_DEPTHS = new Map();
+function depths() {
+  if (contexts.size === 0) return NO_DEPTHS;
+  const m = new Map();
+  for (const [c, stack] of contexts) m.set(c, stack.length);
+  return m;
+}
+
+/* ---- what can't have changed ---- */
+
+// (how deep props are compared: past it, unequal)
+const DEPTH = 48;
+
+// a and b the same as props go: by value for plain objects and arrays (JSX
+// elements among them), functions by their code and captures
+function same(a, b, d) {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null || d <= 0) return false;
+  if (typeof a === "function") {
+    const r = N.sameClosure(a, b);
+    if (r === true || r === false) return r;
+    for (let i = 0; i < r.length; i += 2) if (!same(r[i], r[i + 1], d - 1)) return false;
+    return true;
+  }
+  if (typeof a !== "object") return false;
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!same(a[i], b[i], d - 1)) return false;
+    return true;
+  }
+  const pa = Object.getPrototypeOf(a);
+  if ((pa !== Object.prototype && pa !== null) || Object.getPrototypeOf(b) !== pa) return false;
+  let n = 0;
+  for (const k in a) {
+    if (!(k in b) || !same(a[k], b[k], d - 1)) return false;
+    n++;
+  }
+  for (const k in b) n--;
+  return n === 0;
+}
+
+// an instance's last render as this one would be: its props the same, its
+// subtree's reads reading the same, its contexts (those given from
+// outside it) the same
+function unchanged(instance, props) {
+  if (!same(instance.props, props, DEPTH)) return false;
+  const base = instance.rec.base;
+  const todo = [instance.rec];
+  while (todo.length > 0) {
+    const r = todo.pop();
+    if (r.untracked) return false;
+    const reads = r.reads;
+    for (let i = 0; i < reads.length; i += 2) if (!same(reads[i](), reads[i + 1], DEPTH)) return false;
+    const cs = r.contexts;
+    for (let i = 0; i < cs.length; i += 3) {
+      const context = cs[i], at = cs[i + 1];
+      const stack = contexts.get(context);
+      const n = stack !== undefined ? stack.length : 0;
+      if (n !== (base.get(context) || 0)) return false;
+      if (at >= 0 && at < n && !same(stack[at], cs[i + 2], DEPTH)) return false;
+    }
+    for (const k of r.kids) todo.push(k);
+  }
+  return true;
+}
+
+// a kept instance's: its components seen, its painters painting
+function keep(r) {
+  const todo = [r];
+  while (todo.length > 0) {
+    const k = todo.pop();
+    for (let i = 0; i < k.paints.length; i += 2) {
+      N.paintKeep(k.paints[i]);
+      paints.set(k.paints[i], k.paints[i + 1]);
+    }
+    for (const kid of k.kids) {
+      seen.add(kid.id);
+      todo.push(kid);
+    }
+  }
 }
 
 /* ---- rendering ---- */
@@ -235,7 +384,9 @@ function element(node) {
   const paint = tag !== undefined ? tag.paint : props.paint;
   if (typeof paint === "function") {
     N.setJsPaint(el);
-    paints.set(el, { paint, props, onHit: tag !== undefined ? tag.onHit : undefined });
+    const entry = { paint, props, onHit: tag !== undefined ? tag.onHit : undefined };
+    paints.set(el, entry);
+    if (rec !== null) rec.paints.push(el, entry);
   } else if (props.paint !== undefined || type === "canvas") N.setPaint(el, props.paint != null ? String(props.paint) : "");
   if (props.data !== undefined || type === "canvas") {
     const d = props.data;
@@ -289,16 +440,39 @@ function component(node) {
   }
   const id = N.componentBegin(type.name || "component", keyOf(props));
   let instance = instances.get(id);
-  if (instance === undefined) instances.set(id, (instance = { hooks: [] }));
+  if (instance === undefined) instances.set(id, (instance = { hooks: [], type, props: null, parent: 0, stale: false, rec: null }));
   seen.add(id);
-  const outer = current;
-  current = { hooks: instance.hooks, index: 0, id };
+  instance.parent = current !== null ? current.id : 0;
+  const outer = current, outerRec = rec;
   try {
+    // (its render as it was: its elements kept)
+    if (keeping && instance.rec !== null && !instance.stale && instance.type === type && unchanged(instance, all) && N.componentKeep()) {
+      keep(instance.rec);
+      instance.props = all;
+      if (outerRec !== null) outerRec.kids.push(instance.rec);
+      keptN++;
+      return;
+    }
+    rendered++;
+    instance.type = type;
+    instance.stale = false;
+    instance.rec = null;
+    const r = record();
+    r.id = id;
+    r.base = depths();
+    rec = r;
+    current = { hooks: instance.hooks, index: 0, id };
+    const calls = N.untracked();
     const out = type(all);
     current = outer;
+    r.untracked = N.untracked() !== calls;
     render(out);
+    instance.rec = r;
+    instance.props = all;
+    if (outerRec !== null) outerRec.kids.push(r);
   } finally {
     current = outer;
+    rec = outerRec;
     N.componentEnd();
   }
 }
@@ -348,6 +522,8 @@ globalThis.__kuiFrame = function frame() {
   if (root === null) return;
   seen = new Set();
   effects = [];
+  rendered = 0;
+  keptN = 0;
   N.begin();
   try {
     render(root);
@@ -390,7 +566,8 @@ function hostOf(name) {
   const fields = N.hostFields(index);
   view = {};
   fields.forEach((field, i) => {
-    Object.defineProperty(view, field, { get: () => N.hostRead(index, i), enumerable: true });
+    const read = () => N.hostRead(index, i);
+    Object.defineProperty(view, field, { get: () => track(read), enumerable: true });
   });
   Object.defineProperty(view, "set", {
     value(changes) {
@@ -435,7 +612,7 @@ function jsonHostOf(name) {
     Object.assign(sets, changes);
   };
   const view = new Proxy({}, {
-    get: (_, k) => (k === "set" ? set : value()[k]),
+    get: (_, k) => (k === "set" ? set : track(() => value()[k])),
     has: (_, k) => k === "set" || k in value(),
     ownKeys: () => Object.keys(value()),
     getOwnPropertyDescriptor: (_, k) =>
@@ -604,14 +781,15 @@ globalThis.__kuiPaint = function paint() {
 
 // the host's data (kuijs_set_data's JSON, parsed; null: none): read as it
 // renders, so new data shows at the next frame
+const readData = () => (globalThis.__kuiData === undefined ? null : globalThis.__kuiData);
 export function useData() {
-  return globalThis.__kuiData === undefined ? null : globalThis.__kuiData;
+  return track(readData);
 }
 
 // kui's clock: the seconds its updates have stepped (the host's frames'
 // times), for what moves with time (an app renders each frame)
 export function useTime() {
-  return N.time();
+  return track(N.time);
 }
 
 // a shortcut pressed in the last update ("mod+z", "shift+mod+z", "ctrl+y",
@@ -621,6 +799,9 @@ const KEYS = { space: 32, escape: 256, enter: 257, tab: 258, backspace: 259, del
   up: 265, home: 268, end: 269 };
 const MODS = { shift: 1, ctrl: 2, control: 2, alt: 4, option: 4, cmd: 8, super: 8, meta: 8 };
 export function pressed(spec) {
+  return trackEvent(() => pressedNow(spec));
+}
+function pressedNow(spec) {
   let mods = 0, mod = false, key = 0;
   for (const part of String(spec).toLowerCase().split("+")) {
     if (part === "mod") mod = true;
@@ -630,8 +811,17 @@ export function pressed(spec) {
   return mod ? N.pressed(key, mods | 2) + N.pressed(key, mods | 8) : N.pressed(key, mods);
 }
 
-export const bounds = N.bounds;
+export function bounds(el) {
+  return track(() => N.bounds(el));
+}
 // style rules (kui's CSS-like text)
 export const addRules = N.addRules;
 // elements mid-transition
-export const animating = N.animating;
+export function animating() {
+  return track(N.animating);
+}
+
+// this frame's components: run, and kept (not run: their render as it was)
+export function renders() {
+  return { rendered, kept: keptN };
+}

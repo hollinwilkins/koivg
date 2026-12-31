@@ -723,6 +723,13 @@ KUI_EXPORT void kui_draggable(kui * ui, kvg_bool draggable);
 // another instance apart). Each begin its end.
 KUI_EXPORT void * kui_component_begin(kui * ui, const char * name, kvg_u64 key, kvg_size state_size, kvg_bool * fresh);
 KUI_EXPORT void kui_component_end(kui * ui);
+// Right after its begin: the instance's elements as its last build made
+// them kept whole (moved into place; the components inside them kept too),
+// instead of made again, if nothing happened in them in the last update
+// (an event, an edit) and they're as that build left them. False: made
+// again as usual. A component whose output can't have changed (its props
+// and state as they were: kuijs's) skips its build.
+KUI_EXPORT kvg_bool kui_component_keep(kui * ui);
 // a string formatted (printf's) into the build's memory: good until the
 // next kui_begin (set text, styles and classes copy it)
 KUI_EXPORT const char * kui_fmt(kui * ui, const char * format, ...);
@@ -1141,6 +1148,9 @@ typedef struct kui__element
     // the events (1 << layz_event_kind) of the last update it had any in
     kvg_u32 happened;
     kvg_u32 happened_update;
+    // the last update anything happened in it or under it (an event but a
+    // scroll, an edit): what keeps a component from being kept
+    kvg_u32 stirred_update;
     // and its most clicks (or taps) at once in it
     kvg_u32 clicks;
     // destroyed in an update (input's handlers): freed after it
@@ -1175,7 +1185,25 @@ typedef struct kui__instance
     kui__element * root;
     kvg_u32 seen;
     void * state;
+    // the component it was made in (0: none), the build it was last kept in
+    // (or kept by one around it), and the elements it made in its parent in
+    // its last build: first to last, n of them (keepable: as its begin and
+    // end left them)
+    kvg_u64 parent;
+    kvg_u32 kept;
+    kui_el first, last;
+    kvg_u32 n;
+    kvg_bool keepable;
 } kui__instance;
+
+// a component begun: its instance, the element made before it in its
+// parent, and the build stack's depth it's in
+typedef struct kui__comp
+{
+    kvg_u64 id;
+    struct kui__element * before;
+    kvg_u32 depth;
+} kui__comp;
 
 typedef struct kui__chunk
 {
@@ -1261,6 +1289,9 @@ struct kui
     kvg_u64 salt_auto;
     kvg_u64 * salts;
     kvg_u32 salts_n, salts_cap;
+    // the components begun and not ended
+    kui__comp * comps;
+    kvg_u32 comps_n, comps_cap;
     // kui_fmt's memory: chunks, reset each build
     struct kui__chunk * chunks;
     // scratch: matched rules
@@ -4644,6 +4675,7 @@ KUI_EXPORT void kui_deinit(kui * const ui)
     kui__free_instances(ui, kvg_true);
     kui__free(ui, ui->instance_table);
     kui__free(ui, ui->salts);
+    kui__free(ui, ui->comps);
     for (struct kui__chunk * c = ui->chunks; c != NULL;)
     {
         struct kui__chunk * const next = c->next;
@@ -5398,6 +5430,23 @@ static kui__instance * kui__find_instance(const kui * const ui, const kvg_u64 id
 // instances freed: all, or the build root's not made in this build
 static void kui__free_instances(kui * const ui, const kvg_bool all)
 {
+    // (those in kept ones, not begun as they weren't made again: kept too,
+    // as made in this build)
+    for (kvg_u32 i = 0; !all && i < ui->instances_n; i++)
+    {
+        kui__instance * const c = &ui->instances[i];
+        if (c->root != ui->build_root || c->seen == ui->builds) continue;
+        for (const kui__instance * p = kui__find_instance(ui, c->parent); p != NULL; p = kui__find_instance(ui, p->parent))
+        {
+            if (p->kept == ui->builds)
+            {
+                c->seen = ui->builds;
+                c->kept = ui->builds;
+                break;
+            }
+            if (p->seen == ui->builds) break;
+        }
+    }
     kvg_u32 kept = 0;
     for (kvg_u32 i = 0; i < ui->instances_n; i++)
     {
@@ -5450,6 +5499,9 @@ KUI_EXPORT void * kui_component_begin(kui * const ui, const char * const name, c
         if (fresh != NULL) *fresh = kvg_true;
     }
     c->seen = ui->builds;
+    c->parent = ui->salt;
+    if (!kui__grow(ui, (void **)&ui->comps, &ui->comps_cap, ui->comps_n + 1u, sizeof(kui__comp))) return NULL;
+    ui->comps[ui->comps_n++] = (kui__comp){ id, ui->stack[ui->stack_n - 1u].last, ui->stack_n };
     if (!kui__grow(ui, (void **)&ui->salts, &ui->salts_cap, ui->salts_n + 2u, sizeof(kvg_u64))) return NULL;
     ui->salts[ui->salts_n++] = ui->salt;
     ui->salts[ui->salts_n++] = ui->salt_auto;
@@ -5463,6 +5515,75 @@ KUI_EXPORT void kui_component_end(kui * const ui)
     if (ui == NULL || ui->salts_n < 2u) return;
     ui->salt_auto = ui->salts[--ui->salts_n];
     ui->salt = ui->salts[--ui->salts_n];
+    // (the elements it made in its parent, for a build that keeps them)
+    if (ui->comps_n == 0u) return;
+    const kui__comp m = ui->comps[--ui->comps_n];
+    kui__instance * const c = kui__find_instance(ui, m.id);
+    if (c == NULL || c->kept == ui->builds) return;
+    c->keepable = m.depth == ui->stack_n;
+    c->first = c->last = 0u;
+    c->n = 0u;
+    if (!c->keepable) return;
+    const kui__build * const b = &ui->stack[ui->stack_n - 1u];
+    if (b->last == m.before) return;
+    kui__element * const first = m.before != NULL ? m.before->next : b->parent->first;
+    kvg_u32 n = 0u;
+    for (const kui__element * e = first; e != NULL; e = e->next)
+    {
+        n++;
+        if (e == b->last) break;
+    }
+    c->first = kui__handle(ui, first);
+    c->last = kui__handle(ui, b->last);
+    c->n = n;
+}
+
+static void kui__insert_after(kui__element * parent, kui__element * prev, kui__element * child);
+
+KUI_EXPORT kvg_bool kui_component_keep(kui * const ui)
+{
+    if (ui == NULL || ui->comps_n == 0u) return kvg_false;
+    const kui__comp * const m = &ui->comps[ui->comps_n - 1u];
+    kui__instance * const c = kui__find_instance(ui, m->id);
+    if (c == NULL || !c->keepable || m->depth != ui->stack_n) return kvg_false;
+    kui__build * const b = &ui->stack[ui->stack_n - 1u];
+    // (nothing made since its begin: its elements as they were, untouched
+    // this build, nothing happened in them)
+    if (b->last != m->before) return kvg_false;
+    kui__element * const first = c->n > 0u ? kui__get(ui, c->first) : NULL;
+    if (c->n > 0u)
+    {
+        if (first == NULL) return kvg_false;
+        kvg_u32 n = 0u;
+        const kui__element * e = first;
+        for (; e != NULL && n < c->n; e = e->next, n++)
+        {
+            if (e->parent != b->parent || !e->immediate || e->seen == ui->builds) return kvg_false;
+            if (ui->updates != 0u && e->stirred_update == ui->updates) return kvg_false;
+            if (n + 1u == c->n && kui__handle(ui, e) != c->last) return kvg_false;
+        }
+        if (n != c->n) return kvg_false;
+        // (moved into place after what's made before it, in their order)
+        kui__element * prev = b->last;
+        kui__element * e2 = first;
+        for (kvg_u32 i = 0; i < c->n; i++)
+        {
+            kui__element * const next = e2->next;
+            kui__element * const at = prev != NULL ? prev->next : b->parent->first;
+            if (e2 != at)
+            {
+                kui__unlink(e2);
+                kui__insert_after(b->parent, prev, e2);
+            }
+            e2->seen = ui->builds;
+            prev = e2;
+            e2 = next;
+        }
+        b->last = prev;
+        ui->last = prev;
+    }
+    c->kept = ui->builds;
+    return kvg_true;
 }
 
 #ifndef KVG_NO_CRT
@@ -5497,6 +5618,12 @@ KUI_EXPORT const char * kui_fmt(kui * const ui, const char * const format, ...)
 #endif
 
 /* ---- immediate ---- */
+
+// something happened in e this update: it and those above it stirred
+static void kui__stir(kui * const ui, kui__element * e)
+{
+    for (; e != NULL && e->stirred_update != ui->updates; e = e->parent) e->stirred_update = ui->updates;
+}
 
 static kvg_u64 kui__key_hash(const char * s)
 {
@@ -5599,6 +5726,7 @@ KUI_EXPORT kui_result kui_begin(kui * const ui, const kui_el parent)
     ui->salt = 0u;
     ui->salt_auto = 0u;
     ui->salts_n = 0u;
+    ui->comps_n = 0u;
     for (struct kui__chunk * c = ui->chunks; c != NULL; c = c->next) c->used = 0u;
     return kui__push(ui, p);
 }
@@ -5611,6 +5739,7 @@ KUI_EXPORT kui_result kui_end(kui * const ui)
     ui->last = NULL;
     ui->salt = 0u;
     ui->salts_n = 0u;
+    ui->comps_n = 0u;
     // (components of this build's root not made in it: gone)
     kui__free_instances(ui, kvg_false);
     return r;
@@ -7419,6 +7548,7 @@ static void kui__input_changed(kui * const ui, kui__element * const e)
     e->text_dirty = kvg_true;
     e->carets_dirty = kvg_true;
     e->changed_update = ui->updates;
+    kui__stir(ui, e);
     e->blink = 0.0f;
     e->reveal = kvg_true;
     e->has_goal = kvg_false;
@@ -7697,7 +7827,7 @@ static void kui__input_event(kui * const ui, kui__element * const e, const layz_
         case KUI_KEY_END: to = cs != NULL && !command ? kui__line_end(e, cs[e->caret].line) : n; break;
         case KUI_KEY_ENTER:
             if (multiline && !command) kui__input_replace(ui, e, lo, hi, "\n", KUI__EDIT_OWN);
-            else e->submitted_update = ui->updates;
+            else e->submitted_update = ui->updates, kui__stir(ui, e);
             return;
         case KUI_KEY_A:
             if (!command) return;
@@ -7791,6 +7921,7 @@ static void kui__choose_option(kui * const ui, kui__element * const e, const kui
     kui__free(ui, e->value);
     e->value = copy;
     e->changed_update = ui->updates;
+    kui__stir(ui, e);
     e->reveal = kvg_true;
     kui__dirty(e);
 }
@@ -8215,6 +8346,7 @@ static void kui__handle_event(layz_node * const node, void * const userdata, con
         e->happened_update = ui->updates;
     }
     e->happened |= 1u << (key_click ? (kvg_u32)layz_event_click : event->kind);
+    if (event->kind != layz_event_scroll) kui__stir(ui, e);
     if (event->kind == layz_event_drag)
     {
         e->dragged.x += event->delta.x;

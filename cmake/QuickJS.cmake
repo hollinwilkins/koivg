@@ -4,13 +4,15 @@
 # Under Emscripten the ffi module calls through JS (no libffi).
 set(_qjs "${CMAKE_CURRENT_LIST_DIR}/../dependencies/quickjs-ng")
 if (NOT TARGET quickjs)
+  # (quickjs.c through kuijs's wrapper: its look into closures,
+  # KUIJS_CLOSURES)
   add_library(quickjs STATIC
-    "${_qjs}/quickjs.c"
+    "${CMAKE_CURRENT_LIST_DIR}/../tools/kuijs/quickjs_kuijs.c"
     "${_qjs}/dtoa.c"
     "${_qjs}/libregexp.c"
     "${_qjs}/libunicode.c")
   target_include_directories(quickjs SYSTEM PUBLIC "${_qjs}")
-  target_compile_definitions(quickjs PRIVATE _GNU_SOURCE)
+  target_compile_definitions(quickjs PRIVATE _GNU_SOURCE PUBLIC KUIJS_CLOSURES)
   if (NOT WIN32)
     target_link_libraries(quickjs PUBLIC m ${CMAKE_DL_LIBS})
   endif()

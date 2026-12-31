@@ -483,6 +483,120 @@ static const kuijs__canvas * canvas_of(const char * const id)
     return kuijs__canvas_of(js, kui_find(ui, id));
 }
 
+// a script's value as text (its global scope's)
+static kuijs_result eval_js(const char * const expr, char * const out, const size_t cap)
+{
+    JSContext * const ctx = kuijs_context(js);
+    JSValue v = JS_Eval(ctx, expr, strlen(expr), "<test>", JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(v))
+    {
+        JSValue e = JS_GetException(ctx);
+        const char * const m = JS_ToCString(ctx, e);
+        snprintf(out, cap, "!%s", m != NULL ? m : "?");
+        JS_FreeCString(ctx, m);
+        JS_FreeValue(ctx, e);
+        return kuijs_error;
+    }
+    const char * const t = JS_ToCString(ctx, v);
+    snprintf(out, cap, "%s", t != NULL ? t : "");
+    JS_FreeCString(ctx, t);
+    JS_FreeValue(ctx, v);
+    return kuijs_ok;
+}
+
+// components whose render can't have changed kept, not run: by props (by
+// value, inline closures too), state, hosts' fields, context, events
+static void test_keeps(void)
+{
+    paint_state state = { 1.0f };
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_bind(js, "paint", &state, paint_fields, 1));
+    load(
+        "import { useState, useEffect, useHost, createContext, useContext, mount, renders } from 'kui';\n"
+        "globalThis.runs = {};\n"
+        "globalThis.log = [];\n"
+        "const run = (name) => { runs[name] = (runs[name] || 0) + 1; };\n"
+        "const Theme = createContext('light');\n"
+        "function Row({ name, selected, onPick, style }) {\n"
+        "  run(name);\n"
+        "  const [n, setN] = useState(0);\n"
+        "  useEffect(() => { log.push('+' + name); return () => log.push('-' + name); }, []);\n"
+        "  return <button id={name} style={style} class={{ on: selected }} onClick={() => { setN(n + 1); onPick(name); }}>{name + n}</button>;\n"
+        "}\n"
+        "function Value() {\n"
+        "  run('value');\n"
+        "  return <text id='value'>{String(useHost('paint').value)}</text>;\n"
+        "}\n"
+        "function Themed() {\n"
+        "  run('themed');\n"
+        "  return <text id='theme'>{useContext(Theme)}</text>;\n"
+        "}\n"
+        "function Still() {\n"
+        "  run('still');\n"
+        "  return <box id='still'><text>still</text></box>;\n"
+        "}\n"
+        "function App() {\n"
+        "  run('app');\n"
+        "  const [picked, setPicked] = useState('');\n"
+        "  return (\n"
+        "    <Theme.Provider value={picked === 'c' ? 'dark' : 'light'}>\n"
+        "      <box id='root'>\n"
+        "        {['a', 'b', 'c'].map((name) => <Row key={name} name={name} selected={picked === name} style={{ width: 40, height: 20 }} onPick={(n) => setPicked(n)} />)}\n"
+        "        <Value />\n"
+        "        <Themed />\n"
+        "        <Still />\n"
+        "        <text id='picked'>{picked}</text>\n"
+        "      </box>\n"
+        "    </Theme.Provider>\n"
+        "  );\n"
+        "}\n"
+        "mount(<App />);\n"
+        "globalThis.counts = () => ['app', 'a', 'b', 'c', 'value', 'themed', 'still'].map((n) => runs[n] || 0).join(' ');\n"
+        "globalThis.frameCounts = () => { const r = renders(); return r.rendered + ' ' + r.kept; };\n");
+    char out[256];
+    frame(NULL);
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, eval_js("counts()", out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("1 1 1 1 1 1 1", out);
+    const kui_el still = kui_find(ui, "still"), a = kui_find(ui, "a");
+    // (nothing changed: the app kept whole, its elements as they were)
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, eval_js("counts() + ' | ' + frameCounts()", out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("1 1 1 1 1 1 1 | 0 1", out);
+    TEST_ASSERT_EQUAL_UINT32(still, kui_find(ui, "still"));
+    TEST_ASSERT_EQUAL_UINT32(a, kui_find(ui, "a"));
+    TEST_ASSERT_EQUAL_STRING("1", text_of("value"));
+    // (a host's field: its reader and those it's in run; the rest, their
+    // props the same (inline closures and styles too), kept)
+    state.value = 2.0f;
+    frame(NULL);
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, eval_js("counts() + ' | ' + frameCounts()", out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("2 1 1 1 2 1 1 | 2 5", out);
+    TEST_ASSERT_EQUAL_STRING("2", text_of("value"));
+    // (a click: what's in the way of its events runs (b and the app, in
+    // the frames of its enter, its press, its click, then its state's set:
+    // four), the rest kept)
+    click("b");
+    TEST_ASSERT_EQUAL_STRING("b", text_of("picked"));
+    TEST_ASSERT_EQUAL_STRING("b1", text_of("b"));
+    TEST_ASSERT_TRUE(kui_has_class(ui, kui_find(ui, "b"), "on"));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, eval_js("counts()", out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("6 1 5 1 2 1 1", out);
+    // (context: its readers run as it changes; b runs for its leave, its
+    // blur, and its selected prop; a never)
+    click("c");
+    TEST_ASSERT_EQUAL_STRING("dark", text_of("theme"));
+    TEST_ASSERT_FALSE(kui_has_class(ui, kui_find(ui, "b"), "on"));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, eval_js("counts()", out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("10 1 8 5 2 2 1", out);
+    // (kept components keep their state, and their effects stand)
+    click("b");
+    TEST_ASSERT_EQUAL_STRING("b2", text_of("b"));
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, eval_js("log.join(',')", out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("+a,+b,+c", out);
+    TEST_ASSERT_EQUAL_UINT32(still, kui_find(ui, "still"));
+    TEST_ASSERT_EQUAL_UINT32(a, kui_find(ui, "a"));
+}
+
 static void test_js_painters(void)
 {
     paint_state state = { 0.5f };
@@ -1864,6 +1978,7 @@ int main(void)
     RUN_TEST(test_counter);
     RUN_TEST(test_files);
     RUN_TEST(test_hooks_and_lists);
+    RUN_TEST(test_keeps);
     RUN_TEST(test_errors);
     RUN_TEST(test_reload);
     RUN_TEST(test_input);

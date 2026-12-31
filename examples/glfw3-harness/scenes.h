@@ -68,6 +68,10 @@ void scene_kui_js(float t);
 // text inputs in a JSX form (kui_form.jsx)
 void scene_kui_form(float t);
 void scene_kui_layout(float t);
+// the hud, white-room and perspective scenes as kui JSX (examples/apps/scenes)
+void scene_kui_hud(float t);
+void scene_kui_white_room(float t);
+void scene_kui_perspective(float t);
 
 const harness_scene * harness_find_scene(const char * name);
 

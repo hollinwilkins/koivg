@@ -9,6 +9,9 @@
 #define KUIJS_IMPLEMENTATION
 #include "kuijs.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 
 #ifndef KUI_JS_DEMO
@@ -36,6 +39,11 @@ typedef struct js_scene
 static js_scene demo = { KUI_JS_DEMO, kui_demo_sheet };
 static js_scene form = { KUI_JS_FORM, NULL };
 static js_scene layout = { KUI_JS_LAYOUT, NULL };
+// (the harness's hud, white-room and perspective scenes as kui JSX: what
+// kui's frames cost against the C ones)
+static js_scene hud = { "examples/apps/scenes/hud.jsx", NULL };
+static js_scene white_room = { "examples/apps/scenes/white-room.jsx", NULL };
+static js_scene perspective = { "examples/apps/scenes/perspective.jsx", NULL };
 
 static long long modified(const char * const path)
 {
@@ -55,10 +63,47 @@ static void set_clipboard(void * const userdata, const char * const text)
     if (harness_set_clipboard != NULL) harness_set_clipboard(text);
 }
 
+// a file its styles name (@font-face's): by its path from the script's
+// directory, else as it is
+static void * load_file(void * const user, const char * const path, kvg_size * const len)
+{
+    const js_scene * const sc = (const js_scene *)user;
+    char full[2048];
+    const char * const slash = strrchr(sc->path, '/');
+    if (path[0] != '/' && slash != NULL) snprintf(full, sizeof(full), "%.*s/%s", (int)(slash - sc->path), sc->path, path);
+    else snprintf(full, sizeof(full), "%s", path);
+    for (int pass = 0; pass < 2; pass++)
+    {
+        FILE * const f = fopen(pass == 0 ? full : path, "rb");
+        if (f == NULL) continue;
+        fseek(f, 0, SEEK_END);
+        const long n = ftell(f);
+        fseek(f, 0, SEEK_SET);
+        void * const data = malloc(n > 0 ? (size_t)n : 1u);
+        const kvg_bool read = data != NULL && fread(data, 1, (size_t)n, f) == (size_t)n;
+        fclose(f);
+        if (!read)
+        {
+            free(data);
+            return NULL;
+        }
+        *len = (kvg_size)n;
+        return data;
+    }
+    return NULL;
+}
+
+static void free_file(void * const user, void * const data)
+{
+    (void)user;
+    free(data);
+}
+
 static kvg_bool start(js_scene * const sc)
 {
-    // (the system's clipboard in a window; kui's own headless)
-    kui_options options = { 0 };
+    // (the system's clipboard in a window; kui's own headless; room for
+    // scenes of thousands, as kuiapp's)
+    kui_options options = { .load_file = load_file, .free_file = free_file, .file_userdata = sc, .max_elements = 16384u };
     if (harness_get_clipboard != NULL)
     {
         options.get_clipboard = get_clipboard;
@@ -68,7 +113,9 @@ static kvg_bool start(js_scene * const sc)
     if (sc->sheet != NULL && kui_add_rules(sc->ui, sc->sheet) != kui_ok) return kvg_false;
     if (kuijs_init(&sc->js, sc->ui, NULL) != kuijs_ok) return kvg_false;
     sc->loaded_at = modified(sc->path);
-    return kuijs_load(sc->js, sc->path) == kuijs_ok;
+    if (kuijs_load(sc->js, sc->path) != kuijs_ok) return kvg_false;
+    // (its @font-face and @sprites rules' files)
+    return kui_load_fonts(sc->ui) == kui_ok && kui_load_sprites(sc->ui) == kui_ok;
 }
 
 static void run(js_scene * const sc, const float t)
@@ -125,4 +172,19 @@ void scene_kui_form(const float t)
 void scene_kui_layout(const float t)
 {
     run(&layout, t);
+}
+
+void scene_kui_hud(const float t)
+{
+    run(&hud, t);
+}
+
+void scene_kui_white_room(const float t)
+{
+    run(&white_room, t);
+}
+
+void scene_kui_perspective(const float t)
+{
+    run(&perspective, t);
 }
