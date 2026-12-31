@@ -1671,6 +1671,28 @@ KVG_EXPORT kvg_result kvg_create_shader(const char * source, kvg_shader ** shade
 KVG_EXPORT void kvg_delete_shader(kvg_shader * shader);
 KVG_EXPORT kvg_result kvg_set_shader_uniform(kvg_shader * shader, const char * name, const float * values, kvg_u32 n);
 
+// A shader's (or effect's) named parameters: its code's koi_hook_param
+// declarations (koi_hook_param float width = 8.0f; koi_hook_param koi_f32_4
+// tint = koi_f32_4_make(1.0f, 0.5f, 0.0f, 1.0f); ... at file scope; floats
+// and koi_f32_2, _3, _4), read in it as variables: each use's own values, its
+// params (kvg_shading's, kvg_coverage's, kvg_blending's, kvg_filter's) packed
+// in their order, no padding (a parameter's offset its first float's; words
+// the floats in all). Lists them: name (as long as the shader is), components
+// (1 to 4), offset, default (zeros past its components).
+typedef struct kvg_shader_param
+{
+    const char * name;
+    kvg_u32 components;
+    kvg_u32 offset;
+    float defaults[4];
+} kvg_shader_param;
+KVG_EXPORT kvg_u32 kvg_shader_param_count(const kvg_shader * shader);
+KVG_EXPORT kvg_result kvg_shader_param_get(const kvg_shader * shader, kvg_u32 i, kvg_shader_param * param);
+KVG_EXPORT kvg_u32 kvg_shader_param_words(const kvg_shader * shader);
+KVG_EXPORT kvg_u32 kvg_effect_param_count(const kvg_effect * effect);
+KVG_EXPORT kvg_result kvg_effect_param_get(const kvg_effect * effect, kvg_u32 i, kvg_shader_param * param);
+KVG_EXPORT kvg_u32 kvg_effect_param_words(const kvg_effect * effect);
+
 // A shader as a brush: transform places its space (shading space -> user
 // space), params its parameters for this use (params_n floats, at most
 // KVG_MAX_EFFECT_PARAMS; copied now, into the frame's effect parameters),
@@ -14193,7 +14215,7 @@ __host__ __device__ static kvg__wind_instance kvg__wind_instance_at(
 // coverage shaders, a list, which the index of one of them. p is the
 // pixel's center in the draw's user space, dx and dy its change a target
 // pixel over. The default: nothing covered.
-__hook__ koi_hook_many(which) koi_hook_buffers(params) koi_hook_uniforms(256)
+__hook__ koi_hook_many(which) koi_hook_buffers(params) koi_hook_params(params, at) koi_hook_uniforms(256)
 float kvg__coverage(unsigned which, koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)
 {
     return 0.0f;
@@ -16301,6 +16323,48 @@ KVG_EXPORT void kvg_delete_shader(kvg_shader * const shader)
     else koi_hook_bind(kvg__shading, KVG_NULL);
     koi_hook_destroy(shader->hook);
     KVG_FREE(shader);
+}
+
+static kvg_result kvg__hook_param(const koi_hook * const hook, const kvg_u32 i, kvg_shader_param * const param)
+{
+    if (hook == KVG_NULL || param == KVG_NULL) return kvg_error;
+    koi_hook_param_info info;
+    if (koi_hook_param_get(hook, (unsigned)i, &info) != KOI_SUCCESS) return kvg_error;
+    param->name = info.name;
+    param->components = (kvg_u32)info.components;
+    param->offset = (kvg_u32)info.offset;
+    for (int k = 0; k < 4; k++) param->defaults[k] = info.defaults[k];
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_u32 kvg_shader_param_count(const kvg_shader * const shader)
+{
+    return shader != KVG_NULL ? (kvg_u32)koi_hook_param_count(shader->hook) : 0u;
+}
+
+KVG_EXPORT kvg_result kvg_shader_param_get(const kvg_shader * const shader, const kvg_u32 i, kvg_shader_param * const param)
+{
+    return shader != KVG_NULL ? kvg__hook_param(shader->hook, i, param) : kvg_error;
+}
+
+KVG_EXPORT kvg_u32 kvg_shader_param_words(const kvg_shader * const shader)
+{
+    return shader != KVG_NULL ? (kvg_u32)koi_hook_param_words(shader->hook) : 0u;
+}
+
+KVG_EXPORT kvg_u32 kvg_effect_param_count(const kvg_effect * const effect)
+{
+    return effect != KVG_NULL ? (kvg_u32)koi_hook_param_count(effect->hook) : 0u;
+}
+
+KVG_EXPORT kvg_result kvg_effect_param_get(const kvg_effect * const effect, const kvg_u32 i, kvg_shader_param * const param)
+{
+    return effect != KVG_NULL ? kvg__hook_param(effect->hook, i, param) : kvg_error;
+}
+
+KVG_EXPORT kvg_u32 kvg_effect_param_words(const kvg_effect * const effect)
+{
+    return effect != KVG_NULL ? (kvg_u32)koi_hook_param_words(effect->hook) : 0u;
 }
 
 KVG_EXPORT kvg_result kvg_set_shader_uniform(kvg_shader * const shader, const char * const name, const float * const values, const kvg_u32 n)
@@ -39402,7 +39466,7 @@ __host__ __device__ static koi_f32_4 kvg__image_tinted(const unsigned word, cons
 // which the index of one of them. p is the pixel's center in the shading's
 // space, dx and dy how p moves a target pixel right and down, at its use's
 // parameters' first word in the params slot. The default: nothing.
-__hook__ koi_hook_many(which) koi_hook_buffers(params) koi_hook_uniforms(256)
+__hook__ koi_hook_many(which) koi_hook_buffers(params) koi_hook_params(params, at) koi_hook_uniforms(256)
 koi_f32_4 kvg__shading(unsigned which, koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)
 {
     return koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
@@ -39887,7 +39951,7 @@ __host__ __device__ static koi_f32_4 kvg__blend_mixed(
 // shaders, a list, which the index of one of them. backdrop and source
 // unpremultiplied (alpha in w), pixel the target pixel's center; the mixed
 // color. The default: normal (the source's).
-__hook__ koi_hook_many(which) koi_hook_buffers(params) koi_hook_uniforms(256)
+__hook__ koi_hook_many(which) koi_hook_buffers(params) koi_hook_params(params, at) koi_hook_uniforms(256)
 koi_f32_4 kvg__blending(unsigned which, koi_f32_4 backdrop, koi_f32_4 source, koi_f32_2 pixel, int at)
 {
     return source;
@@ -41614,7 +41678,7 @@ void kvg__filter_back(
 // center in target pixels, its color, to_uv, a target pixel in the source
 // slot's uv, and at, its use's parameters' first word in the params slot.
 // The default: the pixel as it is.
-__hook__ koi_hook_textures(source) koi_hook_buffers(params) koi_hook_uniforms(1024)
+__hook__ koi_hook_textures(source) koi_hook_buffers(params) koi_hook_params(params, at) koi_hook_uniforms(1024)
 koi_f32_4 kvg_effect_color(koi_f32_2 pixel, koi_f32_2 to_uv, koi_f32_4 color, int at)
 {
     return color;

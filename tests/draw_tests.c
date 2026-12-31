@@ -2745,6 +2745,61 @@ void test_shading(void)
     TEST_ASSERT_EQUAL_INT(3, error.line);
 }
 
+// A shader's named parameters (koi_hook_param): listed (names, sizes,
+// offsets, defaults), read as variables, each use its own (packed in their
+// order). Assigning one: an error.
+void test_shading_params(void)
+{
+    static const char * const source =
+        "koi_hook_param float split = 20.0f;\n"
+        "koi_hook_param koi_f32_4 tint = koi_f32_4_make(1.0f, 0.0f, 0.0f, 1.0f);\n"
+        "koi_f32_4 kvg_shading_color(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n"
+        "{\n"
+        "    return p.x < split ? tint : koi_f32_4_make(0.0f, 0.0f, 0.0f, 1.0f);\n"
+        "}\n";
+    kvg_shader * shader = NULL;
+    kvg_effect_error error;
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_shader(source, &shader, &error), error.message);
+    TEST_ASSERT_EQUAL_UINT32(2u, kvg_shader_param_count(shader));
+    TEST_ASSERT_EQUAL_UINT32(5u, kvg_shader_param_words(shader));
+    kvg_shader_param param;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_shader_param_get(shader, 0u, &param));
+    TEST_ASSERT_EQUAL_STRING("split", param.name);
+    TEST_ASSERT_EQUAL_UINT32(1u, param.components);
+    TEST_ASSERT_EQUAL_UINT32(0u, param.offset);
+    TEST_ASSERT_EQUAL_FLOAT(20.0f, param.defaults[0]);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_shader_param_get(shader, 1u, &param));
+    TEST_ASSERT_EQUAL_STRING("tint", param.name);
+    TEST_ASSERT_EQUAL_UINT32(4u, param.components);
+    TEST_ASSERT_EQUAL_UINT32(1u, param.offset);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, param.defaults[0]);
+    TEST_ASSERT_EQUAL(kvg_error, kvg_shader_param_get(shader, 2u, &param));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    no_stroke();
+    // green left of x 40 (its own split and tint); the second rect's: blue left of 130
+    static const float green[5] = { 40.0f, 0.0f, 1.0f, 0.0f, 1.0f };
+    static const float blue[5] = { 130.0f, 0.0f, 0.0f, 1.0f, 1.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_shading(&(kvg_shading){ .shader = shader, .params = green, .params_n = 5u }));
+    rect_path(20.0f, 20.0f, 60.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_shading(&(kvg_shading){ .shader = shader, .params = blue, .params_n = 5u }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(120.0f, 20.0f, 40.0f, 40.0f));
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    check_pixel(pixels, 30, 40, 0.0f, 1.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 50, 40, 0.0f, 0.0f, 0.0f, 1.0f);
+    check_pixel(pixels, 125, 40, 0.0f, 0.0f, 1.0f, 1.0f);
+    check_pixel(pixels, 150, 40, 0.0f, 0.0f, 0.0f, 1.0f);
+    free(pixels);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    kvg_delete_shader(shader);
+
+    shader = NULL;
+    TEST_ASSERT_EQUAL(kvg_error, kvg_create_shader("koi_hook_param float k = 1.0f;\nkoi_f32_4 kvg_shading_color(koi_f32_2 p, koi_f32_2 dx, koi_f32_2 dy, int at)\n{\n    k = 2.0f;\n    return koi_f32_4_make(k, k, k, 1.0f);\n}\n", &shader, &error));
+    TEST_ASSERT_NULL(shader);
+    TEST_ASSERT_EQUAL_INT(4, error.line);
+}
+
 static kvg_projection plane_projection(float yaw, float pitch, float d);
 
 // Coverage shaders (shapes of the program's own): a draw's, in its user
@@ -4891,6 +4946,7 @@ int main(void)
     RUN_TEST(test_layer_effect);
     RUN_TEST(test_layer_effect_params);
     RUN_TEST(test_shading);
+    RUN_TEST(test_shading_params);
     RUN_TEST(test_coverage_shader);
     RUN_TEST(test_shader_lists);
     RUN_TEST(test_scene_shaders);
