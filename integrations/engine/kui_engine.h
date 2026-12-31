@@ -23,13 +23,13 @@ USING IT
     // any thread, once: koivg's largest frame and its default font
     kue_configure(4096, 4096, ttf, ttf_len, "Open Sans");
     // the drawing thread, with the engine's device (before the first draw)
-    kue_set_metal_device(device, queue);      // or kue_set_d3d11_device
+    kue_set_metal_device(device, queue);      // or _d3d11_, _vulkan_device
 
     kue_app * app = kue_create("ui/hud.jsx");     // any thread
     kue_pointer(app, x, y, buttons);              // any thread
     kue_set_time(app, seconds);                   // any thread
     kue_draw_metal(app, texture);                 // the drawing thread (or
-                                                  // kue_draw_d3d11)
+                                                  // kue_draw_d3d11, _vulkan)
     kue_destroy(app);                             // any thread
 
     A draw runs the app's frame and draws it into texture, its size the
@@ -45,8 +45,9 @@ USING IT
 
 COMPILING & LINKING
     In one C file, after koivg's, layz's, kui's and kuijs's implementations
-    (built with KOI_METAL, or KOI_D3D11: koicc's --koi-backends naming
-    d3d11; on Linux, through DXVK; koivg there hybrid, its draws alone):
+    (built with KOI_METAL, KOI_VULKAN, or KOI_D3D11: koicc's --koi-backends
+    naming d3d11; on Linux, through DXVK; koivg there hybrid, its draws
+    alone):
         #define KUI_ENGINE_IMPLEMENTATION
         #include "kui_engine.h"
     pthreads (Windows' threads later, with D3D12).
@@ -87,6 +88,26 @@ KUE_EXPORT int kue_set_metal_device(void * device, void * queue);
 // ID3D11DeviceContext: Unity's IUnityGraphicsD3D11's): koi records on that
 // context in order, never flushing or presenting
 KUE_EXPORT int kue_set_d3d11_device(void * device, void * context);
+// or the engine's Vulkan device (Unity's IUnityGraphicsVulkan's): its
+// VkInstance, VkPhysicalDevice and VkDevice, the queue family koi submits
+// on (its queue 0, in order after what the engine submitted before: an
+// engine's own submitted first, as Unity's event flushing its command
+// buffers), and what the device enabled, for koi's optional extensions
+// (extensions copied; features, the pNext chain given to vkCreateDevice,
+// kept till the first draw; NULL: what the physical device has). The
+// device has what koi needs (koiv_device_config_get's: an engine adds it as
+// it makes its device: Unity's vkCreateDevice intercepted)
+KUE_EXPORT int kue_set_vulkan_device(void * instance, void * physical_device, void * device, unsigned queue_family,
+    const char * const * extensions, unsigned extensions_n, const void * features);
+// a Vulkan image of the engine's: its VkImage, a 2D view of it (one mip and
+// layer, in the format it's drawn or sampled as), that view's VkFormat and
+// the image's size; in VK_IMAGE_LAYOUT_GENERAL while koivg uses it (Unity:
+// AccessTexture's layout)
+typedef struct kue_vulkan_image
+{
+    void * image, * view;
+    unsigned format, width, height;
+} kue_vulkan_image;
 // koivg stopped (apps closed first), on the drawing thread: the engine's
 // device going away
 KUE_EXPORT void kue_shutdown(void);
@@ -108,8 +129,9 @@ KUE_EXPORT void kue_set_file(kue_app * app, const char * path, const void * byte
 KUE_EXPORT void kue_set_layout_file(kue_app * app, const char * path, const void * bytes, size_t len);
 // a sprite set of the engine's textures (CSS's sprite(name, sprite), as
 // kui_add_texture_sprites: body @sprites' declarations, rects from its
-// images' top left, "image n"), textures its native ones (id<MTLTexture>;
-// kept by the engine while it's used: set again or dropped (body NULL)
+// images' top left, "image n"), textures its native ones (id<MTLTexture>,
+// ID3D11Texture2D, kue_vulkan_image *; kept by the engine while it's used:
+// set again or dropped (body NULL)
 // first), flags KUE_SPRITES_*; taken at its next frame
 #define KUE_SPRITES_FLIP_Y 1u
 #define KUE_SPRITES_NEAREST 2u
@@ -171,6 +193,9 @@ KUE_EXPORT int kue_draw_metal(kue_app * app, void * texture);
 // into a Direct3D 11 texture (ID3D11Texture2D: Unity's GetNativeTexturePtr),
 // a render target; a typeless one viewed as sRGB (srgb) or UNORM
 KUE_EXPORT int kue_draw_d3d11(kue_app * app, void * texture, int srgb);
+// into a Vulkan image (a color attachment: its view's format sRGB, encoded
+// as it's stored)
+KUE_EXPORT int kue_draw_vulkan(kue_app * app, const kue_vulkan_image * target);
 // destroyed apps closed
 KUE_EXPORT void kue_collect(void);
 
@@ -192,6 +217,8 @@ KUE_EXPORT void kue_collect(void);
 #include <sys/stat.h>
 
 #define KUE__KEYS 64
+// a Vulkan device's extensions kept, at most
+#define KUE__VK_EXTENSIONS 32
 #define KUE__WATCH 64
 
 struct kue_app
@@ -260,10 +287,15 @@ static struct
     char family[128];
     kue_log_fn log;
     void * log_user;
-    // the engine's device: Metal's (device, queue) or Direct3D 11's
-    // (device, its context): kind 1 or 2
+    // the engine's device: Metal's (device, queue), Direct3D 11's (device,
+    // its context) or Vulkan's (device; its instance, physical device,
+    // queue family and what it enabled): kind 1, 2 or 3
     void * device, * queue;
     int kind;
+    void * vk_instance, * vk_physical;
+    unsigned vk_family, vk_extensions_n;
+    char vk_extensions[KUE__VK_EXTENSIONS][128];
+    const void * vk_features;
     koi_context * context;
     kvg_api * api;
     int started, failed;
@@ -326,6 +358,21 @@ KUE_EXPORT int kue_set_d3d11_device(void * const device, void * const context)
     return device != NULL;
 }
 
+KUE_EXPORT int kue_set_vulkan_device(void * const instance, void * const physical_device, void * const device, const unsigned queue_family,
+    const char * const * const extensions, const unsigned extensions_n, const void * const features)
+{
+    if (kue__g.started) return kue__g.device == device;
+    kue__g.device = device, kue__g.queue = NULL, kue__g.kind = 3;
+    kue__g.vk_instance = instance, kue__g.vk_physical = physical_device, kue__g.vk_family = queue_family;
+    kue__g.vk_extensions_n = 0;
+    for (unsigned i = 0; i < extensions_n && kue__g.vk_extensions_n < KUE__VK_EXTENSIONS; i++)
+    {
+        if (extensions[i] != NULL) snprintf(kue__g.vk_extensions[kue__g.vk_extensions_n++], sizeof(kue__g.vk_extensions[0]), "%s", extensions[i]);
+    }
+    kue__g.vk_features = features;
+    return device != NULL && instance != NULL && physical_device != NULL;
+}
+
 // koivg on the engine's device, current on this thread (its start the
 // first time)
 static int kue__begin(void)
@@ -348,9 +395,21 @@ static int kue__begin(void)
 #ifdef KOI_D3D11
     if (kue__g.kind == 2 && kue__g.device != NULL) made = koid11_context_create(kue__g.device, kue__g.queue, &kue__g.context);
 #endif
+#ifdef KOI_VULKAN
+    if (kue__g.kind == 3 && kue__g.device != NULL)
+    {
+        const char * names[KUE__VK_EXTENSIONS];
+        for (unsigned i = 0; i < kue__g.vk_extensions_n; i++) names[i] = kue__g.vk_extensions[i];
+        const koiv_context_options vk = {
+            .enabled_extension_count = kue__g.vk_extensions_n, .enabled_extensions = names, .enabled_features = kue__g.vk_features,
+        };
+        made = koiv_context_create2((VkInstance)kue__g.vk_instance, (VkPhysicalDevice)kue__g.vk_physical, (VkDevice)kue__g.device,
+            kue__g.vk_family, &vk, &kue__g.context);
+    }
+#endif
     if (made != KOI_SUCCESS)
     {
-        kue__say(NULL, 2, kue__g.device == NULL ? "no engine device set (kue_set_metal_device, kue_set_d3d11_device)" :
+        kue__say(NULL, 2, kue__g.device == NULL ? "no engine device set (kue_set_metal_device, _d3d11_, _vulkan_device)" :
             "koi's context on the engine's device failed (%s)", koi_get_error_string());
         return 0;
     }
@@ -1155,7 +1214,7 @@ KUE_EXPORT void kue_shutdown(void)
     pthread_mutex_lock(&kue__g.lock);
     kue__g.apps = keep;
     kue__g.api = NULL, kue__g.context = NULL;
-    kue__g.device = NULL, kue__g.queue = NULL, kue__g.kind = 0;
+    kue__g.device = NULL, kue__g.queue = NULL, kue__g.kind = 0, kue__g.vk_features = NULL;
     kue__g.started = 0, kue__g.failed = 0;
     pthread_mutex_unlock(&kue__g.lock);
 }
@@ -1394,6 +1453,41 @@ KUE_EXPORT int kue_draw_d3d11(kue_app * const app, void * const texture, const i
 }
 #endif
 
+#ifdef KOI_VULKAN
+// a Vulkan image of the engine's as koi's (its view's; NULL: it can't be)
+static koi_texture * kue__wrap_vulkan(const kue_vulkan_image * const image)
+{
+    if (image == NULL || image->image == NULL || image->view == NULL) return NULL;
+    const koiv_texture native = {
+        .image = (VkImage)image->image, .view = (VkImageView)image->view, .format = (VkFormat)image->format,
+        .width = image->width, .height = image->height, .layers = 1u, .mip_levels = 1u, .samples = VK_SAMPLE_COUNT_1_BIT,
+    };
+    koi_texture * wrapped = NULL;
+    return koi_texture_from_koiv(&native, &wrapped) == KOI_SUCCESS ? wrapped : NULL;
+}
+
+KUE_EXPORT int kue_draw_vulkan(kue_app * const app, const kue_vulkan_image * const target)
+{
+    if (app == NULL || target == NULL || !kue__begin()) return 0;
+    koi_texture * const wrapped = kue__wrap_vulkan(target);
+    if (wrapped == NULL)
+    {
+        kue__say(app, 2, "%s: the image can't be drawn into (%s)", app->path, koi_get_error_string());
+        return 0;
+    }
+    const int ok = kue_draw(app, wrapped);
+    koi_texture_destroy(wrapped);
+    return ok;
+}
+#else
+KUE_EXPORT int kue_draw_vulkan(kue_app * const app, const kue_vulkan_image * const target)
+{
+    (void)target;
+    kue__say(app, 2, "no Vulkan in this build");
+    return 0;
+}
+#endif
+
 // an engine's texture (its device's kind's) as koi's, a sprite set's:
 // typeless ones sampled as sRGB (sprites' colors as their images')
 static koi_texture * kue__wrap(void * const texture)
@@ -1403,6 +1497,9 @@ static koi_texture * kue__wrap(void * const texture)
 #endif
 #ifdef KOI_D3D11
     if (kue__g.kind == 2) return kue__wrap_d3d11(texture, 1);
+#endif
+#ifdef KOI_VULKAN
+    if (kue__g.kind == 3) return kue__wrap_vulkan((const kue_vulkan_image *)texture);
 #endif
     (void)texture;
     return NULL;

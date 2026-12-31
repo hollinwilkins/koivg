@@ -1,11 +1,15 @@
 // kui_engine.h: an app drawn into an engine's texture on its own device
 // (Metal's device and queue; or, built with ENGINE_TESTS_D3D11, Direct3D
-// 11's device and immediate context, through DXVK on Linux), its input,
-// data and errors
+// 11's device and immediate context, through DXVK on Linux; or, with
+// ENGINE_TESTS_VULKAN, a Vulkan device the test makes, as an engine does),
+// its input, data and errors
 
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef ENGINE_TESTS_VULKAN
+#   include <dlfcn.h>
+#endif
 
 #include "unity.h"
 #include "unity_internals.h"
@@ -38,10 +42,13 @@
 static koi_context * engine;
 static koi_texture * target;
 
-// ---- the engine's device and textures: Metal's or Direct3D 11's
+// ---- the engine's device and textures: Metal's, Direct3D 11's or Vulkan's
 
 #if defined(ENGINE_TESTS_D3D11) && !defined(KOI_D3D11)
 #error "ENGINE_TESTS_D3D11 needs Koi's Direct3D 11 backend (koicc --koi-backends=...,d3d11)"
+#endif
+#if defined(ENGINE_TESTS_VULKAN) && !defined(KOI_VULKAN)
+#error "ENGINE_TESTS_VULKAN needs Koi's Vulkan backend"
 #endif
 
 // a texture of the engine's: its target (BGRA8 sRGB), a sprite sheet's
@@ -49,8 +56,12 @@ static koi_texture * target;
 enum { native_target, native_rgba8, native_bc1 };
 typedef struct native_texture
 {
-#ifdef ENGINE_TESTS_D3D11
+#if defined(ENGINE_TESTS_D3D11)
     koid11_texture x;
+#elif defined(ENGINE_TESTS_VULKAN)
+    koiv_texture v;
+    // (as the engine gives it to kue)
+    kue_vulkan_image image;
 #else
     koim_texture m;
 #endif
@@ -58,10 +69,67 @@ typedef struct native_texture
 
 static native_texture native;
 
+#ifdef ENGINE_TESTS_VULKAN
+// the engine's own Vulkan device: its instance, the first GPU (KOI_ADAPTER
+// cpu: the CPU's, lavapipe), what Koi needs enabled on it (as an engine adds
+// it), and the engine's Koi context on it for its textures
+static struct
+{
+    VkInstance instance;
+    VkPhysicalDevice physical;
+    VkDevice device;
+    koiv_device_config config;
+} vk;
+
+static koi_result vulkan_start(void)
+{
+    void * const lib = dlopen("libvulkan.so.1", RTLD_NOW);
+    if (lib == NULL) return KOI_ERROR_NO_DEVICE;
+    const PFN_vkGetInstanceProcAddr gipa = (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr");
+    if (gipa == NULL) return KOI_ERROR_NO_DEVICE;
+    const PFN_vkCreateInstance create_instance = (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
+    const VkApplicationInfo info = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3 };
+    const VkInstanceCreateInfo ii = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &info };
+    if (create_instance == NULL || create_instance(&ii, NULL, &vk.instance) != VK_SUCCESS) return KOI_ERROR_NO_DEVICE;
+    const PFN_vkEnumeratePhysicalDevices enumerate = (PFN_vkEnumeratePhysicalDevices)gipa(vk.instance, "vkEnumeratePhysicalDevices");
+    const PFN_vkGetPhysicalDeviceProperties properties = (PFN_vkGetPhysicalDeviceProperties)gipa(vk.instance, "vkGetPhysicalDeviceProperties");
+    const PFN_vkCreateDevice create_device = (PFN_vkCreateDevice)gipa(vk.instance, "vkCreateDevice");
+    VkPhysicalDevice physicals[16];
+    uint32_t n = 16u;
+    if (enumerate(vk.instance, &n, physicals) < 0 || n == 0u) return KOI_ERROR_NO_DEVICE;
+    const char * const adapter = getenv("KOI_ADAPTER");
+    const int cpu = adapter != NULL && strcmp(adapter, "cpu") == 0;
+    for (uint32_t i = 0; i < n && vk.physical == VK_NULL_HANDLE; i++)
+    {
+        VkPhysicalDeviceProperties p;
+        properties(physicals[i], &p);
+        if ((p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) == cpu) vk.physical = physicals[i];
+    }
+    if (vk.physical == VK_NULL_HANDLE) return KOI_ERROR_NO_DEVICE;
+    const koi_result r = koiv_device_config_get(vk.instance, vk.physical, &vk.config);
+    if (r != KOI_SUCCESS) return r;
+    const float priority = 1.0f;
+    const VkDeviceQueueCreateInfo queue = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = vk.config.queue_family, .queueCount = 1u, .pQueuePriorities = &priority,
+    };
+    const VkDeviceCreateInfo di = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &vk.config.features, .queueCreateInfoCount = 1u, .pQueueCreateInfos = &queue,
+        .enabledExtensionCount = vk.config.extension_count, .ppEnabledExtensionNames = vk.config.extensions,
+    };
+    if (create_device(vk.physical, &di, NULL, &vk.device) != VK_SUCCESS) return KOI_ERROR_NO_DEVICE;
+    const koiv_context_options o = {
+        .enabled_extension_count = vk.config.extension_count, .enabled_extensions = vk.config.extensions, .enabled_features = &vk.config.features,
+    };
+    return koiv_context_create2(vk.instance, vk.physical, vk.device, vk.config.queue_family, &o, &engine);
+}
+#endif
+
 static koi_result engine_start(void)
 {
-#ifdef ENGINE_TESTS_D3D11
+#if defined(ENGINE_TESTS_D3D11)
     return koid11_init(&engine);
+#elif defined(ENGINE_TESTS_VULKAN)
+    return vulkan_start();
 #else
     return koim_init(&engine);
 #endif
@@ -69,8 +137,11 @@ static koi_result engine_start(void)
 
 static void engine_give_device(void)
 {
-#ifdef ENGINE_TESTS_D3D11
+#if defined(ENGINE_TESTS_D3D11)
     kue_set_d3d11_device(koid11_context_get_device(engine), koid11_context_get_context(engine));
+#elif defined(ENGINE_TESTS_VULKAN)
+    kue_set_vulkan_device(vk.instance, vk.physical, vk.device, vk.config.queue_family, vk.config.extensions, vk.config.extension_count,
+        &vk.config.features);
 #else
     kue_set_metal_device(koim_context_get_device(engine), koim_context_get_queue(engine));
 #endif
@@ -78,7 +149,13 @@ static void engine_give_device(void)
 
 static koi_result native_create(native_texture * const t, const int kind, const unsigned w, const unsigned h)
 {
-#ifdef ENGINE_TESTS_D3D11
+#if defined(ENGINE_TESTS_VULKAN)
+    // (VK_FORMAT_B8G8R8A8_SRGB, R8G8B8A8_UNORM, BC1_RGBA_UNORM_BLOCK)
+    const VkFormat format = kind == native_target ? VK_FORMAT_B8G8R8A8_SRGB : kind == native_rgba8 ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+    const koi_result r = koiv_texture_create(koiv_texture_desc(.format = format, .width = w, .height = h), &t->v);
+    t->image = (kue_vulkan_image){ .image = (void *)t->v.image, .view = (void *)t->v.view, .format = (unsigned)t->v.format, .width = w, .height = h };
+    return r;
+#elif defined(ENGINE_TESTS_D3D11)
     // (DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, R8G8B8A8_UNORM, BC1_UNORM)
     const unsigned format = kind == native_target ? 91u : kind == native_rgba8 ? 28u : 71u;
     return koid11_texture_create(koid11_texture_desc(.format = format, .width = w, .height = h), &t->x);
@@ -89,10 +166,13 @@ static koi_result native_create(native_texture * const t, const int kind, const 
 #endif
 }
 
-// its native handle: an id<MTLTexture> or an ID3D11Texture2D
+// its native handle: an id<MTLTexture>, an ID3D11Texture2D or a
+// kue_vulkan_image *
 static void * native_handle(native_texture * const t)
 {
-#ifdef ENGINE_TESTS_D3D11
+#if defined(ENGINE_TESTS_VULKAN)
+    return &t->image;
+#elif defined(ENGINE_TESTS_D3D11)
     return t->x.resource;
 #else
     return t->m.texture;
@@ -101,7 +181,10 @@ static void * native_handle(native_texture * const t)
 
 static koi_result native_wrap(native_texture * const t, const int kind, koi_texture ** const out)
 {
-#ifdef ENGINE_TESTS_D3D11
+#if defined(ENGINE_TESTS_VULKAN)
+    (void)kind;
+    return koi_texture_from_koiv(&t->v, out);
+#elif defined(ENGINE_TESTS_D3D11)
     return koi_texture_from_koid11(t->x.resource, kind == native_target ? KOI_FORMAT_BGRA8_UNORM_SRGB :
         kind == native_rgba8 ? KOI_FORMAT_RGBA8_UNORM : KOI_FORMAT_BC1_RGBA_UNORM, out);
 #else
@@ -112,7 +195,9 @@ static koi_result native_wrap(native_texture * const t, const int kind, koi_text
 
 static void native_destroy(native_texture * const t)
 {
-#ifdef ENGINE_TESTS_D3D11
+#if defined(ENGINE_TESTS_VULKAN)
+    koiv_texture_destroy(&t->v);
+#elif defined(ENGINE_TESTS_D3D11)
     koid11_texture_destroy(&t->x);
 #else
     koim_texture_destroy(&t->m);
@@ -121,7 +206,9 @@ static void native_destroy(native_texture * const t)
 
 static int draw_into(kue_app * const app, native_texture * const t)
 {
-#ifdef ENGINE_TESTS_D3D11
+#if defined(ENGINE_TESTS_VULKAN)
+    return kue_draw_vulkan(app, &t->image);
+#elif defined(ENGINE_TESTS_D3D11)
     return kue_draw_d3d11(app, native_handle(t), 1);
 #else
     return kue_draw_metal(app, native_handle(t));
