@@ -39275,6 +39275,57 @@ __device__ static koi_f32_4 kvg__image_at(
     return kvg__atlas_fetch(atlas, (int)s.ex, (int)s.ey, s.layer);
 }
 
+// kvg__image_at's, an image in a 2D texture of its own (the hybrid
+// backend's engines' textures: GL has no views, and WebGL 2 can't copy a
+// compressed texture into an array)
+__device__ static koi_f32_4 kvg__image2d_fetch(koi_texture2d image, const int x, const int y)
+{
+    return koi_texture2d_load(image, koi_i32_2_make(x, y), 0);
+}
+
+__device__ static koi_f32_4 kvg__image2d_texel(koi_texture2d image, const float x, const float y, const koi_f32_2 lo, const koi_f32_2 hi)
+{
+    return kvg__image2d_fetch(image, (int)fminf(fmaxf(x, lo.x), hi.x), (int)fminf(fmaxf(y, lo.y), hi.y));
+}
+
+__device__ static koi_f32_4 kvg__image_at_2d(
+    koi_texture2d image,
+    const unsigned paint,
+    const koi_f32_4 params,
+    const koi_f32_2 local
+)
+{
+    const kvg__image_sample s = kvg__image_sample_of(paint, params, local);
+    if (s.quality == kvg_quality_high)
+    {
+        const koi_f32_4 cx = kvg__cubic_weights((s.ex + 0.5f) - floorf(s.ex + 0.5f));
+        const koi_f32_4 cy = kvg__cubic_weights((s.ey + 0.5f) - floorf(s.ey + 0.5f));
+        koi_f32_4 c = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+        for (unsigned j = 0u; j < 4u; j++)
+        {
+            koi_f32_4 row = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+            for (unsigned i = 0u; i < 4u; i++)
+            {
+                const koi_f32_4 texel = kvg__image2d_texel(image, s.ex + (float)i - 1.5f, s.ey + (float)j - 1.5f, s.lo, s.hi);
+                row = kvg__f32_4_madd(row, texel, kvg__f32_4_at(cx, i));
+            }
+            c = kvg__f32_4_madd(c, row, kvg__f32_4_at(cy, j));
+        }
+        return kvg__image_bicubic_finish(c);
+    }
+    if (s.quality == kvg_quality_medium)
+    {
+        koi_f32_2 w;
+        const koi_f32_4 box = kvg__image_bilinear_box(s, &w);
+        return kvg__image_bilinear(
+            w,
+            kvg__image2d_fetch(image, (int)box.x, (int)box.y), kvg__image2d_fetch(image, (int)box.x, (int)box.w),
+            kvg__image2d_fetch(image, (int)box.z, (int)box.y), kvg__image2d_fetch(image, (int)box.z, (int)box.w)
+        );
+    }
+    return kvg__image2d_fetch(image, (int)s.ex, (int)s.ey);
+}
+
 static koi_f32_4 kvg__cpu_image_at(
     const kvg__cpu_textures * const t,
     const unsigned paint,
@@ -39431,6 +39482,38 @@ __device__ static koi_f32_4 kvg__paint_eval(
 )
 {
     return kvg__paint_eval_at(word & ~KVG__PAINT_PROJECTIVE, payload, g, pixel, paints, atlas, ramp);
+}
+
+// the hybrid backend's paint at g: kvg__paint_eval_at's, an image paint's
+// texels from image (image_2d: its span's texture, a 2D one) where they're
+// not in the atlas array
+__device__ static koi_f32_4 kvg__hybrid_paint_eval(
+    const unsigned word,
+    const unsigned payload,
+    koi_f32_2 g,
+    const koi_f32_2 pixel,
+    koi_utexture2d paints,
+    koi_texture2d_array atlas,
+    koi_texture2d image,
+    const unsigned image_2d,
+    koi_texture2d ramp
+)
+{
+    if (image_2d == 0u || (word & KVG__PAINT_KIND_MASK) != KVG__PAINT_IMAGE || (word & KVG__PAINT_SHADING) != 0u)
+    {
+        return kvg__paint_eval_at(word, payload, g, pixel, paints, atlas, ramp);
+    }
+    const koi_u32_4 t0 = kvg__paint_texel(paints, payload, 0u);
+    const koi_f32_4 color = kvg__paint_color(t0);
+    const koi_f32_4 params = kvg__u32_4_as_f32_4(kvg__paint_texel(paints, payload, 1u));
+    if ((word & KVG__PAINT_PROJECTIVE) != 0u)
+    {
+        g = kvg__paint_point(
+            word, kvg__u32_4_as_f32_4(kvg__paint_texel(paints, payload, 2u)), kvg__u32_4_as_f32_4(kvg__paint_texel(paints, payload, 3u)),
+            pixel.x, pixel.y
+        );
+    }
+    return kvg__image_tinted(word, kvg__image_at_2d(image, word, params, g), color);
 }
 
 static koi_f32_4 kvg__cpu_paint_eval(const kvg__cpu_textures * const tex, const unsigned word, const unsigned payload, const koi_f32_2 g)
@@ -41722,13 +41805,15 @@ __fragment__ koi_f32_4 kvg__hybrid_fs(
     koi_utexture2d paints,
     koi_texture2d ramp,
     koi_texture2d_array atlas,
+    koi_texture2d image,
     koi_texture2d masks,
     koi_utexture2d wind_curves,
     koi_utexture2d wind_rows,
     koi_texture2d source_a,
     koi_texture2d source_b,
     koi_texture2d levels,
-    const koi_f32_4 luma
+    const koi_f32_4 luma,
+    const unsigned image_2d
 )
 {
     const unsigned dx = (unsigned)in.local.x;
@@ -41752,7 +41837,7 @@ __fragment__ koi_f32_4 kvg__hybrid_fs(
     if (in.clip_record != 0u) a *= kvg__analytic_coverage(coverage, in.clip_record - 1u, in.scene_at, masks, wind_curves, wind_rows);
     if (op == KVG__HYBRID_FILL)
     {
-        const koi_f32_4 color = kvg__paint_eval_at(in.paint, in.payload, in.sample_xy, in.scene_at, paints, atlas, ramp);
+        const koi_f32_4 color = kvg__hybrid_paint_eval(in.paint, in.payload, in.sample_xy, in.scene_at, paints, atlas, image, image_2d, ramp);
         return koi_f32_4_make(color.x * a, color.y * a, color.z * a, color.w * a);
     }
 
@@ -48965,6 +49050,13 @@ static kvg_result kvg__hybrid_flush(kvg_api * const api, const kvg__cpu_frame * 
         const kvg_u32 key = group & 0x7ffu;
         const kvg_u32 span = key >> 1u;
         koi_texture * const images = span == 0u ? atlas : f->span_device[span - 1u];
+        // (an engine's 2D texture sampled as itself, not as an array: GL
+        // has no views, and WebGL 2 can't copy a compressed one into one;
+        // a layered one (koivg's filters') as the array it is, its
+        // dimension 2D all the same)
+        koi_texture_desc d = { 0 };
+        if (images != atlas) d = koi_texture_get_desc(images);
+        const kvg_bool image_2d = images != atlas && d.dimension == KOI_TEXTURE_2D && d.depth_or_layers <= 1u;
         koi_color_target color = { textures[t], .blend = (key & KVG__HYBRID_KEY_BLEND) != 0u ? &koi_blend_premultiplied : KVG_NULL };
         const koi_result drawn = koi_draw(
             kvg__hybrid_vs,
@@ -48977,9 +49069,9 @@ static kvg_result kvg__hybrid_flush(kvg_api * const api, const kvg__cpu_frame * 
             ),
             (h->instances + first + i, device->paints, t == KVG__HYBRID_TARGET ? device->width : KVG__HYBRID_TEXTURE_WIDTH, heights[t]),
             (
-                device->alphas, device->coverage, device->paints, device->ramp, images, masks,
-                device->wind_curves, device->wind_rows,
-                textures[(t + 1u) % 3u], textures[(t + 2u) % 3u], h->levels, api->luma
+                device->alphas, device->coverage, device->paints, device->ramp, image_2d ? atlas : images,
+                image_2d ? images : device->ramp, masks, device->wind_curves, device->wind_rows,
+                textures[(t + 1u) % 3u], textures[(t + 2u) % 3u], h->levels, api->luma, image_2d ? 1u : 0u
             )
         );
         if (drawn != KOI_SUCCESS) return kvg_error;
@@ -49131,8 +49223,8 @@ static kvg_result kvg__hybrid_capture(kvg_api * const api, kvg__hybrid_sched * c
                 (h->instances + first, device->paints, device->width, device->height),
                 (
                     device->alphas, device->coverage, device->paints, device->ramp, device->atlas != KVG_NULL ? device->atlas : device->atlas_empty,
-                    device->masks != KVG_NULL ? device->masks : device->masks_empty, device->wind_curves, device->wind_rows,
-                    textures[from], textures[from == 0u ? 1u : 0u], h->levels, api->luma
+                    device->ramp, device->masks != KVG_NULL ? device->masks : device->masks_empty, device->wind_curves, device->wind_rows,
+                    textures[from], textures[from == 0u ? 1u : 0u], h->levels, api->luma, 0u
                 )
             );
             if (drawn != KOI_SUCCESS) return kvg_error;

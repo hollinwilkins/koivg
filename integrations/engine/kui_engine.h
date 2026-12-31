@@ -110,8 +110,9 @@ KUE_EXPORT int kue_vulkan_needs(void * instance, void * physical_device, const c
 // or the engine's GL context (OpenGL ES 3, WebGL 2: Unity's on the web; or
 // desktop OpenGL 3.3 core), current on the drawing thread whenever kue
 // draws; get_proc its GL loader (NULL: EGL's, or the web's). koi draws on it
-// in order with the engine's GL calls, its state left as koi leaves it
-// (Unity's GL devices take theirs again after a plugin event)
+// in order with the engine's GL calls, the context's state put back after
+// each draw (koigles30_state_save's; not the filters and wraps of the
+// textures it samples)
 KUE_EXPORT int kue_set_gl_device(void * get_proc);
 // a GL texture of the engine's: its name, its internal format (GL_RGBA8,
 // GL_SRGB8_ALPHA8: sRGB, encoded as it's stored) and size
@@ -1558,14 +1559,21 @@ static koi_texture * kue__wrap_gl(const kue_gl_texture * const texture)
 KUE_EXPORT int kue_draw_gl(kue_app * const app, const kue_gl_texture * const target)
 {
     if (app == NULL || target == NULL || !kue__begin()) return 0;
+    // (the engine's GL state put back after koivg's draws, for engines that
+    // keep a copy of it: Unity's web player doesn't take its own again
+    // after a plugin event; the textures koivg samples keep the filters and
+    // wraps koi's draws gave them)
+    koigles30_state saved;
+    const int restore = koigles30_state_save(&saved) == KOI_SUCCESS;
     koi_texture * const wrapped = kue__wrap_gl(target);
-    if (wrapped == NULL)
+    int ok = 0;
+    if (wrapped == NULL) kue__say(app, 2, "%s: the texture can't be drawn into (%s)", app->path, koi_get_error_string());
+    else
     {
-        kue__say(app, 2, "%s: the texture can't be drawn into (%s)", app->path, koi_get_error_string());
-        return 0;
+        ok = kue_draw(app, wrapped);
+        koi_texture_destroy(wrapped);
     }
-    const int ok = kue_draw(app, wrapped);
-    koi_texture_destroy(wrapped);
+    if (restore) koigles30_state_restore(&saved);
     return ok;
 }
 #else
