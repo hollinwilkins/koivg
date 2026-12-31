@@ -67,6 +67,9 @@ KEPT COMPONENTS
     natives (edit..., preview...) are untracked: what calls them runs
     every frame. KUIJS_RENDER_ALL=1 runs every component every frame.
     bounds(el): an element's box { x, y, width, height } at the last update
+    focus(el), blur(el), focused(el): the focus, as HTML's element.focus()
+        and blur(): given to el (a ref's) at kui's next update, taken off it,
+        whether it has it
     addRules(css), animating()
     useHost(name): the host's state bound as name (kuijs_bind): its fields
         as properties (the struct as the frame began), and set(changes),
@@ -1990,6 +1993,19 @@ static const char kuijs__runtime_js[] =
     "export function bounds(el) {\n"
     "  return track(() => N.bounds(el));\n"
     "}\n"
+    "\n"
+    "// the focus, as HTML's element.focus() and blur(): el (a ref's) given it at\n"
+    "// kui's next update (its keys, its :focus), or taken off it if it has it;\n"
+    "// focused: whether it has it (as the last update left it)\n"
+    "export function focus(el) {\n"
+    "  if (el !== null && el !== undefined) N.focus(el);\n"
+    "}\n"
+    "export function blur(el) {\n"
+    "  if (el === null || el === undefined || N.focused(el)) N.focus(0);\n"
+    "}\n"
+    "export function focused(el) {\n"
+    "  return el !== null && el !== undefined && track(() => N.focused(el));\n"
+    "}\n"
     "// style rules (kui's CSS-like text)\n"
     "export const addRules = N.addRules;\n"
     "// elements mid-transition\n"
@@ -2755,6 +2771,12 @@ static JSValue kuijs__n_focus(JSContext * ctx, JSValueConst self, int argc, JSVa
     (void)self;
     kui_focus(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0)));
     return JS_UNDEFINED;
+}
+
+static JSValue kuijs__n_focused(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    return JS_NewBool(ctx, kui_focused(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0))));
 }
 
 static JSValue kuijs__n_set_disabled(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
@@ -4630,6 +4652,7 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("changed", 1, kuijs__n_changed),
     JS_CFUNC_DEF("submitted", 1, kuijs__n_submitted),
     JS_CFUNC_DEF("focus", 1, kuijs__n_focus),
+    JS_CFUNC_DEF("focused", 1, kuijs__n_focused),
     JS_CFUNC_DEF("setDisabled", 2, kuijs__n_set_disabled),
     JS_CFUNC_DEF("setDraggable", 2, kuijs__n_set_draggable),
     JS_CFUNC_DEF("setSizeClasses", 2, kuijs__n_set_size_classes),

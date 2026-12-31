@@ -532,6 +532,37 @@ static void test_effect_state(void)
     TEST_ASSERT_EQUAL_STRING("2", text_of("inner"));
 }
 
+// focus(el), blur(el), focused(el): HTML's element.focus() and blur()
+static void test_focus(void)
+{
+    paint_state state = { 1.0f };
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, kuijs_bind(js, "paint", &state, paint_fields, 1));
+    load(
+        "import { useRef, useEffect, useHost, focus, blur, focused, mount } from 'kui';\n"
+        "function App() {\n"
+        "  const v = useHost('paint').value;\n"
+        "  const ref = useRef(null);\n"
+        "  useEffect(() => { if (v === 2) focus(ref.current); else if (v === 3) blur(ref.current); }, [v]);\n"
+        "  return <box><input id='field' ref={ref} /><text id='has'>{focused(ref.current) ? 'yes' : 'no'}</text></box>;\n"
+        "}\n"
+        "mount(<App />);\n");
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_FALSE(kui_focused(ui, kui_find(ui, "field")));
+    state.value = 2.0f;
+    frame(NULL);
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_TRUE(kui_focused(ui, kui_find(ui, "field")));
+    TEST_ASSERT_EQUAL_STRING("yes", text_of("has"));
+    state.value = 3.0f;
+    frame(NULL);
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_FALSE(kui_focused(ui, kui_find(ui, "field")));
+    TEST_ASSERT_EQUAL_STRING("no", text_of("has"));
+}
+
 static void test_keeps(void)
 {
     paint_state state = { 1.0f };
@@ -2006,6 +2037,7 @@ int main(void)
     RUN_TEST(test_hooks_and_lists);
     RUN_TEST(test_keeps);
     RUN_TEST(test_effect_state);
+    RUN_TEST(test_focus);
     RUN_TEST(test_errors);
     RUN_TEST(test_reload);
     RUN_TEST(test_input);

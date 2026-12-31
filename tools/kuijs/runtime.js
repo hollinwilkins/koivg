@@ -819,6 +819,19 @@ function pressedNow(spec) {
 export function bounds(el) {
   return track(() => N.bounds(el));
 }
+
+// the focus, as HTML's element.focus() and blur(): el (a ref's) given it at
+// kui's next update (its keys, its :focus), or taken off it if it has it;
+// focused: whether it has it (as the last update left it)
+export function focus(el) {
+  if (el !== null && el !== undefined) N.focus(el);
+}
+export function blur(el) {
+  if (el === null || el === undefined || N.focused(el)) N.focus(0);
+}
+export function focused(el) {
+  return el !== null && el !== undefined && track(() => N.focused(el));
+}
 // style rules (kui's CSS-like text)
 export const addRules = N.addRules;
 // elements mid-transition
