@@ -99,6 +99,12 @@ KUE_EXPORT int kue_set_d3d11_device(void * device, void * context);
 // it makes its device: Unity's vkCreateDevice intercepted)
 KUE_EXPORT int kue_set_vulkan_device(void * instance, void * physical_device, void * device, unsigned queue_family,
     const char * const * extensions, unsigned extensions_n, const void * features);
+// what koi needs on a Vulkan device (koiv_device_config_get's), for an
+// engine making it: the extensions to enable and the features (a pNext
+// chain from a VkPhysicalDeviceFeatures2), both kept by kue (till the next
+// call); 0: the device can't, or no Vulkan in this build
+KUE_EXPORT int kue_vulkan_needs(void * instance, void * physical_device, const char * const ** extensions, unsigned * extensions_n,
+    const void ** features);
 // a Vulkan image of the engine's: its VkImage, a 2D view of it (one mip and
 // layer, in the format it's drawn or sampled as), that view's VkFormat and
 // the image's size; in VK_IMAGE_LAYOUT_GENERAL while koivg uses it (Unity:
@@ -1454,6 +1460,16 @@ KUE_EXPORT int kue_draw_d3d11(kue_app * const app, void * const texture, const i
 #endif
 
 #ifdef KOI_VULKAN
+KUE_EXPORT int kue_vulkan_needs(void * const instance, void * const physical_device, const char * const ** const extensions,
+    unsigned * const extensions_n, const void ** const features)
+{
+    // (its chain points into it: kept, not moved)
+    static koiv_device_config config;
+    if (koiv_device_config_get((VkInstance)instance, (VkPhysicalDevice)physical_device, &config) != KOI_SUCCESS) return 0;
+    *extensions = config.extensions, *extensions_n = config.extension_count, *features = &config.features;
+    return 1;
+}
+
 // a Vulkan image of the engine's as koi's (its view's; NULL: it can't be)
 static koi_texture * kue__wrap_vulkan(const kue_vulkan_image * const image)
 {
@@ -1480,6 +1496,13 @@ KUE_EXPORT int kue_draw_vulkan(kue_app * const app, const kue_vulkan_image * con
     return ok;
 }
 #else
+KUE_EXPORT int kue_vulkan_needs(void * const instance, void * const physical_device, const char * const ** const extensions,
+    unsigned * const extensions_n, const void ** const features)
+{
+    (void)instance, (void)physical_device, (void)extensions, (void)extensions_n, (void)features;
+    return 0;
+}
+
 KUE_EXPORT int kue_draw_vulkan(kue_app * const app, const kue_vulkan_image * const target)
 {
     (void)target;
