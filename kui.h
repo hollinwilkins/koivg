@@ -1081,6 +1081,10 @@ typedef struct kui__element
     // codepoints of it selected (kui_draw's, from the ui's selection)
     char * rich_text;
     float flowed, carets_flowed;
+    // its text flowed at flowed since it was last shaped (a flow there again
+    // changes nothing), and its widths measured since (min and natural)
+    kvg_bool flow_valid, measured_valid;
+    float measured_min, measured_width;
     kvg_u32 sel_lo, sel_hi;
     float blink;
     kvg_u32 changed_update, submitted_update;
@@ -5962,6 +5966,12 @@ static kui_result kui__shape_text(kui * const ui, const kui__element * const e, 
 {
     scripz_api * const sz = kvg_get_text_builder();
     if (sz == NULL) return kui_ok;
+    // (its text shaped again: its flow and measures gone)
+    if (shaped == &e->shaped)
+    {
+        ((kui__element *)e)->flow_valid = kvg_false;
+        ((kui__element *)e)->measured_valid = kvg_false;
+    }
     for (;;)
     {
         if (*shaped == NULL)
@@ -5990,12 +6000,16 @@ static void kui__flow(kui * const ui, kui__element * const e, const kvg_bool pla
 {
     scripz_text ** const shaped = placeholder ? &e->placeholder_shaped : &e->shaped;
     scripz_size * const capacity = placeholder ? &e->placeholder_capacity : &e->text_capacity;
+    // (flowed there already: as it is; layout measures every update)
+    if (!placeholder && e->flow_valid && e->flowed == width && *shaped != NULL) return;
     e->shape_gen++;
     if (!placeholder) e->flowed = width;
     for (int tries = 0; *shaped != NULL && tries < 12; tries++)
     {
         // (any failure: out of room, as it's reported or not)
-        if (scripz_text_flow(*shaped, width) == scripz_ok || *capacity >= (1u << 26)) return;
+        const scripz_result flowed = scripz_text_flow(*shaped, width);
+        if (flowed == scripz_ok && !placeholder) e->flow_valid = kvg_true;
+        if (flowed == scripz_ok || *capacity >= (1u << 26)) return;
         scripz_text_deinit_alloc(*shaped, &ui->allocator);
         *shaped = NULL;
         *capacity *= 2u;
@@ -6064,11 +6078,20 @@ static void kui__text_width(const layz_node * const n, void * const userdata, fl
     kui__element * const e = (kui__element *)n;
     float h;
     *min = *width = 0.0f;
+    // (measured since it was shaped: as it was)
+    if (e->measured_valid && e->shaped != NULL)
+    {
+        *min = e->measured_min, *width = e->measured_width;
+        e->natural = *width;
+        return;
+    }
     kui__flow(ui, e, kvg_false, 1.0f);
     if (e->shaped != NULL) scripz_text_measure(e->shaped, min, &h);
     kui__flow(ui, e, kvg_false, 1.0e6f);
     if (e->shaped != NULL) scripz_text_measure(e->shaped, width, &h);
     e->natural = *width;
+    e->measured_min = *min, e->measured_width = *width;
+    e->measured_valid = e->shaped != NULL && e->flow_valid;
 }
 
 static float kui__text_height(const layz_node * const n, void * const userdata, const float width)
