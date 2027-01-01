@@ -786,8 +786,10 @@ static void test_js_hits(void)
         "  if (event !== null) console.log(`event ${event.type} ${event.x} ${event.y} hover ${style.hover}`);\n"
         "  if (hit !== null) console.log(`painted with hit ${hit.id}`);\n"
         "  kvg.setHitId(1); kvg.drawRect(0, 0, width / 2, height);\n"
+        "  kvg.setFillColor([0.2, 0.4, 0.6, 1]);\n"
         "  kvg.setHitId(2); kvg.drawRect(width / 2, 0, width / 2, height);\n"
-        "}, { onHit: (hit, props) => console.log(`tag hit ${hit.id} ${hit.event.type} ${props.name}`) });\n"
+        "}, { onHit: (hit, props) => console.log(`tag hit ${hit.id} ${hit.event.type} ${props.name} ${hit.color.map((v) => Math.round(v * 255))}`\n"
+        "  + ` ${hit.hits[0].color[2] === hit.color[2]}`) });\n"
         "function App() {\n"
         "  const [last, setLast] = useState(0);\n"
         "  useEffect(() => { if (last !== 0) console.log(`state ${last}`); }, [last]);\n"
@@ -808,9 +810,9 @@ static void test_js_hits(void)
         TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_draw(ui));
         TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
     }
-    // (its event: the enter over the move; its hit (the move's), handled once,
-    // painted with until the next)
-    TEST_ASSERT_EQUAL_STRING("event enter 75 10 hover true\ntag hit 2 move p\npainted with hit 2\nstate 2\npainted with hit 2\n", printed);
+    // (its event: the enter over the move; its hit (the move's: its paint's
+    // color), handled once, painted with until the next)
+    TEST_ASSERT_EQUAL_STRING("event enter 75 10 hover true\ntag hit 2 move p 51,102,153,255 true\npainted with hit 2\nstate 2\npainted with hit 2\n", printed);
     kvg_set_api(NULL);
     kvg_api_deinit_alloc(api, &mems_system_allocator);
 }

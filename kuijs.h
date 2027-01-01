@@ -1919,7 +1919,9 @@ static const char kuijs__runtime_js[] =
     "// It runs each frame after layout; it's drawn again only when its calls\n"
     "// change. Draws given hit ids (kvg.setHitId(1 to 65535); setHitOnly for\n"
     "// unseen ones) are hit tested at events' points as it's drawn: a hit\n"
-    "// ({ id: the top one's, null none; hits: [{ id, distance }]; event }) goes\n"
+    "// ({ id: the top one's, null none; color: its paint's there, [r, g, b, a]\n"
+    "// as drawn (alpha straight), null none; hits: [{ id, distance, color }];\n"
+    "// event }) goes\n"
     "// to onHit(hit, props) (options'), then its onHit prop, once, and is its\n"
     "// hit prop until the next (or the pointer leaving). Hits come an update\n"
     "// after the event (on koivg's GPU backends, another later). Options'\n"
@@ -2279,7 +2281,7 @@ typedef struct kuijs__canvas
     kvg_u32 hit_base;
     kuijs__event * events, * probing;
     size_t events_n, events_cap, probing_n, probing_cap;
-    struct kuijs__hit { kuijs__event event; kvg_u32 id; kvg_u32 ids[KVG_MAX_HITS]; float distances[KVG_MAX_HITS]; kvg_u32 n; } * hits;
+    struct kuijs__hit { kuijs__event event; kvg_u32 id; kvg_u32 ids[KVG_MAX_HITS]; float distances[KVG_MAX_HITS]; kvg_color colors[KVG_MAX_HITS]; kvg_u32 n; } * hits;
     size_t hits_n, hits_cap;
     kvg_bool hovered;
     layz_point pointer, hover_at;
@@ -2706,8 +2708,10 @@ static JSValue kuijs__n_paint_events(JSContext * ctx, JSValueConst self, int arg
     return a;
 }
 
+static JSValue kuijs__color_array(JSContext * ctx, kvg_color c);
+
 // a canvas's hits found (taken): { event, id (its top hit's, null none),
-// hits: [{ id, distance }] }
+// color (its paint's there), hits: [{ id, distance, color }] }
 static JSValue kuijs__n_paint_hits(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
 {
     (void)self;
@@ -2720,12 +2724,14 @@ static JSValue kuijs__n_paint_hits(JSContext * ctx, JSValueConst self, int argc,
         JSValue o = JS_NewObject(ctx);
         JS_SetPropertyStr(ctx, o, "event", kuijs__event_value(ctx, &h->event));
         JS_SetPropertyStr(ctx, o, "id", h->n > 0 ? JS_NewUint32(ctx, h->ids[0]) : JS_NULL);
+        JS_SetPropertyStr(ctx, o, "color", h->n > 0 ? kuijs__color_array(ctx, h->colors[0]) : JS_NULL);
         JSValue hits = JS_NewArray(ctx);
         for (kvg_u32 k = 0; k < h->n; k++)
         {
             JSValue one = JS_NewObject(ctx);
             JS_SetPropertyStr(ctx, one, "id", JS_NewUint32(ctx, h->ids[k]));
             JS_SetPropertyStr(ctx, one, "distance", JS_NewFloat64(ctx, h->distances[k]));
+            JS_SetPropertyStr(ctx, one, "color", kuijs__color_array(ctx, h->colors[k]));
             JS_SetPropertyUint32(ctx, hits, k, one);
         }
         JS_SetPropertyStr(ctx, o, "hits", hits);
@@ -5963,6 +5969,7 @@ static void kuijs__laid_out(kui * ui, void * userdata)
                 {
                     if (hits[k].id >> 16 != c->hit_base) continue;
                     h.ids[h.n] = hits[k].id & 0xffffu;
+                    h.colors[h.n] = hits[k].color;
                     h.distances[h.n++] = hits[k].distance;
                 }
                 // (a standing probe's: given, as a move's, only when what's

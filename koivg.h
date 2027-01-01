@@ -1443,6 +1443,14 @@ typedef struct kvg_hit
     float distance;
     // its draw's order in the frame (higher: on top)
     kvg_u32 order;
+    // its draw's paint at the pixel hit (under the point, or the nearest
+    // covered): as the draw gave it (a color's own; a gradient's or an
+    // image's there, in the colors it was given), alpha straight (times
+    // the scope's object opacity, which paints carry), before coverage and
+    // blending; a solid color as drawn (8 bits a channel, unless it's past
+    // [0, 1]). Zero for a backdrop's paint (a capture); on the CPU and
+    // hybrid backends, a paint shader's too.
+    kvg_color color;
 } kvg_hit;
 
 // the scope's hit id, for the draws in it
@@ -3515,10 +3523,12 @@ typedef struct kvg__filter_step
 // the GPU's hits: a count, then entries (probe id, hit id, draw, distance
 // bits), read back a frame late
 #define KVG__HIT_ENTRIES 1024u
+// an entry's words: probe id, hit id, draw, distance, then its paint's color (4 floats)
+#define KVG__HIT_WORDS 8u
 typedef struct kvg__hit_staging
 {
     kvg_u32 count[4];
-    kvg_u32 entries[KVG__HIT_ENTRIES * 4u];
+    kvg_u32 entries[KVG__HIT_ENTRIES * KVG__HIT_WORDS];
 } kvg__hit_staging;
 
 // a probe's hits (merged by id, winner first)
@@ -19582,14 +19592,14 @@ static kvg__hit_frame * kvg__hit_frame_queue(kvg_api * const api, const kvg_u64 
 
 // a draw's distance to a probe into its result: by id, the nearest (then
 // the topmost); kept winner first (under the point by order, then nearest)
-static void kvg__hit_result_add(kvg__hit_result * const r, const kvg_u32 id, const float distance, const kvg_u32 order)
+static void kvg__hit_result_add(kvg__hit_result * const r, const kvg_u32 id, const float distance, const kvg_u32 order, const kvg_color color)
 {
     kvg_u32 at = r->hits_n;
     for (kvg_u32 i = 0; i < r->hits_n; i++)
     {
         if (r->hits[i].id == id) { at = i; break; }
     }
-    kvg_hit h = { id, distance, order };
+    kvg_hit h = { id, distance, order, color };
     if (at < r->hits_n)
     {
         const kvg_hit o = r->hits[at];
@@ -45468,7 +45478,8 @@ __device__ static float kvg__hit_coverage(
 
 // A probe against a tagged draw (a thread each): the nearest pixel within
 // its slop the draw covers (at the threshold, inside its clips), appended
-// to the hits (count, then probe id, hit id, draw, distance bits).
+// to the hits (count, then probe id, hit id, draw, distance bits, and the
+// draw's paint there: straight alpha, a capture's none).
 __compute__ koi_workgroup_size(KVG__HIT_WG, 1, 1)
 void kvg__hits(
     _Atomic unsigned * const bump,
@@ -45478,6 +45489,9 @@ void kvg__hits(
     koi_texture2d masks,
     koi_utexture2d wind_curves,
     koi_utexture2d wind_rows,
+    koi_utexture2d paints,
+    koi_texture2d ramp,
+    koi_texture2d_array atlas,
     const unsigned * const hit_draws,
     const unsigned * const hit_chain,
     const koi_f32_4 * const probes,
@@ -45503,6 +45517,7 @@ void kvg__hits(
     const int x1 = (int)fminf(floorf(probe.x + slop) + 1.0f, (float)width);
     const int y1 = (int)fminf(floorf(probe.y + slop) + 1.0f, (float)height);
     float best = 1e30f;
+    int bx = 0, by = 0;
     for (int y = y0; y < y1; y++)
     {
         for (int x = x0; x < x1; x++)
@@ -45516,17 +45531,35 @@ void kvg__hits(
             {
                 k *= kvg__hit_coverage(strips, strips_n, hit_chain[hit_draws[h + 2u] + c], (unsigned)x, (unsigned)y, height, alphas, coverage, masks, wind_curves, wind_rows);
             }
-            if (k > 0.0f && k >= threshold) best = distance;
+            if (k > 0.0f && k >= threshold) best = distance, bx = x, by = y;
         }
     }
     if (best > slop) return;
+    // (its paint at the pixel's center, as the fine stage reads it)
+    koi_f32_4 color = koi_f32_4_make(0.0f, 0.0f, 0.0f, 0.0f);
+    const koi_u32_4 t0 = kvg__paint_texel(paints, draw, 0u);
+    if ((t0.x & KVG__PAINT_KIND_MASK) != KVG__PAINT_CAPTURE)
+    {
+        const float sx = (float)bx + 0.5f, sy = (float)by + 0.5f;
+        const kvg_bool rgba8 = (t0.x & (KVG__PAINT_KIND_MASK | KVG__PAINT_HDR)) == KVG__PAINT_SOLID;
+        koi_f32_2 g = koi_f32_2_make(0.0f, 0.0f);
+        if ((t0.x & KVG__PAINT_KIND_MASK) != KVG__PAINT_SOLID)
+        {
+            g = kvg__paint_point(t0.x, kvg__u32_4_as_f32_4(kvg__paint_texel(paints, draw, 2u)), kvg__u32_4_as_f32_4(kvg__paint_texel(paints, draw, 3u)), sx, sy);
+        }
+        color = kvg__unpremultiply(kvg__paint_eval(t0.x, rgba8 ? t0.y : draw, g, koi_f32_2_make(sx, sy), paints, atlas, ramp));
+    }
     const unsigned slot = atomic_fetch_add_explicit(&out[0], 1u, memory_order_relaxed);
     if (slot >= KVG__HIT_ENTRIES) return;
-    _Atomic unsigned * const entry = out + 4u + slot * 4u;
+    _Atomic unsigned * const entry = out + 4u + slot * KVG__HIT_WORDS;
     atomic_store_explicit(&entry[0], koi_f32_as_u32(probe.w), memory_order_relaxed);
     atomic_store_explicit(&entry[1], hit_draws[h + 1u], memory_order_relaxed);
     atomic_store_explicit(&entry[2], draw, memory_order_relaxed);
     atomic_store_explicit(&entry[3], koi_f32_as_u32(best), memory_order_relaxed);
+    atomic_store_explicit(&entry[4], koi_f32_as_u32(color.x), memory_order_relaxed);
+    atomic_store_explicit(&entry[5], koi_f32_as_u32(color.y), memory_order_relaxed);
+    atomic_store_explicit(&entry[6], koi_f32_as_u32(color.z), memory_order_relaxed);
+    atomic_store_explicit(&entry[7], koi_f32_as_u32(color.w), memory_order_relaxed);
 }
 
 /************** GPU: FRAME BUFFERS ****************/
@@ -49734,15 +49767,9 @@ static const kvg_cpu_texture * kvg__cpu_span_texture(const kvg__cpu_frame * cons
     return lo == 0u ? KVG_NULL : f->span_textures[lo - 1u];
 }
 
-// a draw's strips over a wide tile's columns
-static void kvg__cpu_fine_strips(
-    const kvg__cpu_frame * const f, kvg__cpu_wide_pixels * const px, const kvg__cpu_command command,
-    const kvg_u32 x0, const kvg_u32 y0, const kvg_u32 w, const kvg_u32 h, const kvg__f4 * const mask
-)
+// a draw's textures: an image's the atlas, or its span's external one
+static kvg__cpu_textures kvg__cpu_draw_textures(const kvg__cpu_frame * const f, const kvg_u32 draw, const koi_u32_4 t0)
 {
-    const kvg_u32 draw = command.draw;
-    const koi_u32_4 t0 = f->paints[(kvg_size)draw * KVG__PAINT_TEXELS];
-    // an image's texture: the atlas, or the span's external one
     kvg__cpu_textures textures = f->textures;
     if ((t0.x & KVG__PAINT_KIND_MASK) == KVG__PAINT_IMAGE)
     {
@@ -49757,6 +49784,39 @@ static void kvg__cpu_fine_strips(
             textures.atlas_layer_stride = external->layer_stride;
         }
     }
+    return textures;
+}
+
+// a draw's paint at target point (px, py), as a hit reads it: straight
+// alpha (a capture's none)
+static kvg_color kvg__cpu_hit_color(const kvg__cpu_frame * const f, const kvg_u32 draw, const float px, const float py)
+{
+    const kvg_color none = {{ 0.0f, 0.0f, 0.0f, 0.0f }};
+    const koi_u32_4 t0 = f->paints[(kvg_size)draw * KVG__PAINT_TEXELS];
+    if ((t0.x & KVG__PAINT_KIND_MASK) == KVG__PAINT_CAPTURE) return none;
+    const kvg__cpu_textures tex = kvg__cpu_draw_textures(f, draw, t0);
+    const kvg_bool rgba8 = (t0.x & (KVG__PAINT_KIND_MASK | KVG__PAINT_HDR)) == KVG__PAINT_SOLID;
+    koi_f32_2 g = koi_f32_2_make(0.0f, 0.0f);
+    if ((t0.x & KVG__PAINT_KIND_MASK) != KVG__PAINT_SOLID)
+    {
+        const koi_f32_4 g0 = kvg__u32_4_as_f32_4(f->paints[(kvg_size)draw * KVG__PAINT_TEXELS + 2u]);
+        const koi_f32_4 g1 = kvg__u32_4_as_f32_4(f->paints[(kvg_size)draw * KVG__PAINT_TEXELS + 3u]);
+        g = kvg__paint_point(t0.x, g0, g1, px, py);
+    }
+    const koi_f32_4 c = kvg__unpremultiply(kvg__cpu_paint_eval(&tex, t0.x, rgba8 ? t0.y : draw, g));
+    const kvg_color out = {{ c.x, c.y, c.z, c.w }};
+    return out;
+}
+
+// a draw's strips over a wide tile's columns
+static void kvg__cpu_fine_strips(
+    const kvg__cpu_frame * const f, kvg__cpu_wide_pixels * const px, const kvg__cpu_command command,
+    const kvg_u32 x0, const kvg_u32 y0, const kvg_u32 w, const kvg_u32 h, const kvg__f4 * const mask
+)
+{
+    const kvg_u32 draw = command.draw;
+    const koi_u32_4 t0 = f->paints[(kvg_size)draw * KVG__PAINT_TEXELS];
+    const kvg__cpu_textures textures = kvg__cpu_draw_textures(f, draw, t0);
     const kvg__cpu_textures * const tex = &textures;
     const kvg_bool rgba8 = (t0.x & (KVG__PAINT_KIND_MASK | KVG__PAINT_HDR)) == KVG__PAINT_SOLID;
     const kvg_bool solid = (t0.x & KVG__PAINT_KIND_MASK) == KVG__PAINT_SOLID;
@@ -50698,6 +50758,7 @@ static void kvg__cpu_hits(kvg_api * const api)
             kvg_i32 x0, y0, x1, y1;
             kvg__hit_probe_pixels(probe, f->surface.width, f->surface.height, &x0, &y0, &x1, &y1);
             float best = INFINITY;
+            kvg_i32 bx = 0, by = 0;
             for (kvg_i32 y = y0; y < y1; y++)
             {
                 for (kvg_i32 x = x0; x < x1; x++)
@@ -50709,10 +50770,14 @@ static void kvg__cpu_hits(kvg_api * const api)
                     {
                         k *= kvg__cpu_hit_coverage(f, *kvg__draw_paints_get(&e->hit_chain, h.chain_first + c), (kvg_u32)x, (kvg_u32)y);
                     }
-                    if (k > 0.0f && k >= threshold) best = distance;
+                    if (k > 0.0f && k >= threshold) best = distance, bx = x, by = y;
                 }
             }
-            if (best <= probe->slop) kvg__hit_result_add(&q->results[p], h.id, best, h.draw);
+            // (its color at the pixel's center)
+            if (best <= probe->slop)
+            {
+                kvg__hit_result_add(&q->results[p], h.id, best, h.draw, kvg__cpu_hit_color(f, h.draw, (float)bx + 0.5f, (float)by + 0.5f));
+            }
         }
     }
 }
@@ -50735,11 +50800,12 @@ static void kvg__device_hits_collect(kvg_api * const api, const kvg_bool wait_ol
         const kvg_u32 n = KVG_MIN(slot->staging.count[0], slot->entries_n);
         for (kvg_u32 i = 0; i < n; i++)
         {
-            const kvg_u32 * const e = &slot->staging.entries[i * 4u];
+            const kvg_u32 * const e = &slot->staging.entries[i * KVG__HIT_WORDS];
             for (kvg_u32 p = 0; p < f->results_n; p++)
             {
                 if (f->results[p].probe != e[0]) continue;
-                kvg__hit_result_add(&f->results[p], e[1], koi_u32_as_f32(e[3]), e[2]);
+                const kvg_color color = {{ koi_u32_as_f32(e[4]), koi_u32_as_f32(e[5]), koi_u32_as_f32(e[6]), koi_u32_as_f32(e[7]) }};
+                kvg__hit_result_add(&f->results[p], e[1], koi_u32_as_f32(e[3]), e[2], color);
                 break;
             }
         }
@@ -50785,7 +50851,7 @@ static kvg_result kvg__device_hits(kvg_api * const api)
     const kvg_size out_bytes = sizeof(kvg__hit_staging);
     // (each probe hits each tagged draw once at most: only those read back)
     slot->entries_n = (kvg_u32)KVG_MIN((kvg_u64)draws_n * probes_n, (kvg_u64)KVG__HIT_ENTRIES);
-    const kvg_size read_bytes = sizeof(slot->staging.count) + (kvg_size)slot->entries_n * 4u * sizeof(kvg_u32);
+    const kvg_size read_bytes = sizeof(slot->staging.count) + (kvg_size)slot->entries_n * KVG__HIT_WORDS * sizeof(kvg_u32);
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_draws, KVG_MAX(draws_n, 1u) * 4u * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_chain, KVG_MAX(e->hit_chain.len, 1u) * sizeof(kvg_u32), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->hit_probes, probes_n * sizeof(koi_f32_4), KVG_NULL));
@@ -50801,6 +50867,7 @@ static kvg_result kvg__device_hits(kvg_api * const api)
             kvg__hits, koi_dim3_make((threads + KVG__HIT_WG - 1u) / KVG__HIT_WG, 1, 1),
             (koi_dptr(void))b->bump, b->strips, device->alphas, device->coverage,
             device->masks != KVG_NULL ? device->masks : device->masks_empty, device->wind_curves, device->wind_rows,
+            device->paints, device->ramp, device->atlas != KVG_NULL ? device->atlas : device->atlas_empty,
             (koi_dptr(const unsigned))b->hit_draws, (koi_dptr(const unsigned))b->hit_chain, (koi_dptr(const koi_f32_4))b->hit_probes,
             (koi_dptr(void))b->hit_out[at], draws_n, probes_n, device->width, device->height, api->hit_threshold
         ) != KOI_SUCCESS) return kvg_error;

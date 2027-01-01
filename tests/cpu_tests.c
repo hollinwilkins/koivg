@@ -1053,6 +1053,53 @@ void test_cpu_hit_threshold(void)
     ok(kvg_set_hit_threshold(0.5f));
 }
 
+// a hit's color: its draw's paint at the pixel hit, alpha straight (times
+// the object opacity), before coverage: a color's own (as drawn: 8 bits a
+// channel), a gradient's there
+void test_cpu_hit_colors(void)
+{
+    fast_clip_begin();
+    const kvg_hit_probe probes[] = {
+        { .id = 1, .point = { 20.5f, 20.5f } },
+        { .id = 2, .point = { 20.5f, 60.5f } },
+        // (pixel 64's center: 64.5 of 256 along the gradient)
+        { .id = 3, .point = { 64.5f, 100.5f } },
+    };
+    ok(kvg_set_hit_probes(probes, 3));
+    fill_color(1.0f, 0.5f, 0.25f, 1.0f);
+    hit_rect(1, 10, 10, 100, 20);
+    // (translucent, under an object opacity: alpha times it, as paints carry it)
+    ok(kvg_push_scope());
+    ok(kvg_set_object_opacity(0.5f));
+    fill_color(0.2f, 0.4f, 0.6f, 0.5f);
+    hit_rect(2, 10, 50, 100, 20);
+    ok(kvg_pop_scope());
+    kvg_color_stop gray[] = { { 0.0f, { .c = { 0, 0, 0, 1 } } }, { 1.0f, { .c = { 1, 1, 1, 1 } } } };
+    ok(kvg_set_fill_linear_gradient(&(kvg_linear_gradient){ .line = { { 0, 0 }, { 256, 0 } }, .stops = { .len = 2, .stops = gray } }));
+    hit_rect(3, 0, 90, 256, 20);
+    ok(kvg_end_frame());
+
+    kvg_hit hits[KVG_MAX_HITS];
+    kvg_u64 frame;
+    const float q = 1.0f / 255.0f;
+    TEST_ASSERT_EQUAL_UINT64(1, hits_of(1, hits, &frame));
+    TEST_ASSERT_FLOAT_WITHIN(q, 1.0f, hits[0].color.c[0]);
+    TEST_ASSERT_FLOAT_WITHIN(q, 0.5f, hits[0].color.c[1]);
+    TEST_ASSERT_FLOAT_WITHIN(q, 0.25f, hits[0].color.c[2]);
+    TEST_ASSERT_FLOAT_WITHIN(q, 1.0f, hits[0].color.c[3]);
+    // (the hit threshold's coverage met: alpha 0.5 covers the pixel wholly)
+    TEST_ASSERT_EQUAL_UINT64(1, hits_of(2, hits, &frame));
+    TEST_ASSERT_FLOAT_WITHIN(q, 0.2f, hits[0].color.c[0]);
+    TEST_ASSERT_FLOAT_WITHIN(q, 0.4f, hits[0].color.c[1]);
+    TEST_ASSERT_FLOAT_WITHIN(q, 0.6f, hits[0].color.c[2]);
+    TEST_ASSERT_FLOAT_WITHIN(q, 0.25f, hits[0].color.c[3]);
+    // (the ramp's texel there: 1024 of them)
+    TEST_ASSERT_EQUAL_UINT64(1, hits_of(3, hits, &frame));
+    TEST_ASSERT_FLOAT_WITHIN(2.0f / 1024.0f, 64.5f / 256.0f, hits[0].color.c[0]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, hits[0].color.c[0], hits[0].color.c[2]);
+    TEST_ASSERT_FLOAT_WITHIN(q, 1.0f, hits[0].color.c[3]);
+}
+
 // clips bound hits: a rect clip's, a path clip's
 void test_cpu_hits_in_clips(void)
 {
@@ -2129,6 +2176,7 @@ static const kvg_hit_probe hits_probes[] = {
     { .id = 4, .point = { 420.5f, 300.5f } },
     { .id = 5, .point = { 250.5f, 420.5f }, .slop = 12.0f },
     { .id = 6, .point = { 5.5f, 500.5f } },
+    { .id = 7, .point = { 100.5f, 480.5f } },
 };
 
 static void hits_scene(const kvg_u32 frame)
@@ -2165,6 +2213,10 @@ static void hits_scene(const kvg_u32 frame)
     ok(kvg_set_hit_only(kvg_true));
     circle(250, 430, 15);
     ok(kvg_pop_scope());
+    // (a gradient's color hit)
+    kvg_color_stop stops[] = { { 0.0f, { .c = { 1, 0, 0, 1 } } }, { 1.0f, { .c = { 0, 0, 1, 1 } } } };
+    ok(kvg_set_fill_linear_gradient(&(kvg_linear_gradient){ .line = { { 20, 0 }, { 220, 0 } }, .stops = { .len = 2, .stops = stops } }));
+    hit_rect(16, 20, 470, 200, 20);
 }
 
 // the GPU's hits (read back after the frame) are the CPU's
@@ -2212,10 +2264,17 @@ void test_gpu_hits_match_cpu(void)
         {
             TEST_ASSERT_EQUAL_UINT32_MESSAGE(ch[p][i].id, gh[p][i].id, message);
             TEST_ASSERT_FLOAT_WITHIN_MESSAGE(1e-4f, ch[p][i].distance, gh[p][i].distance, message);
+            // (their paints' colors: a ramp's half floats on the GPU)
+            for (int k = 0; k < 4; k++) TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2e-3f, ch[p][i].color.c[k], gh[p][i].color.c[k], message);
         }
         total += cn[p];
     }
-    TEST_ASSERT_TRUE_MESSAGE(total >= 6u, "the scene's hits");
+    TEST_ASSERT_TRUE_MESSAGE(total >= 7u, "the scene's hits");
+    // (the gradient's: 80.5 of 200 along it, red to blue)
+    const kvg_hit * const gradient = &ch[sizeof(hits_probes) / sizeof(hits_probes[0]) - 1u][0];
+    TEST_ASSERT_EQUAL_UINT32(16, gradient->id);
+    TEST_ASSERT_FLOAT_WITHIN(4e-3f, 1.0f - 80.5f / 200.0f, gradient->color.c[0]);
+    TEST_ASSERT_FLOAT_WITHIN(4e-3f, 80.5f / 200.0f, gradient->color.c[2]);
     kvg_set_api(KVG_NULL);
     free_api(&c);
     free_api(&g);
@@ -3677,6 +3736,7 @@ int main(void)
     RUN_TEST(test_cpu_hits_under_a_point);
     RUN_TEST(test_cpu_hit_slop);
     RUN_TEST(test_cpu_hit_threshold);
+    RUN_TEST(test_cpu_hit_colors);
     RUN_TEST(test_cpu_hits_in_clips);
     RUN_TEST(test_cpu_hit_only);
     RUN_TEST(test_cpu_hits_every_frame_in_order);
