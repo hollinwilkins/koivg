@@ -5758,10 +5758,12 @@ KVG_EXPORT kvg_result kvg_begin_frame()
     api->filter_depth = 0;
     if (kvg__cpu_front(api)) kvg__cpu_begin(api);
 
-    // ramps unused for 60 frames are evicted, checked every 60 frames
+    // ramps the last frame didn't use are evicted (a gradient dragged or
+    // animated is a new one each frame: held 60, they'd fill the cache);
+    // the other caches' entries unused for 60 frames, checked every 60
+    kvg__gradient_cache_maintain(&api->gradients, 1);
     if (api->epoch % 60 == 0)
     {
-        kvg__gradient_cache_maintain(&api->gradients, 60);
         kvg__mask_cache_maintain(api, 60);
         kvg__color_cache_maintain(api, 60);
         kvg__color_scenes_maintain(api, 60);
@@ -7247,14 +7249,16 @@ KVG_EXPORT kvg_result kvg_set_stroke_shading(const kvg_shading * const shading)
 #ifndef KVG_OPTIONS_DEFAULT_MAX_SCOPES
 #   define KVG_OPTIONS_DEFAULT_MAX_SCOPES 512
 #endif
+// gradients a frame holds: 256, of 32 stops each, their ramps 1024
+// texels (three stops or more, none closer than 1/1024) of 8 bytes (half16)
 #ifndef KVG_OPTIONS_DEFAULT_GRADIENTS_CAPACITY
-#   define KVG_OPTIONS_DEFAULT_GRADIENTS_CAPACITY 32
+#   define KVG_OPTIONS_DEFAULT_GRADIENTS_CAPACITY 256
 #endif
 #ifndef KVG_OPTIONS_DEFAULT_GRADIENT_COLOR_STOPS_CAPACITY
-#   define KVG_OPTIONS_DEFAULT_GRADIENT_COLOR_STOPS_CAPACITY (1024 * 4)
+#   define KVG_OPTIONS_DEFAULT_GRADIENT_COLOR_STOPS_CAPACITY (256 * 32)
 #endif
 #ifndef KVG_OPTIONS_DEFAULT_GRADIENT_COLORS_CAPACITY
-#   define KVG_OPTIONS_DEFAULT_GRADIENT_COLORS_CAPACITY (1024 * 1024)
+#   define KVG_OPTIONS_DEFAULT_GRADIENT_COLORS_CAPACITY (256 * 1024 * 8)
 #endif
 #ifndef KVG_OPTIONS_DEFAULT_TARGET_FORMAT
 #   define KVG_OPTIONS_DEFAULT_TARGET_FORMAT kvg_target_format_rgba16f
@@ -9592,6 +9596,13 @@ static kvg_bool kvg__gradient_cache_maintain(
                 KVG_NULL
             );
             removed_count++;
+        }
+        else if (removed_count == 0)
+        {
+            // (none gone before it: where it is already)
+            ramp_offset += 1;
+            stops_offset += ramp->stops->len;
+            colors_offset += ramp->byte_len;
         }
         else
         {

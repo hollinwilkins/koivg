@@ -646,8 +646,15 @@ int main(int argc, char ** argv)
     render(&a);
 #else
     // (the main thread waits for events; the render thread draws)
+    // (its stack 8 MB, as a main thread's: the UI's JS runs on it, deeper
+    // than a thread's default 512 KB holds)
     pthread_t thread;
-    if (pthread_create(&thread, NULL, render, &a) != 0) return 1;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8u << 20);
+    const int started = pthread_create(&thread, &attr, render, &a);
+    pthread_attr_destroy(&attr);
+    if (started != 0) return 1;
     while (!glfwWindowShouldClose(a.window))
     {
         glfwWaitEvents();

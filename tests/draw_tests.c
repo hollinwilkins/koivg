@@ -812,6 +812,64 @@ static kvg_stops two_stops(kvg_color_stop stops[2], const kvg_color a, const kvg
     return (kvg_stops){ .len = 2, .stops = stops };
 }
 
+// the default cache: 256 gradients of three stops (1024-texel ramps) in a frame
+static void test_gradient_default_capacity(void)
+{
+    release_api();
+    kvg_options options = options_for(default_format);
+    options.gradients_capacity = 0, options.gradient_color_stops_capacity = 0, options.gradient_colors_capacity = 0;
+    kvg_size required_size = 0;
+    TEST_ASSERT_EQUAL(kvg_alloc, kvg_api_init(&api, &options, 0, KVG_NULL, &required_size));
+    api_buffer = malloc(required_size);
+    TEST_ASSERT_NOT_NULL(api_buffer);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_api_init(&api, &options, required_size, api_buffer, &required_size));
+    kvg_set_api(api);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    for (int i = 0; i < 256; i++)
+    {
+        kvg_color_stop stops[3] = { { 0.0f, rgba((float)i / 255.0f, 0, 0, 1) }, { 0.5f, rgba(0, 1, 0, 1) }, { 1.0f, rgba(0, 0, 1, 1) } };
+        const kvg_linear_gradient g = { .stops = { .len = 3, .stops = stops }, .line = { .p0 = { 0.0f, 0.0f }, .p1 = { 10.0f, 0.0f } } };
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_linear_gradient(&g));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect((float)(i % 16) * 4.0f, (float)(i / 16) * 4.0f, 4.0f, 4.0f));
+    }
+    TEST_ASSERT_EQUAL_UINT32(256u, (unsigned)api->gradients.len);
+    TEST_ASSERT_EQUAL_UINT32(256u * 1024u * 8u, (unsigned)api->gradients.colors.len);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+}
+
+// a gradient dragged (new stops every frame) for many more frames than the
+// cache holds ramps (8): each frame's ramps kept, the last frame's unused
+// ones evicted as the next begins; one drawn every frame kept where it is;
+// a frame drawing none leaves none
+static void test_gradient_ramps_evicted(void)
+{
+    kvg_color_stop held[2], moving[2];
+    const kvg_stops still = two_stops(held, rgba(1, 0, 0, 1), rgba(0, 0, 1, 1));
+    kvg_u32 still_at = 0xffffffffu;
+    for (int frame = 0; frame < 200; frame++)
+    {
+        const kvg_linear_gradient a = { .stops = still, .line = { .p0 = { 0.0f, 0.0f }, .p1 = { 10.0f, 0.0f } } };
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_linear_gradient(&a));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(0.0f, 0.0f, 10.0f, 10.0f));
+        const kvg_linear_gradient b = { .stops = two_stops(moving, rgba((float)frame / 200.0f, 1, 0, 1), rgba(0, 0, 0, 1)),
+            .line = { .p0 = { 0.0f, 0.0f }, .p1 = { 10.0f, 0.0f } } };
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_linear_gradient(&b));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(10.0f, 0.0f, 10.0f, 10.0f));
+        TEST_ASSERT_LESS_OR_EQUAL(3u, (unsigned)api->gradients.len);
+        const kvg_u32 * const at = kvg__gradient_cache_map_get(&api->gradients.map, still);
+        TEST_ASSERT_NOT_NULL(at);
+        if (frame > 1) TEST_ASSERT_EQUAL_UINT32(still_at, *at);
+        still_at = *at;
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    }
+    TEST_ASSERT_EQUAL_UINT32(2u, (unsigned)api->gradients.len);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    TEST_ASSERT_EQUAL_UINT32(0u, (unsigned)api->gradients.len);
+}
+
 static void no_stroke(void)
 {
     const kvg_stroke none = { .width = 0.0f };
@@ -4861,6 +4919,8 @@ static void run_coarse_tests(void)
     RUN_TEST(test_layer_color_filters);
     RUN_TEST(test_draw_order_and_blending);
     RUN_TEST(test_scene);
+    RUN_TEST(test_gradient_ramps_evicted);
+    RUN_TEST(test_gradient_default_capacity);
     RUN_TEST(test_hdr_color);
     RUN_TEST(test_viewport);
     RUN_TEST(test_rgba8_target);
