@@ -4951,6 +4951,893 @@ static void run_coarse_tests(void)
     RUN_TEST(test_image_pieces);
 }
 
+/************** stroke profiles ****************/
+
+static void stroke_only(const kvg_stroke * const stroke, const kvg_color color)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_none));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(stroke));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(color));
+    record_color(color);
+}
+
+static void line_path(const float x0, const float y0, const float x1, const float y1)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(x0, y0));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(x1, y1));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+}
+
+// a gentle curve, a corner and a line (no offset folds at these widths)
+static void wave_path(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(30.0f, 60.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(80.0f, 10.0f, 140.0f, 110.0f, 200.0f, 60.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(260.0f, 150.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_quad_to(200.0f, 190.0f, 120.0f, 160.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+}
+
+static float * next_frame_pixels(void)
+{
+    float * const pixels = draw_and_check();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_frame());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    colors_n = 0;
+    return pixels;
+}
+
+static kvg_bool covered(const float * const pixels, const int x, const int y)
+{
+    return pixels[((size_t)y * target_w + x) * 4 + 3] > 0.5f;
+}
+
+// A profile that's the same all along strokes as its width does (its
+// sides flattened their own way: edges a hair apart); a taper from nothing;
+// one side alone (the front, right of the way it runs on a y-down target);
+// knots every period along a distance.
+void test_stroke_profiles(void)
+{
+    const kvg_color white = rgba(1.0f, 1.0f, 1.0f, 1.0f);
+    const kvg_stroke plain = { .width = 8.0f, .join = kvg_join_round, .start_cap = kvg_cap_round, .end_cap = kvg_cap_round, .miter_limit = 4.0f };
+    stroke_only(&plain, white);
+    wave_path();
+    float * const a = next_frame_pixels();
+
+    const kvg_stroke_knot even[] = { { 0.0f, 4.0f, 4.0f } };
+    const kvg_stroke_profile even_profile = { .along = kvg_stroke_along_fraction, .knots_len = 1, .knots = even };
+    kvg_stroke profiled = plain;
+    profiled.profile = &even_profile;
+    stroke_only(&profiled, white);
+    wave_path();
+    float * const b = next_frame_pixels();
+    // (against the ideal: how far each pixel's centre is from the cubic, a
+    // straight edge's box coverage there; the plain stroke's fit is checked
+    // on the centre line, so it's further off where the curve is tight)
+    float worst = 0.0f, worst_plain = 0.0f;
+    for (int y = 20; y < 110; y++)
+    {
+        for (int x = 40; x < 190; x++)
+        {
+            float best = 1e9f;
+            for (int k = 0; k <= 4000; k++)
+            {
+                const float t = (float)k / 4000.0f, m = 1.0f - t;
+                const float cx = m * m * m * 30.0f + 3.0f * m * m * t * 80.0f + 3.0f * m * t * t * 140.0f + t * t * t * 200.0f;
+                const float cy = m * m * m * 60.0f + 3.0f * m * m * t * 10.0f + 3.0f * m * t * t * 110.0f + t * t * t * 60.0f;
+                best = fminf(best, hypotf(cx - ((float)x + 0.5f), cy - ((float)y + 0.5f)));
+            }
+            if (best < 2.5f || best > 6.5f) continue;
+            const float ideal = fminf(fmaxf(4.5f - best, 0.0f), 1.0f);
+            const size_t i = ((size_t)y * target_w + x) * 4 + 3;
+            worst = fmaxf(worst, fabsf(b[i] - ideal));
+            worst_plain = fmaxf(worst_plain, fabsf(a[i] - ideal));
+        }
+    }
+    printf("%s: an even profile's edges off the ideal by %.3f at worst (the width's by %.3f)\n", backend_name, worst, worst_plain);
+    // (a quarter pixel's tolerance, and the box's estimate an eighth off on a diagonal)
+    TEST_ASSERT_TRUE_MESSAGE(worst < 0.3f, "an even profile's edges where they should be");
+    free(a);
+    free(b);
+
+    // a taper: nothing at the start, 20 wide at the end
+    const kvg_stroke_knot taper[] = { { 0.0f, 0.0f, 0.0f }, { 1.0f, 10.0f, 10.0f } };
+    const kvg_stroke_profile taper_profile = { .along = kvg_stroke_along_fraction, .knots_len = 2, .knots = taper };
+    kvg_stroke tapered = { .width = 1.0f, .profile = &taper_profile };
+    stroke_only(&tapered, white);
+    line_path(20.0f, 50.0f, 300.0f, 50.0f);
+    // the right side alone, 6 from the centre
+    const kvg_stroke_knot right[] = { { 0.0f, 0.0f, 6.0f } };
+    const kvg_stroke_profile right_profile = { .along = kvg_stroke_along_fraction, .knots_len = 1, .knots = right };
+    kvg_stroke one_side = { .width = 1.0f, .profile = &right_profile };
+    stroke_only(&one_side, white);
+    line_path(20.0f, 100.0f, 300.0f, 100.0f);
+    // 2 from the centre, 8 at 20 along, every 40
+    const kvg_stroke_knot bumps[] = { { 0.0f, 2.0f, 2.0f }, { 20.0f, 8.0f, 8.0f } };
+    const kvg_stroke_profile bumps_profile = { .along = kvg_stroke_along_distance, .period = 40.0f, .knots_len = 2, .knots = bumps };
+    kvg_stroke bumpy = { .width = 1.0f, .profile = &bumps_profile };
+    stroke_only(&bumpy, white);
+    line_path(20.0f, 150.0f, 300.0f, 150.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
+    float * const c = next_frame_pixels();
+    // (the taper: about 0.7 from the centre at 40, about 9.3 at 280)
+    TEST_ASSERT_FALSE(covered(c, 40, 52));
+    TEST_ASSERT_TRUE(covered(c, 280, 57));
+    TEST_ASSERT_FALSE(covered(c, 280, 61));
+    // (one side: below the line, nothing above)
+    TEST_ASSERT_TRUE(covered(c, 160, 104));
+    TEST_ASSERT_FALSE(covered(c, 160, 98));
+    // (bumps: 8 out at 20 along and every 40 after, 2 between)
+    TEST_ASSERT_TRUE(covered(c, 40, 156));
+    TEST_ASSERT_FALSE(covered(c, 60, 156));
+    TEST_ASSERT_TRUE(covered(c, 80, 156));
+    TEST_ASSERT_TRUE(covered(c, 60, 151));
+    free(c);
+}
+
+// A profiled stroke wider than its curve is tight: its sides cross (h k > 1)
+// and the evolutes fill what the normal sweeps, no holes inside.
+void test_stroke_profile_evolutes(void)
+{
+    const kvg_color white = rgba(1.0f, 1.0f, 1.0f, 1.0f);
+    const kvg_stroke_knot even[] = { { 0.0f, 14.0f, 14.0f } };
+    const kvg_stroke_profile profile = { .along = kvg_stroke_along_fraction, .knots_len = 1, .knots = even };
+    const kvg_stroke stroke = { .width = 1.0f, .profile = &profile, .join = kvg_join_round, .start_cap = kvg_cap_round, .end_cap = kvg_cap_round };
+    stroke_only(&stroke, white);
+    // a circle of 6 (its inner side 8 past the centre)
+    circle(80.0f, 100.0f, 6.0f);
+    // a tight hairpin
+    stroke_only(&stroke, white);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(180.0f, 80.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_cubic_to(260.0f, 80.0f, 260.0f, 90.0f, 180.0f, 90.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+    float * const pixels = next_frame_pixels();
+    kvg_u32 holes = 0;
+    for (int y = 80; y < 121; y++)
+    {
+        for (int x = 60; x < 101; x++)
+        {
+            if (hypotf((float)x + 0.5f - 80.0f, (float)y + 0.5f - 100.0f) < 19.0f) holes += !covered(pixels, x, y);
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, holes, "the circle's stroke solid");
+    // (between the hairpin's legs and around its turn)
+    TEST_ASSERT_TRUE(covered(pixels, 200, 85));
+    TEST_ASSERT_TRUE(covered(pixels, 235, 85));
+    TEST_ASSERT_TRUE(covered(pixels, 245, 85));
+    free(pixels);
+}
+
+static float * offset_frame_pixels(void)
+{
+    end_frame_cleared();
+    TEST_ASSERT_EQUAL_UINT32(0, read_bump().failed);
+    float * const pixels = read_target();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_frame());
+    colors_n = 0;
+    return pixels;
+}
+
+// Offset shaders: one that tapers as a profile's knots do strokes as they
+// do; a wave on one side (its parameters'); a nib's, thick where the path
+// runs across and thin where it runs down (its tangent's); held to its
+// widest; in a scene as drawn directly.
+void test_stroke_offset_shader(void)
+{
+    static const char * const taper_source =
+        "float kvg_stroke_offset(float x, float s, float length, koi_f32_2 tangent, int side, int at)\n"
+        "{\n"
+        "    return x * 10.0f;\n"
+        "}\n";
+    static const char * const wave_source =
+        "float kvg_stroke_offset(float x, float s, float length, koi_f32_2 tangent, int side, int at)\n"
+        "{\n"
+        "    float w = koi_hook_load(params, at);\n"
+        "    return side == 0 ? w * (1.5f + sinf(s * 6.2831853f / koi_hook_load(params, at + 1))) : 1.0f;\n"
+        "}\n";
+    static const char * const nib_source =
+        "float kvg_stroke_offset(float x, float s, float length, koi_f32_2 tangent, int side, int at)\n"
+        "{\n"
+        "    return 1.0f + 7.0f * fabsf(tangent.x);\n"
+        "}\n";
+    static const char * const wide_source =
+        "float kvg_stroke_offset(float x, float s, float length, koi_f32_2 tangent, int side, int at)\n"
+        "{\n"
+        "    return 100.0f;\n"
+        "}\n";
+    kvg_shader * taper = NULL;
+    kvg_shader * wave = NULL;
+    kvg_shader * nib = NULL;
+    kvg_shader * wide = NULL;
+    kvg_effect_error error;
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_offset_shader(taper_source, &taper, &error), error.message);
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_offset_shader(wave_source, &wave, &error), error.message);
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_offset_shader(nib_source, &nib, &error), error.message);
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_offset_shader(wide_source, &wide, &error), error.message);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    const kvg_color white = rgba(1.0f, 1.0f, 1.0f, 1.0f);
+
+    // the taper: as knots, then as the shader
+    const kvg_stroke_knot knots[] = { { 0.0f, 0.0f, 0.0f }, { 1.0f, 10.0f, 10.0f } };
+    const kvg_stroke_profile by_knots = { .along = kvg_stroke_along_fraction, .knots_len = 2, .knots = knots };
+    stroke_only(&(kvg_stroke){ .width = 1.0f, .profile = &by_knots }, white);
+    wave_path();
+    float * const a = offset_frame_pixels();
+    const kvg_stroke_profile by_shader = { .along = kvg_stroke_along_fraction, .shader = taper, .widest = 10.0f };
+    stroke_only(&(kvg_stroke){ .width = 1.0f, .profile = &by_shader }, white);
+    wave_path();
+    float * const b = offset_frame_pixels();
+    // (its pieces flattened a few pixels at a time: their lines placed
+    // otherwise, within the quarter pixel's tolerance)
+    same_pixels(a, b, 0.3f, "a shader's taper as its knots'");
+    free(a);
+    free(b);
+
+    // the wave (4 across, a period of 70) below a line, 1 above; the nib
+    // along a square; the wide one held to 5
+    static const float wave_params[2] = { 4.0f, 70.0f };
+    const kvg_stroke_profile waved = { .along = kvg_stroke_along_distance, .shader = wave, .params = wave_params, .params_n = 2, .widest = 10.0f };
+    stroke_only(&(kvg_stroke){ .width = 1.0f, .profile = &waved }, white);
+    line_path(20.0f, 40.0f, 300.0f, 40.0f);
+    const kvg_stroke_profile nibbed = { .along = kvg_stroke_along_distance, .shader = nib, .widest = 8.0f };
+    stroke_only(&(kvg_stroke){ .width = 1.0f, .profile = &nibbed, .join = kvg_join_miter, .miter_limit = 4.0f }, white);
+    rect_path(40.0f, 90.0f, 140.0f, 170.0f);
+    const kvg_stroke_profile widened = { .along = kvg_stroke_along_fraction, .shader = wide, .widest = 5.0f };
+    stroke_only(&(kvg_stroke){ .width = 1.0f, .profile = &widened }, white);
+    line_path(180.0f, 130.0f, 300.0f, 130.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
+    float * const c = offset_frame_pixels();
+    // (the wave: 4 x 2.5 = 10 below at 17.5 along, 4 x 0.5 = 2 at 52.5; 1 above)
+    TEST_ASSERT_TRUE(covered(c, 37, 48));
+    TEST_ASSERT_FALSE(covered(c, 72, 44));
+    TEST_ASSERT_TRUE(covered(c, 72, 41));
+    TEST_ASSERT_FALSE(covered(c, 160, 38));
+    // (the nib: 8 each side of the top, 1 of the right side)
+    TEST_ASSERT_TRUE(covered(c, 90, 96));
+    TEST_ASSERT_TRUE(covered(c, 90, 84));
+    TEST_ASSERT_FALSE(covered(c, 146, 130));
+    TEST_ASSERT_FALSE(covered(c, 134, 130));
+    // (the wide one: 5 each side, no further)
+    TEST_ASSERT_TRUE(covered(c, 240, 134));
+    TEST_ASSERT_FALSE(covered(c, 240, 136));
+    TEST_ASSERT_FALSE(covered(c, 240, 124));
+
+    // the same in a scene
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_scene());
+    stroke_only(&(kvg_stroke){ .width = 1.0f, .profile = &waved }, white);
+    line_path(20.0f, 40.0f, 300.0f, 40.0f);
+    stroke_only(&(kvg_stroke){ .width = 1.0f, .profile = &nibbed, .join = kvg_join_miter, .miter_limit = 4.0f }, white);
+    rect_path(40.0f, 90.0f, 140.0f, 170.0f);
+    stroke_only(&(kvg_stroke){ .width = 1.0f, .profile = &widened }, white);
+    line_path(180.0f, 130.0f, 300.0f, 130.0f);
+    kvg_scene * scene = KVG_NULL;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &scene));
+    // (a profile drawn first of the frame's own: the scene's after it)
+    const kvg_stroke_profile other = { .along = kvg_stroke_along_fraction, .shader = taper, .widest = 10.0f };
+    stroke_only(&(kvg_stroke){ .width = 1.0f, .profile = &other }, rgba(0.0f, 0.0f, 0.0f, 0.0f));
+    line_path(0.0f, 0.0f, 1.0f, 0.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_scene(scene));
+    float * const d = offset_frame_pixels();
+    same_pixels(c, d, 1.0f / 255.0f, "a scene's offset shaders");
+    kvg_scene_deinit_alloc(scene, &mems_system_allocator);
+    free(c);
+    free(d);
+    kvg_delete_shader(taper);
+    kvg_delete_shader(wave);
+    kvg_delete_shader(nib);
+    kvg_delete_shader(wide);
+}
+
+// Path shaders: a fill moved by its parameters; a fill and a stroke with
+// shaders of their own (drawn as two, in a layer under an opacity); a
+// wave across a line of short segments; a profile along a moved path (its
+// lengths the moved path's); bounds as far as it says it reaches; in a
+// scene as drawn directly.
+void test_path_shaders(void)
+{
+    static const char * const move_source =
+        "koi_f32_2 kvg_path_point(koi_f32_2 p, float s, float length, koi_f32_2 tangent, int at)\n"
+        "{\n"
+        "    return koi_f32_2_make(p.x + koi_hook_load(params, at), p.y + koi_hook_load(params, at + 1));\n"
+        "}\n";
+    static const char * const wave_source =
+        "koi_f32_2 kvg_path_point(koi_f32_2 p, float s, float length, koi_f32_2 tangent, int at)\n"
+        "{\n"
+        "    float h = 8.0f * sinf(s * 6.2831853f / 80.0f);\n"
+        "    return koi_f32_2_make(p.x - tangent.y * h, p.y + tangent.x * h);\n"
+        "}\n";
+    static const char * const stretch_source =
+        "koi_f32_2 kvg_path_point(koi_f32_2 p, float s, float length, koi_f32_2 tangent, int at)\n"
+        "{\n"
+        "    return koi_f32_2_make(20.0f + (p.x - 20.0f) * 2.0f, p.y);\n"
+        "}\n";
+    kvg_shader * move = NULL;
+    kvg_shader * wave = NULL;
+    kvg_shader * stretch = NULL;
+    kvg_effect_error error;
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_path_shader(move_source, &move, &error), error.message);
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_path_shader(wave_source, &wave, &error), error.message);
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_path_shader(stretch_source, &stretch, &error), error.message);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+
+    // red: a square at 20, 20 moved 30 right and 10 down
+    static const float by[2] = { 30.0f, 10.0f };
+    const kvg_path_shading moved = { .shader = move, .params = by, .params_n = 2, .reach = 32.0f };
+    no_stroke();
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_path_shading(&moved));
+    rect_path(20.0f, 20.0f, 40.0f, 40.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_path_shading(NULL));
+    // green filled where it is, its blue stroke moved 30 right (both at 0.5)
+    static const float right[2] = { 30.0f, 0.0f };
+    const kvg_path_shading stroke_moved = { .shader = move, .params = right, .params_n = 2, .reach = 30.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_opacity(0.5f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_non_zero));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_color(rgba(0.0f, 1.0f, 0.0f, 1.0f)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 4.0f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(0.0f, 0.0f, 1.0f, 1.0f)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(&stroke_moved));
+    rect_path(120.0f, 20.0f, 160.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(NULL));
+    // white: a wave 8 across a line of 2-long segments at y 120
+    const kvg_path_shading waved = { .shader = wave, .reach = 8.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_none));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 2.0f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(1.0f, 1.0f, 1.0f, 1.0f)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(&waved));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(20.0f, 120.0f));
+    for (int i = 1; i <= 140; i++) TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(20.0f + 2.0f * (float)i, 120.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+    // white: a taper over a line stretched from 20..120 to 20..220 (its
+    // length the stretched one's: 10 at the end, 5 halfway)
+    const kvg_stroke_knot taper[] = { { 0.0f, 0.0f, 0.0f }, { 1.0f, 10.0f, 10.0f } };
+    const kvg_stroke_profile taper_profile = { .along = kvg_stroke_along_fraction, .knots_len = 2, .knots = taper };
+    const kvg_path_shading stretched = { .shader = stretch, .grow = 2.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 1.0f, .profile = &taper_profile }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(&stretched));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(20.0f, 170.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(70.0f, 170.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(120.0f, 170.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(NULL));
+    TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
+    float * const c = offset_frame_pixels();
+    check_pixel(c, 60, 40, 1.0f, 0.0f, 0.0f, 1.0f);
+    check_pixel(c, 25, 25, 0.0f, 0.0f, 0.0f, 0.0f);
+    // (the fill where it is, the stroke 30 right of it: at 150 the fill
+    // alone; at 190, 40 the stroke's right side alone)
+    check_pixel(c, 130, 40, 0.0f, 0.5f, 0.0f, 0.5f);
+    check_pixel(c, 190, 40, 0.0f, 0.0f, 0.5f, 0.5f);
+    check_pixel(c, 162, 40, 0.0f, 0.0f, 0.0f, 0.0f);
+    // (the wave: 8 below at 20 along, 8 above at 60, on the line at 40)
+    TEST_ASSERT_TRUE(covered(c, 40, 128));
+    TEST_ASSERT_FALSE(covered(c, 40, 120));
+    TEST_ASSERT_TRUE(covered(c, 80, 112));
+    TEST_ASSERT_TRUE(covered(c, 60, 120));
+    // (the taper: 5 out at 120, 10 at 215, none past 220)
+    TEST_ASSERT_TRUE(covered(c, 120, 174));
+    TEST_ASSERT_FALSE(covered(c, 120, 177));
+    TEST_ASSERT_TRUE(covered(c, 215, 178));
+    TEST_ASSERT_FALSE(covered(c, 226, 170));
+
+    // a scene: its bounds as far as the shader reaches, drawn as directly
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_scene());
+    no_stroke();
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_path_shading(&moved));
+    rect_path(20.0f, 20.0f, 40.0f, 40.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_path_shading(NULL));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_opacity(0.5f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_non_zero));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_color(rgba(0.0f, 1.0f, 0.0f, 1.0f)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 4.0f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(0.0f, 0.0f, 1.0f, 1.0f)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(&stroke_moved));
+    rect_path(120.0f, 20.0f, 160.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_none));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 2.0f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(1.0f, 1.0f, 1.0f, 1.0f)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(&waved));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(20.0f, 120.0f));
+    for (int i = 1; i <= 140; i++) TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(20.0f + 2.0f * (float)i, 120.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 1.0f, .profile = &taper_profile }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(&stretched));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(20.0f, 170.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(70.0f, 170.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(120.0f, 170.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(NULL));
+    kvg_scene * scene = KVG_NULL;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &scene));
+    // (the moved fill, the stroke moved off its fill, the wave, the stretch)
+    TEST_ASSERT_EQUAL_UINT32(4, (kvg_u32)scene->path_shaders.len);
+    // (a shaded path of the frame's own first: the scene's after it)
+    no_stroke();
+    fill_with(rgba(0.0f, 0.0f, 0.0f, 0.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_path_shading(&moved));
+    rect_path(300.0f, 190.0f, 301.0f, 191.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_path_shading(NULL));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_scene(scene));
+    float * const d = offset_frame_pixels();
+    same_pixels(c, d, 1.0f / 255.0f, "a scene's path shaders");
+    kvg_scene_deinit_alloc(scene, &mems_system_allocator);
+    free(c);
+    free(d);
+
+    // in a filtered layer: its extent as far as the shader reaches (a
+    // square moved 100 right drawn there), or where the path is without
+    static const float far_right[2] = { 100.0f, 0.0f };
+    const kvg_path_shading far = { .shader = move, .params = far_right, .params_n = 2, .reach = 100.0f };
+    const kvg_path_shading unsaid = { .shader = move, .params = far_right, .params_n = 2 };
+    const kvg_filter blur = { .kind = kvg_filter_blur, .amount = 1.0f };
+    no_stroke();
+    fill_with(rgba(1.0f, 0.0f, 0.0f, 1.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&blur));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_path_shading(&far));
+    rect_path(20.0f, 20.0f, 60.0f, 60.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_layer_filter(&blur));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_path_shading(&unsaid));
+    rect_path(20.0f, 120.0f, 60.0f, 160.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_layer());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_path_shading(NULL));
+    float * const e = offset_frame_pixels();
+    check_pixel(e, 140, 40, 1.0f, 0.0f, 0.0f, 1.0f);
+    // (unsaid: the layer's extent the square's own, where it isn't)
+    TEST_ASSERT_FALSE(covered(e, 140, 140));
+    free(e);
+    kvg_delete_shader(move);
+    kvg_delete_shader(wave);
+    kvg_delete_shader(stretch);
+}
+
+#define TESS_SPLIT_SOURCE(N) \
+    "int kvg_tess_size(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int at)\n" \
+    "{\n" \
+    "    return i >= 0 ? 3 : " N ";\n" \
+    "}\n" \
+    "koi_f32_2 kvg_tess_point(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int n, int k, int at)\n" \
+    "{\n" \
+    "    // the cubic's piece from t0 to t1, exactly\n" \
+    "    float t0 = (float)i / (float)n;\n" \
+    "    float t1 = (float)(i + 1) / (float)n;\n" \
+    "    float t = k < 2 ? t0 : t1;\n" \
+    "    float m = 1.0f - t;\n" \
+    "    koi_f32_2 b = koi_f32_2_add(koi_f32_2_add(koi_f32_2_scale(p0, m * m * m), koi_f32_2_scale(p1, 3.0f * m * m * t)),\n" \
+    "        koi_f32_2_add(koi_f32_2_scale(p2, 3.0f * m * t * t), koi_f32_2_scale(p3, t * t * t)));\n" \
+    "    if (k == 0 || k == 3) return b;\n" \
+    "    koi_f32_2 d = koi_f32_2_add(koi_f32_2_add(koi_f32_2_scale(koi_f32_2_sub(p1, p0), 3.0f * m * m), koi_f32_2_scale(koi_f32_2_sub(p2, p1), 6.0f * m * t)),\n" \
+    "        koi_f32_2_scale(koi_f32_2_sub(p3, p2), 3.0f * t * t));\n" \
+    "    float h = (t1 - t0) / 3.0f;\n" \
+    "    return k == 1 ? koi_f32_2_add(b, koi_f32_2_scale(d, h)) : koi_f32_2_sub(b, koi_f32_2_scale(d, h));\n" \
+    "}\n"
+
+// a frame of paths: a circle filled and stroked, a wave stroked, a star
+// filled, a square's outline (closed, miters)
+static void tess_frame(const kvg_path_shading * const fill, const kvg_path_shading * const stroke)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_path_shading(fill));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(stroke));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_non_zero));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_color(rgba(1.0f, 0.5f, 0.0f, 1.0f)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 3.0f, .join = kvg_join_round }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(0.0f, 0.5f, 1.0f, 1.0f)));
+    circle(60.0f, 60.0f, 35.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_none));
+    wave_path();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_even_odd));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 0.0f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    for (int i = 0; i < 5; i++)
+    {
+        const float a = -1.5707963f + (float)i * 2.0f * 2.5132741f;
+        if (i == 0) TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(250.0f + 40.0f * cosf(a), 60.0f + 40.0f * sinf(a)));
+        else TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(250.0f + 40.0f * cosf(a), 60.0f + 40.0f * sinf(a)));
+    }
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_none));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 4.0f, .join = kvg_join_miter, .miter_limit = 4.0f }));
+    rect_path(230.0f, 130.0f, 300.0f, 185.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_path_shading(NULL));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(NULL));
+}
+
+// Tessellation shaders: each segment split into 8 exact pieces draws as
+// it was (fills, strokes, closed subpaths, joins); a zigzag along a line;
+// a frame needing more than its stream holds grown and drawn again; a
+// profile along a tessellated path; with path shaders and untouched paths
+// beside; in a scene as directly.
+void test_tessellation_shaders(void)
+{
+    static const char * const split_source = TESS_SPLIT_SOURCE("8");
+    static const char * const many_source = TESS_SPLIT_SOURCE("3000");
+    static const char * const zigzag_source =
+        "int kvg_tess_size(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int at)\n"
+        "{\n"
+        "    return i >= 0 ? 3 : (int)(len / 10.0f) + 1;\n"
+        "}\n"
+        "koi_f32_2 kvg_tess_point(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int n, int k, int at)\n"
+        "{\n"
+        "    // straight lines, every other one's end 6 off the chord\n"
+        "    int j = k == 0 ? i : i + 1;\n"
+        "    float t = (float)j / (float)n;\n"
+        "    float f = k == 1 ? 1.0f / 3.0f : k == 2 ? 2.0f / 3.0f : k == 0 ? 0.0f : 1.0f;\n"
+        "    koi_f32_2 a = koi_f32_2_add(p0, koi_f32_2_scale(koi_f32_2_sub(p3, p0), (float)i / (float)n));\n"
+        "    koi_f32_2 b = koi_f32_2_add(p0, koi_f32_2_scale(koi_f32_2_sub(p3, p0), (float)(i + 1) / (float)n));\n"
+        "    koi_f32_2 d = koi_f32_2_normalize(koi_f32_2_sub(p3, p0));\n"
+        "    koi_f32_2 up = koi_f32_2_make(-d.y * 6.0f, d.x * 6.0f);\n"
+        "    if ((i & 1) == 0) b = koi_f32_2_add(b, up); else a = koi_f32_2_add(a, up);\n"
+        "    if (j == n) b = p3;\n"
+        "    if (i == 0) a = p0;\n"
+        "    return koi_f32_2_add(a, koi_f32_2_scale(koi_f32_2_sub(b, a), f));\n"
+        "}\n";
+    kvg_shader * split = NULL;
+    kvg_shader * many = NULL;
+    kvg_shader * zigzag = NULL;
+    kvg_effect_error error;
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_tessellation_shader(split_source, &split, &error), error.message);
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_tessellation_shader(many_source, &many, &error), error.message);
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_tessellation_shader(zigzag_source, &zigzag, &error), error.message);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+
+    // as they are, then split into 8 (fill and stroke), then into 3000
+    tess_frame(NULL, NULL);
+    float * const a = offset_frame_pixels();
+    const kvg_path_shading split_use = { .shader = split };
+    tess_frame(&split_use, &split_use);
+    float * const b = offset_frame_pixels();
+    // (the wave's stroke where it turns tightest: the whole cubic's offset
+    // fit half a pixel off there, its pieces' nearer)
+    same_pixels(a, b, 0.5f, "each segment split into 8 as it was");
+    const kvg_path_shading many_use = { .shader = many };
+    tess_frame(&many_use, &many_use);
+    float * const c = offset_frame_pixels();
+    same_pixels(a, c, 0.5f, "each segment split into 3000 (its stream grown) as it was");
+    printf("%s: the tessellated stream's capacity %u tags, %u points\n", backend_name, api->device.tess_tags_capacity, api->device.tess_points_capacity);
+    TEST_ASSERT_TRUE(api->device.tess_tags_capacity >= 30000u);
+    free(b);
+    free(c);
+
+    // the split fill beside an untouched stroke (the path drawn as two);
+    // a zigzag along a line; a taper along the zigzag; the rest untouched
+    tess_frame(&split_use, NULL);
+    const kvg_path_shading zigzag_use = { .shader = zigzag, .reach = 6.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(&zigzag_use));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 2.0f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(1.0f, 1.0f, 1.0f, 1.0f)));
+    line_path(20.0f, 150.0f, 200.0f, 150.0f);
+    const kvg_stroke_knot taper[] = { { 0.0f, 0.0f, 0.0f }, { 1.0f, 4.0f, 4.0f } };
+    const kvg_stroke_profile taper_profile = { .along = kvg_stroke_along_fraction, .knots_len = 2, .knots = taper };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 1.0f, .profile = &taper_profile }));
+    line_path(20.0f, 185.0f, 200.0f, 185.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(NULL));
+    TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
+    float * const d = offset_frame_pixels();
+    // (the paths as they were where the zigzags aren't)
+    kvg_u32 off = 0;
+    for (size_t i = 0; i < (size_t)target_w * 130u * 4u; i++) off += fabsf(a[i] - d[i]) > 0.5f;
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(0, off, "the split fill and the rest as they were");
+    // (the zigzag: its pieces 9.5 long, the first's end 6 below the line
+    // (the way d turned right runs, y down), the second's back on it)
+    TEST_ASSERT_TRUE(covered(d, 30, 155));
+    TEST_ASSERT_FALSE(covered(d, 30, 150));
+    TEST_ASSERT_TRUE(covered(d, 22, 151));
+    TEST_ASSERT_TRUE(covered(d, 38, 150));
+    // (the tapered one along its zigzag (its lengths the zigzag's):
+    // nothing at its start, near 8 across near its end)
+    kvg_u32 at_start = 0, near_end = 0;
+    for (int y = 170; y < 200; y++)
+    {
+        at_start += covered(d, 22, y);
+        near_end += covered(d, 176, y);
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, at_start);
+    // (a column across a slant, at a join: wider than the stroke is)
+    TEST_ASSERT_TRUE(near_end >= 7u && near_end <= 16u);
+
+    // the same in a scene
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_scene());
+    tess_frame(&split_use, NULL);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(&zigzag_use));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 2.0f }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(1.0f, 1.0f, 1.0f, 1.0f)));
+    line_path(20.0f, 150.0f, 200.0f, 150.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 1.0f, .profile = &taper_profile }));
+    line_path(20.0f, 185.0f, 200.0f, 185.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(NULL));
+    kvg_scene * scene = KVG_NULL;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &scene));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_scene(scene));
+    float * const e = offset_frame_pixels();
+    same_pixels(d, e, 1.0f / 255.0f, "a scene's tessellation shaders");
+    kvg_scene_deinit_alloc(scene, &mems_system_allocator);
+    free(a);
+    free(d);
+    free(e);
+    kvg_delete_shader(split);
+    kvg_delete_shader(many);
+    kvg_delete_shader(zigzag);
+}
+
+// Tessellation shaders' segments gone and of their own kinds: dashes (a
+// line's every other segment gone: gaps, not joined across); a closed
+// square's top gone (the rest open, no join across it); a subpath gone
+// whole (its path's others drawn); a line made a line then a quad; in a
+// scene as directly.
+void test_tessellation_gaps_and_kinds(void)
+{
+    static const char * const dash_source =
+        "int kvg_tess_size(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int at)\n"
+        "{\n"
+        "    if (i >= 0) return 1;\n"
+        "    int q = (int)(s / 20.0f + 0.5f);\n"
+        "    return (q & 1) == 0 ? 1 : 0;\n"
+        "}\n"
+        "koi_f32_2 kvg_tess_point(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int n, int k, int at)\n"
+        "{\n"
+        "    return k == 0 ? p0 : p3;\n"
+        "}\n";
+    static const char * const drop_source =
+        "int kvg_tess_size(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int at)\n"
+        "{\n"
+        "    if (i >= 0) return 3;\n"
+        "    // (below 150: gone; along the top at 80: gone)\n"
+        "    if (p0.y > 150.0f) return 0;\n"
+        "    return p0.y < 81.0f && p3.y < 81.0f ? 0 : 1;\n"
+        "}\n"
+        "koi_f32_2 kvg_tess_point(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int n, int k, int at)\n"
+        "{\n"
+        "    return k == 0 ? p0 : k == 1 ? p1 : k == 2 ? p2 : p3;\n"
+        "}\n";
+    static const char * const bend_source =
+        "int kvg_tess_size(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int at)\n"
+        "{\n"
+        "    // a line to halfway, then a quad 10 up at its middle\n"
+        "    if (i < 0) return 2;\n"
+        "    return i == 0 ? 1 : 2;\n"
+        "}\n"
+        "koi_f32_2 kvg_tess_point(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int n, int k, int at)\n"
+        "{\n"
+        "    koi_f32_2 mid = koi_f32_2_scale(koi_f32_2_add(p0, p3), 0.5f);\n"
+        "    if (i == 0) return k == 0 ? p0 : mid;\n"
+        "    if (k == 0) return mid;\n"
+        "    if (k == 2) return p3;\n"
+        "    koi_f32_2 c = koi_f32_2_scale(koi_f32_2_add(mid, p3), 0.5f);\n"
+        "    return koi_f32_2_make(c.x, c.y - 10.0f);\n"
+        "}\n";
+    kvg_shader * dash = NULL;
+    kvg_shader * drop = NULL;
+    kvg_shader * bend = NULL;
+    kvg_effect_error error;
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_tessellation_shader(dash_source, &dash, &error), error.message);
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_tessellation_shader(drop_source, &drop, &error), error.message);
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_tessellation_shader(bend_source, &bend, &error), error.message);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    const kvg_path_shading dash_use = { .shader = dash };
+    const kvg_path_shading drop_use = { .shader = drop };
+    const kvg_path_shading bend_use = { .shader = bend, .reach = 10.0f };
+
+    for (int in_scene = 0; in_scene < 2; in_scene++)
+    {
+        if (in_scene) TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_scene());
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_none));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(1.0f, 1.0f, 1.0f, 1.0f)));
+        // dashes along a line of 20-long segments
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 4.0f, .join = kvg_join_round }));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(&dash_use));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(20.0f, 40.0f));
+        for (int i = 1; i <= 14; i++) TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(20.0f + 20.0f * (float)i, 40.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+        // a closed square (its top gone) and a triangle (gone whole)
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 4.0f, .join = kvg_join_miter, .miter_limit = 4.0f }));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(&drop_use));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(40.0f, 80.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(100.0f, 80.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(100.0f, 140.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(40.0f, 140.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(200.0f, 155.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(260.0f, 155.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(230.0f, 170.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_close());
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+        // a line, then a quad
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 2.0f }));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(&bend_use));
+        line_path(20.0f, 185.0f, 300.0f, 185.0f);
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_path_shading(NULL));
+        if (in_scene)
+        {
+            kvg_scene * scene = KVG_NULL;
+            TEST_ASSERT_EQUAL(kvg_ok, kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &scene));
+            TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_scene(scene));
+            kvg_scene_deinit_alloc(scene, &mems_system_allocator);
+        }
+        TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
+        float * const c = offset_frame_pixels();
+        // (dashes: the first segment, not the second, the third)
+        TEST_ASSERT_TRUE(covered(c, 30, 40));
+        TEST_ASSERT_FALSE(covered(c, 50, 40));
+        TEST_ASSERT_TRUE(covered(c, 70, 40));
+        TEST_ASSERT_FALSE(covered(c, 290, 40));
+        // (the square: its sides and bottom, no top, no join across it)
+        TEST_ASSERT_TRUE(covered(c, 100, 110));
+        TEST_ASSERT_TRUE(covered(c, 70, 140));
+        TEST_ASSERT_TRUE(covered(c, 40, 110));
+        TEST_ASSERT_FALSE(covered(c, 70, 80));
+        TEST_ASSERT_FALSE(covered(c, 40, 77));
+        // (the triangle: gone)
+        TEST_ASSERT_FALSE(covered(c, 230, 155));
+        // (straight to halfway, then up 5 at the quad's middle)
+        TEST_ASSERT_TRUE(covered(c, 90, 185));
+        TEST_ASSERT_TRUE(covered(c, 230, 180));
+        TEST_ASSERT_FALSE(covered(c, 230, 185));
+        free(c);
+    }
+    kvg_delete_shader(dash);
+    kvg_delete_shader(drop);
+    kvg_delete_shader(bend);
+}
+
+// a frame of dashed strokes: a polyline's corners, a curve's round caps
+// and dots (an odd pattern, offset back), closed ones (their first dash
+// joining their last; one dash all round one), a pattern too fine, a
+// filled one under an opacity
+static void dash_frame(const kvg_bool lines, const kvg_bool curves)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_none));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(1.0f, 1.0f, 1.0f, 1.0f)));
+    float a[] = { 14.0f, 6.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 4.0f, .join = kvg_join_miter, .miter_limit = 4.0f, .dashes = a, .dashes_len = 2 }));
+    if (lines)
+    {
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_path());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(15.0f, 20.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(100.0f, 20.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(100.0f, 60.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(40.0f, 45.0f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_path());
+    }
+    float b[] = { 9.0f, 0.0f, 5.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 3.0f, .join = kvg_join_round, .start_cap = kvg_cap_round, .end_cap = kvg_cap_round,
+        .dashes = b, .dashes_len = 3, .dash_offset = -4.0f }));
+    if (curves) wave_path();
+    float c[] = { 20.0f, 10.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 3.0f, .join = kvg_join_miter, .miter_limit = 4.0f, .dashes = c, .dashes_len = 2, .dash_offset = 5.0f }));
+    if (lines) rect_path(130.0f, 100.0f, 190.0f, 140.0f);
+    if (curves) circle(250.0f, 60.0f, 30.0f);
+    float whole[] = { 1000.0f, 5.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 3.0f, .join = kvg_join_miter, .miter_limit = 4.0f, .dashes = whole, .dashes_len = 2 }));
+    if (lines) rect_path(210.0f, 110.0f, 250.0f, 140.0f);
+    float fine[] = { 0.001f, 0.001f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 2.0f, .dashes = fine, .dashes_len = 2 }));
+    if (lines) line_path(20.0f, 190.0f, 120.0f, 190.0f);
+    float d[] = { 8.0f, 8.0f };
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_push_scope());
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_object_opacity(0.6f));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_non_zero));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_color(rgba(0.0f, 0.5f, 1.0f, 1.0f)));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke(&(kvg_stroke){ .width = 4.0f, .dashes = d, .dashes_len = 2 }));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_stroke_color(rgba(1.0f, 0.2f, 0.0f, 1.0f)));
+    if (lines) rect_path(270.0f, 120.0f, 310.0f, 180.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_pop_scope());
+}
+
+// Dashes on the GPU draw as the CPU's do (their lengths exact rather than
+// measured on lines: a dash's ends a hair apart on curves), in scenes too.
+// the frame's lines (or curves) dashed on the CPU, then on the GPU
+static void dash_frames(const kvg_bool lines, const kvg_bool curves, float ** const cpu, float ** const gpu)
+{
+    api->device.force_cpu_dashes = kvg_true;
+    dash_frame(lines, curves);
+    TEST_ASSERT_EQUAL_UINT32(0, (kvg_u32)api->encoder.stroke_dashes.len);
+    *cpu = offset_frame_pixels();
+    api->device.force_cpu_dashes = kvg_false;
+    dash_frame(lines, curves);
+    TEST_ASSERT_TRUE(api->encoder.stroke_dashes.len > 0u);
+    *gpu = offset_frame_pixels();
+}
+
+void test_gpu_dashes(void)
+{
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    // (lines: measured exactly either way)
+    float * cpu;
+    float * gpu;
+    dash_frames(kvg_true, kvg_false, &cpu, &gpu);
+    kvg_u32 off = 0;
+    for (size_t i = 0; i < (size_t)target_w * target_h * 4; i++) off += fabsf(cpu[i] - gpu[i]) > 0.25f;
+    printf("%s: GPU dashes along lines vs the CPU's: %u channels past 0.25\n", backend_name, off);
+    TEST_ASSERT_TRUE_MESSAGE(off <= 8u, "GPU dashes along lines as the CPU's");
+    free(cpu);
+    free(gpu);
+    // (curves: the CPU's lengths a polyline's, a dash's ends a hair along)
+    dash_frames(kvg_false, kvg_true, &cpu, &gpu);
+    double cpu_sum = 0.0, gpu_sum = 0.0;
+    for (size_t i = 0; i < (size_t)target_w * target_h; i++)
+    {
+        cpu_sum += cpu[i * 4 + 3];
+        gpu_sum += gpu[i * 4 + 3];
+    }
+    printf("%s: GPU dashes along curves vs the CPU's: coverage %.1f vs %.1f\n", backend_name, gpu_sum, cpu_sum);
+    TEST_ASSERT_TRUE_MESSAGE(fabs(gpu_sum - cpu_sum) <= 0.03 * cpu_sum, "GPU dashes along curves as the CPU's");
+    free(cpu);
+    api->device.force_cpu_dashes = kvg_false;
+    dash_frame(kvg_true, kvg_true);
+    float * const both = offset_frame_pixels();
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_scene());
+    dash_frame(kvg_true, kvg_true);
+    kvg_scene * scene = KVG_NULL;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &scene));
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_scene(scene));
+    float * const drawn = offset_frame_pixels();
+    same_pixels(both, drawn, 1.0f / 255.0f, "a scene's GPU dashes");
+    kvg_scene_deinit_alloc(scene, &mems_system_allocator);
+    free(gpu);
+    free(both);
+    free(drawn);
+}
+
+// A scene's profiled strokes drawn where it's drawn look as they do drawn
+// directly (their profiles after the frame's own).
+void test_stroke_profiles_in_scenes(void)
+{
+    const kvg_color red = rgba(1.0f, 0.0f, 0.0f, 1.0f);
+    const kvg_color green = rgba(0.0f, 1.0f, 0.0f, 1.0f);
+    const kvg_stroke_knot taper[] = { { 0.0f, 1.0f, 1.0f }, { 1.0f, 9.0f, 3.0f } };
+    const kvg_stroke_profile taper_profile = { .along = kvg_stroke_along_fraction, .knots_len = 2, .knots = taper };
+    const kvg_stroke_knot bumps[] = { { 0.0f, 2.0f, 2.0f }, { 15.0f, 6.0f, 6.0f } };
+    const kvg_stroke_profile bumps_profile = { .along = kvg_stroke_along_distance, .period = 30.0f, .knots_len = 2, .knots = bumps };
+    const kvg_stroke first = { .width = 1.0f, .profile = &taper_profile, .join = kvg_join_miter, .miter_limit = 4.0f };
+    const kvg_stroke second = { .width = 1.0f, .profile = &bumps_profile };
+
+    // directly: one of the frame's own first, then the two
+    stroke_only(&second, green);
+    line_path(10.0f, 20.0f, 310.0f, 20.0f);
+    stroke_only(&first, red);
+    wave_path();
+    stroke_only(&second, green);
+    line_path(20.0f, 180.0f, 300.0f, 120.0f);
+    float * const direct = next_frame_pixels();
+
+    // the two in a scene, after the same frame's own
+    stroke_only(&second, green);
+    line_path(10.0f, 20.0f, 310.0f, 20.0f);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_scene());
+    const kvg_size recorded = colors_n;
+    stroke_only(&first, red);
+    wave_path();
+    stroke_only(&second, green);
+    line_path(20.0f, 180.0f, 300.0f, 120.0f);
+    kvg_scene * scene = KVG_NULL;
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &scene));
+    TEST_ASSERT_EQUAL_UINT32(2u + 2u * 2u, (kvg_u32)scene->stroke_profiles.len);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_scene(scene));
+    TEST_ASSERT_EQUAL(recorded + 2u, colors_n);
+    float * const drawn = next_frame_pixels();
+    same_pixels(direct, drawn, 1.0f / 255.0f, "a scene's profiled strokes");
+    kvg_scene_deinit_alloc(scene, &mems_system_allocator);
+    free(direct);
+    free(drawn);
+}
+
 int main(void)
 {
     static char coarse_name[64];
@@ -5026,6 +5913,14 @@ int main(void)
         RUN_TEST(test_pixel_text);
         RUN_TEST(test_color_pixel_text);
         RUN_TEST(test_image_pieces);
+        RUN_TEST(test_stroke_profiles);
+        RUN_TEST(test_stroke_profiles_in_scenes);
+        RUN_TEST(test_stroke_profile_evolutes);
+        RUN_TEST(test_stroke_offset_shader);
+        RUN_TEST(test_path_shaders);
+        RUN_TEST(test_tessellation_shaders);
+        RUN_TEST(test_tessellation_gaps_and_kinds);
+        RUN_TEST(test_gpu_dashes);
         RUN_TEST(test_coarse_textures);
         RUN_TEST(test_end_frame_coarse_reruns);
         RUN_TEST(test_analytic_takes_no_alphas);

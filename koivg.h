@@ -784,8 +784,51 @@ typedef enum kvg_cap_enum
 } kvg_cap_enum;
 typedef kvg_u32 kvg_cap;
 
+// A stroke's width along its path: how far each side lies from the centre
+// line, between knots linearly (left and right as the path runs, on a y-down
+// target). Along a fraction, at runs 0 to 1 over the whole path (its length
+// in its own space); along a distance, at is that length, and with a period
+// the knots repeat every period (each at in [0, period)). Past the first and
+// last knot (no period), their widths. Drawn on koi's backend; the CPU's and
+// the hybrid stroke at the widest.
+typedef kvg_u32 kvg_stroke_along;
+typedef enum kvg_stroke_along_enum
+{
+    kvg_stroke_along_fraction = 0,
+    kvg_stroke_along_distance = 1,
+} kvg_stroke_along_enum;
+
+typedef struct kvg_stroke_knot
+{
+    float at;
+    float left;
+    float right;
+} kvg_stroke_knot;
+
+typedef struct kvg_shader kvg_shader;
+
+// With an offset shader (kvg_create_offset_shader), the sides' offsets are
+// its (its knots unused): params its parameters for this use (as a
+// kvg_shading's), widest the farthest either side reaches (what it returns
+// is held to 0 to widest: the stroke's bounds, and the CPU's and the
+// hybrid's offset all along).
+typedef struct kvg_stroke_profile
+{
+    kvg_stroke_along along;
+    float period;
+    kvg_size knots_len;
+    const kvg_stroke_knot * knots;
+    const kvg_shader * shader;
+    const float * params;
+    kvg_u32 params_n;
+    float widest;
+} kvg_stroke_profile;
+
+#define KVG_MAX_STROKE_KNOTS 256u
+
 typedef struct kvg_stroke
 {
+    // (with a profile, the profile's widest: its sides' largest, twice)
     float width;
     kvg_join join;
     float miter_limit;
@@ -794,6 +837,8 @@ typedef struct kvg_stroke
     float dash_offset;
     kvg_size dashes_len;
     float * dashes;
+    // its width along its path (NULL: width, all along)
+    const kvg_stroke_profile * profile;
 } kvg_stroke;
 
 typedef kvg_u32 kvg_extend;
@@ -1665,7 +1710,6 @@ KVG_EXPORT kvg_result kvg_set_effect_uniform(kvg_effect * effect, const char * n
 //       float k = 0.5f + 0.5f * sinf(p.x * koi_hook_load(params, at));
 //       return koi_f32_4_make(k, k, k, 1.0f);
 //   }
-typedef struct kvg_shader kvg_shader;
 #define KVG_MAX_FRAME_SHADERS 256
 KVG_EXPORT kvg_result kvg_create_shader(const char * source, kvg_shader ** shader, kvg_effect_error * error);
 KVG_EXPORT void kvg_delete_shader(kvg_shader * shader);
@@ -1734,6 +1778,107 @@ typedef struct kvg_coverage
 KVG_EXPORT kvg_result kvg_draw_coverage(const kvg_coverage * coverage);
 // a clip by it (popped by kvg_pop_clip), as kvg_clip_wind's
 KVG_EXPORT kvg_result kvg_clip_coverage(const kvg_coverage * coverage);
+
+// An offset shader: a stroke's sides of the program's own (a
+// kvg_stroke_profile's), its code (as a shader's) defining
+//
+//   float kvg_stroke_offset(float x, float s, float length, koi_f32_2 tangent, int side, int at)
+//
+// returning how far a side lies from the centre line where the path is
+// s along (its own space), of length in all: x the profile's (s over length
+// along a fraction, s along a distance, within its period if it has one),
+// tangent the way it runs there (a unit vector, its space's), side 0 the
+// right (y down) and 1 the left. Between where it's asked, the sides are
+// taken as straight as the flattening's tolerance allows. Its parameters
+// and uniforms as a shader's; a frame draws with at most
+// KVG_MAX_FRAME_SHADERS of these too. The CPU backend and the hybrid stroke
+// at the profile's widest. In scenes as a shader.
+//
+//   float kvg_stroke_offset(float x, float s, float length, koi_f32_2 tangent, int side, int at)
+//   {
+//       // a wave along the right side
+//       float w = koi_hook_load(params, at);
+//       return side == 0 ? w * (1.5f + sinf(s * 0.2f)) : w;
+//   }
+KVG_EXPORT kvg_result kvg_create_offset_shader(const char * source, kvg_shader ** shader, kvg_effect_error * error);
+
+// A path shader: a path's points moved by the program's own (a fill's
+// outline, or a stroke's centre line before it's stroked), its code (as a
+// shader's) defining
+//
+//   koi_f32_2 kvg_path_point(koi_f32_2 p, float s, float length, koi_f32_2 tangent, int at)
+//
+// returning where p goes: p a point of the path in its own space (its
+// control points too), s how far along the path it is (a control point's
+// in proportion along its segment), length the path's in all, tangent the
+// way it runs there (a unit vector). Its segments stay what they are, so a
+// segment bends only as far as its points move (a long line stays
+// straight: split it to bend it). A closed subpath's last point is its
+// first's (s 0 and s length: as the shader moves them). Set for the fill
+// and the stroke (kvg_set_fill_path_shading, kvg_set_stroke_path_shading):
+// a path drawn with both, with two shaders, is drawn as two. Its
+// parameters and uniforms as a shader's; a frame draws with at most
+// KVG_MAX_FRAME_SHADERS of these too. The CPU backend and the hybrid draw
+// the path as it is. Not in caches (kvg_cache_fill, kvg_cache_stroke):
+// there, as it is. In scenes as a shader.
+//
+//   koi_f32_2 kvg_path_point(koi_f32_2 p, float s, float length, koi_f32_2 tangent, int at)
+//   {
+//       // a wave across the path, 3 high, every 40 along it
+//       float h = 3.0f * sinf(s * 6.2831853f / 40.0f);
+//       return koi_f32_2_make(p.x - tangent.y * h, p.y + tangent.x * h);
+//   }
+KVG_EXPORT kvg_result kvg_create_path_shader(const char * source, kvg_shader ** shader, kvg_effect_error * error);
+
+// A tessellation shader: a path's segments made into others of the
+// program's own (as many as it likes each, lines, quads or cubics, or none),
+// its code (as a shader's) defining
+//
+//   int kvg_tess_size(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int at)
+//   koi_f32_2 kvg_tess_point(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int n, int k, int at)
+//
+// a segment (a cubic: p0 to p3, in the path's space; a line's and a
+// quad's as cubics), s how far along the path it starts, len its length,
+// length the path's. kvg_tess_size with i -1: how many segments it's made
+// into (0 to KVG_MAX_TESS_SEGMENTS: 0, it's gone); with i from 0, the i-th's
+// points past its start (1 a line, 2 a quad, 3 a cubic). kvg_tess_point:
+// the i-th's (of n) point k, 0 its start, its size its end, those between
+// its controls. Each runs on from the last's end (the first's start is
+// asked for after a gone one and at a subpath's start, not else); a
+// subpath whose segments are gone in part is open, split where they're
+// gone, and gone in all is gone. Used as a path shader is (a
+// kvg_path_shading), in frames with one the path shaders' paths are made
+// again too; the CPU backend and the hybrid draw paths as they are.
+//
+//   int kvg_tess_size(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int at)
+//   {
+//       // dashes: every other segment gone, the rest lines
+//       if (i >= 0) return 1;
+//       return (int)(s / 10.0f) % 2 == 0 ? 1 : 0;
+//   }
+//   koi_f32_2 kvg_tess_point(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int n, int k, int at)
+//   {
+//       return k == 0 ? p0 : p3;
+//   }
+#define KVG_MAX_TESS_SEGMENTS 4096
+KVG_EXPORT kvg_result kvg_create_tessellation_shader(const char * source, kvg_shader ** shader, kvg_effect_error * error);
+
+// A path shader's use (or a tessellation shader's): params its parameters (as a kvg_shading's); reach
+// how far it may move a point (the path's space) and grow how many times
+// their size it may make the path's bounds (about their centre; 0 or 1:
+// not at all), what's known of where it draws before it's drawn (a
+// filtered layer's extent, a scene's bounds).
+typedef struct kvg_path_shading
+{
+    const kvg_shader * shader;
+    const float * params;
+    kvg_u32 params_n;
+    float reach;
+    float grow;
+} kvg_path_shading;
+// the scope's fill's or stroke's (NULL: none)
+KVG_EXPORT kvg_result kvg_set_fill_path_shading(const kvg_path_shading * shading);
+KVG_EXPORT kvg_result kvg_set_stroke_path_shading(const kvg_path_shading * shading);
 
 // A blend shader: a layer's mix of the program's own (as a kvg_mix's: the
 // color where the layer's and its backdrop's mix), its code (as a shader's)
@@ -2101,6 +2246,24 @@ typedef struct kvg__path_monoid
     kvg_u32 subpath_start;
 } kvg__path_monoid;
 
+// a path's length (in its own space) up to a tag: a tag's own, or the
+// combine of tags before it (each path's from its first, reset)
+typedef struct kvg__arclen
+{
+    float length;
+    kvg_u32 reset;
+} kvg__arclen;
+
+// a tag's tags, points and segments gone in a tessellated stream, or the
+// combine of tags'
+typedef struct kvg__tess
+{
+    kvg_u32 tags;
+    kvg_u32 points;
+    kvg_u32 gone;
+    kvg_u32 _reserved;
+} kvg__tess;
+
 typedef enum kvg__coverage_tag_enum
 {
     // bits 0-2 - coverage type
@@ -2316,6 +2479,9 @@ typedef struct kvg__bump
     kvg_u32 table;
     // coarse: the words of the blend stacks spilled past the registers
     kvg_u32 blend;
+    // tessellation: the tags and points its stream needed
+    kvg_u32 tess_tags;
+    kvg_u32 tess_points;
 } kvg__bump;
 
 typedef enum kvg__bump_stage_enum
@@ -2326,6 +2492,7 @@ typedef enum kvg__bump_stage_enum
     kvg__bump_stage_table = 1u << 3u,
     kvg__bump_stage_ptcl = 1u << 4u,
     kvg__bump_stage_blend = 1u << 5u,
+    kvg__bump_stage_tess = 1u << 6u,
 } kvg__bump_stage_enum;
 
 typedef enum kvg__bump_slot_enum
@@ -2338,6 +2505,8 @@ typedef enum kvg__bump_slot_enum
     kvg__bump_slot_ptcl = 5,
     kvg__bump_slot_table = 6,
     kvg__bump_slot_blend = 7,
+    kvg__bump_slot_tess_tags = 8,
+    kvg__bump_slot_tess_points = 9,
     kvg__bump_slot_n,
 } kvg__bump_slot_enum;
 
@@ -2605,11 +2774,25 @@ typedef enum kvg__style_cap_enum
 } kvg__style_cap_enum;
 
 #define KVG__STYLE_MITER_LIMIT_MASK (0xffffu)
+// a stroke with a profile (kvg__style.profile): its width along its path
+#define KVG__STYLE_PROFILED 0x00800000u
+
+// A stroke's profile in the frame's profiles (vec4s): its header (knots,
+// period, widest, flags), with a shader its (its index in the frame's
+// offset shaders, its parameters' first word), then its knots (at, right,
+// left: the front's and the back's offsets; see kvg__stroke_normal).
+// line_width is its widest, twice (the CPU's and the hybrid's, and
+// bounds').
+#define KVG__PROFILE_ALONG_DISTANCE 1u
+#define KVG__PROFILE_SHADED 2u
 
 typedef struct kvg__style
 {
     kvg_u32 flags;
     float line_width;
+    // (profiled: its header's index in the frame's profiles)
+    kvg_u32 profile;
+    kvg_u32 _reserved;
 } kvg__style;
 
 #define HWDS_LIST_DECLARATION
@@ -3062,13 +3245,18 @@ typedef struct kvg__encoder_gradient
 #define KVG__SHADER_PAINT 0u
 #define KVG__SHADER_COVERAGE 1u
 #define KVG__SHADER_BLEND 2u
-#define KVG__SHADER_KINDS 3u
+#define KVG__SHADER_OFFSET 3u
+#define KVG__SHADER_PATH 4u
+#define KVG__SHADER_TESS 5u
+#define KVG__SHADER_KINDS 6u
 
 // a scene's use of a shader (its index in the scene's shaders, its
 // parameters' first word in the scene's): a shading brush's record, a
 // coverage shader's record (its first word in coverage_data), with its rect
-// and user space onto the scene's, to place it again where it's drawn, or a
-// blend shader's layer begin (its index's word in draw_paints)
+// and user space onto the scene's, to place it again where it's drawn, a
+// blend shader's layer begin (its index's word in draw_paints), an offset
+// shader's profile (its header's index in stroke_profiles), or a path
+// shader's path (its entry's index in path_shaders)
 typedef struct kvg__shader_use
 {
     kvg_u32 shader;
@@ -3144,6 +3332,15 @@ struct kvg_encoder
 
     kvg__styles fill_styles;
     kvg__styles stroke_styles;
+    // strokes' profiles (vec4s: kvg__style.profile's)
+    kvg__brush_data stroke_profiles;
+    // path shaders' paths (their path's index, shader, parameters' first
+    // word, and 1 for a tessellation shader's), in order; tessellation
+    // shaders' of them
+    kvg__brush_data path_shaders;
+    kvg_size tess_n;
+    // dashed strokes' patterns (vec4s: a path_shaders entry's, dashed)
+    kvg__brush_data stroke_dashes;
 
     kvg_size paths_n;
     kvg_size layers_n;
@@ -3270,6 +3467,9 @@ struct kvg_scene
     kvg__scene_section shader_uses;
     kvg__scene_section shaders;
     kvg__scene_section shader_params;
+    kvg__scene_section stroke_profiles;
+    kvg__scene_section path_shaders;
+    kvg__scene_section stroke_dashes;
     kvg_size analytic_n;
 };
 
@@ -3407,6 +3607,9 @@ typedef struct kvg__scope
     // a plane in perspective it's on, after its transform (kvg_set_projection:
     // a copy in the frame's arena), or NULL
     const kvg_projection * projection;
+    // the fill's and the stroke's path shaders (copies in the frame's
+    // arena), or NULL
+    const kvg_path_shading * path_shadings[2];
 } kvg__scope;
 
 // A stored paint: its pointers aimed at copies here; a gradient's stops
@@ -3592,9 +3795,11 @@ typedef struct kvg__frame_info
     // the transforms' and brush transforms' projections (0 without any)
     kvg_u32 projections_n;
     kvg_u32 brush_projections_n;
+    // strokes' profiles' records (vec4s; 0: no stroke has one, no arc
+    // lengths)
     // (scalars, not an array: WGSL's uniform rules want arrays' elements 16
     // bytes apart; it's a uniform, see kvg__frame_buffers.info_buffer)
-    kvg_u32 pad0;
+    kvg_u32 stroke_profiles_n;
 } kvg__frame_info;
 
 typedef char kvg__frame_info_size_check[sizeof(kvg__frame_info) % 16 == 0 ? 1 : -1];
@@ -3626,6 +3831,33 @@ typedef struct kvg__frame_buffers
 
     koi_dptr(kvg__path_monoid) path_monoids;
     koi_dptr(kvg__path_monoid) path_reduced;
+    // (profiled strokes': strokes' profiles, in the scene; each tag's
+    // length so far and each path's, made in it; a tag's own and the scan's
+    // scratch)
+    koi_dptr(koi_u32_4) stroke_profiles;
+    koi_dptr(kvg__arclen) arclens;
+    koi_dptr(float) path_lengths;
+    koi_dptr(kvg__arclen) arclen_inputs;
+    koi_dptr(kvg__arclen) arclen_reduced;
+    // (path shaders': their paths, in the scene, and the points they make,
+    // made in it)
+    koi_dptr(koi_u32_4) path_shaders;
+    kvg_u32 path_shaders_n;
+    koi_dptr(kvg_point) points_out;
+    // (tessellating frames': the stream made, its tags (as many as tess_n:
+    // its capacity, zeros past what's made) and points (tess_points_n);
+    // each input tag's counts and their offsets, and the scan's scratch)
+    kvg_bool tessellating;
+    kvg_u32 tess_n;
+    kvg_u32 tess_points_n;
+    koi_dptr(kvg_u32) tess_words;
+    koi_dptr(kvg__tess) tess_counts;
+    koi_dptr(kvg__tess) tess_offsets;
+    koi_dptr(kvg__tess) tess_reduced;
+    // (each subpath's end's tag, at its start's)
+    koi_dptr(kvg_u32) tess_ends;
+    // (dashed strokes' patterns, in the scene)
+    koi_dptr(koi_u32_4) stroke_dashes;
     koi_dptr(kvg__coverage_monoid) coverage_monoids;
     koi_dptr(kvg__coverage_monoid) coverage_reduced;
     koi_dptr(kvg__draw_monoid) draw_monoids;
@@ -3817,6 +4049,12 @@ typedef struct kvg__device
     kvg_u32 atlas_height;
     // tests: every draw drawn by coarse rendering (a pass per span)
     kvg_bool force_coarse;
+    // (tests') dashes on the CPU on koi's backend too
+    kvg_bool force_cpu_dashes;
+    // tessellating frames' streams: their tags and points (at least; grown
+    // when a frame needs more)
+    kvg_u32 tess_tags_capacity;
+    kvg_u32 tess_points_capacity;
     // tiles sorted by draw segment (wb_segsort). subgroups: the segmented
     // sort's register kernels (32-wide subgroups)
     kvg_bool segsort_subgroups;
@@ -4398,7 +4636,7 @@ static kvg_bool kvg__scope_has_dashes(const kvg__scope * const scope)
 
 static kvg_bool kvg__style_equal(const kvg__style a, const kvg__style b)
 {
-    return a.flags == b.flags && a.line_width == b.line_width;
+    return a.flags == b.flags && a.line_width == b.line_width && a.profile == b.profile;
 }
 
 static kvg__style kvg__style_from_fill(kvg_fill_kind fill);
@@ -6649,6 +6887,16 @@ static void kvg__encoder_extend_path_bounds(
         kvg_bounds_extend_point_in_place(&local, *kvg__points_get(builder->points, i));
     }
     if (!(local.min.x <= local.max.x)) return;
+    // (a path shader's points as far as it says it moves them)
+    for (kvg_u32 side = 0; side < 2u; side++)
+    {
+        const kvg_path_shading * const sh = scope->path_shadings[side];
+        if (sh == KVG_NULL) continue;
+        const kvg_point c = { 0.5f * (local.min.x + local.max.x), 0.5f * (local.min.y + local.max.y) };
+        const kvg_point half = { 0.5f * sh->grow * (local.max.x - local.min.x) + sh->reach, 0.5f * sh->grow * (local.max.y - local.min.y) + sh->reach };
+        local.min = (kvg_point){ c.x - half.x, c.y - half.y };
+        local.max = (kvg_point){ c.x + half.x, c.y + half.y };
+    }
     if (kvg__scope_has_stroke(scope))
     {
         const float join = scope->stroke.join == kvg_join_miter ? fmaxf(scope->stroke.miter_limit, 1.0f) : 1.0f;
@@ -6661,6 +6909,220 @@ static void kvg__encoder_extend_path_bounds(
     kvg_bounds_inflate_in_place(&local, (kvg_point){ 1.0f, 1.0f });
     kvg_bounds_extend_point_in_place(&encoder->bounds, local.min);
     kvg_bounds_extend_point_in_place(&encoder->bounds, local.max);
+}
+
+static kvg_u32 kvg__shader_kind(const kvg_shader * shader);
+static kvg_result kvg__api_shader_index(kvg_api * api, const kvg_shader * shader, kvg_u32 * index);
+static kvg_result kvg__api_shader_params(kvg_api * api, const float * params, kvg_u32 params_n, kvg_u32 * at);
+static kvg_result kvg__encoder_shader_use(kvg_encoder * encoder, kvg__shader_use use);
+
+// a path shader's entry for the path counted next (its index paths_n)
+KVG_NOINLINE kvg_result kvg__api_path_shading(kvg_api * const api, const kvg_path_shading * const sh)
+{
+    if (sh == KVG_NULL) return kvg_ok;
+    kvg_encoder * const e = &api->encoder;
+    kvg_u32 which, at;
+    KVG_TRY(kvg__api_shader_index(api, sh->shader, &which));
+    KVG_TRY(kvg__api_shader_params(api, sh->params, sh->params_n, &at));
+    const kvg_u32 entry = (kvg_u32)e->path_shaders.len;
+    koi_u32_4 * const add = kvg__brush_data_append_alloc(&e->path_shaders, &e->allocator);
+    if (add == KVG_NULL) return kvg_alloc;
+    const kvg_bool tess = kvg__shader_kind(sh->shader) == KVG__SHADER_TESS;
+    *add = (koi_u32_4){ (kvg_u32)e->paths_n, which, at, tess ? 1u : 0u };
+    e->tess_n += tess ? 1u : 0u;
+    if (e->scene) KVG_TRY(kvg__encoder_shader_use(e, (kvg__shader_use){ .shader = which, .at = at, .where = entry, .kind = KVG__SHADER_PATH }));
+    return kvg_ok;
+}
+
+static koi_u32_4 kvg__profile_word4(float x, float y, float z, float w);
+
+// a dashed stroke's pattern for the GPU (kvg__dashes): its entries (an
+// odd list repeated), where each subpath starts in it, the cycle's length,
+// a dot's (a hundredth of a pixel) and whether zero-length dashes are dots
+// (as kvg__dash_path's); kvg_false in *dashed: too fine, solid
+KVG_NOINLINE kvg_result kvg__encoder_push_dashes(
+    kvg_encoder * const encoder,
+    const kvg_stroke * const stroke,
+    const float scale,
+    kvg_bool * const dashed,
+    kvg_u32 * const record
+)
+{
+    *dashed = kvg_false;
+    const kvg_u32 n = (kvg_u32)stroke->dashes_len;
+    float sum = 0.0f;
+    for (kvg_u32 i = 0; i < n; i++)
+    {
+        if (!(stroke->dashes[i] >= 0.0f) || !isfinite(stroke->dashes[i])) return kvg_error;
+        sum += stroke->dashes[i];
+    }
+    const kvg_u32 cycle = (n & 1u) ? 2u * n : n;
+    if (n & 1u) sum *= 2.0f;
+    if (!(sum * scale >= 0.01f) || !isfinite(stroke->dash_offset)) return kvg_ok;
+    *dashed = kvg_true;
+    float phase = fmodf(stroke->dash_offset, sum);
+    if (phase < 0.0f) phase += sum;
+    kvg_u32 first = 0;
+    while (phase >= stroke->dashes[first % n] && phase > 0.0f)
+    {
+        phase -= stroke->dashes[first % n];
+        first = (first + 1u) % cycle;
+    }
+    const float first_rem = stroke->dashes[first % n] - phase;
+    const kvg_bool dots = stroke->start_cap != kvg_cap_butt || stroke->end_cap != kvg_cap_butt;
+    *record = (kvg_u32)encoder->stroke_dashes.len;
+    koi_u32_4 * const h = kvg__brush_data_append_alloc(&encoder->stroke_dashes, &encoder->allocator);
+    koi_u32_4 * const g = kvg__brush_data_append_alloc(&encoder->stroke_dashes, &encoder->allocator);
+    if (h == KVG_NULL || g == KVG_NULL) return kvg_alloc;
+    *h = kvg__profile_word4(0.0f, 0.0f, first_rem, 0.0f);
+    h->x = cycle;
+    h->y = first;
+    h->w = dots ? 1u : 0u;
+    *g = kvg__profile_word4(sum, 0.01f / scale, 0.0f, 0.0f);
+    for (kvg_u32 i = 0; i < cycle; i += 4u)
+    {
+        koi_u32_4 * const v = kvg__brush_data_append_alloc(&encoder->stroke_dashes, &encoder->allocator);
+        if (v == KVG_NULL) return kvg_alloc;
+        *v = kvg__profile_word4(
+            stroke->dashes[i % n], i + 1u < cycle ? stroke->dashes[(i + 1u) % n] : 0.0f,
+            i + 2u < cycle ? stroke->dashes[(i + 2u) % n] : 0.0f, i + 3u < cycle ? stroke->dashes[(i + 3u) % n] : 0.0f
+        );
+    }
+    return kvg_ok;
+}
+
+// a dashed path's entry (its pattern's record) for the path counted next
+static kvg_result kvg__api_path_dashes(kvg_api * const api, const kvg_u32 record)
+{
+    kvg_encoder * const e = &api->encoder;
+    koi_u32_4 * const add = kvg__brush_data_append_alloc(&e->path_shaders, &e->allocator);
+    if (add == KVG_NULL) return kvg_alloc;
+    *add = (koi_u32_4){ (kvg_u32)e->paths_n, 0xffffffffu, record, 2u };
+    e->tess_n++;
+    return kvg_ok;
+}
+
+static kvg_bool kvg__path_shading_same(const kvg_path_shading * const a, const kvg_path_shading * const b)
+{
+    if (a == b) return kvg_true;
+    if (a == KVG_NULL || b == KVG_NULL || a->shader != b->shader || a->params_n != b->params_n) return kvg_false;
+    return a->params_n == 0u || KVG_MEMCMP(a->params, b->params, a->params_n * sizeof(float)) == 0;
+}
+
+// the path's tags and points again, after it (a path written into the
+// streams: its tag, its tags and its points from their bases)
+static kvg_result kvg__encoder_push_path_again(kvg_encoder * const e, const kvg__path_builder * const builder)
+{
+    if (builder->tags == &builder->own_tags) return kvg__encoder_push_path(e, builder->tags, builder->points);
+    const hwds_size tags_end = e->path_tags.len;
+    const hwds_size points_end = e->points.len;
+    kvg__path_tag * const marker = kvg__path_tags_append_alloc(&e->path_tags, &e->allocator);
+    if (marker == KVG_NULL) return kvg_alloc;
+    *marker = kvg__path_tag_path;
+    for (hwds_size i = builder->tags_base; i < tags_end; i++)
+    {
+        kvg__path_tag * const t = kvg__path_tags_append_alloc(&e->path_tags, &e->allocator);
+        if (t == KVG_NULL) return kvg_alloc;
+        *t = *kvg__path_tags_get(&e->path_tags, i);
+    }
+    for (hwds_size i = builder->points_base; i < points_end; i++)
+    {
+        kvg_point * const q = kvg__points_append_alloc(&e->points, &e->allocator);
+        if (q == KVG_NULL) return kvg_alloc;
+        *q = *kvg__points_get(&e->points, i);
+    }
+    e->paths_n++;
+    return kvg_ok;
+}
+
+// a path with path shaders: as one path when its fill's and its stroke's
+// are the same, else its fill's, then its stroke's (a copy of it), drawn
+// as one (as a dashed path's)
+KVG_NOINLINE kvg_result kvg__api_end_shaded_path(
+    kvg_api * const api,
+    kvg__path_builder * const builder,
+    const kvg__scope * const scope,
+    const kvg_stroke * const solid,
+    const kvg_transform * const transform,
+    const kvg_transform * const brush_transform,
+    const kvg_u32 dashes
+)
+{
+    // (dashes: its stroke's pattern's record, its stroke a path of its own)
+    const kvg_bool dashed = dashes != 0xffffffffu;
+    const kvg_bool is_fill = kvg__scope_has_fill(scope);
+    const kvg_bool is_stroke = kvg__scope_has_stroke(scope);
+    const kvg_path_shading * const fs = is_fill ? scope->path_shadings[0] : KVG_NULL;
+    const kvg_path_shading * const ss = is_stroke ? scope->path_shadings[1] : KVG_NULL;
+    KVG_TRY_GUARD(api, kvg__path_builder_finish(builder));
+    if (api->filter_depth > 0u) kvg__encoder_extend_path_bounds(&api->encoder, builder, transform, scope);
+    if (!(is_fill && is_stroke) || (!dashed && kvg__path_shading_same(fs, ss)))
+    {
+        KVG_TRY_GUARD(api, kvg__encoder_draw(
+            &api->encoder,
+            &(kvg__draw_desc){
+                .kind = kvg__coverage_tag_path,
+                .transform = transform,
+                .fill = scope->fill,
+                .fill_brush = scope->brushes[0],
+                .fill_brush_transform = brush_transform,
+                .stroke = solid,
+                .stroke_brush = scope->brushes[1],
+                .stroke_brush_transform = brush_transform,
+                .mix = scope->object_mix,
+                .opacity = scope->object_opacity,
+            }
+        ));
+        if (dashed) KVG_TRY_GUARD(api, kvg__api_path_dashes(api, dashes));
+        else KVG_TRY_GUARD(api, kvg__api_path_shading(api, fs != KVG_NULL ? fs : ss));
+        if (builder->tags != &builder->own_tags) api->encoder.paths_n++;
+        else KVG_TRY_GUARD(api, kvg__encoder_push_path(&api->encoder, builder->tags, builder->points));
+        return kvg_ok;
+    }
+    const float opacity = scope->object_opacity < 1.0f ? scope->object_opacity : 1.0f;
+    const kvg_bool needs_layer = scope->object_mix != kvg_mix_normal || opacity < 1.0f;
+    const kvg_mix mix = needs_layer ? kvg_mix_normal : scope->object_mix;
+    const float draw_opacity = needs_layer ? 1.0f : opacity;
+    if (needs_layer) KVG_TRY_GUARD(api, kvg__encoder_begin_layer(&api->encoder, kvg_false));
+    KVG_TRY_GUARD(api, kvg__encoder_draw(
+        &api->encoder,
+        &(kvg__draw_desc){
+            .kind = kvg__coverage_tag_path,
+            .transform = transform,
+            .fill = scope->fill,
+            .fill_brush = scope->brushes[0],
+            .fill_brush_transform = brush_transform,
+            .mix = mix,
+            .opacity = draw_opacity,
+        }
+    ));
+    KVG_TRY_GUARD(api, kvg__api_path_shading(api, fs));
+    if (builder->tags != &builder->own_tags) api->encoder.paths_n++;
+    else KVG_TRY_GUARD(api, kvg__encoder_push_path(&api->encoder, builder->tags, builder->points));
+    KVG_TRY_GUARD(api, kvg__encoder_draw(
+        &api->encoder,
+        &(kvg__draw_desc){
+            .kind = kvg__coverage_tag_path,
+            .transform = transform,
+            .fill = kvg_fill_none,
+            .stroke = solid,
+            .stroke_brush = scope->brushes[1],
+            .stroke_brush_transform = brush_transform,
+            .mix = mix,
+            .opacity = draw_opacity,
+        }
+    ));
+    if (dashed) KVG_TRY_GUARD(api, kvg__api_path_dashes(api, dashes));
+    else KVG_TRY_GUARD(api, kvg__api_path_shading(api, ss));
+    KVG_TRY_GUARD(api, kvg__encoder_push_path_again(&api->encoder, builder));
+    if (needs_layer)
+    {
+        kvg__layer * const layer = kvg__encoder_top_layer(&api->encoder);
+        layer->mix = scope->object_mix;
+        layer->opacity = opacity;
+        KVG_TRY_GUARD(api, kvg__encoder_end_layer(&api->encoder));
+    }
+    return kvg_ok;
 }
 
 // a dashed path: its fill (the path itself), then its stroke (the dashes)
@@ -6699,6 +7161,7 @@ static kvg_result kvg__api_end_dashed_path(
                 .opacity = draw_opacity,
             }
         ));
+        KVG_TRY_GUARD(api, kvg__api_path_shading(api, scope->path_shadings[0]));
         if (builder->tags != &builder->own_tags) api->encoder.paths_n++;
         else KVG_TRY_GUARD(api, kvg__encoder_push_path(&api->encoder, builder->tags, builder->points));
     }
@@ -6721,6 +7184,7 @@ static kvg_result kvg__api_end_dashed_path(
                 .opacity = draw_opacity,
             }
         ));
+        KVG_TRY_GUARD(api, kvg__api_path_shading(api, scope->path_shadings[1]));
         KVG_TRY_GUARD(api, kvg__encoder_push_path(&api->encoder, dashes->tags, dashes->points));
     }
     if (needs_layer)
@@ -6761,11 +7225,27 @@ static kvg_result kvg__api_end_path(kvg_api * const api)
         KVG_TRY_GUARD(api, kvg__path_builder_finish(builder));
         const float det = fabsf(transform.c[0] * transform.c[3] - transform.c[1] * transform.c[2]);
         const float scale = det > 0.0f ? sqrtf(det) : 1.0f;
+        // (on koi's backend dashed on the GPU, unless a path shader's the
+        // path's or it's a cache's)
+        if (api->backend == kvg_backend_koi && api->cache == KVG_NULL && scope->path_shadings[0] == KVG_NULL && scope->path_shadings[1] == KVG_NULL &&
+            !api->device.force_cpu_dashes)
+        {
+            kvg_bool dashed;
+            kvg_u32 record = 0u;
+            KVG_TRY_GUARD(api, kvg__encoder_push_dashes(&api->encoder, &scope->stroke, scale, &dashed, &record));
+            if (dashed) return kvg__api_end_shaded_path(api, builder, scope, &solid, &transform, &brush_transform, record);
+            goto solid_stroke;
+        }
         kvg__path_builder dashes;
         kvg__path_builder_init(&dashes, &api->path_allocator);
         kvg_bool dashed;
         KVG_TRY_GUARD(api, kvg__dash_path(builder, &dashes, &scope->stroke, scale, &dashed));
         if (dashed) return kvg__api_end_dashed_path(api, builder, &dashes, scope, &solid, &transform, &brush_transform);
+    }
+solid_stroke:
+    if ((scope->path_shadings[0] != KVG_NULL || scope->path_shadings[1] != KVG_NULL) && api->cache == KVG_NULL)
+    {
+        return kvg__api_end_shaded_path(api, builder, scope, &solid, &transform, &brush_transform, 0xffffffffu);
     }
 
     KVG_TRY_GUARD(api, kvg__encoder_draw(
@@ -7150,6 +7630,47 @@ KVG_EXPORT kvg_result kvg_set_fill_shading(const kvg_shading * const shading)
     return kvg_set_fill_brush(brush);
 }
 
+static kvg_u32 kvg__shader_kind(const kvg_shader * shader);
+
+// a stroke's profile kept for the frame (its knots checked), its width
+// the profile's widest
+KVG_NOINLINE kvg_result kvg__scope_copy_profile(kvg_api * const api, kvg_stroke * const stroke, const kvg_stroke_profile * const profile)
+{
+    const kvg_bool shaded = profile->shader != KVG_NULL;
+    const kvg_size n = shaded ? 0u : profile->knots_len;
+    const kvg_bool periodic = profile->along == kvg_stroke_along_distance && profile->period > 0.0f;
+    KVG_ENSURE_GUARD(api, kvg_error, shaded || (n >= 1u && n <= KVG_MAX_STROKE_KNOTS && profile->knots != KVG_NULL));
+    KVG_ENSURE_GUARD(api, kvg_error, !shaded || (kvg__shader_kind(profile->shader) == KVG__SHADER_OFFSET && isfinite(profile->widest) && profile->widest >= 0.0f));
+    KVG_ENSURE_GUARD(api, kvg_error, !shaded || profile->params_n <= KVG_MAX_EFFECT_PARAMS && (profile->params_n == 0u || profile->params != KVG_NULL));
+    KVG_ENSURE_GUARD(api, kvg_error, profile->along <= kvg_stroke_along_distance && isfinite(profile->period) && profile->period >= 0.0f);
+    float widest = shaded ? profile->widest : 0.0f;
+    for (kvg_size i = 0; i < n; i++)
+    {
+        const kvg_stroke_knot k = profile->knots[i];
+        KVG_ENSURE_GUARD(api, kvg_error, isfinite(k.at) && isfinite(k.left) && isfinite(k.right) && k.left >= 0.0f && k.right >= 0.0f);
+        KVG_ENSURE_GUARD(api, kvg_error, i == 0u || k.at >= profile->knots[i - 1u].at);
+        KVG_ENSURE_GUARD(api, kvg_error, !periodic || (k.at >= 0.0f && k.at < profile->period));
+        widest = fmaxf(widest, fmaxf(k.left, k.right));
+    }
+    kvg_stroke_profile * const copy = (kvg_stroke_profile *)mems_allocator_alloc(&api->frame_allocator, MEMS_ALIGNOF(kvg_stroke_profile), sizeof(kvg_stroke_profile));
+    kvg_stroke_knot * const knots = n > 0u ? (kvg_stroke_knot *)mems_allocator_alloc(&api->frame_allocator, MEMS_ALIGNOF(kvg_stroke_knot), n * sizeof(kvg_stroke_knot)) : KVG_NULL;
+    const kvg_u32 params_n = shaded ? profile->params_n : 0u;
+    float * const params = params_n > 0u ? (float *)mems_allocator_alloc(&api->frame_allocator, MEMS_ALIGNOF(float), params_n * sizeof(float)) : KVG_NULL;
+    KVG_ENSURE_GUARD(api, kvg_alloc, copy != KVG_NULL && (n == 0u || knots != KVG_NULL) && (params_n == 0u || params != KVG_NULL));
+    if (n > 0u) KVG_MEMCPY(knots, profile->knots, n * sizeof(kvg_stroke_knot));
+    if (params_n > 0u) KVG_MEMCPY(params, profile->params, params_n * sizeof(float));
+    *copy = *profile;
+    copy->period = periodic ? profile->period : 0.0f;
+    copy->knots_len = n;
+    copy->knots = knots;
+    copy->params = params;
+    copy->params_n = params_n;
+    copy->widest = widest;
+    stroke->profile = copy;
+    stroke->width = 2.0f * widest;
+    return kvg_ok;
+}
+
 KVG_EXPORT kvg_result kvg_set_stroke(const kvg_stroke * const stroke)
 {
     kvg_api * const api = kvg_get_api();
@@ -7158,6 +7679,7 @@ KVG_EXPORT kvg_result kvg_set_stroke(const kvg_stroke * const stroke)
 
     kvg__scope * const scope = kvg__api_get_current_scope();
     scope->stroke = *stroke;
+    scope->stroke.profile = KVG_NULL;
 
     if (kvg__stroke_has_dashes(&scope->stroke))
     {
@@ -7174,7 +7696,41 @@ KVG_EXPORT kvg_result kvg_set_stroke(const kvg_stroke * const stroke)
         scope->stroke.dashes = copy_dashes;
     }
 
+    if (stroke->profile != KVG_NULL) KVG_TRY(kvg__scope_copy_profile(api, &scope->stroke, stroke->profile));
+
     return kvg_ok;
+}
+
+KVG_NOINLINE kvg_result kvg__set_path_shading(const kvg_u32 side, const kvg_path_shading * const shading)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    KVG_ASSERT(kvg__api_get_state() != kvg__api_state_init);
+    kvg__scope * const scope = kvg__api_get_current_scope();
+    scope->path_shadings[side] = KVG_NULL;
+    if (shading == KVG_NULL || shading->shader == KVG_NULL) return kvg_ok;
+    KVG_ENSURE_GUARD(api, kvg_error, kvg__shader_kind(shading->shader) == KVG__SHADER_PATH || kvg__shader_kind(shading->shader) == KVG__SHADER_TESS);
+    KVG_ENSURE_GUARD(api, kvg_error, shading->params_n <= KVG_MAX_EFFECT_PARAMS && (shading->params_n == 0u || shading->params != KVG_NULL));
+    KVG_ENSURE_GUARD(api, kvg_error, isfinite(shading->reach) && shading->reach >= 0.0f && isfinite(shading->grow) && shading->grow >= 0.0f);
+    kvg_path_shading * const copy = (kvg_path_shading *)mems_allocator_alloc(&api->frame_allocator, MEMS_ALIGNOF(kvg_path_shading), sizeof(kvg_path_shading));
+    float * const params = shading->params_n > 0u ? (float *)mems_allocator_alloc(&api->frame_allocator, MEMS_ALIGNOF(float), shading->params_n * sizeof(float)) : KVG_NULL;
+    KVG_ENSURE_GUARD(api, kvg_alloc, copy != KVG_NULL && (shading->params_n == 0u || params != KVG_NULL));
+    if (params != KVG_NULL) KVG_MEMCPY(params, shading->params, shading->params_n * sizeof(float));
+    *copy = *shading;
+    copy->params = params;
+    copy->grow = fmaxf(shading->grow, 1.0f);
+    scope->path_shadings[side] = copy;
+    return kvg_ok;
+}
+
+KVG_EXPORT kvg_result kvg_set_fill_path_shading(const kvg_path_shading * const shading)
+{
+    return kvg__set_path_shading(0u, shading);
+}
+
+KVG_EXPORT kvg_result kvg_set_stroke_path_shading(const kvg_path_shading * const shading)
+{
+    return kvg__set_path_shading(1u, shading);
 }
 
 KVG_EXPORT kvg_result kvg_set_stroke_color(const kvg_color color)
@@ -7798,6 +8354,84 @@ static kvg_result kvg__encoder_push_fill_style(
     return kvg_ok;
 }
 
+static kvg_result kvg__api_shader_index(kvg_api * api, const kvg_shader * shader, kvg_u32 * index);
+static kvg_result kvg__api_shader_params(kvg_api * api, const float * params, kvg_u32 params_n, kvg_u32 * at);
+static kvg_result kvg__encoder_shader_use(kvg_encoder * encoder, kvg__shader_use use);
+
+static koi_u32_4 kvg__profile_word4(const float x, const float y, const float z, const float w)
+{
+    koi_u32_4 v;
+    KVG_MEMCPY(&v.x, &x, 4u);
+    KVG_MEMCPY(&v.y, &y, 4u);
+    KVG_MEMCPY(&v.z, &z, 4u);
+    KVG_MEMCPY(&v.w, &w, 4u);
+    return v;
+}
+
+// a profile's records (its header, then its knots), the last style's if
+// they're the same
+KVG_NOINLINE kvg_result kvg__encoder_push_profile(
+    kvg_encoder * const encoder,
+    const kvg_stroke_profile * const profile,
+    const float widest,
+    const kvg__style * const last_style,
+    kvg__style * const style
+)
+{
+    const kvg_u32 n = (kvg_u32)profile->knots_len;
+    koi_u32_4 header = kvg__profile_word4(0.0f, profile->period, 0.5f * widest, 0.0f);
+    header.x = n;
+    header.w = profile->along == kvg_stroke_along_distance ? KVG__PROFILE_ALONG_DISTANCE : 0u;
+    style->flags |= KVG__STYLE_PROFILED;
+    if (profile->shader != KVG_NULL)
+    {
+        // (its shader's index in the frame's, its parameters copied: a
+        // header of its own each time)
+        kvg_api * const api = kvg_get_api();
+        kvg_u32 which, at;
+        KVG_TRY(kvg__api_shader_index(api, profile->shader, &which));
+        KVG_TRY(kvg__api_shader_params(api, profile->params, profile->params_n, &at));
+        header.w |= KVG__PROFILE_SHADED;
+        style->profile = (kvg_u32)encoder->stroke_profiles.len;
+        koi_u32_4 * const h = kvg__brush_data_append_alloc(&encoder->stroke_profiles, &encoder->allocator);
+        koi_u32_4 * const s = kvg__brush_data_append_alloc(&encoder->stroke_profiles, &encoder->allocator);
+        if (h == KVG_NULL || s == KVG_NULL) return kvg_alloc;
+        *h = header;
+        *s = (koi_u32_4){ which, at, 0u, 0u };
+        if (encoder->scene) KVG_TRY(kvg__encoder_shader_use(encoder, (kvg__shader_use){ .shader = which, .at = at, .where = style->profile, .kind = KVG__SHADER_OFFSET }));
+        return kvg_ok;
+    }
+    if (last_style != KVG_NULL && (last_style->flags & KVG__STYLE_PROFILED) != 0u)
+    {
+        const kvg_u32 at = last_style->profile;
+        const koi_u32_4 * const h = kvg__brush_data_get(&encoder->stroke_profiles, at);
+        kvg_bool same = KVG_MEMCMP(h, &header, sizeof(header)) == 0;
+        for (kvg_u32 i = 0; same && i < n; i++)
+        {
+            const kvg_stroke_knot k = profile->knots[i];
+            const koi_u32_4 w = kvg__profile_word4(k.at, k.right, k.left, 0.0f);
+            same = KVG_MEMCMP(kvg__brush_data_get(&encoder->stroke_profiles, at + 1u + i), &w, sizeof(w)) == 0;
+        }
+        if (same)
+        {
+            style->profile = at;
+            return kvg_ok;
+        }
+    }
+    style->profile = (kvg_u32)encoder->stroke_profiles.len;
+    koi_u32_4 * const h = kvg__brush_data_append_alloc(&encoder->stroke_profiles, &encoder->allocator);
+    if (h == KVG_NULL) return kvg_alloc;
+    *h = header;
+    for (kvg_u32 i = 0; i < n; i++)
+    {
+        const kvg_stroke_knot k = profile->knots[i];
+        koi_u32_4 * const w = kvg__brush_data_append_alloc(&encoder->stroke_profiles, &encoder->allocator);
+        if (w == KVG_NULL) return kvg_alloc;
+        *w = kvg__profile_word4(k.at, k.right, k.left, 0.0f);
+    }
+    return kvg_ok;
+}
+
 static kvg_result kvg__encoder_push_stroke_style(
     kvg_encoder * const encoder,
     const kvg_stroke * const stroke,
@@ -7805,7 +8439,8 @@ static kvg_result kvg__encoder_push_stroke_style(
 )
 {
     const kvg__style * const last_style = kvg__styles_get_last(&encoder->stroke_styles);
-    const kvg__style style = kvg__style_from_stroke(stroke);
+    kvg__style style = kvg__style_from_stroke(stroke);
+    if (stroke->profile != KVG_NULL && style.flags != 0u) KVG_TRY(kvg__encoder_push_profile(encoder, stroke->profile, style.line_width, last_style, &style));
 
     if (
         last_style != KVG_NULL &&
@@ -12208,6 +12843,1057 @@ __host__ __device__ static kvg__cubic kvg__segment_cubic(
     return (kvg__cubic){ p0, p1, p2, kvg__point_load(points, offset + 3u) };
 }
 
+/************** GPU: ARC LENGTH ****************/
+
+// Profiled strokes' arc lengths (a frame with profiles' alone): each tag's
+// segment's length in its path's space (kvg__arclen_lengths), a scan
+// restarted at each path (the path tag's reset), and each path's length
+// (kvg__arclen_totals). Flatten reads a tag's length so far where its
+// segment starts and its next's where it ends, so both ends of a join see
+// one value.
+
+#define KVG__ARCLEN_WG 256u
+
+__host__ __device__ static kvg__arclen kvg__arclen_identity(void)
+{
+    kvg__arclen a;
+    a.length = 0.0f;
+    a.reset = 0u;
+    return a;
+}
+
+__host__ __device__ static kvg__arclen kvg__arclen_combine(const kvg__arclen a, const kvg__arclen b)
+{
+    if (b.reset != 0u) return b;
+    kvg__arclen c;
+    c.length = a.length + b.length;
+    c.reset = a.reset;
+    return c;
+}
+
+__host__ __device__ static kvg__arclen kvg__arclen_from_input(const kvg__arclen a, const unsigned i)
+{
+    (void)i;
+    return a;
+}
+
+#define KOI_ALGO_PREFIX_SUM_DECLARATION
+#define KOI_ALGO_PREFIX_SUM_IMPLEMENTATION
+#define KOI_ALGO_STATIC
+#define KOI_ALGO_NAME kvg__arclen
+#define KOI_ALGO_INPUT kvg__arclen
+#define KOI_ALGO_MONOID kvg__arclen
+#define KOI_ALGO_IDENTITY kvg__arclen_identity
+#define KOI_ALGO_COMBINE kvg__arclen_combine
+#define KOI_ALGO_FROM_INPUT kvg__arclen_from_input
+#define KOI_ALGO_WORKGROUP_SIZE KVG__ARCLEN_WG
+#include "koi_algo.h"
+
+// |B'(1/2 + x/2)| + |B'(1/2 - x/2)| (over 3), B'/3 = a t^2 + b t + c
+__host__ __device__ static float kvg__cubic_speeds(const koi_f32_2 a, const koi_f32_2 b, const koi_f32_2 c, const float x)
+{
+    const float t0 = 0.5f + 0.5f * x;
+    const float t1 = 0.5f - 0.5f * x;
+    const koi_f32_2 d0 = koi_f32_2_add(koi_f32_2_scale(koi_f32_2_add(koi_f32_2_scale(a, t0), b), t0), c);
+    const koi_f32_2 d1 = koi_f32_2_add(koi_f32_2_scale(koi_f32_2_add(koi_f32_2_scale(a, t1), b), t1), c);
+    return koi_f32_2_length(d0) + koi_f32_2_length(d1);
+}
+
+// a cubic's length: 16-point Gauss-Legendre (a line's exact)
+__host__ __device__ static float kvg__cubic_length(const kvg__cubic k, const unsigned seg)
+{
+    if (seg == kvg__path_tag_line_to) return koi_f32_2_length(koi_f32_2_sub(k.p3, k.p0));
+    const koi_f32_2 c = koi_f32_2_sub(k.p1, k.p0);
+    const koi_f32_2 b = koi_f32_2_scale(koi_f32_2_sub(koi_f32_2_sub(k.p2, k.p1), c), 2.0f);
+    const koi_f32_2 a = koi_f32_2_add(koi_f32_2_sub(k.p3, k.p0), koi_f32_2_scale(koi_f32_2_sub(k.p1, k.p2), 3.0f));
+    float sum = 0.1894506104550685f * kvg__cubic_speeds(a, b, c, 0.0950125098376374f);
+    sum += 0.1826034150449236f * kvg__cubic_speeds(a, b, c, 0.2816035507792589f);
+    sum += 0.1691565193950025f * kvg__cubic_speeds(a, b, c, 0.4580167776572274f);
+    sum += 0.1495959888165767f * kvg__cubic_speeds(a, b, c, 0.6178762444026438f);
+    sum += 0.1246289712555339f * kvg__cubic_speeds(a, b, c, 0.7554044083550030f);
+    sum += 0.0951585116824928f * kvg__cubic_speeds(a, b, c, 0.8656312023878318f);
+    sum += 0.0622535239386479f * kvg__cubic_speeds(a, b, c, 0.9445750230732326f);
+    sum += 0.0271524594117541f * kvg__cubic_speeds(a, b, c, 0.9894009349916499f);
+    // (half, from the interval's change; three, from B'/3)
+    return 1.5f * sum;
+}
+
+// each tag's own: its segment's length, or a path's start (reset)
+__compute__ koi_workgroup_size(KVG__ARCLEN_WG, 1, 1)
+void kvg__arclen_lengths(
+    const unsigned * const path_tag_words,
+    void * const scene,
+    const unsigned path_monoids_at,
+    const unsigned points_at,
+    kvg__arclen * const inputs,
+    const unsigned path_tags_n
+)
+{
+    const unsigned tag_i = koi_global_id.x;
+    if (tag_i >= path_tags_n) return;
+    const unsigned * const words = (const unsigned *)scene;
+    const unsigned tag = kvg__tag_byte(path_tag_words, tag_i);
+    const unsigned seg = tag & kvg__path_tag_segment_mask;
+    kvg__arclen a = kvg__arclen_identity();
+    if ((tag & kvg__path_tag_path) != 0u) a.reset = 1u;
+    if (seg != 0u)
+    {
+        const kvg__path_monoid m = kvg__path_tag_monoid_before(path_tag_words, (const kvg__path_monoid *)(words + path_monoids_at), tag_i);
+        a.length = kvg__cubic_length(kvg__segment_cubic((const kvg_point *)(words + points_at), m.segment_offset, seg), seg);
+    }
+    inputs[tag_i] = a;
+}
+
+// each path's length, from its last segment's
+__compute__ koi_workgroup_size(KVG__ARCLEN_WG, 1, 1)
+void kvg__arclen_totals(
+    const unsigned * const path_tag_words,
+    void * const scene,
+    const unsigned path_monoids_at,
+    const unsigned arclens_at,
+    const unsigned path_lengths_at,
+    const kvg__arclen * const inputs,
+    const unsigned path_tags_n,
+    const unsigned paths_n
+)
+{
+    const unsigned tag_i = koi_global_id.x;
+    if (tag_i >= path_tags_n) return;
+    unsigned * const words = (unsigned *)scene;
+    const unsigned tag = kvg__tag_byte(path_tag_words, tag_i);
+    if ((tag & kvg__path_tag_segment_mask) == 0u) return;
+    if (tag_i + 1u < path_tags_n && (kvg__tag_byte(path_tag_words, tag_i + 1u) & kvg__path_tag_path) == 0u) return;
+    const kvg__path_monoid m = kvg__path_tag_monoid_before(path_tag_words, (const kvg__path_monoid *)(words + path_monoids_at), tag_i);
+    if (m.path_index == 0u || m.path_index - 1u >= paths_n) return;
+    const kvg__arclen * const arclens = (const kvg__arclen *)(words + arclens_at);
+    ((float *)(words + path_lengths_at))[m.path_index - 1u] = arclens[tag_i].length + inputs[tag_i].length;
+}
+
+// A path shader's hook point (kvg_create_path_shader): the frame's path
+// shaders, a list, which the index of one of them. The default: where it
+// is.
+__hook__ koi_hook_many(which) koi_hook_buffers(params) koi_hook_params(params, at) koi_hook_uniforms(256)
+koi_f32_2 kvg__path_point(unsigned which, koi_f32_2 p, float s, float length, koi_f32_2 tangent, int at)
+{
+    return p;
+}
+
+// path_i's path shader (its entry: path, shader, parameters'; none: its
+// shader all ones), the entries in their paths' order
+__device__ static koi_u32_4 kvg__path_shader_of(__arena__ const koi_u32_4 * const entries, const unsigned n, const unsigned path_i)
+{
+    unsigned lo = 0u;
+    unsigned hi = n;
+    while (lo < hi)
+    {
+        const unsigned mid = (lo + hi) >> 1u;
+        if (entries[mid].x < path_i) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (lo < n && entries[lo].x == path_i) return entries[lo];
+    return koi_u32_4_make(path_i, 0xffffffffu, 0u, 0u);
+}
+
+// each tag's segment's points (and a subpath's first, at its first
+// segment) where its path's shader puts them, or as they are: s of a
+// point its segment's start's and its share of its length (t), the way it
+// runs there its cubic's
+__compute__ koi_workgroup_size(KVG__ARCLEN_WG, 1, 1)
+void kvg__tessellate_points(
+    const unsigned * const path_tag_words,
+    void * const scene,
+    const unsigned path_monoids_at,
+    const unsigned points_at,
+    const unsigned arclens_at,
+    const unsigned path_lengths_at,
+    const unsigned path_shaders_at,
+    const unsigned points_out_at,
+    const kvg__arclen * const inputs,
+    const unsigned path_tags_n,
+    const unsigned path_shaders_n
+)
+{
+    const unsigned tag_i = koi_global_id.x;
+    if (tag_i >= path_tags_n) return;
+    unsigned * const words = (unsigned *)scene;
+    const unsigned tag = kvg__tag_byte(path_tag_words, tag_i);
+    const unsigned seg = tag & kvg__path_tag_segment_mask;
+    if (seg == 0u) return;
+    const kvg__path_monoid m = kvg__path_tag_monoid_before(path_tag_words, (const kvg__path_monoid *)(words + path_monoids_at), tag_i);
+    const kvg_point * const points = (const kvg_point *)(words + points_at);
+    kvg_point * const out = (kvg_point *)(words + points_out_at);
+    const unsigned first = (tag & kvg__path_tag_subpath_start) != 0u ? 0u : 1u;
+    const koi_u32_4 entry = kvg__path_shader_of((const koi_u32_4 *)(words + path_shaders_at), path_shaders_n, m.path_index - 1u);
+    if (entry.y == 0xffffffffu)
+    {
+        for (unsigned k = first; k <= seg; k++) out[m.segment_offset + k] = points[m.segment_offset + k];
+        return;
+    }
+    const kvg__cubic cubic = kvg__segment_cubic(points, m.segment_offset, seg);
+    const float s0 = ((const kvg__arclen *)(words + arclens_at))[tag_i].length;
+    const float len = inputs[tag_i].length;
+    const float total = ((const float *)(words + path_lengths_at))[m.path_index - 1u];
+    for (unsigned k = first; k <= seg; k++)
+    {
+        const float t = (float)k / (float)seg;
+        koi_f32_2 d = kvg__eval_cubic_and_deriv(cubic, t).deriv;
+        if (koi_f32_2_dot(d, d) < KVG__DERIV_THRESH_SQUARED) d = kvg__eval_cubic_and_deriv(cubic, t < 0.5f ? t + 1e-3f : t - 1e-3f).deriv;
+        const koi_f32_2 q = kvg__path_point(entry.y, kvg__point_load(points, m.segment_offset + k), s0 + t * len, total,
+            koi_f32_2_dot(d, d) > 0.0f ? koi_f32_2_normalize(d) : koi_f32_2_make(1.0f, 0.0f), (int)entry.z);
+        kvg_point o;
+        o.x = q.x;
+        o.y = q.y;
+        out[m.segment_offset + k] = o;
+    }
+}
+
+// A tessellation shader's hook points (kvg_create_tessellation_shader):
+// the frame's tessellation shaders, lists, which the index of one. The
+// defaults: the segment as it is.
+__hook__ koi_hook_many(which) koi_hook_buffers(params) koi_hook_params(params, at) koi_hook_uniforms(256)
+int kvg__tess_size(unsigned which, koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int at)
+{
+    return i < 0 ? 1 : 3;
+}
+
+__hook__ koi_hook_many(which) koi_hook_buffers(params) koi_hook_params(params, at) koi_hook_uniforms(256)
+koi_f32_2 kvg__tess_point(unsigned which, koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int n, int k, int at)
+{
+    return k == 0 ? p0 : k == 1 ? p1 : k == 2 ? p2 : p3;
+}
+
+__host__ __device__ static kvg__tess kvg__tess_identity(void)
+{
+    kvg__tess t;
+    t.tags = 0u;
+    t.points = 0u;
+    t.gone = 0u;
+    t._reserved = 0u;
+    return t;
+}
+
+__host__ __device__ static kvg__tess kvg__tess_combine(const kvg__tess a, const kvg__tess b)
+{
+    kvg__tess t;
+    t.tags = a.tags + b.tags;
+    t.points = a.points + b.points;
+    t.gone = a.gone + b.gone;
+    t._reserved = 0u;
+    return t;
+}
+
+__host__ __device__ static kvg__tess kvg__tess_from_input(const kvg__tess a, const unsigned i)
+{
+    (void)i;
+    return a;
+}
+
+#define KOI_ALGO_PREFIX_SUM_DECLARATION
+#define KOI_ALGO_PREFIX_SUM_IMPLEMENTATION
+#define KOI_ALGO_STATIC
+#define KOI_ALGO_NAME kvg__tess
+#define KOI_ALGO_INPUT kvg__tess
+#define KOI_ALGO_MONOID kvg__tess
+#define KOI_ALGO_IDENTITY kvg__tess_identity
+#define KOI_ALGO_COMBINE kvg__tess_combine
+#define KOI_ALGO_FROM_INPUT kvg__tess_from_input
+#define KOI_ALGO_WORKGROUP_SIZE KVG__ARCLEN_WG
+#include "koi_algo.h"
+
+// a tessellation shader's segment: its segments' count (0 to the most)
+__device__ static unsigned kvg__tess_count_of(const koi_u32_4 entry, const kvg__cubic c, const float s, const float len, const float length)
+{
+    const int n = kvg__tess_size(entry.y, c.p0, c.p1, c.p2, c.p3, s, len, length, -1, (int)entry.z);
+    return n < 0 ? 0u : n > KVG_MAX_TESS_SEGMENTS ? (unsigned)KVG_MAX_TESS_SEGMENTS : (unsigned)n;
+}
+
+// the i-th of its n segments' kind (1 a line, 2 a quad, 3 a cubic)
+__device__ static unsigned kvg__tess_kind_of(const koi_u32_4 entry, const kvg__cubic c, const float s, const float len, const float length, const unsigned i, const unsigned n)
+{
+    (void)n;
+    const int k = kvg__tess_size(entry.y, c.p0, c.p1, c.p2, c.p3, s, len, length, (int)i, (int)entry.z);
+    return k < 1 ? 1u : k > 3 ? 3u : (unsigned)k;
+}
+
+__device__ static void kvg__tess_put_tag(_Atomic unsigned * const out_words, const unsigned i, const unsigned tag)
+{
+    atomic_fetch_or_explicit(&out_words[i >> 2u], tag << ((i & 3u) * 8u), memory_order_relaxed);
+}
+
+// each subpath's end's tag at its start's (ends): what a tag's subpath's
+// length and the runs' bits need
+__compute__ koi_workgroup_size(KVG__ARCLEN_WG, 1, 1)
+void kvg__tess_subpaths(
+    const unsigned * const path_tag_words,
+    void * const scene,
+    const unsigned path_monoids_at,
+    unsigned * const ends,
+    const unsigned path_tags_n
+)
+{
+    const unsigned tag_i = koi_global_id.x;
+    if (tag_i >= path_tags_n) return;
+    const unsigned tag = kvg__tag_byte(path_tag_words, tag_i);
+    if ((tag & kvg__path_tag_segment_mask) == 0u || (tag & kvg__path_tag_subpath_end) == 0u) return;
+    const unsigned * const words = (const unsigned *)scene;
+    ends[kvg__path_tag_monoid_through(path_tag_words, (const kvg__path_monoid *)(words + path_monoids_at), tag_i).subpath_start - 1u] = tag_i;
+}
+
+// A dashed stroke's pattern (its record: see kvg__encoder_push_dashes):
+// its entries (on at even ones), where each subpath starts in it (first,
+// first_rem of it left), the cycle's length, a dot's length, and whether
+// zero-length dashes are dots
+typedef struct kvg__dashes
+{
+    unsigned at;
+    unsigned cycle;
+    unsigned first;
+    float first_rem;
+    float sum;
+    float eps;
+    kvg_bool dots;
+} kvg__dashes;
+
+__device__ static kvg__dashes kvg__dashes_of(__arena__ const koi_u32_4 * const records, const unsigned record)
+{
+    const koi_u32_4 h = records[record];
+    const koi_u32_4 g = records[record + 1u];
+    kvg__dashes d;
+    d.at = record + 2u;
+    d.cycle = h.x;
+    d.first = h.y;
+    d.first_rem = koi_u32_as_f32(h.z);
+    d.dots = (h.w & 1u) != 0u;
+    d.sum = koi_u32_as_f32(g.x);
+    d.eps = koi_u32_as_f32(g.y);
+    return d;
+}
+
+__device__ static float kvg__dash_entry(__arena__ const koi_u32_4 * const records, const kvg__dashes d, const unsigned i)
+{
+    const koi_u32_4 v = records[d.at + (i >> 2u)];
+    const unsigned c = i & 3u;
+    return koi_u32_as_f32(c == 0u ? v.x : c == 1u ? v.y : c == 2u ? v.z : v.w);
+}
+
+// the entry at x along a subpath (the first ending past it, or a dot at
+// it): its index and its start
+typedef struct kvg__dash_at
+{
+    unsigned i;
+    float a;
+} kvg__dash_at;
+
+__device__ static kvg__dash_at kvg__dash_locate(__arena__ const koi_u32_4 * const records, const kvg__dashes d, const float x)
+{
+    kvg__dash_at at;
+    at.i = d.first;
+    at.a = 0.0f;
+    if (x < d.first_rem || (d.first_rem == 0.0f && x == 0.0f)) return at;
+    // (past the first: whole cycles, then entries)
+    float k = floorf((x - d.first_rem) / d.sum);
+    float a = d.first_rem + k * d.sum;
+    if (a > x && k > 0.0f) a -= d.sum;
+    unsigned i = (d.first + 1u) % d.cycle;
+    for (unsigned guard = 0u; guard < 2u * d.cycle + 2u; guard++)
+    {
+        const float e = kvg__dash_entry(records, d, i);
+        if (a + e > x || (e == 0.0f && a >= x)) break;
+        a += e;
+        i = (i + 1u) % d.cycle;
+    }
+    at.i = i;
+    at.a = a;
+    return at;
+}
+
+// a cubic's length from 0 to t (16-point Gauss-Legendre)
+__device__ static float kvg__cubic_length_to(const kvg__cubic k, const float t)
+{
+    const koi_f32_2 c = koi_f32_2_sub(k.p1, k.p0);
+    const koi_f32_2 b = koi_f32_2_scale(koi_f32_2_sub(koi_f32_2_sub(k.p2, k.p1), c), 2.0f);
+    const koi_f32_2 a = koi_f32_2_add(koi_f32_2_sub(k.p3, k.p0), koi_f32_2_scale(koi_f32_2_sub(k.p1, k.p2), 3.0f));
+    // (the speeds at t (1/2 +- x/2), their sum over t's half)
+    const koi_f32_2 at = koi_f32_2_scale(a, t * t);
+    const koi_f32_2 bt = koi_f32_2_scale(b, t);
+    float sum = 0.1894506104550685f * kvg__cubic_speeds(at, bt, c, 0.0950125098376374f);
+    sum += 0.1826034150449236f * kvg__cubic_speeds(at, bt, c, 0.2816035507792589f);
+    sum += 0.1691565193950025f * kvg__cubic_speeds(at, bt, c, 0.4580167776572274f);
+    sum += 0.1495959888165767f * kvg__cubic_speeds(at, bt, c, 0.6178762444026438f);
+    sum += 0.1246289712555339f * kvg__cubic_speeds(at, bt, c, 0.7554044083550030f);
+    sum += 0.0951585116824928f * kvg__cubic_speeds(at, bt, c, 0.8656312023878318f);
+    sum += 0.0622535239386479f * kvg__cubic_speeds(at, bt, c, 0.9445750230732326f);
+    sum += 0.0271524594117541f * kvg__cubic_speeds(at, bt, c, 0.9894009349916499f);
+    return 1.5f * t * sum;
+}
+
+// the t s along a segment of length len (a line's in proportion; a
+// curve's by Newton's steps on its length)
+__device__ static float kvg__dash_t_at(const kvg__cubic c, const unsigned seg, const float len, const float s)
+{
+    if (!(s > 0.0f)) return 0.0f;
+    if (s >= len) return 1.0f;
+    float t = s / len;
+    if (seg == kvg__path_tag_line_to) return t;
+    for (unsigned i = 0u; i < 4u; i++)
+    {
+        const float speed = koi_f32_2_length(kvg__eval_cubic_and_deriv(c, t).deriv) * 3.0f;
+        if (!(speed > 1e-12f)) break;
+        t = fminf(fmaxf(t - (kvg__cubic_length_to(c, t) - s) / speed, 0.0f), 1.0f);
+    }
+    return t;
+}
+
+// a cubic's blossom at (u, v, w): its point at t is (t, t, t)
+__device__ static koi_f32_2 kvg__cubic_blossom(const kvg__cubic c, const float u, const float v, const float w)
+{
+    const koi_f32_2 a0 = koi_f32_2_add(c.p0, koi_f32_2_scale(koi_f32_2_sub(c.p1, c.p0), u));
+    const koi_f32_2 a1 = koi_f32_2_add(c.p1, koi_f32_2_scale(koi_f32_2_sub(c.p2, c.p1), u));
+    const koi_f32_2 a2 = koi_f32_2_add(c.p2, koi_f32_2_scale(koi_f32_2_sub(c.p3, c.p2), u));
+    const koi_f32_2 b0 = koi_f32_2_add(a0, koi_f32_2_scale(koi_f32_2_sub(a1, a0), v));
+    const koi_f32_2 b1 = koi_f32_2_add(a1, koi_f32_2_scale(koi_f32_2_sub(a2, a1), v));
+    return koi_f32_2_add(b0, koi_f32_2_scale(koi_f32_2_sub(b1, b0), w));
+}
+
+// A dashed subpath's segment: its extent along the subpath (x0 to x1 of
+// length), the subpath's (length, whether it's closed, its start tag
+// and end tag), and whether its first dash waits to join its last (wrap:
+// its first first_rem left to its end tag)
+typedef struct kvg__dash_seg
+{
+    float x0;
+    float x1;
+    float length;
+    kvg_bool is_start;
+    kvg_bool is_end;
+    kvg_bool wrap;
+    kvg_bool solid;
+    unsigned start_tag;
+} kvg__dash_seg;
+
+__device__ static kvg__dash_seg kvg__dash_seg_of(
+    const unsigned * const path_tag_words,
+    __arena__ const kvg__path_monoid * const monoids,
+    __arena__ const kvg__arclen * const arclens,
+    const kvg__arclen * const inputs,
+    const unsigned * const ends,
+    __arena__ const koi_u32_4 * const records,
+    const kvg__dashes d,
+    const unsigned tag_i,
+    const unsigned tag
+)
+{
+    kvg__dash_seg g;
+    g.start_tag = kvg__path_tag_monoid_through(path_tag_words, monoids, tag_i).subpath_start - 1u;
+    const unsigned end = ends[g.start_tag];
+    const float base = arclens[g.start_tag].length;
+    g.x0 = arclens[tag_i].length - base;
+    g.x1 = g.x0 + inputs[tag_i].length;
+    g.length = arclens[end].length + inputs[end].length - base;
+    g.is_start = tag_i == g.start_tag;
+    g.is_end = (tag & kvg__path_tag_subpath_end) != 0u;
+    const kvg_bool closed = (kvg__tag_byte(path_tag_words, g.start_tag) & kvg__path_tag_subpath_closed) != 0u;
+    const kvg_bool first_on = (d.first & 1u) == 0u;
+    // (one dash all along a closed one, or a pattern too fine for it:
+    // solid, as it is)
+    g.solid = (closed && first_on && d.first_rem >= g.length) || g.length / d.sum > 65536.0f;
+    g.wrap = !g.solid && closed && first_on && d.first_rem > 0.0f;
+    return g;
+}
+
+// A piece of a dashed segment: from a to b along its subpath, whether it
+// starts a run (a dash's start, not going on from the last segment's) and
+// ends one, and a dot's
+typedef struct kvg__dash_piece
+{
+    float a;
+    float b;
+    kvg_bool starts;
+    kvg_bool ends;
+    kvg_bool dot;
+} kvg__dash_piece;
+
+// a dashed segment's pieces, one at a time: from where in the pattern,
+// and the wrap's after them on its subpath's end
+typedef struct kvg__dash_walk
+{
+    unsigned i;
+    float a;
+    float lo;
+    unsigned steps;
+    kvg_bool own_done;
+    unsigned wrap_tag;
+    kvg_bool wrap_on;
+} kvg__dash_walk;
+
+__device__ static kvg__dash_walk kvg__dash_walk_make(__arena__ const koi_u32_4 * const records, const kvg__dashes d, const kvg__dash_seg g)
+{
+    kvg__dash_walk w;
+    // (the wrap's first dash left to the end)
+    w.lo = g.wrap ? fmaxf(g.x0, d.first_rem) : g.x0;
+    const kvg__dash_at at = kvg__dash_locate(records, d, w.lo);
+    w.i = at.i;
+    w.a = at.a;
+    w.steps = 0u;
+    w.own_done = w.lo >= g.x1 && !(g.is_end && w.lo <= g.x1);
+    w.wrap_tag = g.start_tag;
+    w.wrap_on = kvg_false;
+    return w;
+}
+
+// the next of the segment's own pieces (kvg_false: none left)
+__device__ static kvg_bool kvg__dash_next_own(
+    __arena__ const koi_u32_4 * const records,
+    const kvg__dashes d,
+    const kvg__dash_seg g,
+    kvg__dash_walk * const w,
+    kvg__dash_piece * const p
+)
+{
+    while (!w->own_done)
+    {
+        const float e = kvg__dash_entry(records, d, w->i);
+        const float a = w->a;
+        const float b = a + e;
+        const kvg_bool on = (w->i & 1u) == 0u;
+        // (a dot at the subpath's end is its end's)
+        if (a > g.x1 || (a == g.x1 && !(g.is_end && e == 0.0f)) || w->steps > 1u << 20u)
+        {
+            w->own_done = kvg_true;
+            break;
+        }
+        w->a = b;
+        w->i = (w->i + 1u) % d.cycle;
+        w->steps++;
+        if (!on) continue;
+        if (e == 0.0f)
+        {
+            if (!d.dots || a < w->lo) continue;
+            p->a = a;
+            p->b = a;
+            p->starts = kvg_true;
+            p->ends = kvg_true;
+            p->dot = kvg_true;
+            return kvg_true;
+        }
+        const float pa = fmaxf(a, w->lo);
+        const float pb = fminf(b, g.x1);
+        if (!(pb > pa)) continue;
+        p->a = pa;
+        p->b = pb;
+        p->dot = kvg_false;
+        p->starts = !(a < g.x0 && pa == g.x0 && !g.is_start);
+        // (on past its end: into the next segment, or at a wrapping
+        // subpath's end into its first dash)
+        p->ends = !(b > g.x1 && !g.is_end);
+        if (g.is_end && g.wrap && b > g.x1)
+        {
+            p->ends = kvg_false;
+            w->wrap_on = kvg_true;
+        }
+        return kvg_true;
+    }
+    return kvg_false;
+}
+
+// the wrap's pieces (a subpath's first dash, after its last): on segment
+// k from x0 to x1 of its subpath, to first_rem
+typedef struct kvg__dash_wrap_piece
+{
+    unsigned tag;
+    float x0;
+    float a;
+    float b;
+    kvg_bool starts;
+    kvg_bool ends;
+} kvg__dash_wrap_piece;
+
+__device__ static kvg_bool kvg__dash_next_wrap(
+    const unsigned * const path_tag_words,
+    __arena__ const kvg__arclen * const arclens,
+    const kvg__arclen * const inputs,
+    const kvg__dashes d,
+    const kvg__dash_seg g,
+    const unsigned end_tag,
+    kvg__dash_walk * const w,
+    kvg__dash_wrap_piece * const p
+)
+{
+    if (!(g.is_end && g.wrap) || w->wrap_tag > end_tag) return kvg_false;
+    const unsigned k = w->wrap_tag;
+    const float base = arclens[g.start_tag].length;
+    const float x0 = arclens[k].length - base;
+    if (x0 >= d.first_rem) return kvg_false;
+    const float x1 = x0 + inputs[k].length;
+    p->tag = k;
+    p->x0 = x0;
+    p->a = x0;
+    p->b = fminf(x1, d.first_rem);
+    p->starts = k == g.start_tag && !w->wrap_on;
+    p->ends = x1 >= d.first_rem || k == end_tag;
+    w->wrap_tag = k + 1u;
+    return kvg_true;
+}
+
+// a dashed segment's tags and points (its pieces', their runs' ends a
+// point each past them)
+__device__ static kvg__tess kvg__dash_counts(
+    const unsigned * const path_tag_words,
+    __arena__ const kvg__arclen * const arclens,
+    const kvg__arclen * const inputs,
+    __arena__ const koi_u32_4 * const records,
+    const kvg__dashes d,
+    const kvg__dash_seg g,
+    const unsigned tag_i,
+    const unsigned seg
+)
+{
+    kvg__tess c = kvg__tess_identity();
+    c._reserved = 1u;
+    const unsigned kind = seg == kvg__path_tag_line_to ? 1u : 3u;
+    kvg__dash_walk w = kvg__dash_walk_make(records, d, g);
+    kvg__dash_piece p;
+    while (kvg__dash_next_own(records, d, g, &w, &p))
+    {
+        c.tags++;
+        c.points += (p.dot ? 1u : kind) + (p.ends ? 1u : 0u);
+    }
+    kvg__dash_wrap_piece q;
+    while (kvg__dash_next_wrap(path_tag_words, arclens, inputs, d, g, tag_i, &w, &q))
+    {
+        const unsigned qseg = kvg__tag_byte(path_tag_words, q.tag) & kvg__path_tag_segment_mask;
+        c.tags++;
+        c.points += (qseg == kvg__path_tag_line_to ? 1u : 3u) + (q.ends ? 1u : 0u);
+    }
+    return c;
+}
+
+// a piece's points from t0 to t1 of a segment (a line's, else a cubic's),
+// its start too when it starts a run; where the next piece's go
+__device__ static unsigned kvg__dash_put(
+    _Atomic unsigned * const out_words,
+    __arena__ kvg_point * const out,
+    const unsigned tag_at,
+    unsigned at,
+    const kvg__cubic c,
+    const unsigned seg,
+    const float t0,
+    const float t1,
+    const kvg_bool starts,
+    const kvg_bool ends,
+    const kvg_bool dot,
+    const float eps
+)
+{
+    const unsigned kind = dot || seg == kvg__path_tag_line_to ? 1u : 3u;
+    kvg__tess_put_tag(out_words, tag_at, kind | (starts ? kvg__path_tag_subpath_start : 0u) | (ends ? kvg__path_tag_subpath_end : 0u));
+    koi_f32_2 q[4];
+    q[0] = kvg__cubic_blossom(c, t0, t0, t0);
+    if (dot)
+    {
+        // (a dot: a hundredth of a pixel along the way the path runs)
+        koi_f32_2 dv = kvg__eval_cubic_and_deriv(c, t0).deriv;
+        dv = koi_f32_2_dot(dv, dv) > 0.0f ? koi_f32_2_normalize(dv) : koi_f32_2_make(1.0f, 0.0f);
+        q[1] = koi_f32_2_add(q[0], koi_f32_2_scale(dv, eps));
+    }
+    else if (kind == 1u)
+    {
+        q[1] = kvg__cubic_blossom(c, t1, t1, t1);
+    }
+    else
+    {
+        q[1] = kvg__cubic_blossom(c, t0, t0, t1);
+        q[2] = kvg__cubic_blossom(c, t0, t1, t1);
+        q[3] = kvg__cubic_blossom(c, t1, t1, t1);
+    }
+    for (unsigned k = starts ? 0u : 1u; k <= kind; k++)
+    {
+        kvg_point w;
+        w.x = q[k].x;
+        w.y = q[k].y;
+        out[at + k] = w;
+    }
+    return at + kind + (ends ? 1u : 0u);
+}
+
+// a dashed segment's pieces written (and at its subpath's end, the wrap's)
+__device__ static void kvg__dash_write(
+    const unsigned * const path_tag_words,
+    __arena__ const kvg__path_monoid * const monoids,
+    __arena__ const kvg_point * const points,
+    __arena__ const kvg__arclen * const arclens,
+    const kvg__arclen * const inputs,
+    __arena__ const koi_u32_4 * const records,
+    const kvg__dashes d,
+    const kvg__dash_seg g,
+    const unsigned tag_i,
+    const unsigned seg,
+    const kvg__cubic cubic,
+    const kvg__tess o,
+    _Atomic unsigned * const out_words,
+    __arena__ kvg_point * const out
+)
+{
+    const float len = inputs[tag_i].length;
+    unsigned tag_at = o.tags;
+    unsigned at = o.points;
+    kvg__dash_walk w = kvg__dash_walk_make(records, d, g);
+    kvg__dash_piece p;
+    while (kvg__dash_next_own(records, d, g, &w, &p))
+    {
+        const float t0 = kvg__dash_t_at(cubic, seg, len, p.a - g.x0);
+        const float t1 = p.dot ? t0 : kvg__dash_t_at(cubic, seg, len, p.b - g.x0);
+        at = kvg__dash_put(out_words, out, tag_at++, at, cubic, seg, t0, t1, p.starts, p.ends, p.dot, d.eps);
+    }
+    kvg__dash_wrap_piece q;
+    while (kvg__dash_next_wrap(path_tag_words, arclens, inputs, d, g, tag_i, &w, &q))
+    {
+        const unsigned qseg = kvg__tag_byte(path_tag_words, q.tag) & kvg__path_tag_segment_mask;
+        const kvg__cubic qc = kvg__segment_cubic(points, kvg__path_tag_monoid_before(path_tag_words, monoids, q.tag).segment_offset, qseg);
+        const float qlen = inputs[q.tag].length;
+        at = kvg__dash_put(out_words, out, tag_at++, at, qc, qseg,
+            kvg__dash_t_at(qc, qseg, qlen, q.a - q.x0), kvg__dash_t_at(qc, qseg, qlen, q.b - q.x0), q.starts, q.ends, kvg_false, d.eps);
+    }
+}
+
+// each tag's tags and points in the tessellated stream: a path's tag
+// itself, a tessellation shader's segment its segments (their points:
+// their kinds'), any other its own; a subpath's end its index at its
+// start's (ends), its point past its last added after (kvg__tess_ends)
+__compute__ koi_workgroup_size(KVG__ARCLEN_WG, 1, 1)
+void kvg__tess_counts(
+    const unsigned * const path_tag_words,
+    void * const scene,
+    const unsigned path_monoids_at,
+    const unsigned points_at,
+    const unsigned arclens_at,
+    const unsigned path_lengths_at,
+    const unsigned path_shaders_at,
+    const unsigned dashes_at,
+    const kvg__arclen * const inputs,
+    kvg__tess * const counts,
+    const unsigned * const ends,
+    const unsigned path_tags_n,
+    const unsigned path_shaders_n
+)
+{
+    const unsigned tag_i = koi_global_id.x;
+    if (tag_i >= path_tags_n) return;
+    const unsigned * const words = (const unsigned *)scene;
+    const unsigned tag = kvg__tag_byte(path_tag_words, tag_i);
+    const unsigned seg = tag & kvg__path_tag_segment_mask;
+    kvg__tess c = kvg__tess_identity();
+    if (seg == 0u)
+    {
+        c.tags = (tag & kvg__path_tag_path) != 0u ? 1u : 0u;
+        counts[tag_i] = c;
+        return;
+    }
+    const kvg__path_monoid * const monoids = (const kvg__path_monoid *)(words + path_monoids_at);
+    const kvg__path_monoid m = kvg__path_tag_monoid_before(path_tag_words, monoids, tag_i);
+    const koi_u32_4 entry = kvg__path_shader_of((const koi_u32_4 *)(words + path_shaders_at), path_shaders_n, m.path_index - 1u);
+    if (entry.w == 2u)
+    {
+        // (dashed: its pieces, unless its subpath's solid)
+        const koi_u32_4 * const records = (const koi_u32_4 *)(words + dashes_at);
+        const kvg__dashes d = kvg__dashes_of(records, entry.z);
+        const kvg__arclen * const arclens = (const kvg__arclen *)(words + arclens_at);
+        const kvg__dash_seg g = kvg__dash_seg_of(path_tag_words, monoids, arclens, inputs, ends, records, d, tag_i, tag);
+        if (!g.solid)
+        {
+            counts[tag_i] = kvg__dash_counts(path_tag_words, arclens, inputs, records, d, g, tag_i, seg);
+            return;
+        }
+        c.tags = 1u;
+        c.points = seg;
+    }
+    else if (entry.y != 0xffffffffu && entry.w == 1u)
+    {
+        const kvg__cubic cubic = kvg__segment_cubic((const kvg_point *)(words + points_at), m.segment_offset, seg);
+        const float s0 = ((const kvg__arclen *)(words + arclens_at))[tag_i].length;
+        const float len = inputs[tag_i].length;
+        const float total = ((const float *)(words + path_lengths_at))[m.path_index - 1u];
+        const unsigned n = kvg__tess_count_of(entry, cubic, s0, len, total);
+        unsigned points = 0u;
+        for (unsigned j = 0u; j < n; j++) points += kvg__tess_kind_of(entry, cubic, s0, len, total, j, n);
+        c.tags = n;
+        c.points = points;
+        c.gone = n == 0u ? 1u : 0u;
+    }
+    else
+    {
+        c.tags = 1u;
+        c.points = seg;
+    }
+    counts[tag_i] = c;
+}
+
+// a tessellation shader's segment left that ends a run of them (its
+// subpath's end, or the next's gone): a subpath of its own from the one
+// after the gone, its end there
+__device__ static kvg_bool kvg__tess_run_ends(const unsigned tag, const kvg__tess * const counts, const unsigned tag_i, const unsigned path_tags_n)
+{
+    if ((tag & kvg__path_tag_subpath_end) != 0u) return kvg_true;
+    return tag_i + 1u < path_tags_n && counts[tag_i + 1u].tags == 0u;
+}
+
+// a run's end's point past its last (the next one's start): a subpath's
+// end's, and a tessellation shader's segment's before one gone
+__compute__ koi_workgroup_size(KVG__ARCLEN_WG, 1, 1)
+void kvg__tess_ends(
+    const unsigned * const path_tag_words,
+    kvg__tess * const counts,
+    const unsigned path_tags_n
+)
+{
+    const unsigned tag_i = koi_global_id.x;
+    if (tag_i >= path_tags_n) return;
+    const unsigned tag = kvg__tag_byte(path_tag_words, tag_i);
+    if ((tag & kvg__path_tag_segment_mask) == 0u || counts[tag_i].tags == 0u || counts[tag_i]._reserved != 0u) return;
+    if (kvg__tess_run_ends(tag, counts, tag_i, path_tags_n)) counts[tag_i].points += 1u;
+}
+
+// the tessellated stream: each tag's at its offsets (a tessellation
+// shader's segment its segments, its subpath's start's bits on the
+// subpath's first segment left and its end's on its last; a path shader's
+// points moved; any other as it is), or (past the capacity) none, the
+// frame failed and its totals noted
+__compute__ koi_workgroup_size(KVG__ARCLEN_WG, 1, 1)
+void kvg__tess_write(
+    const unsigned * const path_tag_words,
+    void * const scene,
+    const unsigned path_monoids_at,
+    const unsigned points_at,
+    const unsigned arclens_at,
+    const unsigned path_lengths_at,
+    const unsigned path_shaders_at,
+    const unsigned points_out_at,
+    const unsigned dashes_at,
+    const kvg__arclen * const inputs,
+    const kvg__tess * const counts,
+    const kvg__tess * const offsets,
+    const unsigned * const ends,
+    _Atomic unsigned * const out_words,
+    _Atomic unsigned * const bump,
+    const unsigned path_tags_n,
+    const unsigned path_shaders_n,
+    const unsigned tags_capacity,
+    const unsigned points_capacity
+)
+{
+    const unsigned tag_i = koi_global_id.x;
+    if (tag_i >= path_tags_n) return;
+    const kvg__tess c = counts[tag_i];
+    const kvg__tess o = offsets[tag_i];
+    const kvg_bool fits = o.tags + c.tags <= tags_capacity && o.points + c.points <= points_capacity;
+    if (tag_i + 1u == path_tags_n)
+    {
+        atomic_fetch_add_explicit(&bump[kvg__bump_slot_tess_tags], o.tags + c.tags, memory_order_relaxed);
+        atomic_fetch_add_explicit(&bump[kvg__bump_slot_tess_points], o.points + c.points, memory_order_relaxed);
+        if (!fits) atomic_fetch_or_explicit(&bump[kvg__bump_slot_failed], kvg__bump_stage_tess | kvg__bump_stage_flatten, memory_order_relaxed);
+    }
+    if (!fits || c.tags == 0u) return;
+    unsigned * const words = (unsigned *)scene;
+    const unsigned tag = kvg__tag_byte(path_tag_words, tag_i);
+    const unsigned seg = tag & kvg__path_tag_segment_mask;
+    if (seg == 0u)
+    {
+        kvg__tess_put_tag(out_words, o.tags, tag);
+        return;
+    }
+    const kvg__path_monoid * const monoids = (const kvg__path_monoid *)(words + path_monoids_at);
+    const kvg__path_monoid m = kvg__path_tag_monoid_before(path_tag_words, monoids, tag_i);
+    const kvg_point * const points = (const kvg_point *)(words + points_at);
+    kvg_point * const out = (kvg_point *)(words + points_out_at);
+    const koi_u32_4 entry = kvg__path_shader_of((const koi_u32_4 *)(words + path_shaders_at), path_shaders_n, m.path_index - 1u);
+    const float s0 = ((const kvg__arclen *)(words + arclens_at))[tag_i].length;
+    const float len = inputs[tag_i].length;
+    const float total = ((const float *)(words + path_lengths_at))[m.path_index - 1u];
+    const kvg__cubic cubic = kvg__segment_cubic(points, m.segment_offset, seg);
+    if (entry.w == 2u && c._reserved != 0u)
+    {
+        const koi_u32_4 * const records = (const koi_u32_4 *)(words + dashes_at);
+        const kvg__dashes d = kvg__dashes_of(records, entry.z);
+        const kvg__arclen * const arclens = (const kvg__arclen *)(words + arclens_at);
+        const kvg__dash_seg g = kvg__dash_seg_of(path_tag_words, monoids, arclens, inputs, ends, records, d, tag_i, tag);
+        kvg__dash_write(path_tag_words, monoids, points, arclens, inputs, records, d, g, tag_i, seg, cubic, o, out_words, out);
+        return;
+    }
+    if (entry.y != 0xffffffffu && entry.w == 1u)
+    {
+        // (a run of segments left: from its subpath's start or after one
+        // gone, to its end or before one gone; its subpath closed if none
+        // of it's gone)
+        const kvg_bool first = (tag & kvg__path_tag_subpath_start) != 0u || counts[tag_i - 1u].tags == 0u;
+        const kvg_bool last = kvg__tess_run_ends(tag, counts, tag_i, path_tags_n);
+        unsigned start_bits = first ? kvg__path_tag_subpath_start : 0u;
+        if ((tag & kvg__path_tag_subpath_start) != 0u && (tag & kvg__path_tag_subpath_closed) != 0u)
+        {
+            const unsigned end = ends[tag_i];
+            if (offsets[end].gone + counts[end].gone == offsets[tag_i].gone) start_bits |= kvg__path_tag_subpath_closed;
+        }
+        const unsigned n = c.tags;
+        unsigned at = o.points;
+        for (unsigned j = 0u; j < n; j++)
+        {
+            const unsigned kind = kvg__tess_kind_of(entry, cubic, s0, len, total, j, n);
+            unsigned bits = kind;
+            if (j == 0u) bits |= start_bits;
+            if (j + 1u == n && last) bits |= kvg__path_tag_subpath_end;
+            kvg__tess_put_tag(out_words, o.tags + j, bits);
+            for (unsigned k = j == 0u && first ? 0u : 1u; k <= kind; k++)
+            {
+                const koi_f32_2 q = kvg__tess_point(entry.y, cubic.p0, cubic.p1, cubic.p2, cubic.p3, s0, len, total, (int)j, (int)n, (int)k, (int)entry.z);
+                kvg_point w;
+                w.x = q.x;
+                w.y = q.y;
+                out[at + k] = w;
+            }
+            at += kind;
+        }
+        return;
+    }
+    const kvg_bool start = (tag & kvg__path_tag_subpath_start) != 0u;
+    kvg__tess_put_tag(out_words, o.tags, tag);
+    for (unsigned k = start ? 0u : 1u; k <= seg; k++)
+    {
+        kvg_point w = points[m.segment_offset + k];
+        if (entry.y != 0xffffffffu)
+        {
+            const float t = (float)k / (float)seg;
+            koi_f32_2 d = kvg__eval_cubic_and_deriv(cubic, t).deriv;
+            if (koi_f32_2_dot(d, d) < KVG__DERIV_THRESH_SQUARED) d = kvg__eval_cubic_and_deriv(cubic, t < 0.5f ? t + 1e-3f : t - 1e-3f).deriv;
+            const koi_f32_2 q = kvg__path_point(entry.y, koi_f32_2_make(w.x, w.y), s0 + t * len, total,
+                koi_f32_2_dot(d, d) > 0.0f ? koi_f32_2_normalize(d) : koi_f32_2_make(1.0f, 0.0f), (int)entry.z);
+            w.x = q.x;
+            w.y = q.y;
+        }
+        out[o.points + k] = w;
+    }
+}
+
+// An offset shader's hook point (kvg_create_offset_shader): the frame's
+// offset shaders, a list, which the index of one of them. The default: on
+// the centre line.
+__hook__ koi_hook_many(which) koi_hook_buffers(params) koi_hook_params(params, at) koi_hook_uniforms(256)
+float kvg__offset(unsigned which, float x, float s, float length, koi_f32_2 tangent, int side, int at)
+{
+    return 0.0f;
+}
+
+// A profiled stroke's profile at its path: its header's (with a shader,
+// its index and its parameters'), x's scale (a length along a fraction:
+// over its path's) and its path's length
+typedef struct kvg__profile
+{
+    unsigned at;
+    unsigned n;
+    float period;
+    float widest;
+    float scale;
+    float total;
+    unsigned distance;
+    unsigned shaded;
+    unsigned which;
+    unsigned params;
+} kvg__profile;
+
+__host__ __device__ static kvg__profile kvg__profile_of(
+    __arena__ const koi_u32_4 * const profiles,
+    __arena__ const float * const path_lengths,
+    const kvg__style style,
+    const unsigned path_i
+)
+{
+    const koi_u32_4 h = profiles[style.profile];
+    kvg__profile p;
+    p.shaded = (h.w & KVG__PROFILE_SHADED) != 0u ? 1u : 0u;
+    p.at = style.profile + 1u + p.shaded;
+    p.n = h.x;
+    p.period = koi_u32_as_f32(h.y);
+    p.widest = koi_u32_as_f32(h.z);
+    p.total = path_lengths[path_i];
+    p.distance = (h.w & KVG__PROFILE_ALONG_DISTANCE) != 0u ? 1u : 0u;
+    if (p.distance != 0u) p.scale = 1.0f;
+    else p.scale = p.total > 0.0f ? 1.0f / p.total : 0.0f;
+    p.which = 0u;
+    p.params = 0u;
+    if (p.shaded != 0u)
+    {
+        const koi_u32_4 sh = profiles[style.profile + 1u];
+        p.which = sh.x;
+        p.params = sh.y;
+    }
+    return p;
+}
+
+// a knot: at, the front's offset, the back's
+__host__ __device__ static koi_f32_4 kvg__profile_knot(__arena__ const koi_u32_4 * const profiles, const kvg__profile p, const unsigned i)
+{
+    const koi_u32_4 k = profiles[p.at + i];
+    return koi_f32_4_make(koi_u32_as_f32(k.x), koi_u32_as_f32(k.y), koi_u32_as_f32(k.z), 0.0f);
+}
+
+__host__ __device__ static koi_f32_2 kvg__profile_between(const koi_f32_4 a, const float a_at, const koi_f32_4 b, const float b_at, const float x)
+{
+    const float d = b_at - a_at;
+    const float f = d > 0.0f ? fminf(fmaxf((x - a_at) / d, 0.0f), 1.0f) : 1.0f;
+    return koi_f32_2_make(a.y + (b.y - a.y) * f, a.z + (b.z - a.z) * f);
+}
+
+// the front's and the back's offsets at x (knots repeated every period; a
+// shader's, where the path runs along tangent, held to 0 to its widest)
+__device__ static koi_f32_2 kvg__profile_offsets(__arena__ const koi_u32_4 * const profiles, const kvg__profile p, float x, const koi_f32_2 tangent)
+{
+    const kvg_bool periodic = p.period > 0.0f;
+    if (p.shaded != 0u)
+    {
+        const float s = p.distance != 0u ? x : x * p.total;
+        const float xw = periodic ? x - p.period * floorf(x / p.period) : x;
+        const koi_f32_2 t = koi_f32_2_normalize(tangent);
+        return koi_f32_2_make(
+            fminf(fmaxf(kvg__offset(p.which, xw, s, p.total, t, 0, (int)p.params), 0.0f), p.widest),
+            fminf(fmaxf(kvg__offset(p.which, xw, s, p.total, t, 1, (int)p.params), 0.0f), p.widest)
+        );
+    }
+    if (periodic) x -= p.period * floorf(x / p.period);
+    const koi_f32_4 first = kvg__profile_knot(profiles, p, 0u);
+    const koi_f32_4 last = kvg__profile_knot(profiles, p, p.n - 1u);
+    if (x < first.x)
+    {
+        if (!periodic) return koi_f32_2_make(first.y, first.z);
+        return kvg__profile_between(last, last.x - p.period, first, first.x, x);
+    }
+    koi_f32_4 prev = first;
+    for (unsigned i = 1u; i < p.n; i++)
+    {
+        const koi_f32_4 k = kvg__profile_knot(profiles, p, i);
+        if (x < k.x) return kvg__profile_between(prev, prev.x, k, k.x, x);
+        prev = k;
+    }
+    if (!periodic) return koi_f32_2_make(last.y, last.z);
+    return kvg__profile_between(last, last.x, first, first.x + p.period, x);
+}
+
+// the first knot past x (a period's repeats too; none: past any x)
+__host__ __device__ static float kvg__profile_next_knot(__arena__ const koi_u32_4 * const profiles, const kvg__profile p, const float x)
+{
+    const kvg_bool periodic = p.period > 0.0f;
+    const float base = periodic ? p.period * floorf(x / p.period) : 0.0f;
+    for (unsigned i = 0u; i < p.n; i++)
+    {
+        const float at = base + kvg__profile_knot(profiles, p, i).x;
+        if (at > x) return at;
+    }
+    return periodic ? base + p.period + kvg__profile_knot(profiles, p, 0u).x : 3.0e38f;
+}
+
+// a tag's x: its path's length there, scaled
+__host__ __device__ static float kvg__profile_x(__arena__ const kvg__arclen * const arclens, const kvg__profile p, const unsigned tag_i)
+{
+    return arclens[tag_i].length * p.scale;
+}
+
 /************** GPU: STROKE EXPANSION ****************/
 
 #define KVG__TANGENT_THRESH 1e-6f
@@ -12563,7 +14249,7 @@ __host__ __device__ static kvg__projection kvg__transform_projection(
     return none;
 }
 
-__host__ __device__ static void kvg__flatten_segments_at(
+__device__ static void kvg__flatten_segments_at(
     const unsigned * const path_tag_words,
     __arena__ const kvg__path_monoid * const path_monoids,
     __arena__ const kvg_point * const points,
@@ -12575,6 +14261,10 @@ __host__ __device__ static void kvg__flatten_segments_at(
     __arena__ kvg__segment * const segments,
     __arena__ koi_f32_2 * const fill_starts,
     __arena__ const kvg__projection * const projections,
+    __arena__ const koi_u32_4 * const profiles,
+    __arena__ const kvg__arclen * const arclens,
+    __arena__ const float * const path_lengths,
+    const kvg_bool profiled,
     const unsigned path_tags_n,
     const unsigned coverage_tags_n,
     const unsigned paths_n,
@@ -12620,13 +14310,27 @@ __host__ __device__ static void kvg__flatten_segments_at(
 
         const kvg__coverage_monoid cm = kvg__entry_monoid(coverage_tag_words, coverage_monoids, entries.stroke);
         const kvg_transform transform = kvg__entry_transform(cm, transforms);
-        const float offset = 0.5f * styles[stroke_base + cm.stroke_style_index - 1u].line_width;
-        const koi_f32_2 n = kvg__stroke_normal(
-            kvg__tangent_or_x(kvg__segment_start_tangent(points, m.segment_offset, seg)),
-            offset
-        );
-        out.stroke_front = kvg__transform_apply(transform, koi_f32_2_add(p0, n));
-        out.stroke_back = kvg__transform_apply(transform, koi_f32_2_sub(p0, n));
+        const kvg__style style = styles[stroke_base + cm.stroke_style_index - 1u];
+        if (profiled && (style.flags & KVG__STYLE_PROFILED) != 0u)
+        {
+            // (its sides' own offsets where it starts)
+            const kvg__profile profile = kvg__profile_of(profiles, path_lengths, style, m.path_index - 1u);
+            const koi_f32_2 tangent = kvg__tangent_or_x(kvg__segment_start_tangent(points, m.segment_offset, seg));
+            const koi_f32_2 o = kvg__profile_offsets(profiles, profile, kvg__profile_x(arclens, profile, tag_i), tangent);
+            const koi_f32_2 n = kvg__stroke_normal(tangent, 1.0f);
+            out.stroke_front = kvg__transform_apply(transform, koi_f32_2_add(p0, koi_f32_2_scale(n, o.x)));
+            out.stroke_back = kvg__transform_apply(transform, koi_f32_2_sub(p0, koi_f32_2_scale(n, o.y)));
+        }
+        else
+        {
+            const float offset = 0.5f * style.line_width;
+            const koi_f32_2 n = kvg__stroke_normal(
+                kvg__tangent_or_x(kvg__segment_start_tangent(points, m.segment_offset, seg)),
+                offset
+            );
+            out.stroke_front = kvg__transform_apply(transform, koi_f32_2_add(p0, n));
+            out.stroke_back = kvg__transform_apply(transform, koi_f32_2_sub(p0, n));
+        }
         segments[tag_i] = out;
         if (projections_n > 0u)
         {
@@ -12671,6 +14375,7 @@ void kvg__flatten_segments(
         (const kvg_transform *)(words + transforms_at), (const kvg__style *)(words + styles_at),
         (kvg__segment *)(words + segments_at), (koi_f32_2 *)(words + fill_starts_at),
         (const kvg__projection *)(words + fill_starts_at),
+        (const koi_u32_4 *)(words), (const kvg__arclen *)(words), (const float *)(words), kvg_false,
         path_tags_n, coverage_tags_n, paths_n, stroke_base, 0u, koi_global_id.x
     );
 }
@@ -12704,6 +14409,44 @@ void kvg__flatten_segments_projected(
         (const kvg_transform *)(words + transforms_at), (const kvg__style *)(words + styles_at),
         (kvg__segment *)(words + segments_at), (koi_f32_2 *)(words + fill_starts_at),
         (const kvg__projection *)(words + projections_at),
+        (const koi_u32_4 *)(words), (const kvg__arclen *)(words), (const float *)(words), kvg_false,
+        path_tags_n, coverage_tags_n, paths_n, stroke_base, projections_n, koi_global_id.x
+    );
+}
+
+// a frame with profiled strokes: their sides' own offsets (and projections')
+__compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
+void kvg__flatten_segments_profiled(
+    const unsigned * const path_tag_words,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    void * const scene,
+    const unsigned path_monoids_at,
+    const unsigned points_at,
+    const unsigned transforms_at,
+    const unsigned styles_at,
+    const unsigned path_entries_at,
+    const unsigned segments_at,
+    const unsigned fill_starts_at,
+    const unsigned projections_at,
+    const unsigned profiles_at,
+    const unsigned arclens_at,
+    const unsigned path_lengths_at,
+    const unsigned path_tags_n,
+    const unsigned coverage_tags_n,
+    const unsigned paths_n,
+    const unsigned stroke_base,
+    const unsigned projections_n
+)
+{
+    unsigned * const words = (unsigned *)scene;
+    kvg__flatten_segments_at(
+        path_tag_words, (const kvg__path_monoid *)(words + path_monoids_at), (const kvg_point *)(words + points_at),
+        coverage_tag_words, coverage_monoids, (const kvg__path_entry *)(words + path_entries_at),
+        (const kvg_transform *)(words + transforms_at), (const kvg__style *)(words + styles_at),
+        (kvg__segment *)(words + segments_at), (koi_f32_2 *)(words + fill_starts_at),
+        (const kvg__projection *)(words + projections_at),
+        (const koi_u32_4 *)(words + profiles_at), (const kvg__arclen *)(words + arclens_at), (const float *)(words + path_lengths_at), kvg_true,
         path_tags_n, coverage_tags_n, paths_n, stroke_base, projections_n, koi_global_id.x
     );
 }
@@ -12823,6 +14566,678 @@ __host__ __device__ static void kvg__stroke_segment(
     }
 }
 
+/************** GPU: PROFILED STROKES ****************/
+
+// A profiled stroke's sides (Levien and Uguray's stroker, its offset h(s)
+// along the path: varstroke's). Each side's Euler spirals are split where
+// the profile has knots and where 1 - h k changes sign (the offset's cusps),
+// each piece's density fitted with a quadratic in arc length whose root
+// integrates in closed form; where h k > 1 the piece is reversed and its
+// evolute drawn twice (the region the normal sweeps, filled).
+
+// integral of sqrt(u^2 + 1) (no real roots' case)
+__host__ __device__ static float kvg__espc_g(const float u)
+{
+    const float r = sqrtf(u * u + 1.0f);
+    return 0.5f * (u * r + kvg__signf(u) * logf(fabsf(u) + r));
+}
+
+__host__ __device__ static float kvg__espc_g_inv(const float y)
+{
+    float u = y / sqrtf(1.0f + 0.5f * fabsf(y));
+    for (unsigned i = 0u; i < 3u; i++) u -= (kvg__espc_g(u) - y) / sqrtf(u * u + 1.0f);
+    return u;
+}
+
+#define KVG__SQRT_QUAD_CONST 0u
+#define KVG__SQRT_QUAD_LINEAR 1u
+#define KVG__SQRT_QUAD_REAL 2u
+#define KVG__SQRT_QUAD_COMPLEX 3u
+
+// F(x), the integral of sqrt|a x^2 + b x + c| from 0, and its inverse
+typedef struct kvg__sqrt_quad
+{
+    unsigned kind;
+    float x0;
+    float r;
+    float scale;
+    float g0;
+} kvg__sqrt_quad;
+
+__host__ __device__ static float kvg__pow_3_2(const float v)
+{
+    return (2.0f / 3.0f) * v * sqrtf(fabsf(v));
+}
+
+__host__ __device__ static float kvg__pow_3_2_inv(const float w)
+{
+    return kvg__signf(w) * powf(1.5f * fabsf(w), 2.0f / 3.0f);
+}
+
+__host__ __device__ static kvg__sqrt_quad kvg__sqrt_quad_make(const float a, const float b, const float c)
+{
+    kvg__sqrt_quad q;
+    q.kind = KVG__SQRT_QUAD_CONST;
+    q.x0 = 0.0f;
+    q.r = 0.0f;
+    q.scale = 0.0f;
+    q.g0 = 0.0f;
+    const float mag = fmaxf(fabsf(a), fmaxf(fabsf(b), fabsf(c)));
+    if (mag == 0.0f) return q;
+    if (fabsf(a) <= 1e-3f * mag)
+    {
+        if (fabsf(b) <= 1e-3f * mag)
+        {
+            q.x0 = sqrtf(fabsf(c));
+            return q;
+        }
+        q.kind = KVG__SQRT_QUAD_LINEAR;
+        q.x0 = b;
+        q.r = c;
+        q.g0 = kvg__pow_3_2(c);
+        return q;
+    }
+    const float x0 = -b / (2.0f * a);
+    const float d = x0 * x0 - c / a;
+    const float r = fmaxf(sqrtf(fabsf(d)), 1e-6f * (1.0f + fabsf(x0)));
+    const float u0 = -x0 / r;
+    q.x0 = x0;
+    q.r = r;
+    q.scale = sqrtf(fabsf(a)) * r * r;
+    if (d >= 0.0f)
+    {
+        q.kind = KVG__SQRT_QUAD_REAL;
+        q.g0 = kvg__espc_int_approx(u0);
+    }
+    else
+    {
+        q.kind = KVG__SQRT_QUAD_COMPLEX;
+        q.g0 = kvg__espc_g(u0);
+    }
+    return q;
+}
+
+__host__ __device__ static float kvg__sqrt_quad_eval(const kvg__sqrt_quad q, const float x)
+{
+    if (q.kind == KVG__SQRT_QUAD_CONST) return q.x0 * x;
+    if (q.kind == KVG__SQRT_QUAD_LINEAR) return (kvg__pow_3_2(q.x0 * x + q.r) - q.g0) / q.x0;
+    if (q.kind == KVG__SQRT_QUAD_REAL) return q.scale * (kvg__espc_int_approx((x - q.x0) / q.r) - q.g0);
+    return q.scale * (kvg__espc_g((x - q.x0) / q.r) - q.g0);
+}
+
+__host__ __device__ static float kvg__sqrt_quad_inv(const kvg__sqrt_quad q, const float y)
+{
+    if (q.kind == KVG__SQRT_QUAD_CONST) return q.x0 > 0.0f ? y / q.x0 : 0.0f;
+    if (q.kind == KVG__SQRT_QUAD_LINEAR) return (kvg__pow_3_2_inv(y * q.x0 + q.g0) - q.r) / q.x0;
+    if (q.kind == KVG__SQRT_QUAD_REAL) return q.x0 + q.r * kvg__espc_int_inv_approx(y / q.scale + q.g0);
+    return q.x0 + q.r * kvg__espc_g_inv(y / q.scale + q.g0);
+}
+
+// the squared density (signed) of Q = P + h N per unit of P's length:
+// (Q' x Q'') / |Q'|, Q' = (1 - h k) T + h' N, h linear
+__host__ __device__ static float kvg__offset_density_sq(const float k, const float dk, const float h, const float dh)
+{
+    const float a = 1.0f - h * k;
+    const float speed = sqrtf(a * a + dh * dh);
+    if (speed < 1e-9f) return 0.0f;
+    return (a * a * k + 2.0f * dh * dh * k + h * dh * dk) / speed;
+}
+
+// an Euler spiral's curvature at t (its own space's; toward the front)
+__host__ __device__ static float kvg__es_curvature(const kvg__euler_seg es, const float arc_len, const float t)
+{
+    return -(es.params.k0 + es.params.k1 * (t - 0.5f)) / arc_len;
+}
+
+typedef struct kvg__fold_roots
+{
+    unsigned n;
+    float t0;
+    float t1;
+} kvg__fold_roots;
+
+// where 1 - h k is 0 inside (ta, tb), in order (h and k linear in t)
+__host__ __device__ static kvg__fold_roots kvg__fold_roots_of(
+    const kvg__euler_seg es,
+    const float arc_len,
+    const float ta,
+    const float tb,
+    const float ha,
+    const float hb
+)
+{
+    kvg__fold_roots out;
+    out.n = 0u;
+    out.t0 = 0.0f;
+    out.t1 = 0.0f;
+    if (!(tb > ta)) return out;
+    // in x = (t - ta) / (tb - ta): qa x^2 + qb x + qc
+    const float ka = kvg__es_curvature(es, arc_len, ta);
+    const float dk = kvg__es_curvature(es, arc_len, tb) - ka;
+    const float dh = hb - ha;
+    const float qa = -dh * dk;
+    const float qb = -(ha * dk + dh * ka);
+    const float qc = 1.0f - ha * ka;
+    float r0 = -1.0f;
+    float r1 = -1.0f;
+    if (fabsf(qa) <= 1e-6f * fmaxf(fabsf(qb), fabsf(qc)))
+    {
+        if (qb != 0.0f) r0 = -qc / qb;
+    }
+    else
+    {
+        const float disc = qb * qb - 4.0f * qa * qc;
+        if (disc >= 0.0f)
+        {
+            const float q = -0.5f * (qb + (qb >= 0.0f ? sqrtf(disc) : -sqrtf(disc)));
+            r0 = q / qa;
+            r1 = q != 0.0f ? qc / q : -1.0f;
+            if (r1 < r0)
+            {
+                const float t = r0;
+                r0 = r1;
+                r1 = t;
+            }
+        }
+    }
+    const float eps = 1e-5f;
+    if (r0 > eps && r0 < 1.0f - eps)
+    {
+        out.t0 = ta + (tb - ta) * r0;
+        out.n = 1u;
+    }
+    if (r1 > eps && r1 < 1.0f - eps)
+    {
+        if (out.n == 0u) out.t0 = ta + (tb - ta) * r1;
+        else out.t1 = ta + (tb - ta) * r1;
+        out.n++;
+    }
+    return out;
+}
+
+// a line from a to b (forward; else b to a), once or twice (a winding of two)
+__host__ __device__ static void kvg__profiled_line(
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    kvg__line_sink * const sink,
+    const kvg__mapped a,
+    const kvg__mapped b,
+    const kvg_bool forward,
+    const unsigned times
+)
+{
+    const unsigned line_i = kvg__lines_alloc(bump, sink, times);
+    for (unsigned i = 0u; i < times; i++) kvg__line_write(lines, bump, sink, line_i + i, forward ? a : b, forward ? b : a);
+}
+
+// One piece of a side (no fold inside) of es over [ta, tb], its offset
+// (signed) from ha to hb: from lp0, ending at end when last. Returns where
+// it ends.
+__host__ __device__ static kvg__mapped kvg__profiled_piece(
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    kvg__line_sink * const sink,
+    const kvg_transform transform,
+    const float tol,
+    const kvg_bool forward,
+    const kvg__euler_seg es,
+    const float ta,
+    const float tb,
+    const float ha,
+    const float hb,
+    const kvg__mapped lp0,
+    const kvg_bool last,
+    const kvg__mapped end
+)
+{
+    const float chord_len = koi_f32_2_length(koi_f32_2_sub(es.p1, es.p0));
+    const float arc_len = chord_len / es.params.ch;
+    const float len = arc_len * (tb - ta);
+    if (!(len > 0.0f))
+    {
+        if (last)
+        {
+            kvg__profiled_line(lines, bump, sink, lp0, end, forward, 1u);
+            return end;
+        }
+        return lp0;
+    }
+    const float dh = (hb - ha) / len;
+    const float dk = -es.params.k1 / (arc_len * arc_len);
+    const float tm = 0.5f * (ta + tb);
+    const float hm = 0.5f * (ha + hb);
+    const float km = kvg__es_curvature(es, arc_len, tm);
+    const float q0 = kvg__offset_density_sq(kvg__es_curvature(es, arc_len, ta), dk, ha, dh);
+    const float qm = kvg__offset_density_sq(km, dk, hm, dh);
+    const float q1 = kvg__offset_density_sq(kvg__es_curvature(es, arc_len, tb), dk, hb, dh);
+    // the quadratic through (0, q0), (1/2, qm), (1, q1)
+    const float qa = 2.0f * (q1 - 2.0f * qm + q0);
+    const kvg__sqrt_quad integ = kvg__sqrt_quad_make(qa, q1 - q0 - qa, q0);
+    const float total = kvg__sqrt_quad_eval(integ, 1.0f);
+    const float n_f = fminf(fmaxf(ceilf(total * len / sqrtf(8.0f * tol)), 1.0f), KVG__FLATTEN_MAX_LINES);
+    const unsigned n = (unsigned)n_f;
+
+    // (h k > 1: the offset runs backwards; its cell's boundary added twice
+    // the other way round nets out to it reversed once, and the evolute
+    // and its ends twice)
+    const kvg_bool inverted = 1.0f - hm * km < 0.0f;
+    const kvg_bool fwd = forward != inverted;
+    kvg__mapped lp = lp0;
+    const unsigned line_i = kvg__lines_alloc(bump, sink, n);
+    for (unsigned i = 1u; i <= n; i++)
+    {
+        kvg__mapped p;
+        if (i == n && last)
+        {
+            p = end;
+        }
+        else
+        {
+            float t = tb;
+            if (i < n) t = ta + (tb - ta) * fminf(fmaxf(kvg__sqrt_quad_inv(integ, total * (float)i / n_f), 0.0f), 1.0f);
+            const float h = ha + (hb - ha) * (t - ta) / (tb - ta);
+            p = kvg__map(sink, kvg__transform_apply(transform, kvg__es_seg_eval_with_offset(es, t, h / chord_len)));
+        }
+        kvg__line_write(lines, bump, sink, line_i + i - 1u, fwd ? lp : p, fwd ? p : lp);
+        lp = p;
+    }
+
+    if (inverted)
+    {
+        // the evolute E = P + N / k: its density sqrt(|k'| / |k|), its
+        // integral linear in sqrt|k|
+        const float ka = kvg__es_curvature(es, arc_len, ta);
+        const float kb = kvg__es_curvature(es, arc_len, tb);
+        const float wa = sqrtf(fabsf(ka));
+        const float wb = sqrtf(fabsf(kb));
+        unsigned ne = 1u;
+        if (fabsf(dk) > 1e-30f)
+        {
+            const float integral = 2.0f * fabsf(wb - wa) / sqrtf(fabsf(dk));
+            ne = (unsigned)fminf(fmaxf(ceilf(integral / sqrtf(8.0f * tol)), 1.0f), KVG__FLATTEN_MAX_LINES);
+        }
+        // (h > 0: offset(a), E(a), E(b), offset(b); h < 0 the other way)
+        const kvg_bool efwd = hm > 0.0f;
+        kvg__mapped e_prev = kvg__map(sink, kvg__transform_apply(transform, kvg__es_seg_eval_with_offset(es, ta, 1.0f / (ka * chord_len))));
+        kvg__profiled_line(lines, bump, sink, lp0, e_prev, efwd, 2u);
+        for (unsigned j = 1u; j <= ne; j++)
+        {
+            float t = tb;
+            if (j < ne)
+            {
+                const float w = wa + (wb - wa) * (float)j / (float)ne;
+                t = fminf(fmaxf(ta + (kvg__signf(ka) * w * w - ka) / (dk * arc_len), ta), tb);
+            }
+            const kvg__mapped e = kvg__map(sink, kvg__transform_apply(transform,
+                kvg__es_seg_eval_with_offset(es, t, 1.0f / (kvg__es_curvature(es, arc_len, t) * chord_len))));
+            kvg__profiled_line(lines, bump, sink, e_prev, e, efwd, 2u);
+            e_prev = e;
+        }
+        kvg__profiled_line(lines, bump, sink, e_prev, lp, efwd, 2u);
+    }
+    return lp;
+}
+
+// a side's offset (signed: the back's negative) where es is at t, along
+// its profile from xa to xb
+__device__ static float kvg__profile_side_at(
+    __arena__ const koi_u32_4 * const profiles,
+    const kvg__profile profile,
+    const unsigned side,
+    const kvg__euler_seg es,
+    const float xa,
+    const float xb,
+    const float t
+)
+{
+    // (its tangent: along the chord, turned by its angle there)
+    const float th = kvg__es_params_eval_th(es.params, t);
+    const koi_f32_2 chord = koi_f32_2_sub(es.p1, es.p0);
+    const koi_f32_2 lt = koi_f32_2_make(cosf(th), -sinf(th));
+    const koi_f32_2 tangent = koi_f32_2_make(chord.x * lt.x - chord.y * lt.y, chord.x * lt.y + chord.y * lt.x);
+    const koi_f32_2 o = kvg__profile_offsets(profiles, profile, xa + (xb - xa) * t, tangent);
+    return side == 0u ? o.x : -o.y;
+}
+
+// One side of a profiled stroke's cubic (the front: side 0, offsets the
+// knots' y; the back: side 1, their z), from x0 to x1 along its profile:
+// its Euler spirals (their fit tightened for the offset), each's offset in
+// pieces split at knots and folds.
+__device__ static void kvg__flatten_profiled_side(
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    kvg__line_sink * const sink,
+    const kvg__cubic cubic,
+    const unsigned seg,
+    const kvg_transform local_to_device,
+    __arena__ const koi_u32_4 * const profiles,
+    const kvg__profile profile,
+    const unsigned side,
+    const float x0,
+    const float x1,
+    const kvg__mapped device_start,
+    const kvg__mapped device_end
+)
+{
+    const kvg__cubic c = cubic;
+    if (kvg__f2_equal(c.p0, c.p1) && kvg__f2_equal(c.p0, c.p2) && kvg__f2_equal(c.p0, c.p3)) return;
+    const kvg_transform m = local_to_device;
+    float scale = 0.5f * (
+        koi_f32_2_length(koi_f32_2_make(m.c[0] + m.c[3], m.c[1] - m.c[2])) +
+        koi_f32_2_length(koi_f32_2_make(m.c[0] - m.c[3], m.c[1] + m.c[2]))
+    );
+    if (sink->w_min > 0.0f)
+    {
+        kvg__cubic d;
+        d.p0 = kvg__transform_apply(m, c.p0);
+        d.p1 = kvg__transform_apply(m, c.p1);
+        d.p2 = kvg__transform_apply(m, c.p2);
+        d.p3 = kvg__transform_apply(m, c.p3);
+        scale *= kvg__projected_scale(sink, d);
+    }
+    const float tol = KVG__FLATTEN_TOLERANCE;
+    const float local_tol = tol / fmaxf(scale, 1e-12f);
+    const float sign = side == 0u ? 1.0f : -1.0f;
+    const kvg_bool forward = side == 0u;
+
+    // the spirals' lengths so far to x (pinned to x1 at the end, so
+    // neighbors meet)
+    const float seg_len = kvg__cubic_length(c, seg);
+    const float dx_ds = seg_len > 0.0f ? (x1 - x0) / seg_len : 0.0f;
+    float s_cum = 0.0f;
+
+    unsigned t0_u = 0u;
+    float dt = 1.0f;
+    koi_f32_2 last_p = c.p0;
+    koi_f32_2 last_q = koi_f32_2_sub(c.p1, c.p0);
+    if (koi_f32_2_dot(last_q, last_q) < KVG__DERIV_THRESH_SQUARED) last_q = kvg__eval_cubic_and_deriv(c, KVG__DERIV_EPS).deriv;
+    float last_t = 0.0f;
+    kvg__mapped lp = device_start;
+    for (;;)
+    {
+        const float t0 = (float)t0_u * dt;
+        if (t0 == 1.0f) break;
+        float t1 = t0 + dt;
+        const koi_f32_2 this_p0 = last_p;
+        const koi_f32_2 this_q0 = last_q;
+        kvg__point_deriv this_pq1 = kvg__eval_cubic_and_deriv(c, t1);
+        if (koi_f32_2_dot(this_pq1.deriv, this_pq1.deriv) < KVG__DERIV_THRESH_SQUARED)
+        {
+            const kvg__point_deriv new_pq1 = kvg__eval_cubic_and_deriv(c, t1 - KVG__DERIV_EPS);
+            this_pq1.deriv = new_pq1.deriv;
+            if (t1 < 1.0f)
+            {
+                this_pq1.point = new_pq1.point;
+                t1 = t1 - KVG__DERIV_EPS;
+            }
+        }
+        const kvg__cubic_params cubic_params = kvg__cubic_from_points_derivs(this_p0, this_pq1.point, this_q0, this_pq1.deriv, t1 - last_t);
+        const kvg__euler_params euler_params = kvg__es_params_from_angles(cubic_params.th0, cubic_params.th1);
+        const float es_len = cubic_params.chord_len / euler_params.ch;
+        // (a fit's error e turns the tangent by about e k, which the offset
+        // amplifies by h k)
+        const float k_max = (fabsf(euler_params.k0) + 0.5f * fabsf(euler_params.k1)) / fmaxf(es_len, 1e-12f);
+        const float amp = fminf(1.0f + profile.widest * k_max, 8.0f);
+        if (cubic_params.err * scale * amp <= tol || dt <= KVG__SUBDIV_LIMIT)
+        {
+            kvg__euler_seg es;
+            es.p0 = this_p0;
+            es.p1 = this_pq1.point;
+            es.params = euler_params;
+            const kvg_bool last_es = t1 == 1.0f;
+            const float xa = fminf(x0 + s_cum * dx_ds, x1);
+            s_cum += es_len;
+            const float xb = last_es ? x1 : fminf(x0 + s_cum * dx_ds, x1);
+
+            // split at knots (a shader's: where its offset strays from
+            // straight by more than the tolerance), then at folds
+            float ta = 0.0f;
+            float ha = kvg__profile_side_at(profiles, profile, side, es, xa, xb, 0.0f);
+            float x_at = xa;
+            // (a shader's pieces at most 4 pixels long, so what it does
+            // between its samples is seen wherever it falls)
+            const float step_max = profile.shaded != 0u && es_len > 0.0f ? fminf(1.0f, 4.0f * local_tol / (KVG__FLATTEN_TOLERANCE * es_len)) : 1.0f;
+            float step = step_max;
+            for (unsigned pieces = 0u; ; pieces++)
+            {
+                float tb = 1.0f;
+                float x_b = xb;
+                float hb;
+                if (profile.shaded != 0u)
+                {
+                    for (;;)
+                    {
+                        tb = ta + step >= 1.0f - 1e-6f ? 1.0f : ta + step;
+                        hb = kvg__profile_side_at(profiles, profile, side, es, xa, xb, tb);
+                        const float hm = kvg__profile_side_at(profiles, profile, side, es, xa, xb, 0.5f * (ta + tb));
+                        if (fabsf(hm - 0.5f * (ha + hb)) <= 0.5f * local_tol || step <= step_max / 256.0f || pieces >= 4096u) break;
+                        step *= 0.5f;
+                    }
+                    x_b = xa + (xb - xa) * tb;
+                }
+                else
+                {
+                    const float knot = kvg__profile_next_knot(profiles, profile, x_at);
+                    if (knot < xb && pieces < 1024u)
+                    {
+                        tb = (knot - xa) / (xb - xa);
+                        x_b = knot;
+                    }
+                    const koi_f32_2 ob = kvg__profile_offsets(profiles, profile, x_b, koi_f32_2_make(1.0f, 0.0f));
+                    hb = sign * (side == 0u ? ob.x : ob.y);
+                }
+                const kvg_bool last_range = tb == 1.0f;
+                const kvg__fold_roots roots = kvg__fold_roots_of(es, es_len, ta, tb, ha, hb);
+                float a = ta;
+                for (unsigned r = 0u; r <= roots.n; r++)
+                {
+                    const float b = r < roots.n ? (r == 0u ? roots.t0 : roots.t1) : tb;
+                    const float h0 = a == ta ? ha : ha + (hb - ha) * (a - ta) / (tb - ta);
+                    const float h1 = b == tb ? hb : ha + (hb - ha) * (b - ta) / (tb - ta);
+                    const kvg_bool last = last_es && last_range && r == roots.n;
+                    lp = kvg__profiled_piece(lines, bump, sink, local_to_device, local_tol, forward, es, a, b, h0, h1, lp, last, device_end);
+                    a = b;
+                }
+                if (last_range) break;
+                ta = tb;
+                ha = hb;
+                x_at = x_b;
+                step = fminf(2.0f * step, step_max);
+            }
+
+            last_p = this_pq1.point;
+            last_q = this_pq1.deriv;
+            last_t = t1;
+            t0_u += 1u;
+            while ((t0_u & 1u) == 0u)
+            {
+                t0_u >>= 1u;
+                dt *= 2.0f;
+            }
+        }
+        else
+        {
+            t0_u = t0_u * 2u;
+            dt *= 0.5f;
+        }
+    }
+}
+
+// A join between sides of their own widths: the front's normals nf, the
+// back's nb (the previous segment's end, the next's start). With inner,
+// the inner side goes by the centre (a width's jump where a closed
+// subpath closes: its bevel alone can leave a sliver).
+__host__ __device__ static void kvg__draw_join_sided(
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    kvg__line_sink * const sink,
+    const kvg_u32 style_flags,
+    const koi_f32_2 p0,
+    const koi_f32_2 tan_prev,
+    const koi_f32_2 tan_next,
+    const koi_f32_2 nf_prev,
+    const koi_f32_2 nf_next,
+    const koi_f32_2 nb_prev,
+    const koi_f32_2 nb_next,
+    const kvg__stroke_ends prev,
+    const kvg__stroke_ends next,
+    const kvg_bool inner,
+    const kvg_transform transform
+)
+{
+    const kvg__mapped front0 = prev.front;
+    const kvg__mapped front1 = next.front;
+    const kvg__mapped back0 = next.back;
+    const kvg__mapped back1 = prev.back;
+
+    const float cr = tan_prev.x * tan_next.y - tan_prev.y * tan_next.x;
+    const float d = koi_f32_2_dot(tan_prev, tan_next);
+    const kvg_u32 join = style_flags & kvg__style_join_mask;
+    // (the back outside: the front inside)
+    const kvg_bool back_out = cr > 0.0f;
+    const kvg__mapped in0 = back_out ? front0 : back0;
+    const kvg__mapped in1 = back_out ? front1 : back1;
+    const kvg__mapped center = kvg__map(sink, kvg__transform_apply(transform, p0));
+
+    kvg_bool outer_done = kvg_false;
+    if (join == kvg__style_join_round)
+    {
+        kvg__flatten_arc(
+            lines,
+            bump,
+            sink,
+            back_out ? koi_f32_2_sub(p0, nb_next) : koi_f32_2_add(p0, nf_prev),
+            p0,
+            back_out ? back0 : front0,
+            back_out ? back1 : front1,
+            fabsf(atan2f(cr, d)),
+            transform
+        );
+        outer_done = kvg_true;
+    }
+    else if (join == kvg__style_join_miter)
+    {
+        const float hypot = koi_f32_2_length(koi_f32_2_make(cr, d));
+        const float miter_limit = kvg__half_to_float(style_flags & KVG__STYLE_MITER_LIMIT_MASK);
+        if (
+            2.0f * hypot < (hypot + d) * miter_limit * miter_limit &&
+            fabsf(cr) > KVG__TANGENT_THRESH * KVG__TANGENT_THRESH
+        )
+        {
+            const koi_f32_2 fp_last = back_out ? koi_f32_2_sub(p0, nb_prev) : koi_f32_2_add(p0, nf_prev);
+            const koi_f32_2 fp_this = back_out ? koi_f32_2_sub(p0, nb_next) : koi_f32_2_add(p0, nf_next);
+            const koi_f32_2 v = koi_f32_2_sub(fp_this, fp_last);
+            const float h = (tan_prev.x * v.y - tan_prev.y * v.x) / cr;
+            const kvg__mapped miter = kvg__map(sink, kvg__transform_apply(transform, koi_f32_2_sub(fp_this, koi_f32_2_scale(tan_next, h))));
+            const unsigned line_i = kvg__lines_alloc(bump, sink, 2u);
+            kvg__line_write(lines, bump, sink, line_i, back_out ? back0 : front0, miter);
+            kvg__line_write(lines, bump, sink, line_i + 1u, miter, back_out ? back1 : front1);
+            outer_done = kvg_true;
+        }
+    }
+    if (!outer_done)
+    {
+        const unsigned line_i = kvg__lines_alloc(bump, sink, 1u);
+        kvg__line_write(lines, bump, sink, line_i, back_out ? back0 : front0, back_out ? back1 : front1);
+    }
+    if (inner)
+    {
+        const unsigned line_i = kvg__lines_alloc(bump, sink, 2u);
+        kvg__line_write(lines, bump, sink, line_i, in0, center);
+        kvg__line_write(lines, bump, sink, line_i + 1u, center, in1);
+    }
+    else
+    {
+        kvg__line_write(lines, bump, sink, kvg__lines_alloc(bump, sink, 1u), in0, in1);
+    }
+}
+
+// a profiled stroke's segment: its sides from x0 to x1 along its profile,
+// its join (the next segment's start at x_next) or its caps
+__device__ static void kvg__stroke_segment_profiled(
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    kvg__line_sink * const sink,
+    const unsigned * const path_tag_words,
+    __arena__ const kvg_point * const points,
+    __arena__ const kvg__segment * const segments,
+    __arena__ const kvg__segment * const mapped,
+    __arena__ const koi_u32_4 * const profiles,
+    const kvg__profile profile,
+    const float x0,
+    const float x1,
+    const float x_next,
+    const unsigned tag_i,
+    const unsigned seg,
+    const unsigned segment_offset,
+    const kvg__subpath subpath,
+    const kvg__cubic cubic,
+    const kvg__style style,
+    const kvg_transform transform
+)
+{
+    const kvg_u32 start_cap = (style.flags & kvg__style_start_cap_mask) >> 2u;
+    const kvg_u32 end_cap = style.flags & kvg__style_end_cap_mask;
+    const koi_f32_2 tan_start = kvg__tangent_or_x(kvg__segment_start_tangent(points, segment_offset, seg));
+    const koi_f32_2 tan_prev = kvg__tangent_or_x(kvg__cubic_end_tangent(cubic));
+    const koi_f32_2 o0 = kvg__profile_offsets(profiles, profile, x0, tan_start);
+    const koi_f32_2 o1 = kvg__profile_offsets(profiles, profile, x1, tan_prev);
+
+    const kvg__stroke_ends start = kvg__segment_stroke_ends(sink, segments, mapped, tag_i);
+
+    const koi_f32_2 n_prev = kvg__stroke_normal(tan_prev, 1.0f);
+    kvg__stroke_ends end;
+    end.front = kvg__map(sink, kvg__transform_apply(transform, koi_f32_2_add(cubic.p3, koi_f32_2_scale(n_prev, o1.x))));
+    end.back = kvg__map(sink, kvg__transform_apply(transform, koi_f32_2_sub(cubic.p3, koi_f32_2_scale(n_prev, o1.y))));
+
+    if (subpath.is_start && !subpath.is_closed)
+    {
+        // (a cap between sides of their own widths: centred between them)
+        const koi_f32_2 n_start = kvg__stroke_normal(tan_start, 1.0f);
+        const koi_f32_2 cap0 = koi_f32_2_sub(cubic.p0, koi_f32_2_scale(n_start, o0.y));
+        const koi_f32_2 cap1 = koi_f32_2_add(cubic.p0, koi_f32_2_scale(n_start, o0.x));
+        kvg__draw_cap(
+            lines, bump, sink, start_cap,
+            koi_f32_2_scale(koi_f32_2_add(cap0, cap1), 0.5f),
+            cap0, cap1, start.back, start.front,
+            koi_f32_2_neg(koi_f32_2_scale(koi_f32_2_normalize(tan_start), 0.5f * (o0.x + o0.y))),
+            transform
+        );
+    }
+
+    kvg__flatten_profiled_side(lines, bump, sink, cubic, seg, transform, profiles, profile, 0u, x0, x1, start.front, end.front);
+    kvg__flatten_profiled_side(lines, bump, sink, cubic, seg, transform, profiles, profile, 1u, x0, x1, start.back, end.back);
+
+    if (!subpath.is_end || subpath.is_closed)
+    {
+        const unsigned next_tag = subpath.is_end ? subpath.start_tag : tag_i + 1u;
+        const unsigned next_offset = subpath.is_end ? subpath.start_offset : segment_offset + seg;
+        const unsigned next_seg = kvg__tag_byte(path_tag_words, next_tag) & kvg__path_tag_segment_mask;
+        const koi_f32_2 tan_next = kvg__tangent_or_x(kvg__segment_start_tangent(points, next_offset, next_seg));
+        const koi_f32_2 n_next = kvg__stroke_normal(tan_next, 1.0f);
+        const koi_f32_2 on = kvg__profile_offsets(profiles, profile, x_next, tan_next);
+        const kvg__stroke_ends next = kvg__segment_stroke_ends(sink, segments, mapped, next_tag);
+        kvg__draw_join_sided(
+            lines, bump, sink, style.flags, cubic.p3, tan_prev, tan_next,
+            koi_f32_2_scale(n_prev, o1.x), koi_f32_2_scale(n_next, on.x),
+            koi_f32_2_scale(n_prev, o1.y), koi_f32_2_scale(n_next, on.y),
+            end, next, subpath.is_end && (on.x != o1.x || on.y != o1.y), transform
+        );
+    }
+    else
+    {
+        const koi_f32_2 cap0 = koi_f32_2_add(cubic.p3, koi_f32_2_scale(n_prev, o1.x));
+        const koi_f32_2 cap1 = koi_f32_2_sub(cubic.p3, koi_f32_2_scale(n_prev, o1.y));
+        kvg__draw_cap(
+            lines, bump, sink, end_cap,
+            koi_f32_2_scale(koi_f32_2_add(cap0, cap1), 0.5f),
+            cap0, cap1, end.front, end.back,
+            koi_f32_2_scale(koi_f32_2_normalize(tan_prev), 0.5f * (o1.x + o1.y)),
+            transform
+        );
+    }
+}
+
 // a fill's segment start, and (under a projection) its landing, mapped when
 // it was made (kvg__flatten_segments_at)
 __host__ __device__ static kvg__mapped kvg__fill_start(
@@ -12836,7 +15251,7 @@ __host__ __device__ static kvg__mapped kvg__fill_start(
     return kvg__mapped_make(p, sink->w_min > 0.0f ? mapped[tag_i].fill_start : p);
 }
 
-__host__ __device__ static void kvg__flatten_at(
+__device__ static void kvg__flatten_at(
     const unsigned * const path_tag_words,
     __arena__ const kvg__path_monoid * const path_monoids,
     __arena__ const kvg_point * const points,
@@ -12848,6 +15263,10 @@ __host__ __device__ static void kvg__flatten_at(
     __arena__ const kvg__path_entry * const path_entries,
     __arena__ const koi_f32_2 * const fill_starts,
     __arena__ const kvg__projection * const projections,
+    __arena__ const koi_u32_4 * const profiles,
+    __arena__ const kvg__arclen * const arclens,
+    __arena__ const float * const path_lengths,
+    const kvg_bool profiled,
     kvg__line * const lines,
     _Atomic unsigned * const bump,
     _Atomic int * const bboxes,
@@ -12927,23 +15346,43 @@ __host__ __device__ static void kvg__flatten_at(
         const kvg__coverage_monoid cm = kvg__entry_monoid(coverage_tag_words, coverage_monoids, entries.stroke);
         kvg__line_sink sink = kvg__line_sink_make(lines_capacity, entries.stroke);
         kvg__line_sink_project(&sink, kvg__transform_projection(projections, projections_n, cm.transform_index));
-        kvg__stroke_segment(
-            lines,
-            bump,
-            &sink,
-            path_tag_words,
-            points,
-            segments,
-            // (under a projection, their landings: the buffer's second half)
-            segments + path_tags_n,
-            tag_i,
-            seg,
-            m.segment_offset,
-            subpath,
-            cubic,
-            styles[stroke_base + cm.stroke_style_index - 1u],
-            kvg__entry_transform(cm, transforms)
-        );
+        const kvg__style style = styles[stroke_base + cm.stroke_style_index - 1u];
+        if (profiled && (style.flags & KVG__STYLE_PROFILED) != 0u)
+        {
+            // (where it starts and ends along its profile, and where the
+            // segment it joins starts)
+            const unsigned path_i = m.path_index - 1u;
+            const kvg__profile profile = kvg__profile_of(profiles, path_lengths, style, path_i);
+            const float x0 = kvg__profile_x(arclens, profile, tag_i);
+            const kvg_bool last = tag_i + 1u >= path_tags_n || (kvg__tag_byte(path_tag_words, tag_i + 1u) & kvg__path_tag_path) != 0u;
+            const float x1 = last ? path_lengths[path_i] * profile.scale : kvg__profile_x(arclens, profile, tag_i + 1u);
+            const float x_next = subpath.is_end && subpath.is_closed ? kvg__profile_x(arclens, profile, subpath.start_tag) : x1;
+            kvg__stroke_segment_profiled(
+                lines, bump, &sink, path_tag_words, points, segments, segments + path_tags_n,
+                profiles, profile, x0, x1, x_next,
+                tag_i, seg, m.segment_offset, subpath, cubic, style, kvg__entry_transform(cm, transforms)
+            );
+        }
+        else
+        {
+            kvg__stroke_segment(
+                lines,
+                bump,
+                &sink,
+                path_tag_words,
+                points,
+                segments,
+                // (under a projection, their landings: the buffer's second half)
+                segments + path_tags_n,
+                tag_i,
+                seg,
+                m.segment_offset,
+                subpath,
+                cubic,
+                style,
+                kvg__entry_transform(cm, transforms)
+            );
+        }
         kvg__line_sink_merge(&sink, bboxes);
     }
 }
@@ -12980,6 +15419,7 @@ void kvg__flatten(
         (const kvg__style *)(words + styles_at), (const kvg__segment *)(words + segments_at),
         (const kvg__path_entry *)(words + path_entries_at), (const koi_f32_2 *)(words + fill_starts_at),
         (const kvg__projection *)(words + fill_starts_at),
+        (const koi_u32_4 *)(words), (const kvg__arclen *)(words), (const float *)(words), kvg_false,
         lines, bump, bboxes, path_tags_n, coverage_tags_n, paths_n, stroke_base, 0u, lines_capacity, koi_global_id.x
     );
 }
@@ -13017,6 +15457,49 @@ void kvg__flatten_projected(
         (const kvg__style *)(words + styles_at), (const kvg__segment *)(words + segments_at),
         (const kvg__path_entry *)(words + path_entries_at), (const koi_f32_2 *)(words + fill_starts_at),
         (const kvg__projection *)(words + projections_at),
+        (const koi_u32_4 *)(words), (const kvg__arclen *)(words), (const float *)(words), kvg_false,
+        lines, bump, bboxes, path_tags_n, coverage_tags_n, paths_n, stroke_base, projections_n, lines_capacity, koi_global_id.x
+    );
+}
+
+// a frame with profiled strokes: their sides along their profiles (and
+// projections')
+__compute__ koi_workgroup_size(KVG__FLATTEN_WG, 1, 1)
+void kvg__flatten_profiled(
+    const unsigned * const path_tag_words,
+    const unsigned * const coverage_tag_words,
+    const kvg__coverage_monoid * const coverage_monoids,
+    void * const scene,
+    const unsigned path_monoids_at,
+    const unsigned points_at,
+    const unsigned transforms_at,
+    const unsigned styles_at,
+    const unsigned path_entries_at,
+    const unsigned segments_at,
+    const unsigned fill_starts_at,
+    const unsigned projections_at,
+    const unsigned profiles_at,
+    const unsigned arclens_at,
+    const unsigned path_lengths_at,
+    kvg__line * const lines,
+    _Atomic unsigned * const bump,
+    _Atomic int * const bboxes,
+    const unsigned path_tags_n,
+    const unsigned coverage_tags_n,
+    const unsigned paths_n,
+    const unsigned stroke_base,
+    const unsigned projections_n,
+    const unsigned lines_capacity
+)
+{
+    const unsigned * const words = (const unsigned *)scene;
+    kvg__flatten_at(
+        path_tag_words, (const kvg__path_monoid *)(words + path_monoids_at), (const kvg_point *)(words + points_at),
+        coverage_tag_words, coverage_monoids, (const kvg_transform *)(words + transforms_at),
+        (const kvg__style *)(words + styles_at), (const kvg__segment *)(words + segments_at),
+        (const kvg__path_entry *)(words + path_entries_at), (const koi_f32_2 *)(words + fill_starts_at),
+        (const kvg__projection *)(words + projections_at),
+        (const koi_u32_4 *)(words + profiles_at), (const kvg__arclen *)(words + arclens_at), (const float *)(words + path_lengths_at), kvg_true,
         lines, bump, bboxes, path_tags_n, coverage_tags_n, paths_n, stroke_base, projections_n, lines_capacity, koi_global_id.x
     );
 }
@@ -13031,6 +15514,83 @@ static kvg_u32 kvg__gpu_view_words(koi_dptr(const void) const pool, koi_dptr(con
 {
     return (kvg_u32)(((koi_dptr(const kvg_u8))view - (koi_dptr(const kvg_u8))pool) / 4u);
 }
+
+// a frame's profiled strokes' and path shaders' buffers (see
+// kvg__frame_buffers): profiled, it has profiles
+typedef struct kvg__flatten_profiles
+{
+    koi_dptr(koi_u32_4) profiles;
+    koi_dptr(kvg__arclen) arclens;
+    koi_dptr(float) path_lengths;
+    koi_dptr(kvg__arclen) inputs;
+    koi_dptr(kvg__arclen) reduced;
+    kvg_bool profiled;
+    koi_dptr(koi_u32_4) path_shaders;
+    kvg_u32 path_shaders_n;
+    koi_dptr(kvg_point) points_out;
+    // (tessellating: its stream's capacities and buffers, and the tag
+    // scan's scratch)
+    kvg_bool tessellating;
+    kvg_u32 tess_n;
+    kvg_u32 tess_points_n;
+    koi_dptr(kvg_u32) tess_words;
+    koi_dptr(kvg__tess) tess_counts;
+    koi_dptr(kvg__tess) tess_offsets;
+    koi_dptr(kvg__tess) tess_reduced;
+    koi_dptr(kvg_u32) tess_ends;
+    koi_dptr(kvg__path_monoid) path_reduced;
+    koi_dptr(koi_u32_4) stroke_dashes;
+} kvg__flatten_profiles;
+
+// each tag's length so far and each path's, from the points at points_at
+static kvg_result kvg__arclen_launch(
+    const kvg__flatten_profiles * const x,
+    koi_dptr(void) scene,
+    koi_dptr(kvg_u32) path_tag_words,
+    const unsigned path_monoids_at,
+    const unsigned points_at,
+    const kvg_size path_tags_n,
+    const kvg_size paths_n,
+    const kvg_u32 groups_n
+)
+{
+    const unsigned arclens_at = kvg__gpu_view_words(scene, x->arclens);
+    const unsigned path_lengths_at = kvg__gpu_view_words(scene, x->path_lengths);
+    if (koi_launch(
+        kvg__arclen_lengths, koi_dim3_make(groups_n, 1, 1),
+        path_tag_words, scene, path_monoids_at, points_at, x->inputs, (unsigned)path_tags_n
+    ) != KOI_SUCCESS) return kvg_error;
+    if (kvg__arclen_prefix_sum(x->inputs, x->reduced, x->arclens, (unsigned)path_tags_n) != KOI_SUCCESS) return kvg_error;
+    return koi_launch(
+        kvg__arclen_totals, koi_dim3_make(groups_n, 1, 1),
+        path_tag_words, scene, path_monoids_at, arclens_at, path_lengths_at, x->inputs, (unsigned)path_tags_n, (unsigned)paths_n
+    ) == KOI_SUCCESS ? kvg_ok : kvg_error;
+}
+
+static kvg_result kvg__flatten_launch_with(
+    koi_dptr(void) scene,
+    koi_dptr(kvg_u32) path_tag_words,
+    koi_dptr(kvg__path_monoid) path_monoids,
+    koi_dptr(kvg_point) points,
+    koi_dptr(kvg_u32) coverage_tag_words,
+    koi_dptr(kvg__coverage_monoid) coverage_monoids,
+    koi_dptr(kvg_transform) transforms,
+    koi_dptr(kvg__style) styles,
+    koi_dptr(kvg__segment) segments,
+    koi_dptr(kvg__path_entry) path_entries,
+    koi_dptr(koi_f32_2) fill_starts,
+    koi_dptr(kvg__projection) projections,
+    koi_dptr(kvg__line) lines,
+    koi_dptr(kvg__bump) bump,
+    koi_dptr(kvg__bbox) bboxes,
+    kvg_size path_tags_n,
+    kvg_size coverage_tags_n,
+    kvg_size paths_n,
+    kvg_size stroke_base,
+    kvg_size projections_n,
+    kvg_size lines_capacity,
+    const kvg__flatten_profiles * profiled
+);
 
 static kvg_result kvg__flatten_launch(
     koi_dptr(void) scene,
@@ -13056,6 +15616,38 @@ static kvg_result kvg__flatten_launch(
     const kvg_size lines_capacity
 )
 {
+    return kvg__flatten_launch_with(
+        scene, path_tag_words, path_monoids, points, coverage_tag_words, coverage_monoids, transforms, styles,
+        segments, path_entries, fill_starts, projections, lines, bump, bboxes,
+        path_tags_n, coverage_tags_n, paths_n, stroke_base, projections_n, lines_capacity, KVG_NULL
+    );
+}
+
+static kvg_result kvg__flatten_launch_with(
+    koi_dptr(void) scene,
+    koi_dptr(kvg_u32) path_tag_words,
+    koi_dptr(kvg__path_monoid) path_monoids,
+    koi_dptr(kvg_point) points,
+    koi_dptr(kvg_u32) coverage_tag_words,
+    koi_dptr(kvg__coverage_monoid) coverage_monoids,
+    koi_dptr(kvg_transform) transforms,
+    koi_dptr(kvg__style) styles,
+    koi_dptr(kvg__segment) segments,
+    koi_dptr(kvg__path_entry) path_entries,
+    koi_dptr(koi_f32_2) fill_starts,
+    koi_dptr(kvg__projection) projections,
+    koi_dptr(kvg__line) lines,
+    koi_dptr(kvg__bump) bump,
+    koi_dptr(kvg__bbox) bboxes,
+    kvg_size path_tags_n,
+    const kvg_size coverage_tags_n,
+    const kvg_size paths_n,
+    const kvg_size stroke_base,
+    const kvg_size projections_n,
+    const kvg_size lines_capacity,
+    const kvg__flatten_profiles * const profiled
+)
+{
     // the bump counters, the coverage bounds and the path entries reset in
     // one launch (paths without an entry: none, drawn by nothing)
     koi_result result;
@@ -13073,7 +15665,7 @@ static kvg_result kvg__flatten_launch(
     }
     if (path_tags_n == 0) return kvg_ok;
 
-    const kvg_u32 groups_n = kvg__flatten_groups_n(path_tags_n);
+    kvg_u32 groups_n = kvg__flatten_groups_n(path_tags_n);
     if (groups_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
 
     if (paths_n > 0)
@@ -13093,13 +15685,93 @@ static kvg_result kvg__flatten_launch(
 
     // (the scene's buffers, by their places in it)
     const unsigned path_monoids_at = kvg__gpu_view_words(scene, path_monoids);
-    const unsigned points_at = kvg__gpu_view_words(scene, points);
+    unsigned points_at = kvg__gpu_view_words(scene, points);
     const unsigned transforms_at = kvg__gpu_view_words(scene, transforms);
     const unsigned styles_at = kvg__gpu_view_words(scene, styles);
     const unsigned path_entries_at = kvg__gpu_view_words(scene, path_entries);
     const unsigned segments_at = kvg__gpu_view_words(scene, segments);
     const unsigned fill_starts_at = kvg__gpu_view_words(scene, fill_starts);
     const unsigned projections_at = kvg__gpu_view_words(scene, projections);
+    if (profiled != KVG_NULL && profiled->tessellating)
+    {
+        // the stream made again: each tag's counts, their offsets, the
+        // stream written (zeros past it, to its capacity) and scanned; the
+        // stages after it read it
+        KVG_TRY(kvg__arclen_launch(profiled, scene, path_tag_words, path_monoids_at, points_at, path_tags_n, paths_n, groups_n));
+        const unsigned arclens_at = kvg__gpu_view_words(scene, profiled->arclens);
+        const unsigned path_lengths_at = kvg__gpu_view_words(scene, profiled->path_lengths);
+        const unsigned path_shaders_at = kvg__gpu_view_words(scene, profiled->path_shaders);
+        const unsigned points_out_at = kvg__gpu_view_words(scene, profiled->points_out);
+        const unsigned dashes_at = kvg__gpu_view_words(scene, profiled->stroke_dashes);
+        if (koi_launch(
+            kvg__tess_subpaths, koi_dim3_make(groups_n, 1, 1),
+            path_tag_words, scene, path_monoids_at, profiled->tess_ends, (unsigned)path_tags_n
+        ) != KOI_SUCCESS) return kvg_error;
+        if (koi_launch(
+            kvg__tess_counts, koi_dim3_make(groups_n, 1, 1),
+            path_tag_words, scene, path_monoids_at, points_at, arclens_at, path_lengths_at, path_shaders_at, dashes_at,
+            profiled->inputs, profiled->tess_counts, profiled->tess_ends, (unsigned)path_tags_n, (unsigned)profiled->path_shaders_n
+        ) != KOI_SUCCESS) return kvg_error;
+        // (each run's end's point past it, then the offsets)
+        if (koi_launch(
+            kvg__tess_ends, koi_dim3_make(groups_n, 1, 1),
+            path_tag_words, profiled->tess_counts, (unsigned)path_tags_n
+        ) != KOI_SUCCESS) return kvg_error;
+        if (kvg__tess_prefix_sum(profiled->tess_counts, profiled->tess_reduced, profiled->tess_offsets, (unsigned)path_tags_n) != KOI_SUCCESS) return kvg_error;
+        KVG_TRY(kvg__fill_words_launch((koi_dptr(void))profiled->tess_words, 0u, (kvg_size)kvg__path_tag_prefix_tag_words_n(profiled->tess_n) * sizeof(kvg_u32)));
+        if (koi_launch(
+            kvg__tess_write, koi_dim3_make(groups_n, 1, 1),
+            path_tag_words, scene, path_monoids_at, points_at, arclens_at, path_lengths_at, path_shaders_at, points_out_at, dashes_at,
+            profiled->inputs, profiled->tess_counts, profiled->tess_offsets, profiled->tess_ends, (koi_dptr(void))profiled->tess_words, (koi_dptr(void))bump,
+            (unsigned)path_tags_n, (unsigned)profiled->path_shaders_n, (unsigned)profiled->tess_n, (unsigned)profiled->tess_points_n
+        ) != KOI_SUCCESS) return kvg_error;
+        path_tag_words = profiled->tess_words;
+        path_tags_n = profiled->tess_n;
+        groups_n = kvg__flatten_groups_n(path_tags_n);
+        if (groups_n > KOI_ALGO_MAX_GROUPS) return kvg_error;
+        KVG_TRY(kvg__path_tag_scan_launch(path_tag_words, profiled->path_reduced, path_monoids, path_tags_n));
+        points_at = points_out_at;
+    }
+    else if (profiled != KVG_NULL && profiled->path_shaders_n > 0u)
+    {
+        // path shaders' points (from their paths' lengths), read after
+        // this in their place
+        KVG_TRY(kvg__arclen_launch(profiled, scene, path_tag_words, path_monoids_at, points_at, path_tags_n, paths_n, groups_n));
+        const unsigned points_out_at = kvg__gpu_view_words(scene, profiled->points_out);
+        if (koi_launch(
+            kvg__tessellate_points, koi_dim3_make(groups_n, 1, 1),
+            path_tag_words, scene, path_monoids_at, points_at,
+            kvg__gpu_view_words(scene, profiled->arclens), kvg__gpu_view_words(scene, profiled->path_lengths),
+            kvg__gpu_view_words(scene, profiled->path_shaders), points_out_at, profiled->inputs,
+            (unsigned)path_tags_n, (unsigned)profiled->path_shaders_n
+        ) != KOI_SUCCESS) return kvg_error;
+        points_at = points_out_at;
+    }
+    if (profiled != KVG_NULL && profiled->profiled)
+    {
+        // each tag's length so far and each path's (their profiles' x)
+        KVG_TRY(kvg__arclen_launch(profiled, scene, path_tag_words, path_monoids_at, points_at, path_tags_n, paths_n, groups_n));
+        const unsigned arclens_at = kvg__gpu_view_words(scene, profiled->arclens);
+        const unsigned path_lengths_at = kvg__gpu_view_words(scene, profiled->path_lengths);
+        const unsigned profiles_at = kvg__gpu_view_words(scene, profiled->profiles);
+        const unsigned capacity = (unsigned)(lines_capacity < 0xffffffffu ? lines_capacity : 0xffffffffu);
+        if (koi_launch(
+            kvg__flatten_segments_profiled, koi_dim3_make(groups_n, 1, 1),
+            path_tag_words, coverage_tag_words, coverage_monoids, scene,
+            path_monoids_at, points_at, transforms_at, styles_at, path_entries_at, segments_at, fill_starts_at, projections_at,
+            profiles_at, arclens_at, path_lengths_at,
+            (unsigned)path_tags_n, (unsigned)coverage_tags_n, (unsigned)paths_n, (unsigned)stroke_base, (unsigned)projections_n
+        ) != KOI_SUCCESS) return kvg_error;
+        result = koi_launch(
+            kvg__flatten_profiled, koi_dim3_make(groups_n, 1, 1),
+            path_tag_words, coverage_tag_words, coverage_monoids, scene,
+            path_monoids_at, points_at, transforms_at, styles_at, path_entries_at, segments_at, fill_starts_at, projections_at,
+            profiles_at, arclens_at, path_lengths_at,
+            lines, (koi_dptr(void))bump, (koi_dptr(void))bboxes,
+            (unsigned)path_tags_n, (unsigned)coverage_tags_n, (unsigned)paths_n, (unsigned)stroke_base, (unsigned)projections_n, capacity
+        );
+        return result == KOI_SUCCESS ? kvg_ok : kvg_error;
+    }
     if (projections_n > 0u)
     {
         result = koi_launch(
@@ -16208,6 +18880,8 @@ KVG_EXPORT kvg_result kvg_set_effect_uniform(kvg_effect * const effect, const ch
 struct kvg_shader
 {
     koi_hook * hook;
+    // (a tessellation shader's points; its hook its sizes)
+    koi_hook * hook2;
     kvg_u32 kind;
     const kvg_api * api;
     kvg_u64 frame;
@@ -16273,8 +18947,19 @@ static kvg_result kvg__shader_create(const char * const source, const kvg_u32 ki
         "{\n    return kvg_shading_coverage(p, dx, dy, at);\n}\n";
     static const char blend_tail[] = "\nkoi_f32_4 kvg__blending(unsigned which, koi_f32_4 backdrop, koi_f32_4 source, koi_f32_2 pixel, int at)\n"
         "{\n    return kvg_blend_color(backdrop, source, pixel, at);\n}\n";
-    const char * const tail = kind == KVG__SHADER_COVERAGE ? coverage_tail : kind == KVG__SHADER_BLEND ? blend_tail : color_tail;
-    const kvg_size tail_n = kind == KVG__SHADER_COVERAGE ? sizeof(coverage_tail) : kind == KVG__SHADER_BLEND ? sizeof(blend_tail) : sizeof(color_tail);
+    static const char offset_tail[] = "\nfloat kvg__offset(unsigned which, float x, float s, float length, koi_f32_2 tangent, int side, int at)\n"
+        "{\n    return kvg_stroke_offset(x, s, length, tangent, side, at);\n}\n";
+    static const char path_tail[] = "\nkoi_f32_2 kvg__path_point(unsigned which, koi_f32_2 p, float s, float length, koi_f32_2 tangent, int at)\n"
+        "{\n    return kvg_path_point(p, s, length, tangent, at);\n}\n";
+    static const char count_tail[] = "\nint kvg__tess_size(unsigned which, koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int at)\n"
+        "{\n    return kvg_tess_size(p0, p1, p2, p3, s, len, length, i, at);\n}\n";
+    static const char point_tail[] = "\nkoi_f32_2 kvg__tess_point(unsigned which, koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int n, int k, int at)\n"
+        "{\n    return kvg_tess_point(p0, p1, p2, p3, s, len, length, i, n, k, at);\n}\n";
+    const char * const tail = kind == KVG__SHADER_COVERAGE ? coverage_tail : kind == KVG__SHADER_BLEND ? blend_tail :
+        kind == KVG__SHADER_OFFSET ? offset_tail : kind == KVG__SHADER_PATH ? path_tail : kind == KVG__SHADER_TESS ? count_tail : color_tail;
+    const kvg_size tail_n = kind == KVG__SHADER_COVERAGE ? sizeof(coverage_tail) : kind == KVG__SHADER_BLEND ? sizeof(blend_tail) :
+        kind == KVG__SHADER_OFFSET ? sizeof(offset_tail) : kind == KVG__SHADER_PATH ? sizeof(path_tail) :
+        kind == KVG__SHADER_TESS ? sizeof(count_tail) : sizeof(color_tail);
     const kvg_size n = KVG_STRLEN(source);
     char * const code = (char *)KVG_MALLOC(n + tail_n);
     kvg_shader * const made = (kvg_shader *)KVG_MALLOC(sizeof(kvg_shader));
@@ -16291,8 +18976,38 @@ static kvg_result kvg__shader_create(const char * const source, const kvg_u32 ki
     KVG_MEMSET(made, 0, sizeof(*made));
     made->kind = kind;
     const koi_result compiled = kind == KVG__SHADER_COVERAGE ? koi_hook_create(kvg__coverage, code, &made->hook, &why) :
-        kind == KVG__SHADER_BLEND ? koi_hook_create(kvg__blending, code, &made->hook, &why) : koi_hook_create(kvg__shading, code, &made->hook, &why);
+        kind == KVG__SHADER_BLEND ? koi_hook_create(kvg__blending, code, &made->hook, &why) :
+        kind == KVG__SHADER_OFFSET ? koi_hook_create(kvg__offset, code, &made->hook, &why) :
+        kind == KVG__SHADER_PATH ? koi_hook_create(kvg__path_point, code, &made->hook, &why) :
+        kind == KVG__SHADER_TESS ? koi_hook_create(kvg__tess_size, code, &made->hook, &why) : koi_hook_create(kvg__shading, code, &made->hook, &why);
+    koi_result compiled2 = KOI_SUCCESS;
+    if (compiled == KOI_SUCCESS && kind == KVG__SHADER_TESS)
+    {
+        // (its points from the same code, at their own hook point)
+        char * const code2 = (char *)KVG_MALLOC(n + sizeof(point_tail));
+        if (code2 == KVG_NULL) compiled2 = KOI_ERROR_OUT_OF_MEMORY;
+        else
+        {
+            KVG_MEMCPY(code2, source, n);
+            KVG_MEMCPY(code2 + n, point_tail, sizeof(point_tail));
+            compiled2 = koi_hook_create(kvg__tess_point, code2, &made->hook2, &why);
+            KVG_FREE(code2);
+        }
+        if (compiled2 != KOI_SUCCESS) koi_hook_destroy(made->hook);
+    }
     KVG_FREE(code);
+    if (compiled == KOI_SUCCESS && compiled2 != KOI_SUCCESS)
+    {
+        if (error != KVG_NULL)
+        {
+            error->line = why.line;
+            error->column = why.column;
+            KVG_MEMCPY(error->message, why.message, sizeof(error->message) < sizeof(why.message) ? sizeof(error->message) : sizeof(why.message));
+            error->message[sizeof(error->message) - 1u] = '\0';
+        }
+        KVG_FREE(made);
+        return kvg_error;
+    }
     if (compiled != KOI_SUCCESS)
     {
         if (error != KVG_NULL)
@@ -16325,12 +19040,35 @@ KVG_EXPORT kvg_result kvg_create_blend_shader(const char * const source, kvg_sha
     return kvg__shader_create(source, KVG__SHADER_BLEND, shader, error);
 }
 
+KVG_EXPORT kvg_result kvg_create_offset_shader(const char * const source, kvg_shader ** const shader, kvg_effect_error * const error)
+{
+    return kvg__shader_create(source, KVG__SHADER_OFFSET, shader, error);
+}
+
+KVG_EXPORT kvg_result kvg_create_path_shader(const char * const source, kvg_shader ** const shader, kvg_effect_error * const error)
+{
+    return kvg__shader_create(source, KVG__SHADER_PATH, shader, error);
+}
+
+KVG_EXPORT kvg_result kvg_create_tessellation_shader(const char * const source, kvg_shader ** const shader, kvg_effect_error * const error)
+{
+    return kvg__shader_create(source, KVG__SHADER_TESS, shader, error);
+}
+
 KVG_EXPORT void kvg_delete_shader(kvg_shader * const shader)
 {
     if (shader == KVG_NULL) return;
     // (no list bound holds it: a frame binds its own)
     if (shader->kind == KVG__SHADER_COVERAGE) koi_hook_bind(kvg__coverage, KVG_NULL);
     else if (shader->kind == KVG__SHADER_BLEND) koi_hook_bind(kvg__blending, KVG_NULL);
+    else if (shader->kind == KVG__SHADER_OFFSET) koi_hook_bind(kvg__offset, KVG_NULL);
+    else if (shader->kind == KVG__SHADER_PATH) koi_hook_bind(kvg__path_point, KVG_NULL);
+    else if (shader->kind == KVG__SHADER_TESS)
+    {
+        koi_hook_bind(kvg__tess_size, KVG_NULL);
+        koi_hook_bind(kvg__tess_point, KVG_NULL);
+        koi_hook_destroy(shader->hook2);
+    }
     else koi_hook_bind(kvg__shading, KVG_NULL);
     koi_hook_destroy(shader->hook);
     KVG_FREE(shader);
@@ -16381,6 +19119,7 @@ KVG_EXPORT kvg_u32 kvg_effect_param_words(const kvg_effect * const effect)
 KVG_EXPORT kvg_result kvg_set_shader_uniform(kvg_shader * const shader, const char * const name, const float * const values, const kvg_u32 n)
 {
     if (shader == KVG_NULL || name == KVG_NULL || values == KVG_NULL || n == 0u) return kvg_error;
+    if (shader->hook2 != KVG_NULL && koi_hook_set_uniform(shader->hook2, name, values, (unsigned)n) != KOI_SUCCESS) return kvg_error;
     return koi_hook_set_uniform(shader->hook, name, values, (unsigned)n) == KOI_SUCCESS ? kvg_ok : kvg_error;
 }
 
@@ -17098,7 +19837,7 @@ enum
     kvg__scene_brush_data, kvg__scene_fill_styles, kvg__scene_stroke_styles, kvg__scene_trims,
     kvg__scene_hit_draws, kvg__scene_hit_chain, kvg__scene_coarse, kvg__scene_textures,
     kvg__scene_gradients, kvg__scene_stops, kvg__scene_coverage_data, kvg__scene_shader_uses,
-    kvg__scene_shaders, kvg__scene_shader_params, kvg__scene_sections_n,
+    kvg__scene_shaders, kvg__scene_shader_params, kvg__scene_stroke_profiles, kvg__scene_path_shaders, kvg__scene_stroke_dashes, kvg__scene_sections_n,
 };
 
 static const kvg_size kvg__scene_item_sizes[kvg__scene_sections_n] = {
@@ -17107,7 +19846,7 @@ static const kvg_size kvg__scene_item_sizes[kvg__scene_sections_n] = {
     sizeof(koi_u32_4), sizeof(kvg__style), sizeof(kvg__style), sizeof(kvg__trim_run),
     sizeof(kvg__hit_draw), sizeof(kvg_u32), sizeof(kvg__draw_range), sizeof(kvg__scene_texture),
     sizeof(kvg__encoder_gradient), sizeof(kvg_color_stop), sizeof(koi_u32_4), sizeof(kvg__shader_use),
-    sizeof(kvg__shader_ref), sizeof(koi_u32_4),
+    sizeof(kvg__shader_ref), sizeof(koi_u32_4), sizeof(koi_u32_4), sizeof(koi_u32_4), sizeof(koi_u32_4),
 };
 
 static kvg__scene_section * kvg__scene_sections(kvg_scene * const scene)
@@ -17167,7 +19906,7 @@ KVG_EXPORT kvg_result kvg_end_scene(
         e->brush_data.len, e->fill_styles.len, e->stroke_styles.len, e->trims.len,
         e->hit_draws.len, e->hit_chain.len, e->scheduler.coarse.len, e->scheduler.span_uses.len,
         e->gradients.len, e->stops.len, e->coverage_data.len, e->shader_uses.len,
-        e->shaders.len, e->shader_params.len,
+        e->shaders.len, e->shader_params.len, e->stroke_profiles.len, e->path_shaders.len, e->stroke_dashes.len,
     };
     kvg_scene header = {0};
     kvg__scene_section * const sections = kvg__scene_sections(&header);
@@ -17260,8 +19999,27 @@ KVG_EXPORT kvg_result kvg_end_scene(
     {
         kvg__style * o = (kvg__style *)kvg__scene_items(out, kvg__scene_fill_styles) + before[kvg__scene_fill_styles];
         KVG__SCENE_COPY(kvg__styles, &e->fill_styles, o);
-        o = (kvg__style *)kvg__scene_items(out, kvg__scene_stroke_styles) + before[kvg__scene_stroke_styles];
+        kvg__style * const strokes = (kvg__style *)kvg__scene_items(out, kvg__scene_stroke_styles) + before[kvg__scene_stroke_styles];
+        o = strokes;
         KVG__SCENE_COPY(kvg__styles, &e->stroke_styles, o);
+        // (profiles after base's)
+        for (kvg_size i = 0; i < recorded[kvg__scene_stroke_styles]; i++)
+        {
+            if ((strokes[i].flags & KVG__STYLE_PROFILED) != 0u) strokes[i].profile += (kvg_u32)before[kvg__scene_stroke_profiles];
+        }
+        koi_u32_4 * q = (koi_u32_4 *)kvg__scene_items(out, kvg__scene_stroke_profiles) + before[kvg__scene_stroke_profiles];
+        KVG__SCENE_COPY(kvg__brush_data, &e->stroke_profiles, q);
+        // (path shaders' paths after base's)
+        koi_u32_4 * const shaded = (koi_u32_4 *)kvg__scene_items(out, kvg__scene_path_shaders) + before[kvg__scene_path_shaders];
+        q = shaded;
+        KVG__SCENE_COPY(kvg__brush_data, &e->path_shaders, q);
+        for (kvg_size i = 0; i < recorded[kvg__scene_path_shaders]; i++)
+        {
+            shaded[i].x += base != KVG_NULL ? (kvg_u32)base->paths_n : 0u;
+            if (shaded[i].w == 2u) shaded[i].z += (kvg_u32)before[kvg__scene_stroke_dashes];
+        }
+        q = (koi_u32_4 *)kvg__scene_items(out, kvg__scene_stroke_dashes) + before[kvg__scene_stroke_dashes];
+        KVG__SCENE_COPY(kvg__brush_data, &e->stroke_dashes, q);
     }
     {
         kvg__trim_run * const trims = (kvg__trim_run *)kvg__scene_items(out, kvg__scene_trims) + before[kvg__scene_trims];
@@ -17326,7 +20084,9 @@ KVG_EXPORT kvg_result kvg_end_scene(
             uses[i].at += (kvg_u32)before[kvg__scene_shader_params] * 4u;
             uses[i].where += (kvg_u32)before[
                 uses[i].kind == KVG__SHADER_COVERAGE ? kvg__scene_coverage_data :
-                uses[i].kind == KVG__SHADER_BLEND ? kvg__scene_draw_paints : kvg__scene_brush_records
+                uses[i].kind == KVG__SHADER_BLEND ? kvg__scene_draw_paints :
+                uses[i].kind == KVG__SHADER_OFFSET ? kvg__scene_stroke_profiles :
+                uses[i].kind == KVG__SHADER_PATH ? kvg__scene_path_shaders : kvg__scene_brush_records
             ];
         }
         kvg__shader_ref * r = (kvg__shader_ref *)kvg__scene_items(out, kvg__scene_shaders) + before[kvg__scene_shaders];
@@ -17339,6 +20099,22 @@ KVG_EXPORT kvg_result kvg_end_scene(
     api->encoder = api->scene_saved;
     api->scopes.len--;
     *scene = out;
+    return kvg_ok;
+}
+
+// a scene's stroke styles appended, their profiles after the encoder's
+static kvg_result kvg__encoder_append_stroke_styles(kvg_encoder * const e, const kvg_scene * const scene)
+{
+    const kvg_size from = e->stroke_styles.len;
+    const kvg_u32 profiles = (kvg_u32)e->stroke_profiles.len;
+    if (!kvg__styles_append_items_alloc(&e->stroke_styles, &e->allocator, scene->stroke_styles.len, (const kvg__style *)kvg__scene_items(scene, kvg__scene_stroke_styles))) return kvg_alloc;
+    if (scene->stroke_profiles.len == 0u) return kvg_ok;
+    if (!kvg__brush_data_append_items_alloc(&e->stroke_profiles, &e->allocator, scene->stroke_profiles.len, (const koi_u32_4 *)kvg__scene_items(scene, kvg__scene_stroke_profiles))) return kvg_alloc;
+    for (kvg_size i = from; i < e->stroke_styles.len; i++)
+    {
+        kvg__style * const style = kvg__styles_get(&e->stroke_styles, i);
+        if ((style->flags & KVG__STYLE_PROFILED) != 0u) style->profile += profiles;
+    }
     return kvg_ok;
 }
 
@@ -17402,7 +20178,9 @@ static kvg_result kvg__encoder_append_shaders(
     const kvg_u32 brush_base,
     const kvg_u32 records_base,
     const kvg_u32 coverage_base,
-    const kvg_u32 paints_base
+    const kvg_u32 paints_base,
+    const kvg_u32 profiles_base,
+    const kvg_u32 shaded_base
 )
 {
     KVG_ASSERT(e == &api->encoder);
@@ -17438,6 +20216,18 @@ static kvg_result kvg__encoder_append_shaders(
             use.where += paints_base;
             *kvg__draw_paints_get(&e->draw_paints, use.where) = index;
             *kvg__draw_paints_get(&e->draw_paints, use.where + 1u) = use.at;
+        }
+        else if (use.kind == KVG__SHADER_PATH)
+        {
+            use.where += shaded_base;
+            koi_u32_4 * const entry = kvg__brush_data_get(&e->path_shaders, use.where);
+            entry->y = index;
+            entry->z = use.at;
+        }
+        else if (use.kind == KVG__SHADER_OFFSET)
+        {
+            use.where += profiles_base;
+            *kvg__brush_data_get(&e->stroke_profiles, use.where + 1u) = (koi_u32_4){ index, use.at, 0u, 0u };
         }
         else if (use.kind == KVG__SHADER_PAINT)
         {
@@ -17529,14 +20319,31 @@ static kvg_result kvg__encoder_append_scene(
     }
 
     // paths, coverage and styles as they are; transforms onto the target
+    kvg_u32 profiles_base = 0u;
+    kvg_u32 shaded_base = 0u;
     {
         if (!kvg__path_tags_append_items_alloc(&e->path_tags, &e->allocator, scene->path_tags.len, (const kvg__path_tag *)kvg__scene_items(scene, kvg__scene_path_tags)) ||
             !kvg__points_append_items_alloc(&e->points, &e->allocator, scene->points.len, (const kvg_point *)kvg__scene_items(scene, kvg__scene_points)) ||
             !kvg__coverage_tags_append_items_alloc(&e->coverage_tags, &e->allocator, scene->coverage_tags.len, (const kvg__coverage_tag *)kvg__scene_items(scene, kvg__scene_coverage_tags)) ||
-            !kvg__styles_append_items_alloc(&e->fill_styles, &e->allocator, scene->fill_styles.len, (const kvg__style *)kvg__scene_items(scene, kvg__scene_fill_styles)) ||
-            !kvg__styles_append_items_alloc(&e->stroke_styles, &e->allocator, scene->stroke_styles.len, (const kvg__style *)kvg__scene_items(scene, kvg__scene_stroke_styles)))
+            !kvg__styles_append_items_alloc(&e->fill_styles, &e->allocator, scene->fill_styles.len, (const kvg__style *)kvg__scene_items(scene, kvg__scene_fill_styles)))
         {
             return kvg_alloc;
+        }
+        profiles_base = (kvg_u32)e->stroke_profiles.len;
+        KVG_TRY(kvg__encoder_append_stroke_styles(e, scene));
+        // (path shaders' paths after the encoder's)
+        shaded_base = (kvg_u32)e->path_shaders.len;
+        const kvg_u32 dashes_base = (kvg_u32)e->stroke_dashes.len;
+        if (scene->stroke_dashes.len > 0u && !kvg__brush_data_append_items_alloc(&e->stroke_dashes, &e->allocator, scene->stroke_dashes.len, (const koi_u32_4 *)kvg__scene_items(scene, kvg__scene_stroke_dashes))) return kvg_alloc;
+        const koi_u32_4 * const shaded = (const koi_u32_4 *)kvg__scene_items(scene, kvg__scene_path_shaders);
+        for (kvg_size i = 0; i < scene->path_shaders.len; i++)
+        {
+            koi_u32_4 * const add = kvg__brush_data_append_alloc(&e->path_shaders, &e->allocator);
+            if (add == KVG_NULL) return kvg_alloc;
+            *add = shaded[i];
+            add->x += (kvg_u32)e->paths_n;
+            if (add->w == 2u) add->z += dashes_base;
+            e->tess_n += add->w != 0u ? 1u : 0u;
         }
         // (each with the projection it's appended under, as a draw's)
         const kvg__projection projection = kvg__encoder_projection(e);
@@ -17633,7 +20440,7 @@ static kvg_result kvg__encoder_append_scene(
             w += paint_n;
         }
     }
-    if (scene->shader_uses.len > 0u) KVG_TRY(kvg__encoder_append_shaders(api, e, scene, to_target, brush_base, records_base, coverage_base, paints_base));
+    if (scene->shader_uses.len > 0u) KVG_TRY(kvg__encoder_append_shaders(api, e, scene, to_target, brush_base, records_base, coverage_base, paints_base, profiles_base, shaded_base));
 
     // the scheduler: textures bound and coarse ranges
     {
@@ -42914,6 +45721,7 @@ static kvg__frame_info kvg__frame_info_from(
         .projections_n = encoder->projected != KVG_NULL ? (kvg_u32)encoder->projected->transforms.len : 0u,
         .brush_projections_n = encoder->projected != KVG_NULL ? (kvg_u32)encoder->projected->brushes.len : 0u,
         .brush_data_n = (kvg_u32)encoder->brush_data.len,
+        .stroke_profiles_n = (kvg_u32)encoder->stroke_profiles.len,
         .layers_n = (kvg_u32)encoder->layers_n,
         .gradient_texels_n = (kvg_u32)(gradients->colors.len / gradients->texel_bytes),
         .viewport_x = viewport.x,
@@ -43117,10 +45925,41 @@ typedef enum kvg__upload_enum
     kvg__upload_coverage_data,
     kvg__upload_schedule_draws,
     kvg__upload_coarse_passes,
+    kvg__upload_stroke_profiles,
+    kvg__upload_path_shaders,
+    kvg__upload_stroke_dashes,
     kvg__upload_n,
 } kvg__upload_enum;
 
 static kvg_result kvg__device_strip_pool_reserve(kvg__device * device, kvg_bool * grown);
+
+// a frame's tessellated stream's capacities (none without tessellation
+// shaders): at least as many as it's needed before, or twice its tags and
+// points and some
+static void kvg__device_tess_plan(kvg__device * const device, const kvg_encoder * const encoder)
+{
+    kvg__frame_buffers * const b = &device->buffers;
+    b->tessellating = encoder->tess_n > 0u;
+    if (!b->tessellating)
+    {
+        b->tess_n = 0u;
+        b->tess_points_n = 0u;
+        return;
+    }
+    const kvg_size tags = KVG_MIN(encoder->path_tags.len * 2u + 1024u, (kvg_size)0x3fffffffu);
+    const kvg_size points = KVG_MIN(encoder->points.len * 2u + 4096u, (kvg_size)0x3fffffffu);
+    device->tess_tags_capacity = KVG_MAX(device->tess_tags_capacity, (kvg_u32)tags);
+    device->tess_points_capacity = KVG_MAX(device->tess_points_capacity, (kvg_u32)points);
+    b->tess_n = device->tess_tags_capacity;
+    b->tess_points_n = device->tess_points_capacity;
+}
+
+// the tags the stages after tessellation see (the stream's capacity in a
+// tessellating frame)
+static kvg_u32 kvg__frame_tags_made(const kvg__frame_buffers * const b, const kvg_u32 path_tags_n)
+{
+    return b->tessellating ? KVG_MAX(path_tags_n, b->tess_n) : path_tags_n;
+}
 
 static kvg_result kvg__device_upload_frame(
     kvg__device * const device,
@@ -43150,6 +45989,14 @@ static kvg_result kvg__device_upload_frame(
     bytes[kvg__upload_coverage_data] = (encoder->coverage_data.len + encoder->mask_instances.len) * sizeof(koi_u32_4);
     bytes[kvg__upload_schedule_draws] = schedule_draws_bytes;
     bytes[kvg__upload_coarse_passes] = coarse_passes_bytes;
+    bytes[kvg__upload_stroke_profiles] = info->stroke_profiles_n * sizeof(koi_u32_4);
+    bytes[kvg__upload_path_shaders] = encoder->path_shaders.len * sizeof(koi_u32_4);
+    bytes[kvg__upload_stroke_dashes] = encoder->stroke_dashes.len * sizeof(koi_u32_4);
+    b->path_shaders_n = (kvg_u32)encoder->path_shaders.len;
+    // (arc lengths: profiles' and path shaders'; each tag's buffers the
+    // tessellated stream's)
+    const kvg_bool arcs = info->stroke_profiles_n > 0u || b->path_shaders_n > 0u;
+    const kvg_u32 tags_made = kvg__frame_tags_made(b, info->path_tags_n);
     // each stream's buffer, in the order its buffer holds them
     static const kvg_u8 group_of[kvg__upload_n] = {
         [kvg__upload_info] = kvg__upload_group_info,
@@ -43167,6 +46014,9 @@ static kvg_result kvg__device_upload_frame(
         [kvg__upload_coverage_data] = kvg__upload_group_u32_4,
         [kvg__upload_schedule_draws] = kvg__upload_group_u32,
         [kvg__upload_coarse_passes] = kvg__upload_group_u32,
+        [kvg__upload_stroke_profiles] = kvg__upload_group_scene,
+        [kvg__upload_path_shaders] = kvg__upload_group_scene,
+        [kvg__upload_stroke_dashes] = kvg__upload_group_scene,
     };
     static const kvg_u32 element_of[kvg__upload_n] = {
         [kvg__upload_info] = sizeof(kvg__frame_info),
@@ -43184,15 +46034,23 @@ static kvg_result kvg__device_upload_frame(
         [kvg__upload_coverage_data] = sizeof(koi_u32_4),
         [kvg__upload_schedule_draws] = sizeof(kvg_u32),
         [kvg__upload_coarse_passes] = sizeof(kvg_u32),
+        [kvg__upload_stroke_profiles] = sizeof(koi_u32_4),
+        [kvg__upload_path_shaders] = sizeof(koi_u32_4),
+        [kvg__upload_stroke_dashes] = sizeof(koi_u32_4),
     };
     // the buffers flatten makes, after the scene's uploads (the GPU's: not
     // written by the host)
     const kvg__gpu_view made[] = {
-        KVG__GPU_VIEW(b->path_monoids, kvg__path_tag_prefix_tag_words_n(info->path_tags_n) * sizeof(kvg__path_monoid), sizeof(kvg__path_monoid)),
+        KVG__GPU_VIEW(b->path_monoids, kvg__path_tag_prefix_tag_words_n(tags_made) * sizeof(kvg__path_monoid), sizeof(kvg__path_monoid)),
         KVG__GPU_VIEW(b->path_entries, KVG_MAX(info->paths_n, 1u) * sizeof(kvg__path_entry), sizeof(kvg__path_entry)),
-        KVG__GPU_VIEW(b->fill_starts, KVG_MAX(info->path_tags_n, 1u) * sizeof(koi_f32_2), sizeof(koi_f32_2)),
+        KVG__GPU_VIEW(b->fill_starts, KVG_MAX(tags_made, 1u) * sizeof(koi_f32_2), sizeof(koi_f32_2)),
         // (under projections, their landings after them)
-        KVG__GPU_VIEW(b->segments, (kvg_size)info->path_tags_n * (info->projections_n > 0u ? 2u : 1u) * sizeof(kvg__segment), sizeof(kvg__segment)),
+        KVG__GPU_VIEW(b->segments, (kvg_size)tags_made * (info->projections_n > 0u ? 2u : 1u) * sizeof(kvg__segment), sizeof(kvg__segment)),
+        // (with profiles: each tag's length so far, each path's)
+        KVG__GPU_VIEW(b->arclens, arcs ? (kvg_size)tags_made * sizeof(kvg__arclen) : 0u, sizeof(kvg__arclen)),
+        KVG__GPU_VIEW(b->path_lengths, arcs ? KVG_MAX(info->paths_n, 1u) * sizeof(float) : 0u, sizeof(float)),
+        KVG__GPU_VIEW(b->points_out, b->tessellating ? (kvg_size)b->tess_points_n * sizeof(kvg_point) :
+            b->path_shaders_n > 0u ? (kvg_size)info->points_n * sizeof(kvg_point) : 0u, sizeof(kvg_point)),
     };
     const kvg_u32 made_n = (kvg_u32)(sizeof(made) / sizeof(made[0]));
     // the host copy: each buffer's uploads one after another (a stream's
@@ -43254,6 +46112,9 @@ static kvg_result kvg__device_upload_frame(
     b->coverage_data = (koi_dptr(koi_u32_4))KVG__UPLOAD_VIEW(kvg__upload_coverage_data);
     b->schedule_draws = (koi_dptr(kvg_u32))KVG__UPLOAD_VIEW(kvg__upload_schedule_draws);
     b->coarse_passes = (koi_dptr(kvg_u32))KVG__UPLOAD_VIEW(kvg__upload_coarse_passes);
+    b->stroke_profiles = (koi_dptr(koi_u32_4))KVG__UPLOAD_VIEW(kvg__upload_stroke_profiles);
+    b->path_shaders = (koi_dptr(koi_u32_4))KVG__UPLOAD_VIEW(kvg__upload_path_shaders);
+    b->stroke_dashes = (koi_dptr(koi_u32_4))KVG__UPLOAD_VIEW(kvg__upload_stroke_dashes);
 
     kvg_u8 * const host = (kvg_u8 *)mems_allocator_alloc(&encoder->allocator, 16u, total);
     if (host != KVG_NULL)
@@ -43279,6 +46140,9 @@ static kvg_result kvg__device_upload_frame(
         kvg__brush_data_copy_host(&encoder->mask_instances, host + offsets[kvg__upload_coverage_data] + encoder->coverage_data.len * sizeof(koi_u32_4));
         KVG_MEMCPY(host + offsets[kvg__upload_schedule_draws], schedule_draws, schedule_draws_bytes);
         KVG_MEMCPY(host + offsets[kvg__upload_coarse_passes], coarse_passes, coarse_passes_bytes);
+        kvg__brush_data_copy_host(&encoder->stroke_profiles, host + offsets[kvg__upload_stroke_profiles]);
+        kvg__brush_data_copy_host(&encoder->path_shaders, host + offsets[kvg__upload_path_shaders]);
+        kvg__brush_data_copy_host(&encoder->stroke_dashes, host + offsets[kvg__upload_stroke_dashes]);
         for (kvg_u32 g = 0; g < kvg__upload_group_n; g++)
         {
             // (the scene's buffer: its uploads, not what flatten makes after)
@@ -43317,6 +46181,9 @@ static kvg_result kvg__device_upload_frame(
         ));
         KVG_TRY(kvg__gpu_buffer_write(KVG__UPLOAD_AT(kvg__upload_schedule_draws), schedule_draws, schedule_draws_bytes));
         KVG_TRY(kvg__gpu_buffer_write(KVG__UPLOAD_AT(kvg__upload_coarse_passes), coarse_passes, coarse_passes_bytes));
+        KVG_TRY(kvg__brush_data_write_gpu(&encoder->stroke_profiles, KVG__UPLOAD_AT(kvg__upload_stroke_profiles)));
+        KVG_TRY(kvg__brush_data_write_gpu(&encoder->path_shaders, KVG__UPLOAD_AT(kvg__upload_path_shaders)));
+        KVG_TRY(kvg__brush_data_write_gpu(&encoder->stroke_dashes, KVG__UPLOAD_AT(kvg__upload_stroke_dashes)));
 #undef KVG__UPLOAD_AT
     }
 #undef KVG__UPLOAD_VIEW
@@ -43358,7 +46225,22 @@ static kvg_result kvg__device_write_frame(
     KVG_TRY(kvg__device_paints_reserve(device, info.draws_n));
     KVG_TRY(kvg__device_ramp_reserve(device, (ramp_texels + KVG__RAMP_WIDTH - 1u) / KVG__RAMP_WIDTH, &ramp_remade));
 
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->path_reduced, kvg__path_tag_scan_groups_n(info.path_tags_n) * sizeof(kvg__path_monoid), KVG_NULL));
+    kvg__device_tess_plan(device, encoder);
+    const kvg_u32 tags_made = kvg__frame_tags_made(b, info.path_tags_n);
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->path_reduced, kvg__path_tag_scan_groups_n(tags_made) * sizeof(kvg__path_monoid), KVG_NULL));
+    if (info.stroke_profiles_n > 0u || encoder->path_shaders.len > 0u)
+    {
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->arclen_inputs, (kvg_size)KVG_MAX(tags_made, 1u) * sizeof(kvg__arclen), KVG_NULL));
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->arclen_reduced, (kvg_size)KVG_MAX(kvg__arclen_prefix_groups_n(tags_made), 1u) * sizeof(kvg__arclen), KVG_NULL));
+    }
+    if (b->tessellating)
+    {
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tess_words, (kvg_size)kvg__path_tag_prefix_tag_words_n(b->tess_n) * sizeof(kvg_u32), KVG_NULL));
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tess_counts, (kvg_size)KVG_MAX(info.path_tags_n, 1u) * sizeof(kvg__tess), KVG_NULL));
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tess_offsets, (kvg_size)KVG_MAX(info.path_tags_n, 1u) * sizeof(kvg__tess), KVG_NULL));
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tess_reduced, (kvg_size)KVG_MAX(kvg__tess_prefix_groups_n(info.path_tags_n), 1u) * sizeof(kvg__tess), KVG_NULL));
+        KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tess_ends, (kvg_size)KVG_MAX(info.path_tags_n, 1u) * sizeof(kvg_u32), KVG_NULL));
+    }
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_monoids, coverage_words_n * sizeof(kvg__coverage_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_reduced, kvg__coverage_tag_scan_groups_n(info.draws_n) * sizeof(kvg__coverage_monoid), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->draw_monoids, info.draws_n * sizeof(kvg__draw_monoid), KVG_NULL));
@@ -43373,7 +46255,7 @@ static kvg_result kvg__device_write_frame(
 
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->bump, sizeof(kvg__bump), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->bump_staged, sizeof(kvg__bump), KVG_NULL));
-    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->lines, (kvg_size)info.path_tags_n * KVG__LINES_PER_PATH_TAG * sizeof(kvg__line), KVG_NULL));
+    KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->lines, (kvg_size)tags_made * KVG__LINES_PER_PATH_TAG * sizeof(kvg__line), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coverage_bboxes, info.draws_n * sizeof(kvg__bbox), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tile_dispatch, sizeof(koi_dispatch_indirect_args), KVG_NULL));
     KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->tiles, (kvg_size)info.path_tags_n * KVG__LINES_PER_PATH_TAG * KVG__TILES_PER_LINE * sizeof(kvg__tile), KVG_NULL));
@@ -43509,8 +46391,13 @@ static kvg_result kvg__device_flatten(kvg__device * const device)
     const kvg__frame_buffers * const b = &device->buffers;
     kvg_size lines_capacity;
     KVG_TRY(kvg__device_lines_capacity(device, &lines_capacity));
+    const kvg__flatten_profiles profiles = {
+        b->stroke_profiles, b->arclens, b->path_lengths, b->arclen_inputs, b->arclen_reduced, b->info.stroke_profiles_n > 0u,
+        b->path_shaders, b->path_shaders_n, b->points_out,
+        b->tessellating, b->tess_n, b->tess_points_n, b->tess_words, b->tess_counts, b->tess_offsets, b->tess_reduced, b->tess_ends, b->path_reduced, b->stroke_dashes,
+    };
 
-    return kvg__flatten_launch(
+    return kvg__flatten_launch_with(
         (koi_dptr(void))b->uploads[kvg__upload_group_scene],
         b->path_tags,
         b->path_monoids,
@@ -43531,7 +46418,8 @@ static kvg_result kvg__device_flatten(kvg__device * const device)
         b->info.paths_n,
         b->info.stroke_base,
         b->info.projections_n,
-        lines_capacity
+        lines_capacity,
+        b->info.stroke_profiles_n > 0u || b->path_shaders_n > 0u ? &profiles : KVG_NULL
     );
 }
 
@@ -44100,6 +46988,7 @@ static kvg_result kvg__shaders_bind_params(kvg__device * const device, kvg_api *
     KVG_TRY(kvg__effect_params_send(device, api));
     const kvg_size bytes = device->effect_params != KVG_NULL ? (kvg_size)device->effect_params_n * sizeof(float) : 0u;
     koi_hook * hooks[KVG_MAX_FRAME_SHADERS];
+    koi_hook * hooks2[KVG_MAX_FRAME_SHADERS];
     for (kvg_u32 kind = 0; kind < KVG__SHADER_KINDS; kind++)
     {
         const kvg_u32 n = api->frame_shaders_n[kind];
@@ -44107,10 +46996,20 @@ static kvg_result kvg__shaders_bind_params(kvg__device * const device, kvg_api *
         {
             hooks[i] = api->frame_shaders[kind][i]->hook;
             if (koi_hook_set_buffer(hooks[i], "params", bytes > 0u ? device->effect_params : KVG_NULL, bytes) != KOI_SUCCESS) return kvg_error;
+            hooks2[i] = api->frame_shaders[kind][i]->hook2;
+            if (hooks2[i] != KVG_NULL && koi_hook_set_buffer(hooks2[i], "params", bytes > 0u ? device->effect_params : KVG_NULL, bytes) != KOI_SUCCESS) return kvg_error;
+        }
+        if (kind == KVG__SHADER_TESS)
+        {
+            const koi_result points = n == 0u ? koi_hook_bind(kvg__tess_point, KVG_NULL) : koi_hook_bind_many(kvg__tess_point, hooks2, n);
+            if (points != KOI_SUCCESS) return kvg_error;
         }
         koi_result bound;
         if (kind == KVG__SHADER_COVERAGE) bound = n == 0u ? koi_hook_bind(kvg__coverage, KVG_NULL) : koi_hook_bind_many(kvg__coverage, hooks, n);
         else if (kind == KVG__SHADER_BLEND) bound = n == 0u ? koi_hook_bind(kvg__blending, KVG_NULL) : koi_hook_bind_many(kvg__blending, hooks, n);
+        else if (kind == KVG__SHADER_OFFSET) bound = n == 0u ? koi_hook_bind(kvg__offset, KVG_NULL) : koi_hook_bind_many(kvg__offset, hooks, n);
+        else if (kind == KVG__SHADER_PATH) bound = n == 0u ? koi_hook_bind(kvg__path_point, KVG_NULL) : koi_hook_bind_many(kvg__path_point, hooks, n);
+        else if (kind == KVG__SHADER_TESS) bound = n == 0u ? koi_hook_bind(kvg__tess_size, KVG_NULL) : koi_hook_bind_many(kvg__tess_size, hooks, n);
         else bound = n == 0u ? koi_hook_bind(kvg__shading, KVG_NULL) : koi_hook_bind_many(kvg__shading, hooks, n);
         if (bound != KOI_SUCCESS) return kvg_error;
     }
@@ -44832,6 +47731,13 @@ static void kvg__device_release(kvg__device * const device)
         (koi_dptr(void) *)&b->uploads[3],
         (koi_dptr(void) *)&b->uploads[4],
         (koi_dptr(void) *)&b->path_reduced,
+        (koi_dptr(void) *)&b->arclen_inputs,
+        (koi_dptr(void) *)&b->arclen_reduced,
+        (koi_dptr(void) *)&b->tess_words,
+        (koi_dptr(void) *)&b->tess_counts,
+        (koi_dptr(void) *)&b->tess_offsets,
+        (koi_dptr(void) *)&b->tess_reduced,
+        (koi_dptr(void) *)&b->tess_ends,
         (koi_dptr(void) *)&b->coverage_monoids,
         (koi_dptr(void) *)&b->coverage_reduced,
         (koi_dptr(void) *)&b->draw_monoids,
@@ -45054,6 +47960,12 @@ static kvg_result kvg__device_grow(kvg__device * const device, const kvg__bump *
     if ((bump->failed & kvg__bump_stage_blend) != 0u)
     {
         KVG_TRY(KVG__GPU_BUFFER_RESERVE(b->coarse_blend, (kvg_size)bump->blend * sizeof(kvg_u32), KVG_NULL));
+    }
+    // (the tessellated stream's: the frame's made again at its next upload)
+    if ((bump->failed & kvg__bump_stage_tess) != 0u)
+    {
+        device->tess_tags_capacity = KVG_MAX(device->tess_tags_capacity, (kvg_u32)KVG_MIN((kvg_size)bump->tess_tags + bump->tess_tags / 4u + 1024u, (kvg_size)0x3fffffffu));
+        device->tess_points_capacity = KVG_MAX(device->tess_points_capacity, (kvg_u32)KVG_MIN((kvg_size)bump->tess_points + bump->tess_points / 4u + 4096u, (kvg_size)0x3fffffffu));
     }
     return kvg_ok;
 }
@@ -47936,6 +50848,12 @@ static kvg_result kvg__api_render_stream(kvg_api * const api, const kvg_bool rer
             break;
         }
         KVG_TRY(kvg__device_grow(device, &bump));
+        // (a tessellated stream past its capacity: the frame uploaded again
+        // for the capacity it needs)
+        if ((bump.failed & kvg__bump_stage_tess) != 0u)
+        {
+            KVG_TRY(kvg__device_write_frame(device, &api->encoder, &api->gradients, api->viewport, api->winds, api->capture_words, api->filter_layers, api->luma));
+        }
     }
     return kvg__device_draw(device, &api->options);
 }

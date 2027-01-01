@@ -549,6 +549,31 @@ void test_cpu_clear_viewport(void)
     }
 }
 
+// a profiled stroke on the CPU: its widest all along (its profile's on
+// koi's backend alone)
+void test_cpu_profiled_stroke(void)
+{
+    kvg_set_api(cpu_api.api);
+    ok(kvg_clear((kvg_color){ .c = { 0.0f, 0.0f, 0.0f, 1.0f } }));
+    ok(kvg_begin_frame());
+    ok(kvg_set_fill(kvg_fill_none));
+    const kvg_stroke_knot taper[] = { { 0.0f, 0.0f, 0.0f }, { 1.0f, 3.0f, 5.0f } };
+    const kvg_stroke_profile profile = { .along = kvg_stroke_along_fraction, .knots_len = 2, .knots = taper };
+    ok(kvg_set_stroke(&(kvg_stroke){ .width = 1.0f, .profile = &profile }));
+    ok(kvg_set_stroke_color((kvg_color){ .c = { 1.0f, 0.0f, 0.0f, 1.0f } }));
+    ok(kvg_begin_path());
+    ok(kvg_move_to(20.0f, 40.0f));
+    ok(kvg_line_to(300.0f, 40.0f));
+    ok(kvg_end_path());
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    for (kvg_u32 y = 30; y < 50u; y++)
+    {
+        const float * const c = &px[((kvg_size)y * 512u + 100u) * 4u];
+        TEST_ASSERT_EQUAL_FLOAT(y >= 35u && y < 45u ? 1.0f : 0.0f, c[0]);
+    }
+}
+
 // a dashed line on whole pixels: its color in the dashes, none in the gaps
 void test_cpu_dashed_line(void)
 {
@@ -2456,11 +2481,15 @@ void test_gpu_encode_webgpu(void)
 #endif
 
 // a scene's frames drawn by the GPU and the CPU, the last's pixels compared
+static kvg_bool compare_cpu_dashes;
+
 static void compare_with_gpu(void (* const scene)(kvg_u32), const kvg_u32 frames, const double worst_allowed)
 {
     if (gpu == KVG_NULL) TEST_IGNORE_MESSAGE("no GPU");
     koi_set_context(gpu);
     test_api g = make_api(kvg_backend_koi);
+    // (dashes on the CPU for both, when it's the rest compared)
+    g.api->device.force_cpu_dashes = compare_cpu_dashes;
     test_api c = make_api(kvg_backend_cpu);
     const kvg_color background = { .c = { 0, 0, 0, 0 } };
     for (kvg_u32 frame = 0; frame < frames; frame++)
@@ -2936,7 +2965,14 @@ void test_perspective_facing_matches_flat(void)
 }
 
 
-void test_cpu_dashes(void) { compare_with_gpu(dashes_scene, 1u, 0.02); }
+// (the same dashes both ways: koi's backend dashes on the GPU, its lengths
+// exact rather than a polyline's; GPU dashes are draw_tests')
+void test_cpu_dashes(void)
+{
+    compare_cpu_dashes = kvg_true;
+    compare_with_gpu(dashes_scene, 1u, 0.02);
+    compare_cpu_dashes = kvg_false;
+}
 void test_cpu_backdrops(void) { compare_with_gpu(backdrops_scene, 1u, 0.02); }
 void test_cpu_fast_clips(void) { compare_with_gpu(fast_clips_scene, 1u, 0.02); }
 void test_cpu_gradients_half16(void) { gradients_in(kvg_gradient_format_half16); }
@@ -3622,6 +3658,7 @@ int main(void)
     RUN_TEST(test_cpu_triangle_area);
     RUN_TEST(test_cpu_clear);
     RUN_TEST(test_cpu_dashed_line);
+    RUN_TEST(test_cpu_profiled_stroke);
     RUN_TEST(test_cpu_backdrop_blur);
     RUN_TEST(test_cpu_backdrop_root);
     RUN_TEST(test_cpu_backdrop_opacity);
