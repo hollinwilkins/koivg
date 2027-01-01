@@ -1193,6 +1193,43 @@ static void test_layout_editing(void)
     rmdir(dir);
 }
 
+// keys: onKeyDown on the focused input and on the box it's in (an input's
+// keys its own too), keys() all of them, modifiers() those held
+static void test_key_events(void)
+{
+    load(
+        "import { mount, keys, modifiers } from 'kui';\n"
+        "globalThis.log = [];\n"
+        "function App() {\n"
+        "  for (const k of keys()) log.push('all:' + k.key + (k.typing ? '*' : ''));\n"
+        "  const m = modifiers();\n"
+        "  return (\n"
+        "    <box onKeyDown={(e) => log.push('box:' + e.key + (e.alt ? '+alt' : '') + (e.repeat ? '+rep' : ''))}>\n"
+        "      <input id='in' autoFocus onKeyDown={(e) => log.push('in:' + e.key + ':' + e.text)} />\n"
+        "      <text id='m'>{(m.shift ? 'S' : '') + (m.alt ? 'A' : '') + (m.mod ? 'M' : '')}</text>\n"
+        "    </box>\n"
+        "  );\n"
+        "}\n"
+        "mount(<App />);\n");
+    frame(NULL);
+    frame(NULL);
+    TEST_ASSERT_TRUE(kui_focused(ui, kui_find(ui, "in")));
+    layz_key ks[] = { { .key = KUI_KEY_UP, .mods = KUI_MOD_ALT, .action = layz_key_press },
+        { .key = KUI_KEY_A, .codepoint = 'a', .action = layz_key_press },
+        { .key = KUI_KEY_DOWN, .action = layz_key_repeat }, { .key = KUI_KEY_DOWN, .action = layz_key_release } };
+    const layz_input in = { .mouse = { -10.0f, -10.0f }, .keys = ks, .keys_n = 4, .mods = KUI_MOD_SHIFT | KUI_MOD_ALT };
+    frame(&in);
+    frame(NULL);
+    char out[256];
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, eval_js("log.join(',')", out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("all:up*,all:a*,all:down*,box:up+alt,box:a,box:down+rep,in:up:,in:a:a,in:down:", out);
+    TEST_ASSERT_EQUAL_STRING("SA", text_of("m"));
+    const layz_input none = { .mouse = { -10.0f, -10.0f }, .mods = KUI_MOD_SUPER };
+    frame(&none);
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("M", text_of("m"));
+}
+
 // shortcuts: pressed("mod+z") (Ctrl or Cmd), with Shift another, "escape"
 // by name; seen in the render after the update that had them
 static void test_pressed_shortcuts(void)
@@ -2038,6 +2075,7 @@ int main(void)
     RUN_TEST(test_keeps);
     RUN_TEST(test_effect_state);
     RUN_TEST(test_focus);
+    RUN_TEST(test_key_events);
     RUN_TEST(test_errors);
     RUN_TEST(test_reload);
     RUN_TEST(test_input);

@@ -351,6 +351,20 @@ typedef enum kui_colors_enum
 // for its undo)
 KUI_EXPORT kvg_u32 kui_pressed(const kui * ui, kvg_u32 key, kvg_u32 mods);
 
+// the last update's keys pressed (and repeated), an input's too, each with
+// the element the focus was in (0: none) and whether that was an input
+typedef struct kui_key_event
+{
+    layz_key key;
+    kui_el focus;
+    kvg_bool typing;
+} kui_key_event;
+// those whose focus was el or in it (el 0: all of them): how many, the
+// first cap of them in out (NULL: counted)
+KUI_EXPORT kvg_u32 kui_keys_in(const kui * ui, kui_el el, kui_key_event * out, kvg_u32 cap);
+// the modifiers held (KUI_MOD_*) as the last update's input had them
+KUI_EXPORT kvg_u32 kui_mods(const kui * ui);
+
 // which keys the last update's state takes (an engine's: the rest its own,
 // its menus' Cmd+Q, Cmd+P): a text field focused (its typing, moves and
 // edits), something focused (Tab, Enter, Space, arrows), text selected
@@ -1246,6 +1260,10 @@ struct kui
     // input: kui_pressed's
     layz_key pressed[16];
     kvg_u32 pressed_n;
+    // the last update's keys, inputs' too, and where the focus was (kui_keys_in's);
+    // the modifiers its input held
+    kui_key_event keyed[32];
+    kvg_u32 keyed_n, mods;
     // the shortcuts kui_pressed was asked for since the last update, and
     // through it (kui_get_keys')
     layz_key asking[32], asked[32];
@@ -8277,6 +8295,14 @@ static kvg_size kui__selected(const kui * const ui, char * const out, const kvg_
     return len;
 }
 
+// the element with the focus (NULL: none)
+static kui__element * kui__focused(const kui * const ui)
+{
+    for (kui__element * e = ui->root; e != NULL; e = kui__next(ui->root, e, kvg_true))
+        if ((e->state & KUI__FOCUS) != 0u) return e;
+    return NULL;
+}
+
 // whether the focus is in an input (its keys its own)
 static kvg_bool kui__input_focused(const kui * const ui)
 {
@@ -8889,6 +8915,7 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
     if (ui == NULL || ui->stack_n > 0u) return kui_error;
     ui->updates++;
     ui->pressed_n = 0u;
+    ui->keyed_n = 0u;
     // (the last frame's asked shortcuts: kui_get_keys')
     KVG_MEMCPY(ui->asked, ui->asking, sizeof(layz_key) * ui->asking_n);
     ui->asked_n = ui->asking_n;
@@ -8944,6 +8971,11 @@ KUI_EXPORT kui_result kui_update(kui * const ui, const layz_input * const input,
             const kvg_bool typing = in->keys_n > 0u && kui__input_focused(ui);
             for (kvg_u32 k = 0; k < in->keys_n && !typing && ui->pressed_n < 16u; k++)
                 if (in->keys[k].action != layz_key_release) ui->pressed[ui->pressed_n++] = in->keys[k];
+            ui->mods = in->mods;
+            kui__element * const focus = in->keys_n > 0u ? kui__focused(ui) : NULL;
+            for (kvg_u32 k = 0; k < in->keys_n && ui->keyed_n < 32u; k++)
+                if (in->keys[k].action != layz_key_release)
+                    ui->keyed[ui->keyed_n++] = (kui_key_event){ .key = in->keys[k], .focus = focus != NULL ? kui__handle(ui, focus) : 0u, .typing = typing };
             const layz_result lr = layz_update(ui->input, &ui->root->node, in, dt, ui);
             ui->updating = kvg_false;
             while (ui->doomed != NULL)
@@ -9039,6 +9071,32 @@ KUI_EXPORT const char * kui_cursor_name(const kui_cursor cursor)
         "ew-resize", "ns-resize", "nwse-resize", "nesw-resize",
     };
     return cursor < sizeof(names) / sizeof(names[0]) ? names[cursor] : "default";
+}
+
+KUI_EXPORT kvg_u32 kui_keys_in(const kui * const ui, const kui_el el, kui_key_event * const out, const kvg_u32 cap)
+{
+    if (ui == NULL) return 0u;
+    const kui__element * const in = el != 0u ? kui__get(ui, el) : NULL;
+    if (el != 0u && in == NULL) return 0u;
+    kvg_u32 n = 0u;
+    for (kvg_u32 k = 0; k < ui->keyed_n; k++)
+    {
+        const kui_key_event * const ev = &ui->keyed[k];
+        if (in != NULL)
+        {
+            const kui__element * f = ev->focus != 0u ? kui__get(ui, ev->focus) : NULL;
+            while (f != NULL && f != in) f = f->parent;
+            if (f == NULL) continue;
+        }
+        if (out != NULL && n < cap) out[n] = *ev;
+        n++;
+    }
+    return n;
+}
+
+KUI_EXPORT kvg_u32 kui_mods(const kui * const ui)
+{
+    return ui != NULL ? ui->mods : 0u;
 }
 
 KUI_EXPORT kvg_u32 kui_pressed(const kui * const ui, const kvg_u32 key, const kvg_u32 mods)

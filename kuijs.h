@@ -49,6 +49,9 @@ THE MODULE "kui"
     createContext, useContext: React's
     useData(), useTime(), pressed("mod+z"): the host's data, kui's clock,
         a shortcut pressed in the last update
+    keys(): the last update's keys pressed (and repeated), an input's too,
+        as onKeyDown's events; modifiers(): those held now { shift, ctrl,
+        alt, meta, mod (ctrl or meta) }
     renders(): this frame's components { rendered, kept }
 
 KEPT COMPONENTS
@@ -93,7 +96,10 @@ LAYOUT FILES
     string, or an object: { marginTop: 4 } is "margin-top: 4px"), id,
     disabled, draggable, ref, autoFocus, and handlers: onClick ({ clicks }),
     onDrag ({ dx, dy }), onMouseDown, onMouseUp, onMouseEnter, onMouseLeave,
-    onFocus, onBlur. Handlers are called as the element renders, with what
+    onFocus, onBlur, onKeyDown ({ key, text, shift, ctrl, alt, meta, mod,
+    typing }: a key pressed, or repeated, while the focus was in it or an
+    element in it; key "up", "enter", "a", "1", "f5"...; typing: the focus
+    in an input, which has its keys too). Handlers are called as the element renders, with what
     kui's last update had. A <text>, or a <button> of only text, holds its
     text; a <text> of elements too is rich text: its spans (<span>, <b>,
     <strong>, <i>, <em>, <u>, <s>; in each other too) and bare text, each
@@ -1493,6 +1499,8 @@ static const char kuijs__runtime_js[] =
     "    const d = N.dragged(el);\n"
     "    if (d !== null) props.onDrag({ type: \"drag\", target: el, dx: d[0], dy: d[1] });\n"
     "  }\n"
+    "  // (keys: the focused element's, and those it's in)\n"
+    "  if (props.onKeyDown !== undefined) for (const k of N.keys(el)) props.onKeyDown(keyEvent(k, el));\n"
     "  const happened = N.happened(el);\n"
     "  if (happened === 0) return;\n"
     "  const fire = (bit, name, type) => {\n"
@@ -1988,6 +1996,31 @@ static const char kuijs__runtime_js[] =
     "    else key = KEYS[part] !== undefined ? KEYS[part] : part.toUpperCase().charCodeAt(0);\n"
     "  }\n"
     "  return mod ? N.pressed(key, mods | 2) + N.pressed(key, mods | 8) : N.pressed(key, mods);\n"
+    "}\n"
+    "\n"
+    "// a key's name: KEYS', a letter's or a digit's (lower case), f1 to f25,\n"
+    "// kp0 to kp9 and kpenter, else its character (GLFW's codes are ASCII's)\n"
+    "const NAMES = { 260: \"insert\", 266: \"pageup\", 267: \"pagedown\", 335: \"kpenter\" };\n"
+    "for (const [name, code] of Object.entries(KEYS)) NAMES[code] = name;\n"
+    "function keyName(code) {\n"
+    "  if (NAMES[code] !== undefined) return NAMES[code];\n"
+    "  if (code >= 290 && code <= 314) return \"f\" + (code - 289);\n"
+    "  if (code >= 320 && code <= 329) return \"kp\" + (code - 320);\n"
+    "  return code > 32 && code < 127 ? String.fromCharCode(code).toLowerCase() : \"key\" + code;\n"
+    "}\n"
+    "// a key as events give it ([key, mods, codepoint, typing, repeat], N.keys')\n"
+    "function keyEvent(k, target) {\n"
+    "  const m = k[1];\n"
+    "  return { type: \"keydown\", target, key: keyName(k[0]), code: k[0], text: k[2] >= 32 ? String.fromCodePoint(k[2]) : \"\",\n"
+    "    shift: (m & 1) !== 0, ctrl: (m & 2) !== 0, alt: (m & 4) !== 0, meta: (m & 8) !== 0, mod: (m & 10) !== 0,\n"
+    "    typing: k[3], repeat: k[4] };\n"
+    "}\n"
+    "export function keys() {\n"
+    "  return trackEvent(() => N.keys(0).length) === 0 ? [] : N.keys(0).map((k) => keyEvent(k, null));\n"
+    "}\n"
+    "const modsOf = (m) => ({ shift: (m & 1) !== 0, ctrl: (m & 2) !== 0, alt: (m & 4) !== 0, meta: (m & 8) !== 0, mod: (m & 10) !== 0 });\n"
+    "export function modifiers() {\n"
+    "  return modsOf(track(() => N.mods()));\n"
     "}\n"
     "\n"
     "export function bounds(el) {\n"
@@ -2823,6 +2856,35 @@ static JSValue kuijs__n_pressed(JSContext * ctx, JSValueConst self, int argc, JS
     JS_ToUint32(ctx, &key, KUIJS__ARG(0));
     JS_ToUint32(ctx, &mods, KUIJS__ARG(1));
     return JS_NewUint32(ctx, kui_pressed(kuijs__of(ctx)->ui, key, mods));
+}
+
+// N.keys(el): kui_keys_in's ([key, mods, codepoint, typing, repeat] each;
+// el 0: all)
+static JSValue kuijs__n_keys(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kui * const ui = kuijs__of(ctx)->ui;
+    kui_key_event got[32];
+    const kvg_u32 n = kui_keys_in(ui, kuijs__el(ctx, KUIJS__ARG(0)), got, 32u);
+    JSValue a = JS_NewArray(ctx);
+    for (kvg_u32 i = 0; i < n && i < 32u; i++)
+    {
+        JSValue k = JS_NewArray(ctx);
+        JS_SetPropertyUint32(ctx, k, 0, JS_NewUint32(ctx, got[i].key.key));
+        JS_SetPropertyUint32(ctx, k, 1, JS_NewUint32(ctx, got[i].key.mods));
+        JS_SetPropertyUint32(ctx, k, 2, JS_NewUint32(ctx, got[i].key.codepoint));
+        JS_SetPropertyUint32(ctx, k, 3, JS_NewBool(ctx, got[i].typing));
+        JS_SetPropertyUint32(ctx, k, 4, JS_NewBool(ctx, got[i].key.action == layz_key_repeat));
+        JS_SetPropertyUint32(ctx, a, i, k);
+    }
+    return a;
+}
+
+// N.mods(): kui_mods'
+static JSValue kuijs__n_mods(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self, (void)argc, (void)argv;
+    return JS_NewUint32(ctx, kui_mods(kuijs__of(ctx)->ui));
 }
 
 static JSValue kuijs__n_dragged(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
@@ -4659,6 +4721,8 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("clicked", 1, kuijs__n_clicked),
     JS_CFUNC_DEF("happened", 1, kuijs__n_happened),
     JS_CFUNC_DEF("pressed", 2, kuijs__n_pressed),
+    JS_CFUNC_DEF("keys", 1, kuijs__n_keys),
+    JS_CFUNC_DEF("mods", 0, kuijs__n_mods),
     JS_CFUNC_DEF("dragged", 1, kuijs__n_dragged),
     JS_CFUNC_DEF("bounds", 1, kuijs__n_bounds),
     JS_CFUNC_DEF("componentBegin", 2, kuijs__n_component_begin),
