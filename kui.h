@@ -560,6 +560,9 @@ KUI_EXPORT void kui_focus(kui * ui, kui_el el);
 KUI_EXPORT kui_result kui_set_disabled(kui * ui, kui_el el, kvg_bool disabled);
 // dragged by the pointer (kui_dragged; :active while it is)
 KUI_EXPORT kui_result kui_set_draggable(kui * ui, kui_el el, kvg_bool draggable);
+// the wheel over it (or what's in it) its own, not its scrollers' (a number
+// field's, stepped by it): kui_wheeled
+KUI_EXPORT kui_result kui_set_wheel(kui * ui, kui_el el, kvg_bool wheel);
 // its inline style ("width: 10px; color: red"), after its rules'
 KUI_EXPORT kui_result kui_set_style(kui * ui, kui_el el, const char * declarations);
 // by name: id, class (space separated, all of them), style, text, value,
@@ -773,6 +776,9 @@ KUI_EXPORT kvg_bool kui_focused(const kui * ui, kui_el el);
 // whether it was dragged in the last update, and how far (delta, if not
 // NULL)
 KUI_EXPORT kvg_bool kui_dragged(const kui * ui, kui_el el, layz_point * delta);
+// whether the wheel moved over it in the last update (kui_set_wheel's), and
+// how far (delta, if not NULL: the host's wheel units, up positive)
+KUI_EXPORT kvg_bool kui_wheeled(const kui * ui, kui_el el, layz_point * delta);
 // its :hover and :active styles forced on (as if hovered or pressed; an
 // editor's preview), with what input gives it
 KUI_EXPORT void kui_force_state(kui * ui, kui_el el, kvg_bool hover, kvg_bool active);
@@ -1157,6 +1163,9 @@ typedef struct kui__element
     // dragged (by input), and how far in its last update
     kvg_bool draggable;
     layz_point dragged;
+    // the wheel its own (kui_set_wheel), and how far it moved in its last update
+    kvg_bool wheel;
+    layz_point wheeled;
     kvg_bool dirty;
     kui_listener * listener;
     void * userdata;
@@ -5140,6 +5149,14 @@ KUI_EXPORT kui_result kui_set_draggable(kui * const ui, const kui_el el, const k
     return kui_ok;
 }
 
+KUI_EXPORT kui_result kui_set_wheel(kui * const ui, const kui_el el, const kvg_bool wheel)
+{
+    kui__element * const e = kui__get(ui, el);
+    if (e == NULL) return kui_error;
+    e->wheel = wheel;
+    return kui_ok;
+}
+
 KUI_EXPORT kui_result kui_set_style(kui * const ui, const kui_el el, const char * const declarations)
 {
     kui__element * const e = kui__get(ui, el);
@@ -6006,6 +6023,13 @@ KUI_EXPORT kvg_u32 kui_grid_tracks(const kui * const ui, const kui_el el, float 
 }
 KUI_EXPORT kvg_bool kui_active(const kui * const ui, const kui_el el) { return kui__state_is(ui, el, KUI__ACTIVE); }
 KUI_EXPORT kvg_bool kui_focused(const kui * const ui, const kui_el el) { return kui__state_is(ui, el, KUI__FOCUS); }
+
+KUI_EXPORT kvg_bool kui_wheeled(const kui * const ui, const kui_el el, layz_point * const delta)
+{
+    const kvg_bool wheeled = (kui_happened(ui, el) & 1u << layz_event_scroll) != 0u && kui__get(ui, el)->wheel;
+    if (delta != NULL) *delta = wheeled ? kui__get(ui, el)->wheeled : (layz_point){ 0.0f, 0.0f };
+    return wheeled;
+}
 
 KUI_EXPORT kvg_bool kui_dragged(const kui * const ui, const kui_el el, layz_point * const delta)
 {
@@ -8367,6 +8391,8 @@ static void kui__handle_event(layz_node * const node, void * const userdata, con
         case layz_event_blur: kui__set_state(e, KUI__FOCUS, kvg_false); break;
         case layz_event_drag: kui__set_state(e, KUI__ACTIVE, event->phase != layz_phase_end); break;
         case layz_event_scroll:
+            // (the wheel its own: counted, not scrolled)
+            if (e->wheel) break;
             e->node.scroll.x += event->delta.x;
             e->node.scroll.y += event->delta.y;
             layz_clamp_scroll(&e->node);
@@ -8386,10 +8412,16 @@ static void kui__handle_event(layz_node * const node, void * const userdata, con
         e->happened = 0;
         e->clicks = 0;
         e->dragged = (layz_point){ 0.0f, 0.0f };
+        e->wheeled = (layz_point){ 0.0f, 0.0f };
         e->happened_update = ui->updates;
     }
     e->happened |= 1u << (key_click ? (kvg_u32)layz_event_click : event->kind);
-    if (event->kind != layz_event_scroll) kui__stir(ui, e);
+    if (event->kind != layz_event_scroll || e->wheel) kui__stir(ui, e);
+    if (event->kind == layz_event_scroll && e->wheel)
+    {
+        e->wheeled.x += event->delta.x;
+        e->wheeled.y += event->delta.y;
+    }
     if (event->kind == layz_event_drag)
     {
         e->dragged.x += event->delta.x;
@@ -8511,6 +8543,8 @@ static kui_result kui__prepare(kui * const ui)
         if (kui__multiline(ui, e)) node->events |= layz_events_scroll;
         if (e->style.scrolls) node->events |= layz_events_scroll;
         if (e->draggable) node->events |= layz_events_drag;
+        // (the wheel its own: all of it taken, none past it)
+        if (e->wheel) node->events |= layz_events_scroll | layz_events_scroll_stop;
         // (the root: the mouse's drags under all else, and a finger's held
         // first, select text)
         if (e == root) node->events |= layz_events_drag_held;

@@ -95,7 +95,9 @@ LAYOUT FILES
     key, class (or className: a string, an array, or { name: on }), style (a
     string, or an object: { marginTop: 4 } is "margin-top: 4px"), id,
     disabled, draggable, ref, autoFocus, and handlers: onClick ({ clicks }),
-    onDrag ({ dx, dy }), onMouseDown, onMouseUp, onMouseEnter, onMouseLeave,
+    onDrag ({ dx, dy }), onWheel ({ dx, dy }: the wheel over it, or over an
+    element in it, in the host's units, up positive; it takes the wheel, its
+    scrollers don't), onMouseDown, onMouseUp, onMouseEnter, onMouseLeave,
     onFocus, onBlur, onKeyDown ({ key, text, shift, ctrl, alt, meta, mod,
     typing }: a key pressed, or repeated, while the focus was in it or an
     element in it; key "up", "enter", "a", "1", "f5"...; typing: the focus
@@ -1499,6 +1501,10 @@ static const char kuijs__runtime_js[] =
     "    const d = N.dragged(el);\n"
     "    if (d !== null) props.onDrag({ type: \"drag\", target: el, dx: d[0], dy: d[1] });\n"
     "  }\n"
+    "  if (props.onWheel !== undefined) {\n"
+    "    const w = N.wheeled(el);\n"
+    "    if (w !== null) props.onWheel({ type: \"wheel\", target: el, dx: w[0], dy: w[1] });\n"
+    "  }\n"
     "  // (keys: the focused element's, and those it's in)\n"
     "  if (props.onKeyDown !== undefined) for (const k of N.keys(el)) props.onKeyDown(keyEvent(k, el));\n"
     "  const happened = N.happened(el);\n"
@@ -1586,6 +1592,8 @@ static const char kuijs__runtime_js[] =
     "  if (props.sizeClasses !== undefined) N.setSizeClasses(el, props.sizeClasses == null ? \"\" : String(props.sizeClasses));\n"
     "  if (props.disabled !== undefined) N.setDisabled(el, !!props.disabled);\n"
     "  if (props.draggable !== undefined || props.onDrag !== undefined) N.setDraggable(el, props.draggable !== undefined ? !!props.draggable : true);\n"
+    "  // (onWheel: the wheel over it its own, not its scrollers')\n"
+    "  if (props.onWheel !== undefined) N.setWheel(el, true);\n"
     "  else if (tag !== undefined && tag.draggable) N.setDraggable(el, true);\n"
     "  if (type === \"input\" || type === \"textarea\" || type === \"select\") input(el, props);\n"
     "  else if (type === \"option\" && props.value !== undefined) N.setValue(el, String(props.value));\n"
@@ -2817,6 +2825,25 @@ static JSValue kuijs__n_set_disabled(JSContext * ctx, JSValueConst self, int arg
     (void)self;
     kui_set_disabled(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0)), JS_ToBool(ctx, KUIJS__ARG(1)) ? kvg_true : kvg_false);
     return JS_UNDEFINED;
+}
+
+static JSValue kuijs__n_set_wheel(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    kui_set_wheel(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0)), JS_ToBool(ctx, KUIJS__ARG(1)) ? kvg_true : kvg_false);
+    return JS_UNDEFINED;
+}
+
+// N.wheeled(el): kui_wheeled's [dx, dy], or null
+static JSValue kuijs__n_wheeled(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
+{
+    (void)self;
+    layz_point d;
+    if (!kui_wheeled(kuijs__of(ctx)->ui, kuijs__el(ctx, KUIJS__ARG(0)), &d)) return JS_NULL;
+    JSValue a = JS_NewArray(ctx);
+    JS_SetPropertyUint32(ctx, a, 0, JS_NewFloat64(ctx, d.x));
+    JS_SetPropertyUint32(ctx, a, 1, JS_NewFloat64(ctx, d.y));
+    return a;
 }
 
 static JSValue kuijs__n_set_draggable(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv)
@@ -4717,6 +4744,8 @@ static const JSCFunctionListEntry kuijs__native[] = {
     JS_CFUNC_DEF("focused", 1, kuijs__n_focused),
     JS_CFUNC_DEF("setDisabled", 2, kuijs__n_set_disabled),
     JS_CFUNC_DEF("setDraggable", 2, kuijs__n_set_draggable),
+    JS_CFUNC_DEF("setWheel", 2, kuijs__n_set_wheel),
+    JS_CFUNC_DEF("wheeled", 1, kuijs__n_wheeled),
     JS_CFUNC_DEF("setSizeClasses", 2, kuijs__n_set_size_classes),
     JS_CFUNC_DEF("clicked", 1, kuijs__n_clicked),
     JS_CFUNC_DEF("happened", 1, kuijs__n_happened),

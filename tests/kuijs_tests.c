@@ -1230,6 +1230,41 @@ static void test_key_events(void)
     TEST_ASSERT_EQUAL_STRING("M", text_of("m"));
 }
 
+// the wheel: over a box with onWheel (or what's in it), its own (the
+// scroller it's in left where it is); elsewhere in the scroller, scrolled
+static void test_wheel(void)
+{
+    load(
+        "import { mount } from 'kui';\n"
+        "globalThis.log = [];\n"
+        "function App() {\n"
+        "  return (\n"
+        "    <scroll id='s' style={{ height: 100, width: 200, overflowY: 'scroll' }}>\n"
+        "      <box id='w' style={{ width: 200, height: 30 }} onWheel={(e) => log.push(e.dy)}><text>field</text></box>\n"
+        "      <box style={{ width: 200, height: 400 }} />\n"
+        "    </scroll>\n"
+        "  );\n"
+        "}\n"
+        "mount(<App />);\n");
+    frame(NULL);
+    frame(NULL);
+    const layz_input over = { .mouse = { 20.0f, 10.0f }, .wheel = { 0.0f, -10.0f } };
+    frame(&over);
+    frame(NULL);
+    char out[128];
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, eval_js("log.join(',')", out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("-10", out);
+    const kui__element * sc = kui__get(ui, kui_find(ui, "s"));
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, sc->node.scroll.y);
+    const layz_input below = { .mouse = { 20.0f, 60.0f }, .wheel = { 0.0f, -10.0f } };
+    frame(&below);
+    frame(NULL);
+    sc = kui__get(ui, kui_find(ui, "s"));
+    TEST_ASSERT_TRUE(sc->node.scroll.y < 0.0f);
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, eval_js("log.join(',')", out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("-10", out);
+}
+
 // shortcuts: pressed("mod+z") (Ctrl or Cmd), with Shift another, "escape"
 // by name; seen in the render after the update that had them
 static void test_pressed_shortcuts(void)
@@ -2076,6 +2111,7 @@ int main(void)
     RUN_TEST(test_effect_state);
     RUN_TEST(test_focus);
     RUN_TEST(test_key_events);
+    RUN_TEST(test_wheel);
     RUN_TEST(test_errors);
     RUN_TEST(test_reload);
     RUN_TEST(test_input);
