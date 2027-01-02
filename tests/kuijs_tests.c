@@ -783,7 +783,7 @@ static void test_js_freeform(void)
         "import { mount } from 'kui';\n"
         "function App() {\n"
         "  return <canvas id='c' style={{ width: 64, height: 32 }} paint={({ kvg }) => {\n"
-        "    kvg.beginGuidePath(); kvg.moveTo(4.5, 16.5); kvg.lineTo(60.5, 16.5);\n"
+        "    kvg.beginGuidePath(); kvg.svgPath('M4.5 16.5H60.5');\n"
         "    const guide = kvg.endGuidePath();\n"
         "    console.log(`guide ${guide}`);\n"
         "    kvg.setFill(kvg.FILL_NON_ZERO);\n"
@@ -814,6 +814,58 @@ static void test_js_freeform(void)
         TEST_ASSERT_FLOAT_WITHIN(1e-3f, 0.0f, AT(32, 16, 1));
         TEST_ASSERT_FLOAT_WITHIN(1e-3f, 0.5f, AT(32, 16, 2));
         TEST_ASSERT_FLOAT_WITHIN(1e-3f, 1.0f, AT(32, 2, 1));
+        #undef AT
+    }
+    kvg_set_api(NULL);
+    kvg_api_deinit_alloc(api, &mems_system_allocator);
+}
+
+// gradient backgrounds from JSX styles: linear (background's shorthand, its
+// color none), radial (background-image over a color), freeform (a path's
+// stops and a point)
+static void test_js_gradient_backgrounds(void)
+{
+    load(
+        "import { mount } from 'kui';\n"
+        "function App() {\n"
+        "  return <box style={{ flexDirection: 'column', width: 64, height: 96 }}>\n"
+        "    <box style={{ width: 64, height: 32, background: 'linear-gradient(to right, #ff0000, #0000ff)' }} />\n"
+        "    <box style={{ width: 64, height: 32, background: '#00ff00',\n"
+        "      backgroundImage: 'radial-gradient(circle 8px at 16px 16px, #ff0000 100%, transparent 100%)' }} />\n"
+        "    <box style={{ width: 64, height: 32,\n"
+        "      background: 'freeform-gradient(shepard, #00ff00 50% 5%, path(\"M7 50L93 50\", #ff0000, #0000ff))' }} />\n"
+        "  </box>;\n"
+        "}\n"
+        "mount(<App />);\n");
+    frame(NULL);
+    const kvg_options options = { .max_dimensions = { .x = 64, .y = 96 }, .backend = kvg_backend_cpu };
+    kvg_api * api = NULL;
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_api_init_alloc(&api, &options, &mems_system_allocator));
+    kvg_set_api(api);
+    for (int f = 0; f < 2; f++)
+    {
+        TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_clear((kvg_color){ .c = { 0.0f, 0.0f, 0.0f, 1.0f } }));
+        TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_begin_frame());
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_draw(ui));
+        TEST_ASSERT_EQUAL_UINT32(kvg_ok, api->last_error);
+        TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
+        kvg_pixels p;
+        TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_get_target_pixels(&p));
+        #define AT(x, y, k) p.data[(kvg_size)(y) * p.stride + (kvg_size)(x) * 4u + (k)]
+        // (left red, right blue, the middle as much of each)
+        TEST_ASSERT_TRUE(AT(0, 16, 0) > 0.95f && AT(0, 16, 2) < 0.05f);
+        TEST_ASSERT_TRUE(AT(63, 16, 2) > 0.95f && AT(63, 16, 0) < 0.05f);
+        TEST_ASSERT_FLOAT_WITHIN(1e-2f, AT(31, 16, 0), AT(32, 16, 2));
+        TEST_ASSERT_TRUE(AT(32, 16, 0) > 0.1f && AT(32, 16, 0) < 0.9f);
+        // (the circle red, around it the color)
+        TEST_ASSERT_FLOAT_WITHIN(1e-3f, 1.0f, AT(16, 48, 0));
+        TEST_ASSERT_FLOAT_WITHIN(1e-3f, 0.0f, AT(16, 48, 1));
+        TEST_ASSERT_FLOAT_WITHIN(1e-3f, 1.0f, AT(40, 48, 1));
+        TEST_ASSERT_FLOAT_WITHIN(1e-3f, 0.0f, AT(40, 48, 0));
+        // (the path's ends red and blue, the point green)
+        TEST_ASSERT_TRUE(AT(5, 80, 0) > 0.9f && AT(5, 80, 2) < 0.1f);
+        TEST_ASSERT_TRUE(AT(59, 80, 2) > 0.9f && AT(59, 80, 0) < 0.1f);
+        TEST_ASSERT_TRUE(AT(32, 65, 1) > 0.9f);
         #undef AT
     }
     kvg_set_api(NULL);
@@ -2184,6 +2236,7 @@ int main(void)
     RUN_TEST(test_js_dashes_and_sweeps);
     RUN_TEST(test_js_hits);
     RUN_TEST(test_js_freeform);
+    RUN_TEST(test_js_gradient_backgrounds);
     RUN_TEST(test_js_hover_stands);
     RUN_TEST(test_find_app);
     RUN_TEST(test_stack_overflow);

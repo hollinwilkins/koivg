@@ -137,8 +137,22 @@ STYLES
             its own size, or pixels; translate: -50% -50% centers it)
         z-index, aspect-ratio: <number>
     Paint:
-        background, color, border (<px> <color>), border-width,
-        border-color, border-radius (1-4: top left, top right, bottom
+        background (a color, or a gradient: background-image's, the color
+        then none), color, background-image (sprite(...), or a gradient
+        over the background's color in the rounded box: CSS's
+        linear-gradient([<angle> | to <side> [<side>]] [in <space>],
+        <stops>) and radial-gradient([circle | ellipse] [closest-side |
+        closest-corner | farthest-side | farthest-corner | <px or %>...]
+        [at <position>] [in <space>], <stops>), their repeating- forms,
+        stops <color> [<at> [<at>]] (px or %), spaces srgb (the default),
+        srgb-linear, oklab, oklch; and koivg's freeform-gradient([smooth |
+        shepard [<power>]] [in <space>], ...): points <color> <x> <y>
+        [<spread>] (x and y in the box, px or %; spread px or a % of its
+        shorter side) and paths path("<svg path data>", <color> [<at>],
+        spread <length> [<at>], ...), the data's numbers percents of the
+        box (x its width's, y its height's), at a % along or px (all px,
+        then); colors may be var(--name)), border (<px> <color>),
+        border-width, border-color, border-radius (1-4: top left, top right, bottom
         right, bottom left, as padding's), border-top-left-radius (and the
         other corners'), box-shadow (<x> <y> <blur> <color> |
         none), backdrop-filter (none, or filter functions, in order:
@@ -1841,6 +1855,36 @@ static void kui__own_name(const char ** const name, kvg_size * const name_n)
     }
 }
 
+// (background-image's gradients: see GRADIENT BACKGROUNDS)
+typedef enum kui__gradient_kind_enum
+{
+    kui__gradient_none = 0,
+    kui__gradient_linear,
+    kui__gradient_radial,
+    kui__gradient_freeform,
+} kui__gradient_kind;
+
+// a background-image's gradient function (repeating: its repeating- form)
+static kui__gradient_kind kui__gradient_of(const char * s, const char * const end, kvg_bool * const repeating, const char ** const args)
+{
+    while (s < end && kui__space(*s)) s++;
+    const kvg_bool rep = (kvg_size)(end - s) > 10u && kui__strncmp(s, "repeating-", 10) == 0;
+    if (rep) s += 10;
+    if (repeating != NULL) *repeating = rep;
+    static const struct { const char * name; kui__gradient_kind kind; } fns[] = {
+        { "linear-gradient(", kui__gradient_linear }, { "radial-gradient(", kui__gradient_radial }, { "freeform-gradient(", kui__gradient_freeform },
+    };
+    for (kvg_size i = 0; i < sizeof(fns) / sizeof(fns[0]); i++)
+    {
+        const kvg_size n = KVG_STRLEN(fns[i].name);
+        if ((kvg_size)(end - s) < n || kui__strncmp(s, fns[i].name, n) != 0) continue;
+        if (rep && fns[i].kind == kui__gradient_freeform) return kui__gradient_none;
+        if (args != NULL) *args = s + n;
+        return fns[i].kind;
+    }
+    return kui__gradient_none;
+}
+
 static kvg_bool kui__parse_decl(kui * const ui, const char * name, kvg_size name_n, const char * value, const kvg_size value_n,
     kui_decl ** const decls, kvg_u32 * const n, kvg_u32 * const cap)
 {
@@ -1870,6 +1914,16 @@ static kvg_bool kui__parse_decl(kui * const ui, const char * name, kvg_size name
         add[2] = (kui_decl){ radius ? kui_prop_radius_bottom_right : kui_prop_padding_bottom, bottom };
         add[3] = (kui_decl){ radius ? kui_prop_radius_bottom_left : kui_prop_padding_left, left };
         add_n = 4;
+    }
+    else if (kui__word_is(name, name_n, "background") && kui__gradient_of(value, end, NULL, NULL) != kui__gradient_none)
+    {
+        // (a gradient: the image, the color none, as CSS's shorthand sets)
+        const char * v = value;
+        kvg_size vn = value_n;
+        while (vn > 0u && kui__space(*v)) v++, vn--;
+        while (vn > 0u && kui__space(v[vn - 1u])) vn--;
+        add[add_n++] = (kui_decl){ kui_prop_background, (kui_value){ .unit = kui_unit_color, .color = { { 0.0f, 0.0f, 0.0f, 0.0f } } } };
+        add[add_n++] = (kui_decl){ kui_prop_background_image, KUI_STRING(kui__atom_string(ui, kui__atom_n(ui, v, vn, kvg_true))) };
     }
     else if (kui__word_is(name, name_n, "transition"))
     {
@@ -9274,10 +9328,9 @@ static void kui__rounded_path(const layz_bounds b, const float * const radii, co
     kvg_close();
 }
 
-static void kui__fill_rounded(const layz_bounds b, const float * const r, const kvg_color c, const float edge)
+// the rounded box drawn with the fill as it's set
+static void kui__rounded_shape(const layz_bounds b, const float * const r, const float edge)
 {
-    if (!(c.c[3] > 0.0f) || !(b.max.x > b.min.x) || !(b.max.y > b.min.y)) return;
-    kvg_set_fill_color(c);
     // (square: an exact rect; a blur's edge, half covered, would let what's
     // behind show through its last pixels)
     if (!(r[0] > 0.0f) && !(r[1] > 0.0f) && !(r[2] > 0.0f) && !(r[3] > 0.0f))
@@ -9296,6 +9349,508 @@ static void kui__fill_rounded(const layz_bounds b, const float * const r, const 
         return;
     }
     kvg_draw_blur(&(kvg_blur){ .rect = kui__kvg_bounds(b, 0.0f), .radii = { r[0], r[1], r[2], r[3] }, .stddev = edge });
+}
+
+static void kui__fill_rounded(const layz_bounds b, const float * const r, const kvg_color c, const float edge)
+{
+    if (!(c.c[3] > 0.0f) || !(b.max.x > b.min.x) || !(b.max.y > b.min.y)) return;
+    kvg_set_fill_color(c);
+    kui__rounded_shape(b, r, edge);
+}
+
+/************** GRADIENT BACKGROUNDS ****************/
+
+// background-image's gradients: linear-gradient(), radial-gradient(), their
+// repeating- forms (CSS's), and freeform-gradient() (koivg's freeform
+// paint), drawn over the background's color in the rounded box (the box's
+// size; background-size and -repeat are a sprite's)
+#define KUI__GRADIENT_STOPS 32u
+#define KUI__FREEFORM_POINTS 64u
+#define KUI__FREEFORM_PATHS 16u
+#define KUI__FREEFORM_STOPS 16u
+
+
+// the next piece of a list, split at sep at its top level (not in parens
+// or quotes), trimmed; false past the end (or at a closing paren)
+static kvg_bool kui__gradient_next(const char ** const s, const char * const end, const char sep, const char ** const out, kvg_size * const out_n)
+{
+    const char * p = *s;
+    while (p < end && (kui__space(*p) || (sep != ' ' && *p == sep))) p++;
+    if (p >= end || *p == ')') return kvg_false;
+    const char * const start = p;
+    int depth = 0;
+    char quote = 0;
+    for (; p < end; p++)
+    {
+        if (quote != 0) { if (*p == quote) quote = 0; continue; }
+        if (*p == '"' || *p == '\'') quote = *p;
+        else if (*p == '(') depth++;
+        else if (*p == ')') { if (depth == 0) break; depth--; }
+        else if (depth == 0 && (sep == ' ' ? kui__space(*p) : *p == sep)) break;
+    }
+    kvg_size n = (kvg_size)(p - start);
+    while (n > 0u && kui__space(start[n - 1u])) n--;
+    *out = start;
+    *out_n = n;
+    *s = p;
+    return n > 0u;
+}
+
+// a gradient's color: a color's text, or var(--name)'s (its value's text)
+static kvg_bool kui__gradient_color(kui * const ui, const char * s, kvg_size n, kvg_color * const out)
+{
+    if (n > 7u && kui__strncmp(s, "var(--", 6) == 0 && s[n - 1u] == ')')
+    {
+        const kvg_u32 a = kui__atom_n(ui, s + 6, n - 7u, kvg_true);
+        kvg_u32 i = 0;
+        while (i < ui->vars_n && ui->var_names[i] != a) i++;
+        if (i == ui->vars_n || ui->var_values[i] == NULL) return kvg_false;
+        s = ui->var_values[i];
+        n = KVG_STRLEN(s);
+        while (n > 0u && kui__space(*s)) s++, n--;
+        while (n > 0u && kui__space(s[n - 1u])) n--;
+    }
+    return kui__color(ui, s, n, out);
+}
+
+// a length: px (or a bare 0), or % of ref; percent: whether it was one
+static kvg_bool kui__gradient_length(const char * const s, const kvg_size n, const float ref, float * const out, kvg_bool * const percent)
+{
+    const char * after;
+    const float v = kui__number(s, s + n, &after);
+    if (after == NULL) return kvg_false;
+    const kvg_size rest = (kvg_size)(s + n - after);
+    if (percent != NULL) *percent = rest == 1u && *after == '%';
+    if (rest == 1u && *after == '%') *out = v * 0.01f * ref;
+    else if (kui__word_is(after, rest, "px") || (rest == 0u && v == 0.0f)) *out = v;
+    else return kvg_false;
+    return kvg_true;
+}
+
+// in <space>: its interpolation (CSS's default sRGB; kui's colors already
+// sRGB's numbers, linear on them is)
+static kvg_interpolation kui__gradient_space(const kui * const ui, const char * const s, const kvg_size n)
+{
+    const kvg_bool srgb_numbers = ui->options.colors == kui_colors_srgb;
+    if (kui__word_is(s, n, "oklab")) return kvg_interpolation_oklab;
+    if (kui__word_is(s, n, "oklch")) return kvg_interpolation_oklch;
+    if (kui__word_is(s, n, "srgb-linear")) return kvg_interpolation_linear;
+    return srgb_numbers ? kvg_interpolation_linear : kvg_interpolation_srgb;
+}
+
+typedef struct kui__gradient_stop
+{
+    kvg_color color;
+    float at;
+    kvg_bool set;
+} kui__gradient_stop;
+
+// color stops (<color> [<at> [<at>]], at px along length or %), CSS's
+// missing positions filled: the first 0, the last 1, between them evenly,
+// none before an earlier one
+static kvg_u32 kui__gradient_stops(kui * const ui, const char * s, const char * const end, const float length, const float o, kui__gradient_stop * const out)
+{
+    kvg_u32 n = 0;
+    const char * a;
+    kvg_size an;
+    while (n < KUI__GRADIENT_STOPS && kui__gradient_next(&s, end, ',', &a, &an))
+    {
+        const char * w = a, * word;
+        kvg_size wn;
+        if (!kui__gradient_next(&w, a + an, ' ', &word, &wn)) continue;
+        kvg_color c;
+        // (a lone position, a color hint: passed over)
+        if (!kui__gradient_color(ui, word, wn, &c)) continue;
+        c.c[3] *= o;
+        out[n] = (kui__gradient_stop){ c, 0.0f, kvg_false };
+        for (int k = 0; k < 2 && kui__gradient_next(&w, a + an, ' ', &word, &wn); k++)
+        {
+            float at;
+            if (!kui__gradient_length(word, wn, length, &at, NULL)) break;
+            if (k == 1 && n + 1u < KUI__GRADIENT_STOPS) out[n + 1u] = out[n], n++;
+            out[n].at = length > 0.0f ? at / length : 0.0f;
+            out[n].set = kvg_true;
+        }
+        n++;
+    }
+    if (n == 0u) return 0u;
+    if (!out[0].set) out[0].at = 0.0f, out[0].set = kvg_true;
+    if (!out[n - 1u].set) out[n - 1u].at = 1.0f, out[n - 1u].set = kvg_true;
+    float most = out[0].at;
+    for (kvg_u32 i = 1; i < n; i++)
+    {
+        if (out[i].set) out[i].at = kui__maxf(out[i].at, most), most = out[i].at;
+    }
+    for (kvg_u32 i = 1; i < n; i++)
+    {
+        if (out[i].set) continue;
+        kvg_u32 j = i;
+        while (!out[j].set) j++;
+        const float a0 = out[i - 1u].at, a1 = out[j].at;
+        for (kvg_u32 k = i; k < j; k++) out[k].at = a0 + (a1 - a0) * (float)(k - i + 1u) / (float)(j - i + 1u), out[k].set = kvg_true;
+        i = j;
+    }
+    return n;
+}
+
+// a stop's color at t (before the first its, past the last its; between
+// two, mixed straight)
+static kvg_color kui__gradient_color_at(const kui__gradient_stop * const in, const kvg_u32 n, const float * const t, const float x)
+{
+    if (x <= t[0]) return in[0].color;
+    for (kvg_u32 i = 1; i < n; i++)
+    {
+        if (x > t[i]) continue;
+        const float f = t[i] > t[i - 1u] ? (x - t[i - 1u]) / (t[i] - t[i - 1u]) : 1.0f;
+        kvg_color c;
+        for (int k = 0; k < 4; k++) c.c[k] = in[i - 1u].color.c[k] + (in[i].color.c[k] - in[i - 1u].color.c[k]) * f;
+        return c;
+    }
+    return in[n - 1u].color;
+}
+
+// stops as koivg's, 0 to 1 (those past either end cut there), repeating's
+// remapped to their first to last (its period: from and to, the fractions
+// of the line they're at; a radial's not before its center); out has
+// room for four more than n
+static kvg_u32 kui__gradient_kvg_stops(const kui__gradient_stop * const in, const kvg_u32 n, const kvg_bool repeating, const kvg_bool radial,
+    kvg_color_stop * const out, float * const from, float * const to)
+{
+    *from = 0.0f;
+    *to = 1.0f;
+    if (repeating && in[n - 1u].at > in[0].at) *from = in[0].at, *to = in[n - 1u].at;
+    const float span = *to - *from;
+    float t[KUI__GRADIENT_STOPS];
+    for (kvg_u32 i = 0; i < n; i++) t[i] = span > 0.0f ? (in[i].at - *from) / span : 0.0f;
+    // (a repeating one's stops all at one place: its last color)
+    if (repeating && !(span > 0.0f))
+    {
+        out[0] = (kvg_color_stop){ 0.0f, in[n - 1u].color };
+        out[1] = (kvg_color_stop){ 1.0f, in[n - 1u].color };
+        return 2u;
+    }
+    // (those at an end kept: a hard edge there, the last's color padding)
+    kvg_u32 m = 0;
+    kvg_bool first = kvg_true;
+    for (kvg_u32 i = 0; i < n; i++)
+    {
+        if (!(t[i] >= 0.0f && t[i] <= 1.0f)) continue;
+        if (first && t[i] > 0.0f) out[m++] = (kvg_color_stop){ 0.0f, kui__gradient_color_at(in, n, t, 0.0f) };
+        first = kvg_false;
+        out[m++] = (kvg_color_stop){ t[i], in[i].color };
+    }
+    if (m == 0u) out[m++] = (kvg_color_stop){ 0.0f, kui__gradient_color_at(in, n, t, 0.0f) };
+    if (out[m - 1u].offset < 1.0f || m == 1u) out[m++] = (kvg_color_stop){ 1.0f, kui__gradient_color_at(in, n, t, 1.0f) };
+    // (a hard edge at an end, not repeating: the line a little longer there,
+    // what's past it the pair's second color, koivg's ramp ending on it)
+    const kvg_bool lead = !repeating && !radial && out[1].offset == 0.0f, tail = !repeating && out[m - 2u].offset == 1.0f;
+    if (lead || tail)
+    {
+        const float d = 1.0f / 1024.0f, lo = lead ? -d : 0.0f, hi = tail ? 1.0f + d : 1.0f;
+        for (kvg_u32 i = 0; i < m; i++) out[i].offset = (out[i].offset - lo) / (hi - lo);
+        if (lead)
+        {
+            for (kvg_u32 i = m; i > 0u; i--) out[i] = out[i - 1u];
+            out[0].offset = 0.0f;
+            m++;
+        }
+        if (tail) out[m] = (kvg_color_stop){ 1.0f, out[m - 1u].color }, m++;
+        const float span_all = *to - *from;
+        *to = *from + hi * span_all;
+        *from = *from + lo * span_all;
+    }
+    return m;
+}
+
+// a position (at's: keywords or lengths, x then y; center unset)
+static void kui__gradient_position(const char * s, const char * const end, const layz_bounds b, kvg_point * const at)
+{
+    const float w = b.max.x - b.min.x, h = b.max.y - b.min.y;
+    kvg_bool x_set = kvg_false, y_set = kvg_false;
+    at->x = b.min.x + 0.5f * w;
+    at->y = b.min.y + 0.5f * h;
+    const char * word;
+    kvg_size wn;
+    while (kui__gradient_next(&s, end, ' ', &word, &wn))
+    {
+        float v;
+        if (kui__word_is(word, wn, "left")) at->x = b.min.x, x_set = kvg_true;
+        else if (kui__word_is(word, wn, "right")) at->x = b.max.x, x_set = kvg_true;
+        else if (kui__word_is(word, wn, "top")) at->y = b.min.y, y_set = kvg_true;
+        else if (kui__word_is(word, wn, "bottom")) at->y = b.max.y, y_set = kvg_true;
+        else if (kui__word_is(word, wn, "center")) { if (!x_set) x_set = kvg_true; else y_set = kvg_true; }
+        else if (!x_set && kui__gradient_length(word, wn, w, &v, NULL)) at->x = b.min.x + v, x_set = kvg_true;
+        else if (kui__gradient_length(word, wn, h, &v, NULL)) at->y = b.min.y + v, y_set = kvg_true;
+    }
+}
+
+// the first argument: a stop's (a color first) or the gradient's own
+static kvg_bool kui__gradient_is_stop(kui * const ui, const char * const a, const kvg_size an)
+{
+    const char * w = a, * word;
+    kvg_size wn;
+    kvg_color c;
+    return kui__gradient_next(&w, a + an, ' ', &word, &wn) && kui__gradient_color(ui, word, wn, &c);
+}
+
+// linear-gradient([<angle> | to <side> [<side>]] [in <space>], stops):
+// its line through the box's center, as long as the box is across it
+static kvg_bool kui__linear_gradient(kui * const ui, const char * s, const char * const end, const layz_bounds b, const float o, const kvg_bool repeating)
+{
+    const float w = b.max.x - b.min.x, h = b.max.y - b.min.y;
+    float dx = 0.0f, dy = 1.0f;
+    kvg_interpolation space = kui__gradient_space(ui, NULL, 0u);
+    const char * p = s, * a;
+    kvg_size an;
+    if (kui__gradient_next(&p, end, ',', &a, &an) && !kui__gradient_is_stop(ui, a, an))
+    {
+        s = p;
+        const char * q = a, * word;
+        kvg_size wn;
+        float sx = 0.0f, sy = 0.0f;
+        kvg_bool to = kvg_false;
+        while (kui__gradient_next(&q, a + an, ' ', &word, &wn))
+        {
+            float angle;
+            if (kui__word_is(word, wn, "to")) to = kvg_true;
+            else if (kui__word_is(word, wn, "in") && kui__gradient_next(&q, a + an, ' ', &word, &wn)) space = kui__gradient_space(ui, word, wn);
+            else if (to && kui__word_is(word, wn, "left")) sx = -1.0f;
+            else if (to && kui__word_is(word, wn, "right")) sx = 1.0f;
+            else if (to && kui__word_is(word, wn, "top")) sy = -1.0f;
+            else if (to && kui__word_is(word, wn, "bottom")) sy = 1.0f;
+            else if (kui__angle(word, wn, &angle)) dx = sinf(angle), dy = -cosf(angle);
+        }
+        if (sx != 0.0f && sy != 0.0f)
+        {
+            // (a corner: perpendicular to the diagonal between the others)
+            const float len = sqrtf(w * w + h * h);
+            if (len > 0.0f) dx = sx * h / len, dy = sy * w / len;
+        }
+        else if (sx != 0.0f || sy != 0.0f) dx = sx, dy = sy;
+    }
+    const float length = fabsf(w * dx) + fabsf(h * dy);
+    kui__gradient_stop raw[KUI__GRADIENT_STOPS];
+    const kvg_u32 n = kui__gradient_stops(ui, s, end, length, o, raw);
+    if (n == 0u) return kvg_false;
+    kvg_color_stop stops[KUI__GRADIENT_STOPS + 4u];
+    float from, to;
+    const kvg_u32 stops_n = kui__gradient_kvg_stops(raw, n, repeating, kvg_false, stops, &from, &to);
+    const float cx = b.min.x + 0.5f * w, cy = b.min.y + 0.5f * h;
+    const kvg_point p0 = { cx - dx * length * (0.5f - from), cy - dy * length * (0.5f - from) };
+    const kvg_point p1 = { cx - dx * length * (0.5f - to), cy - dy * length * (0.5f - to) };
+    return kvg_set_fill_linear_gradient(&(kvg_linear_gradient){
+        .extend = repeating ? kvg_extend_repeat : kvg_extend_pad,
+        .stops = { .len = stops_n, .stops = stops, .interpolation = space },
+        .line = { p0, p1 },
+    }) == kvg_ok;
+}
+
+// radial-gradient([circle | ellipse] [<size>] [at <position>] [in
+// <space>], stops): size a keyword (closest-side, closest-corner,
+// farthest-side, farthest-corner: the default) or lengths (a circle's
+// one, an ellipse's two); an ellipse a unit circle scaled
+static kvg_bool kui__radial_gradient(kui * const ui, const char * s, const char * const end, const layz_bounds b, const float o, const kvg_bool repeating)
+{
+    const float w = b.max.x - b.min.x, h = b.max.y - b.min.y;
+    kvg_interpolation space = kui__gradient_space(ui, NULL, 0u);
+    kvg_point c = { b.min.x + 0.5f * w, b.min.y + 0.5f * h };
+    kvg_bool circle = kvg_false, sized = kvg_false;
+    int size = 3;
+    float lengths[2];
+    int lengths_n = 0;
+    const char * p = s, * a;
+    kvg_size an;
+    if (kui__gradient_next(&p, end, ',', &a, &an) && !kui__gradient_is_stop(ui, a, an))
+    {
+        s = p;
+        const char * q = a, * word;
+        kvg_size wn;
+        while (kui__gradient_next(&q, a + an, ' ', &word, &wn))
+        {
+            static const char * const sizes[] = { "closest-side", "closest-corner", "farthest-side", "farthest-corner" };
+            float v;
+            if (kui__word_is(word, wn, "circle")) circle = kvg_true;
+            else if (kui__word_is(word, wn, "ellipse")) circle = kvg_false;
+            else if (kui__word_is(word, wn, "in") && kui__gradient_next(&q, a + an, ' ', &word, &wn)) space = kui__gradient_space(ui, word, wn);
+            else if (kui__word_is(word, wn, "at"))
+            {
+                // (its position: the words up to in, or the end)
+                const char * const from = q;
+                const char * stop = q;
+                const char * t;
+                kvg_size tn;
+                while (kui__gradient_next(&stop, a + an, ' ', &t, &tn) && !kui__word_is(t, tn, "in")) q = stop;
+                kui__gradient_position(from, q, b, &c);
+            }
+            else if (lengths_n < 2 && kui__gradient_length(word, wn, lengths_n == 0 ? w : h, &v, NULL)) lengths[lengths_n++] = v, sized = kvg_true;
+            else for (int k = 0; k < 4; k++) if (kui__word_is(word, wn, sizes[k])) size = k;
+        }
+        if (lengths_n == 1) circle = kvg_true;
+    }
+    // (the distances to the sides, nearest and farthest)
+    const float near_x = kui__minf(fabsf(c.x - b.min.x), fabsf(b.max.x - c.x)), far_x = kui__maxf(fabsf(c.x - b.min.x), fabsf(b.max.x - c.x));
+    const float near_y = kui__minf(fabsf(c.y - b.min.y), fabsf(b.max.y - c.y)), far_y = kui__maxf(fabsf(c.y - b.min.y), fabsf(b.max.y - c.y));
+    float rx, ry;
+    if (sized) rx = lengths[0], ry = lengths_n > 1 ? lengths[1] : lengths[0];
+    else if (circle)
+    {
+        rx = size == 0 ? kui__minf(near_x, near_y) : size == 1 ? sqrtf(near_x * near_x + near_y * near_y) :
+            size == 2 ? kui__maxf(far_x, far_y) : sqrtf(far_x * far_x + far_y * far_y);
+        ry = rx;
+    }
+    else
+    {
+        // (a corner's: the side's ellipse, its aspect kept, through it)
+        rx = size < 2 ? near_x : far_x;
+        ry = size < 2 ? near_y : far_y;
+        if (size == 1 || size == 3) rx *= 1.41421356f, ry *= 1.41421356f;
+    }
+    if (!(rx > 0.0f) || !(ry > 0.0f)) return kvg_false;
+    kui__gradient_stop raw[KUI__GRADIENT_STOPS];
+    const kvg_u32 n = kui__gradient_stops(ui, s, end, rx, o, raw);
+    if (n == 0u) return kvg_false;
+    kvg_color_stop stops[KUI__GRADIENT_STOPS + 4u];
+    float from, to;
+    const kvg_u32 stops_n = kui__gradient_kvg_stops(raw, n, repeating, kvg_true, stops, &from, &to);
+    const kvg_transform t = { { rx, 0.0f, 0.0f, ry, c.x, c.y } };
+    return kvg_set_fill_radial_gradient(&(kvg_radial_gradient){
+        .transform = &t,
+        .extend = repeating ? kvg_extend_repeat : kvg_extend_pad,
+        .stops = { .len = stops_n, .stops = stops, .interpolation = space },
+        .start_center = { 0.0f, 0.0f }, .start_radius = from,
+        .end_center = { 0.0f, 0.0f }, .end_radius = to,
+    }) == kvg_ok;
+}
+
+// a path(...) argument: its data (quoted; numbers the box's percents, x of
+// its width, y of its height) as a guide, then color stops (<color> [<at>])
+// and spreads (spread <length> [<at>]), at a % of its length or px along
+// it (any px: all need one); missing ats spread from 0 to 100%
+static kvg_bool kui__freeform_path(kui * const ui, const char * s, const char * const end, const layz_bounds b, const float o,
+    kvg_freeform_path * const path, kvg_freeform_stop * const colors, kvg_freeform_spread * const spreads)
+{
+    const float w = b.max.x - b.min.x, h = b.max.y - b.min.y, side = kui__minf(w, h);
+    const char * a;
+    kvg_size an;
+    if (!kui__gradient_next(&s, end, ',', &a, &an) || an < 2u || (a[0] != '"' && a[0] != '\'') || a[an - 1u] != a[0]) return kvg_false;
+    const char * const data = a + 1;
+    const kvg_size data_n = an - 2u;
+    kvg_u32 colors_n = 0, spreads_n = 0;
+    kvg_bool distance = kvg_false, missing = kvg_false;
+    while (kui__gradient_next(&s, end, ',', &a, &an))
+    {
+        const char * q = a, * word;
+        kvg_size wn;
+        if (!kui__gradient_next(&q, a + an, ' ', &word, &wn)) continue;
+        float at = -1.0f, v;
+        kvg_bool percent;
+        if (kui__word_is(word, wn, "spread"))
+        {
+            if (spreads_n == KUI__FREEFORM_STOPS || !kui__gradient_next(&q, a + an, ' ', &word, &wn) || !kui__gradient_length(word, wn, side, &v, NULL)) continue;
+            if (kui__gradient_next(&q, a + an, ' ', &word, &wn) && kui__gradient_length(word, wn, 1.0f, &at, &percent)) distance |= !percent;
+            else at = -1.0f, missing = kvg_true;
+            spreads[spreads_n++] = (kvg_freeform_spread){ at, v };
+            continue;
+        }
+        kvg_color c;
+        if (colors_n == KUI__FREEFORM_STOPS || !kui__gradient_color(ui, word, wn, &c)) continue;
+        c.c[3] *= o;
+        if (kui__gradient_next(&q, a + an, ' ', &word, &wn) && kui__gradient_length(word, wn, 1.0f, &at, &percent)) distance |= !percent;
+        else at = -1.0f, missing = kvg_true;
+        colors[colors_n++] = (kvg_freeform_stop){ at, c };
+    }
+    if (colors_n == 0u || (distance && missing)) return kvg_false;
+    // (missing ones evenly, first to last, as CSS's)
+    for (kvg_u32 i = 0; i < colors_n; i++) if (colors[i].at < 0.0f) colors[i].at = colors_n > 1u ? (float)i / (float)(colors_n - 1u) : 0.0f;
+    for (kvg_u32 i = 0; i < spreads_n; i++) if (spreads[i].at < 0.0f) spreads[i].at = spreads_n > 1u ? (float)i / (float)(spreads_n - 1u) : 0.0f;
+    const kvg_transform t = { { w * 0.01f, 0.0f, 0.0f, h * 0.01f, b.min.x, b.min.y } };
+    if (kvg_begin_guide_path() != kvg_ok) return kvg_false;
+    // (malformed data: what's before it, as SVG draws it)
+    kvg_svg_path(data, data_n, &t);
+    kvg_guide guide;
+    if (kvg_end_guide_path(&guide) != kvg_ok || guide.index == 0xffffffffu) return kvg_false;
+    *path = (kvg_freeform_path){
+        .guide = guide, .along = distance ? kvg_stroke_along_distance : kvg_stroke_along_fraction,
+        .colors = colors, .colors_n = colors_n, .spreads = spreads, .spreads_n = spreads_n,
+    };
+    return kvg_true;
+}
+
+// freeform-gradient([smooth | shepard [<power>]] [in <space>], points and
+// paths): a point <color> <x> <y> [<spread>] (x and y lengths in the box,
+// spread px or a % of its shorter side), a path path("<data>", stops)
+static kvg_bool kui__freeform_gradient(kui * const ui, const char * s, const char * const end, const layz_bounds b, const float o)
+{
+    const float w = b.max.x - b.min.x, h = b.max.y - b.min.y, side = kui__minf(w, h);
+    kvg_freeform_mode mode = kvg_freeform_smooth;
+    float power = 0.0f;
+    kvg_interpolation space = kui__gradient_space(ui, NULL, 0u);
+    kvg_freeform_point points[KUI__FREEFORM_POINTS];
+    kvg_freeform_path paths[KUI__FREEFORM_PATHS];
+    kvg_freeform_stop colors[KUI__FREEFORM_PATHS][KUI__FREEFORM_STOPS];
+    kvg_freeform_spread spreads[KUI__FREEFORM_PATHS][KUI__FREEFORM_STOPS];
+    kvg_u32 points_n = 0, paths_n = 0;
+    const char * a;
+    kvg_size an;
+    for (kvg_bool first = kvg_true; kui__gradient_next(&s, end, ',', &a, &an); first = kvg_false)
+    {
+        if (an > 5u && kui__strncmp(a, "path(", 5) == 0)
+        {
+            if (paths_n < KUI__FREEFORM_PATHS && kui__freeform_path(ui, a + 5, a + an, b, o, &paths[paths_n], colors[paths_n], spreads[paths_n])) paths_n++;
+            continue;
+        }
+        const char * q = a, * word;
+        kvg_size wn;
+        if (!kui__gradient_next(&q, a + an, ' ', &word, &wn)) continue;
+        kvg_color c;
+        if (kui__gradient_color(ui, word, wn, &c))
+        {
+            float x, y, spread = 0.0f;
+            if (points_n == KUI__FREEFORM_POINTS) continue;
+            if (!kui__gradient_next(&q, a + an, ' ', &word, &wn) || !kui__gradient_length(word, wn, w, &x, NULL)) continue;
+            if (!kui__gradient_next(&q, a + an, ' ', &word, &wn) || !kui__gradient_length(word, wn, h, &y, NULL)) continue;
+            if (kui__gradient_next(&q, a + an, ' ', &word, &wn)) kui__gradient_length(word, wn, side, &spread, NULL);
+            c.c[3] *= o;
+            points[points_n++] = (kvg_freeform_point){ { b.min.x + x, b.min.y + y }, c, spread };
+            continue;
+        }
+        if (!first) continue;
+        // (its own: the mode, Shepard's power, the space)
+        do
+        {
+            const char * after;
+            if (kui__word_is(word, wn, "smooth")) mode = kvg_freeform_smooth;
+            else if (kui__word_is(word, wn, "shepard")) mode = kvg_freeform_shepard;
+            else if (kui__word_is(word, wn, "in") && kui__gradient_next(&q, a + an, ' ', &word, &wn)) space = kui__gradient_space(ui, word, wn);
+            else
+            {
+                const float v = kui__number(word, word + wn, &after);
+                if (after == word + wn && v > 0.0f) power = v;
+            }
+        } while (kui__gradient_next(&q, a + an, ' ', &word, &wn));
+    }
+    if (points_n + paths_n == 0u) return kvg_false;
+    return kvg_set_fill_freeform_gradient(&(kvg_freeform_gradient){
+        .mode = mode, .interpolation = space, .power = power,
+        .points = points, .points_n = points_n, .paths = paths, .paths_n = paths_n,
+    }) == kvg_ok;
+}
+
+// its background-image's gradient as the fill, over its rounded box (false:
+// it isn't one, or it's one that can't be drawn)
+static kvg_bool kui__draw_gradient(kui * const ui, const char * const css, const layz_bounds b, const float * const r, const float o)
+{
+    if (css == NULL || !(b.max.x > b.min.x) || !(b.max.y > b.min.y) || !(o > 0.0f)) return kvg_false;
+    const char * const end = css + KVG_STRLEN(css);
+    kvg_bool repeating;
+    const char * args;
+    const kui__gradient_kind kind = kui__gradient_of(css, end, &repeating, &args);
+    kvg_bool set = kvg_false;
+    if (kind == kui__gradient_linear) set = kui__linear_gradient(ui, args, end, b, o, repeating);
+    else if (kind == kui__gradient_radial) set = kui__radial_gradient(ui, args, end, b, o, repeating);
+    else if (kind == kui__gradient_freeform) set = kui__freeform_gradient(ui, args, end, b, o);
+    if (set) kui__rounded_shape(b, r, kui__edge(ui));
+    return set;
 }
 
 // a shaped text that can be drawn (not in error: one whose flow failed
@@ -9609,6 +10164,8 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
     kvg_bool drawn = kvg_true;
     const kvg_bool fill_clip = kui__fill_clip(s->fill, b, &drawn);
     if (drawn) kui__fill_rounded(b, s->radii, kui__faded(s->background, o), kui__edge(ui));
+    // (a gradient background-image: over its color)
+    const kvg_bool gradient = drawn && kui__draw_gradient(ui, s->background_image, b, s->radii, o);
     if (drawn && s->border_width > 0.0f && s->border_color.c[3] > 0.0f)
     {
         // a ring: its edge to the border's inside
@@ -9634,7 +10191,7 @@ static void kui__draw_element(kui * const ui, const kui__element * const e)
         }
         else kvg_draw_blur(&ring);
     }
-    if (drawn && (s->background_image != NULL || s->border_image != NULL)) kui__draw_sprite_style(ui, e, b, o);
+    if (drawn && ((s->background_image != NULL && !gradient) || s->border_image != NULL)) kui__draw_sprite_style(ui, e, b, o);
     if (drawn && n->vtable == &kui__sprite_kind) kui__draw_sprite(ui, e, o);
     if (fill_clip) kvg_pop_clip();
     struct kui__painter own;
@@ -9848,7 +10405,7 @@ KUI_EXPORT layz_bounds kui_draw_bounds(const kui * const ui)
         const kui__style * const s = &e->shown;
         if (n->vtable == &kui__bar_kind) continue;
         const kvg_bool root = e == ui->root;
-        if (root && !(s->background.c[3] > 0.0f) && !(s->border_width > 0.0f) && !(s->shadow_color.c[3] > 0.0f)) continue;
+        if (root && !(s->background.c[3] > 0.0f) && s->background_image == NULL && !(s->border_width > 0.0f) && !(s->shadow_color.c[3] > 0.0f)) continue;
         layz_bounds v = e->drawn_visible;
         if (!(v.max.x > v.min.x) || !(v.max.y > v.min.y)) continue;
         // (its shadow: offset, and its blur's reach)

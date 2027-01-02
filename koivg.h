@@ -2143,6 +2143,12 @@ KVG_EXPORT kvg_result kvg_cubic_to(float x1, float y1, float x2, float y2, float
 // space). Zero radii or a zero-length arc draw a line.
 KVG_EXPORT kvg_result kvg_arc_to(float x1, float y1, float radius_x, float radius_y, float x_rotation, kvg_bool large, kvg_bool sweep);
 KVG_EXPORT kvg_result kvg_close();
+// SVG path data (a d attribute's: M L H V C S Q T A Z, absolute and
+// relative, len bytes) as path commands into the path being built, its
+// points mapped by transform first (NULL: as they are; an arc's mapped
+// exactly). Data that's malformed stops it where it is, kvg_error returned
+// (the api not put in error: what's before built, as SVG draws it).
+KVG_EXPORT kvg_result kvg_svg_path(const char * data, kvg_size len, const kvg_transform * transform);
 
 // Closed subpaths centered at the pen; the pen stays at the center. The
 // _reverse versions wind the other way (holes under nonzero). Unlike
@@ -7809,6 +7815,218 @@ KVG_EXPORT kvg_result kvg_arc_to(
         p0 = p3;
     }
     return kvg_ok;
+}
+
+// SVG path data read: a number (SVG's grammar: "1.5.5" two, "-1-2" two,
+// exponents), commas and spaces between
+typedef struct kvg__svg_reader
+{
+    const char * s;
+    const char * end;
+} kvg__svg_reader;
+
+static kvg_bool kvg__svg_space(const char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; }
+
+static void kvg__svg_skip(kvg__svg_reader * const r)
+{
+    while (r->s < r->end && kvg__svg_space(*r->s)) r->s++;
+    if (r->s < r->end && *r->s == ',') r->s++;
+    while (r->s < r->end && kvg__svg_space(*r->s)) r->s++;
+}
+
+static kvg_bool kvg__svg_number(kvg__svg_reader * const r, float * const out)
+{
+    kvg__svg_skip(r);
+    const char * s = r->s;
+    double sign = 1.0, v = 0.0;
+    if (s < r->end && (*s == '-' || *s == '+')) sign = *s++ == '-' ? -1.0 : 1.0;
+    kvg_bool digits = kvg_false;
+    for (; s < r->end && *s >= '0' && *s <= '9'; s++) v = v * 10.0 + (double)(*s - '0'), digits = kvg_true;
+    if (s < r->end && *s == '.')
+    {
+        double scale = 0.1;
+        for (s++; s < r->end && *s >= '0' && *s <= '9'; s++, scale *= 0.1) v += scale * (double)(*s - '0'), digits = kvg_true;
+    }
+    if (!digits) return kvg_false;
+    if (s + 1 < r->end && (*s == 'e' || *s == 'E') && ((s[1] >= '0' && s[1] <= '9') || ((s[1] == '-' || s[1] == '+') && s + 2 < r->end && s[2] >= '0' && s[2] <= '9')))
+    {
+        s++;
+        const int esign = *s == '-' ? -1 : 1;
+        if (*s == '-' || *s == '+') s++;
+        int e = 0;
+        for (; s < r->end && *s >= '0' && *s <= '9'; s++) e = e < 100 ? e * 10 + (*s - '0') : e;
+        for (int i = 0; i < e; i++) v = esign > 0 ? v * 10.0 : v / 10.0;
+    }
+    r->s = s;
+    *out = (float)(sign * v);
+    return kvg_true;
+}
+
+// an arc's flag: a 0 or a 1, a separator not needed after it
+static kvg_bool kvg__svg_flag(kvg__svg_reader * const r, kvg_bool * const out)
+{
+    kvg__svg_skip(r);
+    if (r->s >= r->end || (*r->s != '0' && *r->s != '1')) return kvg_false;
+    *out = *r->s++ == '1';
+    return kvg_true;
+}
+
+static kvg_point kvg__svg_map(const kvg_transform * const t, const kvg_point p)
+{
+    return t != KVG_NULL ? kvg_point_transform(p, t) : p;
+}
+
+// an arc mapped by t: an ellipse's affine image is one, its axes the
+// singular values of t's linear part times the ellipse's (its sweep flipped
+// by a mirroring t)
+static kvg_result kvg__svg_arc(const kvg_transform * const t, const kvg_point to, const float rx, const float ry, const float rotation, const kvg_bool large, kvg_bool sweep)
+{
+    const kvg_point end = kvg__svg_map(t, to);
+    if (t == KVG_NULL) return kvg_arc_to(end.x, end.y, rx, ry, rotation, large, sweep);
+    float s, c;
+    KVG_SINCOSF(rotation, &s, &c);
+    // A = M R(rotation) diag(rx, ry)
+    const float a = (t->c[0] * c + t->c[2] * s) * rx, b = (-t->c[0] * s + t->c[2] * c) * ry;
+    const float cc = (t->c[1] * c + t->c[3] * s) * rx, d = (-t->c[1] * s + t->c[3] * c) * ry;
+    const float e = 0.5f * (a + d), f = 0.5f * (a - d), g = 0.5f * (cc + b), h = 0.5f * (cc - b);
+    const float q = KVG_SQRTF(e * e + h * h), w = KVG_SQRTF(f * f + g * g);
+    const float a1 = KVG_ATAN2F(g, f), a2 = KVG_ATAN2F(h, e);
+    if (t->c[0] * t->c[3] - t->c[1] * t->c[2] < 0.0f) sweep = !sweep;
+    return kvg_arc_to(end.x, end.y, q + w, KVG_FABSF(q - w), 0.5f * (a2 + a1), large, sweep);
+}
+
+KVG_EXPORT kvg_result kvg_svg_path(const char * const data, const kvg_size len, const kvg_transform * const transform)
+{
+    kvg_api * const api = kvg_get_api();
+    KVG_GUARD(api);
+    kvg__svg_reader r = { data, data + len };
+    kvg_point pen = { 0.0f, 0.0f }, start = pen, control = pen;
+    char command = 0, last = 0;
+    for (;;)
+    {
+        kvg__svg_skip(&r);
+        if (r.s >= r.end) return kvg_ok;
+        const char ch = *r.s;
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'))
+        {
+            command = ch;
+            r.s++;
+        }
+        // (numbers without a command: the last one's again, a move's a line)
+        else if (command == 0) return kvg_error;
+        else if (command == 'M') command = 'L';
+        else if (command == 'm') command = 'l';
+        const kvg_bool rel = command >= 'a';
+        const kvg_point o = rel ? pen : (kvg_point){ 0.0f, 0.0f };
+        const char upper = rel ? (char)(command - 'a' + 'A') : command;
+        float v[7];
+        kvg_point p1, p2, p3;
+        switch (upper)
+        {
+            case 'Z':
+            {
+                KVG_TRY(kvg_close());
+                pen = start;
+                control = pen;
+                last = 'Z';
+                // (a close takes no numbers: another command next)
+                command = 0;
+                continue;
+            }
+            case 'M':
+            case 'L':
+            case 'T':
+            {
+                if (!kvg__svg_number(&r, &v[0]) || !kvg__svg_number(&r, &v[1])) return kvg_error;
+                p1 = (kvg_point){ o.x + v[0], o.y + v[1] };
+                if (upper == 'M')
+                {
+                    const kvg_point m = kvg__svg_map(transform, p1);
+                    KVG_TRY(kvg_move_to(m.x, m.y));
+                    start = p1;
+                    control = p1;
+                }
+                else if (upper == 'L')
+                {
+                    const kvg_point m = kvg__svg_map(transform, p1);
+                    KVG_TRY(kvg_line_to(m.x, m.y));
+                    control = p1;
+                }
+                else
+                {
+                    // (the last quad's control reflected, else the pen)
+                    const kvg_point c = last == 'Q' || last == 'T' ? (kvg_point){ 2.0f * pen.x - control.x, 2.0f * pen.y - control.y } : pen;
+                    const kvg_point mc = kvg__svg_map(transform, c), m = kvg__svg_map(transform, p1);
+                    KVG_TRY(kvg_quad_to(mc.x, mc.y, m.x, m.y));
+                    control = c;
+                }
+                pen = p1;
+                break;
+            }
+            case 'H':
+            case 'V':
+            {
+                if (!kvg__svg_number(&r, &v[0])) return kvg_error;
+                p1 = upper == 'H' ? (kvg_point){ o.x + v[0], pen.y } : (kvg_point){ pen.x, o.y + v[0] };
+                const kvg_point m = kvg__svg_map(transform, p1);
+                KVG_TRY(kvg_line_to(m.x, m.y));
+                pen = p1;
+                control = p1;
+                break;
+            }
+            case 'C':
+            case 'S':
+            case 'Q':
+            {
+                const int n = upper == 'C' ? 6 : 4;
+                for (int i = 0; i < n; i++) if (!kvg__svg_number(&r, &v[i])) return kvg_error;
+                if (upper == 'C')
+                {
+                    p1 = (kvg_point){ o.x + v[0], o.y + v[1] };
+                    p2 = (kvg_point){ o.x + v[2], o.y + v[3] };
+                    p3 = (kvg_point){ o.x + v[4], o.y + v[5] };
+                }
+                else if (upper == 'S')
+                {
+                    // (the last cubic's second control reflected, else the pen)
+                    p1 = last == 'C' || last == 'S' ? (kvg_point){ 2.0f * pen.x - control.x, 2.0f * pen.y - control.y } : pen;
+                    p2 = (kvg_point){ o.x + v[0], o.y + v[1] };
+                    p3 = (kvg_point){ o.x + v[2], o.y + v[3] };
+                }
+                else
+                {
+                    p2 = (kvg_point){ o.x + v[0], o.y + v[1] };
+                    p3 = (kvg_point){ o.x + v[2], o.y + v[3] };
+                    const kvg_point mc = kvg__svg_map(transform, p2), m = kvg__svg_map(transform, p3);
+                    KVG_TRY(kvg_quad_to(mc.x, mc.y, m.x, m.y));
+                    control = p2;
+                    pen = p3;
+                    break;
+                }
+                const kvg_point m1 = kvg__svg_map(transform, p1), m2 = kvg__svg_map(transform, p2), m3 = kvg__svg_map(transform, p3);
+                KVG_TRY(kvg_cubic_to(m1.x, m1.y, m2.x, m2.y, m3.x, m3.y));
+                control = p2;
+                pen = p3;
+                break;
+            }
+            case 'A':
+            {
+                kvg_bool large, sweep;
+                if (!kvg__svg_number(&r, &v[0]) || !kvg__svg_number(&r, &v[1]) || !kvg__svg_number(&r, &v[2]) ||
+                    !kvg__svg_flag(&r, &large) || !kvg__svg_flag(&r, &sweep) || !kvg__svg_number(&r, &v[3]) || !kvg__svg_number(&r, &v[4]))
+                {
+                    return kvg_error;
+                }
+                p1 = (kvg_point){ o.x + v[3], o.y + v[4] };
+                KVG_TRY(kvg__svg_arc(transform, p1, KVG_FABSF(v[0]), KVG_FABSF(v[1]), v[2] * 3.14159265358979f / 180.0f, large, sweep));
+                pen = p1;
+                control = p1;
+                break;
+            }
+            default: return kvg_error;
+        }
+        last = upper;
+    }
 }
 
 static kvg_result kvg__draw_rectangle(const float width, const float height, const kvg_bool reverse)

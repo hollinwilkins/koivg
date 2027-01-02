@@ -617,6 +617,98 @@ static void assert_pixel(const float * const px, const kvg_u32 x, const kvg_u32 
     TEST_ASSERT_FLOAT_WITHIN_MESSAGE(2e-3f, a, p[3], message);
 }
 
+// kvg_svg_path: each command as its path commands (relative ones, numbers
+// run together, a command's repeats, S's and T's reflected controls) the
+// same pixels; arcs mapped by a transform scaled, rotated, mirrored (its
+// sweep flipped); malformed data what's before it, the api not in error
+static void svg_frame(const kvg_bool svg)
+{
+    ok(kvg_clear((kvg_color){ .c = { 0.0f, 0.0f, 0.0f, 1.0f } }));
+    ok(kvg_begin_frame());
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    ok(kvg_set_fill_color((kvg_color){ .c = { 1.0f, 0.0f, 0.0f, 1.0f } }));
+    ok(kvg_begin_path());
+    if (svg)
+    {
+        const char * const d = "M10 10h40v20l-20 10z m60-30 c10-10 30-10 40 0s30 10 40 0v30h-80z"
+            "M200 10q20-10 40 0t40 0 40 0v40h-120zM10 100L50 100 60 140 20 150z m100.5.5 l1e1 0 0 20-1e+1 0z";
+        ok(kvg_svg_path(d, strlen(d), NULL));
+    }
+    else
+    {
+        ok(kvg_move_to(10, 10)); ok(kvg_line_to(50, 10)); ok(kvg_line_to(50, 30)); ok(kvg_line_to(30, 40)); ok(kvg_close());
+        ok(kvg_move_to(70, -20)); ok(kvg_cubic_to(80, -30, 100, -30, 110, -20)); ok(kvg_cubic_to(120, -10, 140, -10, 150, -20));
+        ok(kvg_line_to(150, 10)); ok(kvg_line_to(70, 10)); ok(kvg_close());
+        ok(kvg_move_to(200, 10)); ok(kvg_quad_to(220, 0, 240, 10)); ok(kvg_quad_to(260, 20, 280, 10)); ok(kvg_quad_to(300, 0, 320, 10));
+        ok(kvg_line_to(320, 50)); ok(kvg_line_to(200, 50)); ok(kvg_close());
+        ok(kvg_move_to(10, 100)); ok(kvg_line_to(50, 100)); ok(kvg_line_to(60, 140)); ok(kvg_line_to(20, 150)); ok(kvg_close());
+        ok(kvg_move_to(110.5f, 100.5f)); ok(kvg_line_to(120.5f, 100.5f)); ok(kvg_line_to(120.5f, 120.5f)); ok(kvg_line_to(110.5f, 120.5f)); ok(kvg_close());
+    }
+    ok(kvg_end_path());
+    ok(kvg_end_frame());
+}
+
+void test_svg_path(void)
+{
+    kvg_set_api(cpu_api.api);
+    svg_frame(kvg_false);
+    const float * px = cpu_pixels();
+    float * const want = malloc(512u * 512u * 4u * sizeof(float));
+    TEST_ASSERT_NOT_NULL(want);
+    memcpy(want, px, 512u * 512u * 4u * sizeof(float));
+    svg_frame(kvg_true);
+    px = cpu_pixels();
+    TEST_ASSERT_EQUAL_MEMORY(want, px, 512u * 512u * 4u * sizeof(float));
+    free(want);
+
+    ok(kvg_clear((kvg_color){ .c = { 0.0f, 0.0f, 0.0f, 1.0f } }));
+    ok(kvg_begin_frame());
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    ok(kvg_set_fill_color((kvg_color){ .c = { 1.0f, 0.0f, 0.0f, 1.0f } }));
+    // (a circle scaled 2 by 1 about (200, 250): an ellipse 100 by 50)
+    const char * const circle = "M0 50A50 50 0 1 0 100 50A50 50 0 1 0 0 50Z";
+    const kvg_transform wide = { { 2.0f, 0.0f, 0.0f, 1.0f, 100.0f, 200.0f } };
+    ok(kvg_begin_path());
+    ok(kvg_svg_path(circle, strlen(circle), &wide));
+    ok(kvg_end_path());
+    // (an ellipse 60 by 20 turned a quarter about (400, 200): 20 by 60)
+    const char * const flat = "M-60 0A60 20 0 1 0 60 0A60 20 0 1 0-60 0Z";
+    const kvg_transform turned = { { 0.0f, 1.0f, -1.0f, 0.0f, 400.0f, 200.0f } };
+    ok(kvg_begin_path());
+    ok(kvg_svg_path(flat, strlen(flat), &turned));
+    ok(kvg_end_path());
+    // (a half circle over its chord, y-down clockwise: mirrored, under it)
+    const char * const half = "M0 0A50 50 0 0 1 100 0Z";
+    const kvg_transform mirrored = { { 1.0f, 0.0f, 0.0f, -1.0f, 100.0f, 400.0f } };
+    ok(kvg_begin_path());
+    ok(kvg_svg_path(half, strlen(half), &mirrored));
+    ok(kvg_end_path());
+    // (malformed: the move and first line kept, the rest not)
+    const char * const bad = "M300 400L350 400 350 450L400";
+    ok(kvg_begin_path());
+    TEST_ASSERT_EQUAL_INT(kvg_error, kvg_svg_path(bad, strlen(bad), NULL));
+    ok(kvg_end_path());
+    ok(kvg_end_frame());
+    px = cpu_pixels();
+    assert_pixel(px, 200, 250, 1, 0, 0, 1);
+    assert_pixel(px, 292, 250, 1, 0, 0, 1);
+    assert_pixel(px, 308, 250, 0, 0, 0, 1);
+    assert_pixel(px, 200, 293, 1, 0, 0, 1);
+    assert_pixel(px, 200, 307, 0, 0, 0, 1);
+    assert_pixel(px, 260, 280, 1, 0, 0, 1);
+    assert_pixel(px, 282, 292, 0, 0, 0, 1);
+    assert_pixel(px, 400, 253, 1, 0, 0, 1);
+    assert_pixel(px, 400, 266, 0, 0, 0, 1);
+    assert_pixel(px, 413, 200, 1, 0, 0, 1);
+    assert_pixel(px, 426, 200, 0, 0, 0, 1);
+    assert_pixel(px, 150, 440, 1, 0, 0, 1);
+    assert_pixel(px, 150, 360, 0, 0, 0, 1);
+    assert_pixel(px, 340, 410, 1, 0, 0, 1);
+    assert_pixel(px, 390, 440, 0, 0, 0, 1);
+}
+
 // red left of x 256, blue right
 static void halves(void)
 {
@@ -4060,6 +4152,7 @@ int main(void)
     RUN_TEST(test_cpu_freeform_colors);
     RUN_TEST(test_cpu_freeform_cache);
     RUN_TEST(test_guide_paths);
+    RUN_TEST(test_svg_path);
     RUN_TEST(test_cpu_hits_in_clips);
     RUN_TEST(test_cpu_hit_only);
     RUN_TEST(test_cpu_hits_every_frame_in_order);

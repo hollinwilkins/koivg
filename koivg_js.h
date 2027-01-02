@@ -39,6 +39,7 @@
 //       empty one's)
 //     beginPath() endPath() moveTo(x, y) lineTo(x, y) quadTo(x1, y1, x, y)
 //     cubicTo(x1, y1, x2, y2, x, y) arcTo(x, y, rx, ry, rotation, large, sweep)
+//     svgPath(d) (SVG path data as path commands: kvg_svg_path's)
 //     close() drawRectangle(w, h) drawSquare(w) drawEllipse(rx, ry)
 //     drawCircle(r) (at the pen, in a path) drawRect(x, y, w, h)
 //     drawBlur(x, y, w, h, radius = 0 | [4 radii], stddev = 0.5, { invert })
@@ -64,6 +65,9 @@
 #   define KVGJS_MAX_STOPS 32
 #endif
 // a stroke's dashes ([on, off, ...] lengths) at most
+#ifndef KVGJS_MAX_DASHES
+#   define KVGJS_MAX_DASHES 16
+#endif
 // a freeform gradient's points and paths at most, and a recording's guide paths
 #ifndef KVGJS_MAX_FREEFORM_POINTS
 #   define KVGJS_MAX_FREEFORM_POINTS 1024
@@ -74,8 +78,9 @@
 #ifndef KVGJS_MAX_GUIDES
 #   define KVGJS_MAX_GUIDES 256
 #endif
-#ifndef KVGJS_MAX_DASHES
-#   define KVGJS_MAX_DASHES 16
+// svgPath's data at most (bytes)
+#ifndef KVGJS_MAX_SVG_PATH
+#   define KVGJS_MAX_SVG_PATH 65536
 #endif
 
 typedef struct kvgjs kvgjs;
@@ -129,7 +134,7 @@ enum
     kvgjs__arc_to, kvgjs__close, kvgjs__rectangle, kvgjs__square, kvgjs__ellipse, kvgjs__circle,
     kvgjs__rect, kvgjs__blur, kvgjs__clip_rect, kvgjs__pop_clip, kvgjs__hit_id, kvgjs__hit_only,
     kvgjs__fill_sweep, kvgjs__stroke_sweep,
-    kvgjs__fill_freeform, kvgjs__stroke_freeform, kvgjs__begin_guide, kvgjs__end_guide,
+    kvgjs__fill_freeform, kvgjs__stroke_freeform, kvgjs__begin_guide, kvgjs__end_guide, kvgjs__svg_path,
     // (not ops: helpers)
     kvgjs__srgba, kvgjs__hex,
 };
@@ -147,7 +152,7 @@ static const struct kvgjs__fn { const char * name; int op, args; } kvgjs__fns[] 
     { "setFillSweepGradient", kvgjs__fill_sweep, -1 }, { "setStrokeSweepGradient", kvgjs__stroke_sweep, -1 },
     { "setFillFreeformGradient", kvgjs__fill_freeform, -1 }, { "setStrokeFreeformGradient", kvgjs__stroke_freeform, -1 },
     { "beginGuidePath", kvgjs__begin_guide, 0 }, { "endGuidePath", kvgjs__end_guide, 0 },
-    { "beginPath", kvgjs__begin_path, 0 }, { "endPath", kvgjs__end_path, 0 },
+    { "beginPath", kvgjs__begin_path, 0 }, { "endPath", kvgjs__end_path, 0 }, { "svgPath", kvgjs__svg_path, -1 },
     { "moveTo", kvgjs__move_to, 2 }, { "lineTo", kvgjs__line_to, 2 }, { "quadTo", kvgjs__quad_to, 4 },
     { "cubicTo", kvgjs__cubic_to, 6 }, { "arcTo", kvgjs__arc_to, 7 }, { "close", kvgjs__close, 0 },
     { "drawRectangle", kvgjs__rectangle, 2 }, { "drawSquare", kvgjs__square, 1 },
@@ -474,6 +479,21 @@ static JSValue kvgjs__call(JSContext * ctx, JSValueConst self, int argc, JSValue
             return JS_ThrowTypeError(ctx, "koivg: stops are [[offset, color], ...] (1 to %d)", KVGJS_MAX_STOPS);
         }
     }
+    else if (op == kvgjs__svg_path)
+    {
+        // (its bytes: how many, then each)
+        size_t len = 0;
+        const char * const d = JS_ToCStringLen(ctx, &len, KVGJS__ARG(0));
+        if (d == NULL) return JS_EXCEPTION;
+        if (len > KVGJS_MAX_SVG_PATH)
+        {
+            JS_FreeCString(ctx, d);
+            return JS_ThrowRangeError(ctx, "koivg: svgPath's data is at most %d bytes", KVGJS_MAX_SVG_PATH);
+        }
+        ok = kvgjs__push(r, (float)len);
+        for (size_t k = 0; k < len && ok; k++) ok = kvgjs__push(r, (float)(unsigned char)d[k]);
+        JS_FreeCString(ctx, d);
+    }
     else if (op == kvgjs__fill_freeform || op == kvgjs__stroke_freeform)
     {
         if (!kvgjs__freeform(ctx, r, KVGJS__ARG(0), kvg->recording != NULL))
@@ -571,7 +591,7 @@ static int kvgjs__op_args(const int op)
     case kvgjs__scale: case kvgjs__translate: return 2;
     case kvgjs__fill_color: case kvgjs__stroke_color: return 4;
     case kvgjs__stroke: return -1;
-    case kvgjs__fill_freeform: case kvgjs__stroke_freeform: return -1;
+    case kvgjs__fill_freeform: case kvgjs__stroke_freeform: case kvgjs__svg_path: return -1;
     case kvgjs__blur: return 10;
     default:
         if (kvgjs__gradient_head(op) > 0) return -1;
@@ -586,6 +606,12 @@ static long kvgjs__args(const int op, const float * const o, const size_t i, con
 {
     int args = kvgjs__op_args(op);
     if (args == -2) return -1;
+    if (op == kvgjs__svg_path)
+    {
+        if (i + 1u > n) return -1;
+        const size_t len = (size_t)o[i];
+        return len <= KVGJS_MAX_SVG_PATH && i + 1u + len <= n ? (long)(1u + len) : -1;
+    }
     if (op == kvgjs__fill_freeform || op == kvgjs__stroke_freeform)
     {
         // mode interpolation power recorded points_n paths_n points... paths...
@@ -821,6 +847,16 @@ kvg_result kvgjs_replay_hits(const kvgjs_recording * const recording, const kvg_
         case kvgjs__cubic_to: r = kvg_cubic_to(a[0], a[1], a[2], a[3], a[4], a[5]); break;
         case kvgjs__arc_to: r = kvg_arc_to(a[0], a[1], a[2], a[3], a[4], a[5] != 0.0f, a[6] != 0.0f); break;
         case kvgjs__close: r = kvg_close(); break;
+        case kvgjs__svg_path:
+        {
+            const size_t len = (size_t)a[0];
+            char * const d = (char *)malloc(len > 0u ? len : 1u);
+            if (d == NULL) { r = kvg_alloc; break; }
+            for (size_t k = 0; k < len; k++) d[k] = (char)(unsigned char)a[1u + k];
+            r = kvg_svg_path(d, len, NULL);
+            free(d);
+            break;
+        }
         case kvgjs__rectangle: r = kvg_draw_rectangle(a[0], a[1]); break;
         case kvgjs__square: r = kvg_draw_square(a[0]); break;
         case kvgjs__ellipse: r = kvg_draw_ellipse(a[0], a[1]); break;
