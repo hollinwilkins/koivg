@@ -1355,6 +1355,7 @@ typedef struct kvg_memory
     kvg_size cpu_masks_bytes;
     kvg_size cpu_colors_bytes;
     kvg_size cpu_freeform_bytes;
+    kvg_size freeform_cache_bytes;
 } kvg_memory;
 
 KVG_EXPORT void kvg_options_init(kvg_options * options);
@@ -2029,8 +2030,10 @@ KVG_EXPORT kvg_result kvg_end_path();
 // A guide path: a path never drawn, only referenced (a freeform gradient's
 // paths). kvg_begin_guide_path, then path commands, then
 // kvg_end_guide_path: its handle, good for the frame (in a scene, for what's
-// recorded in it). The scope's transform applies: its coordinates land in
-// the gradient's paint space (transform them there on purpose). Fill and
+// recorded in it). The scope's transform applies, relative to the
+// gradient's (its points'): a guide made in the scope its gradient is made
+// in lands where its coordinates say; under another transform, moved by
+// the difference (transform one there on purpose). Fill and
 // stroke don't: a guide is always its centerline (no stroke, no dashes).
 // Path shaders and tessellation apply, as to any path.
 KVG_EXPORT kvg_result kvg_begin_guide_path(void);
@@ -3058,7 +3061,8 @@ typedef struct kvg__freeform_cache_entry
 
 typedef struct kvg__freeform_cache
 {
-    kvg__freeform_cache_entry entries[KVG__FREEFORM_CACHE_ENTRIES];
+    // (KVG__FREEFORM_CACHE_ENTRIES, in the api's memory; none with no texels)
+    kvg__freeform_cache_entry * entries;
     kvg_u32 n;
     kvg_u32 used;
     kvg_u32 capacity;
@@ -3069,7 +3073,7 @@ typedef struct kvg__freeform_cache
 #define KVG__FREEFORM_NO_SOLVE ((kvg_size)0 - 1)
 static kvg_result kvg__freeform_cache_apply(kvg_api * api, kvg_encoder * e, kvg_u32 rec, kvg_size solve, kvg_bool * cached);
 static void kvg__freeform_cache_frame_end(kvg_api * api);
-static kvg_result kvg__freeform_emit_guide(kvg_api * api, kvg_u32 guide, kvg_u32 record, kvg_u32 slot, float tolerance);
+static kvg_result kvg__freeform_emit_guide(kvg_api * api, kvg_u32 guide, kvg_u32 record, kvg_u32 slot, float tolerance, const kvg_transform * to_paint);
 
 #define KVG__CLEAN ((kvg_size)0 - 1)
 #define KVG__GRADIENT_UNPINNED 0xffffffffu
@@ -3516,8 +3520,9 @@ struct kvg_encoder
     kvg__path_tags guide_tags;
     kvg__points guide_points;
     kvg__brush_data guides;
-    // guide instances asked for while a path was being built (a vec4
-    // each: guide, record, slot, tolerance's bits): drawn when it ends
+    // guide instances asked for while a path was being built (3 vec4s
+    // each: { guide, record, slot, tolerance's bits }, its transform into
+    // the paint's space): drawn when it ends
     kvg__brush_data freeform_pending;
     // the cache's loads and stores (a vec4 each: record, slot, texels):
     // loads before the curves and solves, stores after
@@ -4603,6 +4608,18 @@ typedef kvg_u32 kvg__api_state;
 
 struct kvg_api
 {
+    // (the fields every call reads first: near the api's address, where a
+    // load's immediate offset reaches them)
+    kvg_result last_error;
+    kvg__api_state state;
+    kvg_backend backend;
+    kvg_u32 filter_depth;
+    // a guide path being built (kvg_begin_guide_path's, till its end)
+    kvg_bool guide_building;
+    // the cache the path being drawn builds (its strike: cache_strike)
+    kvg_cache_state * cache;
+    kvg__scopes scopes;
+
     kvg_options options;
     kvg__viewport viewport;
     kvg_memory memory;
@@ -4611,8 +4628,6 @@ struct kvg_api
     kvg_bool clear_pending;
     koi_clear_value clear_value;
 
-    kvg__api_state state;
-    kvg_backend backend;
     kvg__device device;
     kvg__cpu cpu;
     kvg__hybrid hybrid;
@@ -4678,9 +4693,6 @@ struct kvg_api
     kvg_u32 capture_words;
     kvg_u32 filter_slices[2];
     kvg_u32 filter_stack[KVG__MAX_FILTER_DEPTH];
-    kvg_u32 filter_depth;
-    // the cache the path being drawn builds, and its strike
-    kvg_cache_state * cache;
     // cached masks (options.max_masks entries): evicted unused for 60 frames
     struct kvg__mask_cache_entry * mask_cache;
     // text styles (options.max_text_styles slots)
@@ -4697,13 +4709,10 @@ struct kvg_api
     kvg_size glyph_outline_capacity;
     float cache_strike;
     windz_api * wind_builder;
-    kvg__scopes scopes;
 
     kvg_size epoch;
     kvg__gradient_cache gradients;
     kvg__freeform_cache freeform_cache;
-    // a guide path being built (kvg_begin_guide_path's, till its end)
-    kvg_bool guide_building;
     kvg__atlas atlas;
     kvg__atlas masks;
     // color glyph bitmaps (the color atlas) and their cache slots
@@ -4714,8 +4723,6 @@ struct kvg_api
     kvg_size color_scenes_top;
     kvg__color_scene_map color_scene_map;
     windz_bundle * winds;
-
-    kvg_result last_error;
 };
 
 #define KVG__NEAR_ZERO_TOLERANCE (1.0 / (float)(1 << 12))
@@ -5068,6 +5075,7 @@ KVG_EXPORT kvg_result kvg_api_init(
 
     memory.path_bytes = options2.path_capacity;
     memory.frame_bytes = options2.frame_capacity;
+    memory.freeform_cache_bytes = options2.freeform_cache_texels > 0u ? KVG__FREEFORM_CACHE_ENTRIES * sizeof(kvg__freeform_cache_entry) : 0u;
 
     KVG_ENSURE(kvg__scopes_init(
         KVG_NULL,
@@ -5196,6 +5204,8 @@ KVG_EXPORT kvg_result kvg_api_init(
     *required_size += memory.cpu_colors_bytes;
     *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
     *required_size += memory.cpu_freeform_bytes;
+    *required_size = MEMS_ALIGN_FORWARD(*required_size, 16);
+    *required_size += memory.freeform_cache_bytes;
 
     if (buffer_len < *required_size) return kvg_alloc;
 
@@ -5432,6 +5442,10 @@ KVG_EXPORT kvg_result kvg_api_init(
     (*api)->freeform_cache.capacity = (kvg_u32)KVG_MIN(options2.freeform_cache_texels, (kvg_size)0xffffffffu);
     if (cpu_front) (*api)->freeform_cache.host = (koi_u32_4 *)((mems_ptr)buffer + buffer_offset);
     buffer_offset += memory.cpu_freeform_bytes;
+    buffer_offset = MEMS_ALIGN_FORWARD(buffer_offset, 16);
+    if (memory.freeform_cache_bytes > 0u) (*api)->freeform_cache.entries = (kvg__freeform_cache_entry *)((mems_ptr)buffer + buffer_offset);
+    else (*api)->freeform_cache.capacity = 0u;
+    buffer_offset += memory.freeform_cache_bytes;
     KVG_ASSERT(buffer_offset == *required_size);
 
     if (options2.backend == kvg_backend_cpu) return kvg_ok;
@@ -7570,6 +7584,22 @@ KVG_EXPORT kvg_result kvg_end_guide_path(kvg_guide * const guide)
     return kvg_ok;
 }
 
+// guide instances asked for while a path was built, drawn after it (out of
+// kvg_end_path's way)
+KVG_NOINLINE kvg_result kvg__freeform_flush_pending(kvg_api * const api)
+{
+    kvg_encoder * const e = &api->encoder;
+    for (kvg_size i = 0; i + 2u < e->freeform_pending.len; i += 3u)
+    {
+        const koi_u32_4 q = *kvg__brush_data_get(&e->freeform_pending, i);
+        const koi_u32_4 t0 = *kvg__brush_data_get(&e->freeform_pending, i + 1u), t1 = *kvg__brush_data_get(&e->freeform_pending, i + 2u);
+        const kvg_transform to_paint = {{ koi_u32_as_f32(t0.x), koi_u32_as_f32(t0.y), koi_u32_as_f32(t0.z), koi_u32_as_f32(t0.w), koi_u32_as_f32(t1.x), koi_u32_as_f32(t1.y) }};
+        KVG_TRY_GUARD(api, kvg__freeform_emit_guide(api, q.x, q.y, q.z, koi_u32_as_f32(q.w), &to_paint));
+    }
+    kvg__brush_data_reset(&e->freeform_pending);
+    return kvg_ok;
+}
+
 // the path drawn, and the scope kvg_begin_path pushed popped
 KVG_EXPORT kvg_result kvg_end_path()
 {
@@ -7579,13 +7609,7 @@ KVG_EXPORT kvg_result kvg_end_path()
     const kvg_result result = api->cache != KVG_NULL ? kvg__api_end_cache(api) : kvg__api_end_path(api);
     api->scopes.len--;
     // (guide instances asked for while it was built: drawn after it)
-    kvg_encoder * const e = &api->encoder;
-    for (kvg_size i = 0; i < e->freeform_pending.len && result == kvg_ok; i++)
-    {
-        const koi_u32_4 q = *kvg__brush_data_get(&e->freeform_pending, i);
-        KVG_TRY_GUARD(api, kvg__freeform_emit_guide(api, q.x, q.y, q.z, koi_u32_as_f32(q.w)));
-    }
-    if (e->freeform_pending.len > 0u) kvg__brush_data_reset(&e->freeform_pending);
+    if (api->encoder.freeform_pending.len > 0u && result == kvg_ok) return kvg__freeform_flush_pending(api);
     return result;
 }
 
@@ -9422,6 +9446,7 @@ static kvg_result kvg__encoder_push_draw(
     kvg__draw_tag kind;
     kvg_u32 paint[3];
     kvg_u32 paint_n;
+    kvg_bool coarse_brush = kvg_false;
 
     switch (brush.kind)
     {
@@ -9443,9 +9468,9 @@ static kvg_result kvg__encoder_push_draw(
             if (record == KVG_NULL) return kvg_error;
 
             kind = kvg__draw_tag_from_brush_record(record->kind) |
-                (record->is_hdr ? kvg__draw_tag_hdr : 0) |
-                // (a freeform's on the coarse path: the fast path's shader has none)
-                (record->kind == kvg__brush_record_kind_freeform ? kvg__draw_tag_coarse : 0);
+                (record->is_hdr ? kvg__draw_tag_hdr : 0);
+            // (a freeform's on the coarse path: the fast path's shader has none)
+            if (record->kind == kvg__brush_record_kind_freeform) kind |= kvg__draw_tag_coarse, coarse_brush = kvg_true;
             paint[0] = record->data_offset;
             paint_n = 1;
 
@@ -9510,7 +9535,7 @@ static kvg_result kvg__encoder_push_draw(
         const kvg_u32 draw = (kvg_u32)(encoder->draw_tags.len - 1u);
         KVG_TRY(kvg__scheduler_coarse(&encoder->scheduler, &encoder->allocator, draw, draw + 1u));
     }
-    else if ((kind & kvg__draw_tag_coarse) != 0u)
+    else if (coarse_brush)
     {
         // (a freeform's: the coarse path's too)
         const kvg_u32 draw = (kvg_u32)(encoder->draw_tags.len - 1u);
@@ -10517,7 +10542,20 @@ static kvg_u64 kvg__fnv_words(kvg_u64 h, const kvg_u32 * const words, const kvg_
     return h;
 }
 
-// a guide's transform (its entry's texels 1 and 2)
+static kvg_transform kvg__guide_transform(const kvg_encoder * const e, const kvg_u32 guide);
+
+// a guide's points into a gradient's paint space: its scope's transform,
+// then back by the gradient's (the scope's now): the same scope's, as they are
+static kvg_transform kvg__guide_to_paint(const kvg_encoder * const e, const kvg_u32 guide)
+{
+    kvg_transform to_paint = kvg__api_get_current_scope()->transform;
+    kvg_transform_inverse(&to_paint);
+    const kvg_transform t = kvg__guide_transform(e, guide);
+    kvg_transform_mul(&to_paint, &t);
+    return to_paint;
+}
+
+// a guide's transform (its entry's texels 1 and 2: its scope's)
 static kvg_transform kvg__guide_transform(const kvg_encoder * const e, const kvg_u32 guide)
 {
     const koi_u32_4 t0 = *kvg__brush_data_get(&e->guides, guide * 3u + 1u), t1 = *kvg__brush_data_get(&e->guides, guide * 3u + 2u);
@@ -10528,20 +10566,21 @@ static kvg_transform kvg__guide_transform(const kvg_encoder * const e, const kvg
 }
 
 // A guide's instance drawn into the path stream for a gradient's path
-// (record, slot): its tags and points as the guide's, its transform the
-// guide's (the paint's space); a placeholder draw (draws nothing), its
+// (record, slot): its tags and points as the guide's, its transform
+// to_paint (the guide's into the gradient's paint space); a placeholder draw (draws nothing), its
 // coverage a fill's (the path's entry: flattened, its lines the guides'
 // (kvg__flatten_guide_segment), not drawn); its entry in freeform_guides.
-static kvg_result kvg__freeform_emit_guide(kvg_api * const api, const kvg_u32 guide, const kvg_u32 record, const kvg_u32 slot, const float tolerance)
+static kvg_result kvg__freeform_emit_guide(kvg_api * const api, const kvg_u32 guide, const kvg_u32 record, const kvg_u32 slot, const float tolerance,
+    const kvg_transform * const to_paint)
 {
     kvg_encoder * const e = &api->encoder;
     const koi_u32_4 ranges = *kvg__brush_data_get(&e->guides, guide * 3u);
-    const kvg_transform t = kvg__guide_transform(e, guide);
+    const kvg_transform t = *to_paint;
     const koi_u32_4 t1 = *kvg__brush_data_get(&e->guides, guide * 3u + 2u);
     const kvg_path_shading * const sh = (const kvg_path_shading *)(uintptr_t)((kvg_u64)t1.z | (kvg_u64)t1.w << 32u);
     if (!kvg__freeform_push_to(e, &e->freeform_guides, koi_u32_4_make((kvg_u32)e->paths_n, record, slot, koi_f32_as_u32(tolerance))) ||
-        !kvg__freeform_push_to(e, &e->freeform_guides, *kvg__brush_data_get(&e->guides, guide * 3u + 1u)) ||
-        !kvg__freeform_push_to(e, &e->freeform_guides, koi_u32_4_make(t1.x, t1.y, 0u, 0u)))
+        !kvg__freeform_push_to(e, &e->freeform_guides, kvg__f4_bits(t.c[0], t.c[1], t.c[2], t.c[3])) ||
+        !kvg__freeform_push_to(e, &e->freeform_guides, kvg__f4_bits(t.c[4], t.c[5], 0.0f, 0.0f)))
     {
         return kvg_alloc;
     }
@@ -10628,9 +10667,8 @@ static kvg_result kvg__freeform_encode(
         for (kvg_u32 k = 0; k < path.colors_n; k++) KVG__FREEFORM_SEE(path.colors[k].color);
         const kvg_u32 guide = path.guide.index;
         const koi_u32_4 ranges = *kvg__brush_data_get(&e->guides, guide * 3u);
-        const kvg_transform t = kvg__guide_transform(e, guide);
-        guide_hash = kvg__fnv_words(guide_hash, (const kvg_u32 *)kvg__brush_data_get(&e->guides, guide * 3u + 1u), 4u);
-        guide_hash = kvg__fnv_words(guide_hash, (const kvg_u32 *)kvg__brush_data_get(&e->guides, guide * 3u + 2u), 2u);
+        const kvg_transform t = kvg__guide_to_paint(e, guide);
+        guide_hash = kvg__fnv_words(guide_hash, (const kvg_u32 *)t.c, 6u);
         {
             // (its path shader: its shader and its parameters)
             const koi_u32_4 t1 = *kvg__brush_data_get(&e->guides, guide * 3u + 2u);
@@ -10776,8 +10814,14 @@ static kvg_result kvg__freeform_encode(
     const kvg_bool building = kvg__api_get_state() == kvg__api_state_draw;
     for (kvg_u32 p = 0; p < g->paths_n && !cached; p++)
     {
-        if (!building) KVG_TRY(kvg__freeform_emit_guide(api, g->paths[p].guide.index, rec, p, tolerance));
-        else if (!kvg__freeform_push_to(e, &e->freeform_pending, koi_u32_4_make(g->paths[p].guide.index, rec, p, koi_f32_as_u32(tolerance)))) return kvg_alloc;
+        const kvg_transform to_paint = kvg__guide_to_paint(e, g->paths[p].guide.index);
+        if (!building) KVG_TRY(kvg__freeform_emit_guide(api, g->paths[p].guide.index, rec, p, tolerance, &to_paint));
+        else if (!kvg__freeform_push_to(e, &e->freeform_pending, koi_u32_4_make(g->paths[p].guide.index, rec, p, koi_f32_as_u32(tolerance))) ||
+            !kvg__freeform_push_to(e, &e->freeform_pending, kvg__f4_bits(to_paint.c[0], to_paint.c[1], to_paint.c[2], to_paint.c[3])) ||
+            !kvg__freeform_push_to(e, &e->freeform_pending, kvg__f4_bits(to_paint.c[4], to_paint.c[5], 0.0f, 0.0f)))
+        {
+            return kvg_alloc;
+        }
     }
     return kvg_ok;
 }
