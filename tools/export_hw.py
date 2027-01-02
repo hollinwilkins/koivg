@@ -4,7 +4,8 @@
 #   python3 tools/export_hw.py --koicc PATH [--webgpu-include DIR] [--hw DIR]
 #
 # or the CMake target export_hw, which passes the build's koicc. Into hw:
-#   koivg.h                  koivg's single header
+#   koivg.h                  koivg's single header (koivg_segsort.h, its
+#                            generated kernels, in place of its include)
 #   koivg/koivg.koi.c, koivg/koi-link.c
 #                            koivg's kernels for every backend, from
 #                            koicc --koi-emit
@@ -64,7 +65,13 @@ def main():
         sys.exit(f"export_hw: hw's koi.h is runtime ABI {abi(hw / 'koi.h')} and dependencies/koicc's is "
                  f"{abi(ROOT / 'dependencies/koicc/koi.h')}: update one to match the other")
 
-    shutil.copyfile(ROOT / "koivg.h", hw / "koivg.h")
+    # koivg.h with its generated kernels (koivg_segsort.h) in place of their
+    # include: hw's a single header still
+    include = '#include "koivg_segsort.h"\n'
+    header = (ROOT / "koivg.h").read_text()
+    if header.count(include) != 1:
+        sys.exit(f"export_hw: koivg.h should include koivg_segsort.h once ({header.count(include)} found)")
+    (hw / "koivg.h").write_text(header.replace(include, (ROOT / "koivg_segsort.h").read_text()))
 
     # the kernels, from a file of koivg's implementation built against hw alone
     out = hw / "koivg"

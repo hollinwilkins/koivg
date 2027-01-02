@@ -2593,6 +2593,326 @@ static void compare_with_gpu(void (* const scene)(kvg_u32), const kvg_u32 frames
     koi_set_context(host);
 }
 
+
+/************** freeform gradients ****************/
+
+static const kvg_freeform_point ff_points[] = {
+    { { 60.5f, 60.5f }, { .c = { 1, 0, 0, 1 } } },
+    { { 200.5f, 80.5f }, { .c = { 0, 0.8f, 0.2f, 1 } } },
+    { { 120.5f, 200.5f }, { .c = { 0.1f, 0.2f, 1, 1 } } },
+    { { 40.5f, 220.5f }, { .c = { 1, 0.9f, 0.1f, 0.6f } }, 16.0f },
+};
+// (a straight guide, and a curved one closed back to its start: their
+// colors along them)
+static const kvg_freeform_stop ff_line_colors[] = {
+    { 0.0f, { .c = { 1, 1, 1, 1 } } }, { 0.4f, { .c = { 0.4f, 0, 0.6f, 1 } } }, { 1.0f, { .c = { 0, 0, 0, 1 } } },
+};
+static const kvg_freeform_stop ff_curve_colors[] = {
+    { 0.0f, { .c = { 0, 0.9f, 0.9f, 1 } } }, { 0.33f, { .c = { 0.9f, 0, 0.8f, 1 } } },
+    { 0.66f, { .c = { 0.9f, 0.5f, 0, 1 } } }, { 1.0f, { .c = { 0, 0.9f, 0.9f, 1 } } },
+};
+
+// (its guides drawn in the frame (or the scene) it's made in)
+static kvg_freeform_gradient ff_gradient(const kvg_freeform_mode mode, const kvg_interpolation space, const kvg_bool lines)
+{
+    static kvg_freeform_path two[2];
+    kvg_guide line = { 0 }, curve = { 0 };
+    if (lines)
+    {
+        ok(kvg_begin_guide_path());
+        ok(kvg_move_to(160.5f, 160.5f));
+        ok(kvg_line_to(230.5f, 190.5f));
+        ok(kvg_line_to(230.5f, 240.5f));
+        ok(kvg_end_guide_path(&line));
+        ok(kvg_begin_guide_path());
+        ok(kvg_move_to(20.5f, 120.5f));
+        ok(kvg_cubic_to(40.0f, 80.0f, 100.0f, 100.0f, 110.5f, 150.5f));
+        ok(kvg_cubic_to(130.0f, 190.0f, 90.0f, 200.0f, 60.5f, 170.5f));
+        ok(kvg_cubic_to(20.0f, 160.0f, 0.0f, 140.0f, 20.5f, 120.5f));
+        ok(kvg_close());
+        ok(kvg_end_guide_path(&curve));
+    }
+    two[0] = (kvg_freeform_path){ .guide = line, .colors = ff_line_colors, .colors_n = 3 };
+    two[1] = (kvg_freeform_path){ .guide = curve, .colors = ff_curve_colors, .colors_n = 4 };
+    return (kvg_freeform_gradient){
+        .mode = mode, .interpolation = space,
+        .points = ff_points, .points_n = 4,
+        .paths = lines ? two : KVG_NULL, .paths_n = lines ? 2u : 0u,
+    };
+}
+
+static kvg_scene * ff_recorded;
+
+// both modes, three spaces, lines, a stroke, a scene's freeform drawn twice
+static void freeform_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    kvg_freeform_gradient g = ff_gradient(kvg_freeform_shepard, kvg_interpolation_linear, kvg_true);
+    ok(kvg_set_fill_freeform_gradient(&g));
+    ok(kvg_draw_rect(0, 0, 256, 256));
+    kvg_transform right;
+    kvg_transform_init_translate(&right, 256.0f, 0.0f);
+    g = ff_gradient(kvg_freeform_smooth, kvg_interpolation_srgb, kvg_false);
+    g.transform = &right;
+    ok(kvg_set_fill_freeform_gradient(&g));
+    ok(kvg_draw_rect(256, 0, 256, 256));
+    kvg_transform down;
+    kvg_transform_init_translate(&down, 0.0f, 256.0f);
+    g = ff_gradient(kvg_freeform_smooth, kvg_interpolation_oklab, kvg_true);
+    g.transform = &down;
+    ok(kvg_set_fill_freeform_gradient(&g));
+    ok(kvg_draw_rect(0, 256, 256, 256));
+    // (a stroke's)
+    ok(kvg_set_fill(kvg_fill_none));
+    ok(kvg_set_stroke(&(kvg_stroke){ .width = 12.0f }));
+    g = ff_gradient(kvg_freeform_shepard, kvg_interpolation_srgb, kvg_false);
+    g.transform = &right;
+    ok(kvg_set_stroke_freeform_gradient(&g));
+    circle(384, 128, 80);
+    // (many places, smooth: the GPU's float solve against the CPU's doubles)
+    {
+        static kvg_freeform_point many[48];
+        kvg_u32 seed = 7u;
+        for (int i = 0; i < 48; i++)
+        {
+            seed = seed * 1664525u + 1013904223u;
+            const float x = 256.0f + (float)((seed >> 8) % 256u);
+            seed = seed * 1664525u + 1013904223u;
+            const float y = 256.0f + (float)((seed >> 8) % 128u);
+            seed = seed * 1664525u + 1013904223u;
+            many[i] = (kvg_freeform_point){ { x + 0.5f, y + 0.5f }, { .c = { (float)(seed >> 24) / 255.0f, (float)((seed >> 16) & 255u) / 255.0f, (float)((seed >> 8) & 255u) / 255.0f, 1 } } };
+        }
+        ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+        ok(kvg_set_fill(kvg_fill_non_zero));
+        ok(kvg_set_fill_freeform_gradient(&(kvg_freeform_gradient){ .mode = kvg_freeform_smooth, .interpolation = kvg_interpolation_oklab, .points = many, .points_n = 48 }));
+        ok(kvg_draw_rect(256, 256, 256, 128));
+    }
+    // (recorded in a scene after another freeform, drawn twice: its record moved)
+    if (ff_recorded != KVG_NULL) kvg_scene_deinit_alloc(ff_recorded, &mems_system_allocator);
+    ok(kvg_begin_scene());
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    g = ff_gradient(kvg_freeform_smooth, kvg_interpolation_linear, kvg_true);
+    ok(kvg_set_fill_freeform_gradient(&g));
+    ok(kvg_draw_rect(0, 0, 256, 256));
+    ok(kvg_end_scene_alloc(KVG_NULL, &mems_system_allocator, &ff_recorded));
+    for (int i = 0; i < 2; i++)
+    {
+        ok(kvg_push_scope());
+        ok(kvg_translate(256.0f + 128.0f * (float)i, 256.0f + 128.0f * (float)i));
+        ok(kvg_scale(0.5f, 0.5f));
+        ok(kvg_draw_scene(ff_recorded));
+        ok(kvg_pop_scope());
+    }
+}
+
+void test_cpu_freeform(void)
+{
+    // (three frames: the later ones' records the cache's, on both)
+    compare_with_gpu(freeform_scene, 3u, 0.01);
+    kvg_scene_deinit_alloc(ff_recorded, &mems_system_allocator);
+    ff_recorded = KVG_NULL;
+}
+
+// guide paths: kept (their tags, points and the scope's transform), not
+// drawn; handles one after another; an empty one none
+void test_guide_paths(void)
+{
+    kvg_set_api(cpu_api.api);
+    kvg_api * const api = cpu_api.api;
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    ok(kvg_push_scope());
+    ok(kvg_translate(10.0f, 20.0f));
+    kvg_guide a, b, empty;
+    ok(kvg_begin_guide_path());
+    ok(kvg_move_to(0, 0));
+    ok(kvg_cubic_to(10, 0, 20, 10, 30, 30));
+    ok(kvg_end_guide_path(&a));
+    ok(kvg_pop_scope());
+    ok(kvg_begin_guide_path());
+    ok(kvg_move_to(5, 5));
+    ok(kvg_line_to(50, 5));
+    ok(kvg_line_to(50, 50));
+    ok(kvg_end_guide_path(&b));
+    ok(kvg_begin_guide_path());
+    ok(kvg_end_guide_path(&empty));
+    TEST_ASSERT_EQUAL_UINT32(0, a.index);
+    TEST_ASSERT_EQUAL_UINT32(1, b.index);
+    TEST_ASSERT_EQUAL_UINT32(0xffffffffu, empty.index);
+    const kvg_encoder * const e = &api->encoder;
+    TEST_ASSERT_EQUAL_UINT64(6, e->guides.len);
+    const koi_u32_4 ra = *kvg__brush_data_get(&e->guides, 0), rb = *kvg__brush_data_get(&e->guides, 3);
+    TEST_ASSERT_EQUAL_UINT32(0, ra.x);
+    TEST_ASSERT_EQUAL_UINT32(ra.y, rb.x);
+    TEST_ASSERT_EQUAL_UINT32(4, ra.w);
+    TEST_ASSERT_EQUAL_UINT32(3, rb.w);
+    TEST_ASSERT_EQUAL_UINT64((kvg_size)(ra.w + rb.w), e->guide_points.len);
+    // (a's transform: the scope's translate)
+    const koi_u32_4 t1 = *kvg__brush_data_get(&e->guides, 2);
+    TEST_ASSERT_EQUAL_FLOAT(10.0f, koi_u32_as_f32(t1.x));
+    TEST_ASSERT_EQUAL_FLOAT(20.0f, koi_u32_as_f32(t1.y));
+    // (nothing drawn: no paths in the stream)
+    TEST_ASSERT_EQUAL_UINT64(0, e->paths_n);
+    ok(kvg_end_frame());
+}
+
+// the freeform cache: a frame's GPU work (curves, solves) stored, the next
+// frame's loaded (its pixels the same), a scene's too; a cache too small:
+// nothing stored, cleared at the frame's end
+void test_cpu_freeform_cache(void)
+{
+    kvg_set_api(cpu_api.api);
+    kvg_api * const api = cpu_api.api;
+    float * const first = malloc(512u * 512u * 4u * sizeof(float));
+    TEST_ASSERT_NOT_NULL(first);
+    kvg_size loads[3], stores[3];
+    for (int f = 0; f < 3; f++)
+    {
+        ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+        ok(kvg_begin_frame());
+        freeform_scene(0);
+        ok(kvg_end_frame());
+        loads[f] = api->encoder.freeform_loads.len;
+        stores[f] = api->encoder.freeform_stores.len;
+        const float * const px = cpu_pixels();
+        if (f == 0) memcpy(first, px, 512u * 512u * 4u * sizeof(float));
+        else TEST_ASSERT_EQUAL_MEMORY(first, px, 512u * 512u * 4u * sizeof(float));
+    }
+    TEST_ASSERT_EQUAL_UINT64(0, loads[0]);
+    TEST_ASSERT_TRUE(stores[0] >= 4u);
+    // (the scene's freeform drawn twice: stored once, loaded twice)
+    TEST_ASSERT_EQUAL_UINT64(stores[0] + 1u, loads[1]);
+    TEST_ASSERT_EQUAL_UINT64(0, stores[1]);
+    TEST_ASSERT_EQUAL_UINT64(loads[1], loads[2]);
+    // (room for none: none stored, the cache cleared)
+    const kvg_u32 room = api->freeform_cache.capacity;
+    api->freeform_cache.n = 0u, api->freeform_cache.used = 0u;
+    api->freeform_cache.capacity = 8u;
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_begin_frame());
+    freeform_scene(0);
+    ok(kvg_end_frame());
+    TEST_ASSERT_EQUAL_UINT64(0, api->encoder.freeform_stores.len);
+    TEST_ASSERT_EQUAL_UINT32(0, api->freeform_cache.n);
+    TEST_ASSERT_EQUAL_MEMORY(first, cpu_pixels(), 512u * 512u * 4u * sizeof(float));
+    api->freeform_cache.capacity = room;
+    free(first);
+    kvg_scene_deinit_alloc(ff_recorded, &mems_system_allocator);
+    ff_recorded = KVG_NULL;
+}
+
+// a freeform's colors: each exact at its place (Shepard's and smooth), a
+// line's along it, Shepard's even between two equidistant points; a hit's
+// the same
+void test_cpu_freeform_colors(void)
+{
+    kvg_set_api(cpu_api.api);
+    const kvg_freeform_point two[] = {
+        { { 20.5f, 20.5f }, { .c = { 1, 0, 0, 1 } } },
+        { { 100.5f, 20.5f }, { .c = { 0, 0, 1, 1 } } },
+    };
+    // (a spread's: solid its color within it)
+    const kvg_freeform_point spread[] = {
+        { { 20.5f, 40.5f }, { .c = { 1, 0, 0, 1 } }, 10.0f },
+        { { 100.5f, 40.5f }, { .c = { 0, 0, 1, 1 } } },
+    };
+    const kvg_freeform_stop red_green[] = { { 0.0f, { .c = { 1, 0, 0, 1 } } }, { 1.0f, { .c = { 0, 1, 0, 1 } } } };
+    const kvg_freeform_stop red_blue[] = { { 0.0f, { .c = { 1, 0, 0, 1 } } }, { 1.0f, { .c = { 0, 0, 1, 1 } } } };
+    const kvg_hit_probe probe = { .id = 1, .point = { 60.5f, 100.5f } };
+    ok(kvg_clear((kvg_color){ .c = { 0, 0, 0, 0 } }));
+    ok(kvg_set_hit_probes(&probe, 1));
+    ok(kvg_begin_frame());
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    ok(kvg_set_fill_freeform_gradient(&(kvg_freeform_gradient){ .mode = kvg_freeform_shepard, .points = two, .points_n = 2 }));
+    ok(kvg_draw_rect(0, 0, 128, 32));
+    ok(kvg_set_fill_freeform_gradient(&(kvg_freeform_gradient){ .mode = kvg_freeform_shepard, .points = spread, .points_n = 2 }));
+    ok(kvg_draw_rect(0, 32, 128, 32));
+    // (a curve: its ends' colors at its ends)
+    kvg_guide curve_guide, line_guide;
+    ok(kvg_begin_guide_path());
+    ok(kvg_move_to(140.5f, 20.5f));
+    ok(kvg_cubic_to(160.0f, 60.0f, 200.0f, -20.0f, 220.5f, 20.5f));
+    ok(kvg_end_guide_path(&curve_guide));
+    ok(kvg_begin_guide_path());
+    ok(kvg_move_to(20.5f, 100.5f));
+    ok(kvg_line_to(100.5f, 100.5f));
+    ok(kvg_end_guide_path(&line_guide));
+    const kvg_freeform_path curve = { .guide = curve_guide, .colors = red_blue, .colors_n = 2 };
+    const kvg_freeform_path line = { .guide = line_guide, .colors = red_green, .colors_n = 2 };
+    ok(kvg_set_fill_freeform_gradient(&(kvg_freeform_gradient){ .mode = kvg_freeform_shepard, .paths = &curve, .paths_n = 1 }));
+    ok(kvg_draw_rect(128, 0, 128, 64));
+    ok(kvg_set_hit_id(1));
+    ok(kvg_set_fill_freeform_gradient(&(kvg_freeform_gradient){ .mode = kvg_freeform_shepard, .paths = &line, .paths_n = 1 }));
+    ok(kvg_draw_rect(0, 64, 128, 64));
+    ok(kvg_set_hit_id(0));
+    kvg_transform right;
+    kvg_transform_init_translate(&right, 256.0f, 0.0f);
+    ok(kvg_set_fill_freeform_gradient(&(kvg_freeform_gradient){ .transform = &right, .mode = kvg_freeform_smooth, .points = ff_points, .points_n = 3 }));
+    ok(kvg_draw_rect(256, 0, 256, 256));
+    ok(kvg_end_frame());
+    const float * const px = cpu_pixels();
+    #define FF_PX(x, y, k) px[((kvg_size)(y) * 512u + (kvg_size)(x)) * 4u + (k)]
+    // (at each point its color; half way, half each)
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 1.0f, FF_PX(20, 20, 0));
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 1.0f, FF_PX(100, 20, 2));
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.5f, FF_PX(60, 20, 0));
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.5f, FF_PX(60, 20, 2));
+    // (8 from the spread point: within its 10, its color alone; past it, blended)
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 1.0f, FF_PX(28, 40, 0));
+    TEST_ASSERT_FLOAT_WITHIN(1e-6f, 0.0f, FF_PX(28, 40, 2));
+    TEST_ASSERT_TRUE(FF_PX(40, 40, 2) > 0.0f);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 1.0f, FF_PX(140, 20, 0));
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 1.0f, FF_PX(220, 20, 2));
+    // (between, on neither end: both)
+    TEST_ASSERT_TRUE(FF_PX(180, 20, 0) > 0.05f && FF_PX(180, 20, 2) > 0.05f);
+    // (along the line: its colors between its ends')
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.5f, FF_PX(60, 100, 0));
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.5f, FF_PX(60, 100, 1));
+    // (smooth: exact at its points, in its color range between)
+    for (int i = 0; i < 3; i++)
+    {
+        const kvg_freeform_point p = ff_points[i];
+        for (int k = 0; k < 4; k++) TEST_ASSERT_FLOAT_WITHIN(2e-3f, p.color.c[k], FF_PX((kvg_u32)p.at.x + 256u, (kvg_u32)p.at.y, k));
+    }
+    #undef FF_PX
+    kvg_hit hits[KVG_MAX_HITS];
+    kvg_size n = 0;
+    kvg_u64 f = 0;
+    while (kvg_next_hits(&f) == kvg_ok && f != 0) {}
+    ok(kvg_get_hits(1, hits, KVG_MAX_HITS, &n, &f));
+    TEST_ASSERT_EQUAL_UINT64(1, n);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.5f, hits[0].color.c[0]);
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f, 0.5f, hits[0].color.c[1]);
+}
+
+// a guide past the guides' lines' first room (4096): grown, the frame run again
+static void many_guide_lines_scene(const kvg_u32 frame)
+{
+    (void)frame;
+    kvg_guide wave;
+    ok(kvg_begin_guide_path());
+    ok(kvg_move_to(16.5f, 256.5f));
+    for (int i = 0; i < 160; i++)
+    {
+        const float x = 16.5f + 3.0f * (float)i;
+        ok(kvg_cubic_to(x + 1.0f, 56.0f, x + 2.0f, 456.0f, x + 3.0f, 256.5f));
+    }
+    ok(kvg_end_guide_path(&wave));
+    const kvg_freeform_stop colors[] = { { 0.0f, { .c = { 1, 0.2f, 0.1f, 1 } } }, { 1.0f, { .c = { 0.1f, 0.3f, 1, 1 } } } };
+    const kvg_freeform_path path = { .guide = wave, .colors = colors, .colors_n = 2 };
+    const kvg_freeform_point corner = { { 500.5f, 500.5f }, { .c = { 0.2f, 0.9f, 0.3f, 1 } } };
+    ok(kvg_set_stroke(&(kvg_stroke){ 0 }));
+    ok(kvg_set_fill(kvg_fill_non_zero));
+    ok(kvg_set_fill_freeform_gradient(&(kvg_freeform_gradient){ .mode = kvg_freeform_shepard, .points = &corner, .points_n = 1, .paths = &path, .paths_n = 1 }));
+    ok(kvg_draw_rect(0, 0, 512, 512));
+}
+
+void test_cpu_freeform_many_guide_lines(void) { compare_with_gpu(many_guide_lines_scene, 1u, 0.01); }
+
 void test_cpu_targets(void) { compare_with_gpu(targets_scene, 1u, 0.02); }
 void test_cpu_caches(void) { compare_with_gpu(cache_scene, 3u, 0.02); }
 void test_cpu_text(void) { compare_with_gpu(text_scene, 1u, 0.05); }
@@ -3737,6 +4057,9 @@ int main(void)
     RUN_TEST(test_cpu_hit_slop);
     RUN_TEST(test_cpu_hit_threshold);
     RUN_TEST(test_cpu_hit_colors);
+    RUN_TEST(test_cpu_freeform_colors);
+    RUN_TEST(test_cpu_freeform_cache);
+    RUN_TEST(test_guide_paths);
     RUN_TEST(test_cpu_hits_in_clips);
     RUN_TEST(test_cpu_hit_only);
     RUN_TEST(test_cpu_hits_every_frame_in_order);
@@ -3761,6 +4084,8 @@ int main(void)
     }
     RUN_TEST(test_cpu_matches_gpu);
     RUN_TEST(test_cpu_targets);
+    RUN_TEST(test_cpu_freeform);
+    RUN_TEST(test_cpu_freeform_many_guide_lines);
     RUN_TEST(test_cpu_caches);
     RUN_TEST(test_cpu_scene_matches_direct);
     RUN_TEST(test_cpu_scene_relocates);

@@ -42,7 +42,7 @@ add_custom_command(
     "-I${_kvgweb}/include" "-I${CMAKE_SOURCE_DIR}" "-I${CMAKE_SOURCE_DIR}/dependencies/hw"
     "-I${CMAKE_SOURCE_DIR}/dependencies/hw/dependencies/kb" "-I${_kvgweb_koicc_dir}"
     --koi-emit=. koivg.c
-  DEPENDS "${_kvgweb}/koivg.c" "${CMAKE_SOURCE_DIR}/koivg.h" "${KOIVG_KOICC}"
+  DEPENDS "${_kvgweb}/koivg.c" "${CMAKE_SOURCE_DIR}/koivg.h" "${CMAKE_SOURCE_DIR}/koivg_segsort.h" "${KOIVG_KOICC}"
   DEPFILE "${_kvgweb}/koi-link.d"
   WORKING_DIRECTORY "${_kvgweb}"
   COMMENT "koicc: koivg's kernels for the web"

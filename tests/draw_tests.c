@@ -5231,6 +5231,71 @@ void test_stroke_offset_shader(void)
     kvg_delete_shader(wide);
 }
 
+// Guide paths under path and tessellation shaders (their points moved, or
+// tessellated, before they're flattened, as a drawn path's): a freeform
+// gradient's color on the moved guide its own there (exact), where it was
+// a blend with the point above it.
+void test_guide_path_shaders(void)
+{
+    static const char * const move_source =
+        "koi_f32_2 kvg_path_point(koi_f32_2 p, float s, float length, koi_f32_2 tangent, int at)\n"
+        "{\n"
+        "    return koi_f32_2_make(p.x, p.y + 60.0f);\n"
+        "}\n";
+    static const char * const tess_source =
+        "int kvg_tess_size(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int at)\n"
+        "{\n"
+        "    return i >= 0 ? 3 : 2;\n"
+        "}\n"
+        "koi_f32_2 kvg_tess_point(koi_f32_2 p0, koi_f32_2 p1, koi_f32_2 p2, koi_f32_2 p3, float s, float len, float length, int i, int n, int k, int at)\n"
+        "{\n"
+        "    // (its halves, straight, 60 down)\n"
+        "    float t = ((float)i + (float)k / 3.0f) / (float)n;\n"
+        "    koi_f32_2 q = koi_f32_2_add(p0, koi_f32_2_scale(koi_f32_2_sub(p3, p0), t));\n"
+        "    return koi_f32_2_make(q.x, q.y + 60.0f);\n"
+        "}\n";
+    kvg_shader * move = NULL;
+    kvg_shader * tess = NULL;
+    kvg_effect_error error;
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_path_shader(move_source, &move, &error), error.message);
+    TEST_ASSERT_EQUAL_MESSAGE(kvg_ok, kvg_create_tessellation_shader(tess_source, &tess, &error), error.message);
+    TEST_ASSERT_EQUAL(kvg_ok, kvg_set_overflow_policy(kvg_overflow_policy_rerun));
+    const kvg_freeform_stop colors[] = { { 0.0f, rgba(1.0f, 0.0f, 0.0f, 1.0f) }, { 1.0f, rgba(0.0f, 0.0f, 1.0f, 1.0f) } };
+    const kvg_freeform_point above = { { 120.5f, 20.5f }, rgba(0.0f, 1.0f, 0.0f, 1.0f) };
+    const kvg_shader * const shaders[2] = { move, tess };
+    for (int i = 0; i < 2; i++)
+    {
+        const kvg_path_shading use = { .shader = shaders[i], .reach = 60.0f };
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_path_shading(&use));
+        kvg_guide guide;
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_begin_guide_path());
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_move_to(20.5f, 100.5f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_line_to(220.5f, 100.5f));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_end_guide_path(&guide));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_path_shading(NULL));
+        const kvg_freeform_path path = { .guide = guide, .colors = colors, .colors_n = 2 };
+        no_stroke();
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill(kvg_fill_non_zero));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_set_fill_freeform_gradient(&(kvg_freeform_gradient){
+            .mode = kvg_freeform_shepard, .points = &above, .points_n = 1, .paths = &path, .paths_n = 1 }));
+        TEST_ASSERT_EQUAL(kvg_ok, kvg_draw_rect(0.0f, 0.0f, 240.0f, 200.0f));
+        TEST_ASSERT_EQUAL(kvg_ok, api->last_error);
+        float * const px = offset_frame_pixels();
+        // (on the moved guide, half way: its own color; where it was, green's too)
+        const float * const on = &px[((size_t)160 * target_w + 120) * 4];
+        const float * const was = &px[((size_t)100 * target_w + 120) * 4];
+        char message[96];
+        snprintf(message, sizeof(message), "%s: on (%.3f %.3f %.3f) was green %.3f", i == 0 ? "path shader" : "tessellation", on[0], on[1], on[2], was[1]);
+        TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.02f, 0.5f, on[0], message);
+        TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.02f, 0.0f, on[1], message);
+        TEST_ASSERT_FLOAT_WITHIN_MESSAGE(0.02f, 0.5f, on[2], message);
+        TEST_ASSERT_TRUE_MESSAGE(was[1] > 0.05f, message);
+        free(px);
+    }
+    kvg_delete_shader(move);
+    kvg_delete_shader(tess);
+}
+
 // Path shaders: a fill moved by its parameters; a fill and a stroke with
 // shaders of their own (drawn as two, in a layer under an opacity); a
 // wave across a line of short segments; a profile along a moved path (its
@@ -5918,6 +5983,7 @@ int main(void)
         RUN_TEST(test_stroke_profile_evolutes);
         RUN_TEST(test_stroke_offset_shader);
         RUN_TEST(test_path_shaders);
+        RUN_TEST(test_guide_path_shaders);
         RUN_TEST(test_tessellation_shaders);
         RUN_TEST(test_tessellation_gaps_and_kinds);
         RUN_TEST(test_gpu_dashes);

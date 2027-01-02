@@ -1173,6 +1173,58 @@ static void worm(const float width, const float height)
     kvg_pop_scope();
 }
 
+// freeform gradients: points, a straight guide and a closed curved one,
+// Shepard's (with a spread) beside smooth's
+static void gradients_freeform(const float width, const float height)
+{
+    const float w = width * 0.5f;
+    const kvg_freeform_point points[] = {
+        { { w * 0.2f, height * 0.2f }, kvg_color_srgba(0.95f, 0.2f, 0.2f, 1.0f), 0.0f },
+        { { w * 0.8f, height * 0.3f }, kvg_color_srgba(0.2f, 0.8f, 0.3f, 1.0f), w * 0.05f },
+        { { w * 0.5f, height * 0.8f }, kvg_color_srgba(0.2f, 0.3f, 0.95f, 1.0f), 0.0f },
+    };
+    // (a straight guide and a curved one closed back to its start, their
+    // colors along them)
+    kvg_guide straight, curved;
+    kvg_begin_guide_path();
+    kvg_move_to(w * 0.1f, height * 0.9f);
+    kvg_line_to(w * 0.3f, height * 0.6f);
+    kvg_end_guide_path(&straight);
+    kvg_begin_guide_path();
+    kvg_move_to(w * 0.55f, height * 0.45f);
+    kvg_cubic_to(w * 0.75f, height * 0.35f, w * 0.95f, height * 0.5f, w * 0.85f, height * 0.7f);
+    kvg_cubic_to(w * 0.6f, height * 0.95f, w * 0.4f, height * 0.6f, w * 0.55f, height * 0.45f);
+    kvg_close();
+    kvg_end_guide_path(&curved);
+    const kvg_freeform_stop straight_colors[] = {
+        { 0.0f, kvg_color_srgba(1.0f, 0.9f, 0.2f, 1.0f) }, { 1.0f, kvg_color_srgba(1.0f, 1.0f, 1.0f, 1.0f) },
+    };
+    const kvg_freeform_stop curved_colors[] = {
+        { 0.0f, kvg_color_srgba(0.1f, 0.9f, 0.9f, 1.0f) }, { 0.5f, kvg_color_srgba(1.0f, 0.55f, 0.0f, 1.0f) }, { 1.0f, kvg_color_srgba(0.1f, 0.9f, 0.9f, 1.0f) },
+    };
+    const kvg_freeform_path paths[] = {
+        { .guide = straight, .colors = straight_colors, .colors_n = 2 },
+        { .guide = curved, .colors = curved_colors, .colors_n = 3 },
+    };
+    for (int i = 0; i < 2; i++)
+    {
+        const kvg_transform at = KVG_TRANSLATE(w * (float)i, 0.0f);
+        kvg_begin_path();
+        kvg_set_fill_freeform_gradient(&(kvg_freeform_gradient){
+            .transform = &at,
+            .mode = i == 0 ? kvg_freeform_shepard : kvg_freeform_smooth,
+            .interpolation = kvg_interpolation_oklab,
+            .points = points, .points_n = 3, .paths = paths, .paths_n = 2,
+        });
+        kvg_move_to(w * (float)i, 0.0f);
+        kvg_line_to(w * (float)(i + 1), 0.0f);
+        kvg_line_to(w * (float)(i + 1), height);
+        kvg_line_to(w * (float)i, height);
+        kvg_close();
+        kvg_end_path();
+    }
+}
+
 /************** the list ****************/
 
 const regression_scene regression_scenes[] = {
@@ -1209,6 +1261,7 @@ const regression_scene regression_scenes[] = {
     { "gradients_radial", KVG_NULL, gradients_radial },
     { "gradients_radial_hdr", KVG_NULL, gradients_radial_hdr },
     { "gradients_sweep", KVG_NULL, gradients_sweep },
+    { "gradients_freeform", KVG_NULL, gradients_freeform },
     { "gradients_sweep_hdr", KVG_NULL, gradients_sweep_hdr },
 
     { "wind", wind_init, wind },
