@@ -28,6 +28,15 @@
 //     setStroke(width | { width, join, miterLimit, startCap, endCap, dashes, dashOffset })
 //     setStrokeColor(color) setStrokeLinearGradient(...) setStrokeRadialGradient(...)
 //     setStrokeSweepGradient(...)
+//     setFillFreeformGradient(spec) setStrokeFreeformGradient(spec): spec
+//       { mode (FREEFORM_SMOOTH | FREEFORM_SHEPARD), interpolation, power,
+//       points: [{ at: [x, y], color, spread }], paths: [{ guide, along
+//       (ALONG_FRACTION | ALONG_DISTANCE), colors: [[at, color], ...],
+//       spreads: [[at, spread], ...] }] } (koivg's kvg_freeform_gradient)
+//     beginGuidePath() endGuidePath() (a guide path: path commands between;
+//       endGuidePath gives its handle, a freeform path's guide: in a
+//       recording, the recording's own, good wherever it's replayed; -1 an
+//       empty one's)
 //     beginPath() endPath() moveTo(x, y) lineTo(x, y) quadTo(x1, y1, x, y)
 //     cubicTo(x1, y1, x2, y2, x, y) arcTo(x, y, rx, ry, rotation, large, sweep)
 //     close() drawRectangle(w, h) drawSquare(w) drawEllipse(rx, ry)
@@ -55,6 +64,16 @@
 #   define KVGJS_MAX_STOPS 32
 #endif
 // a stroke's dashes ([on, off, ...] lengths) at most
+// a freeform gradient's points and paths at most, and a recording's guide paths
+#ifndef KVGJS_MAX_FREEFORM_POINTS
+#   define KVGJS_MAX_FREEFORM_POINTS 1024
+#endif
+#ifndef KVGJS_MAX_FREEFORM_PATHS
+#   define KVGJS_MAX_FREEFORM_PATHS 64
+#endif
+#ifndef KVGJS_MAX_GUIDES
+#   define KVGJS_MAX_GUIDES 256
+#endif
 #ifndef KVGJS_MAX_DASHES
 #   define KVGJS_MAX_DASHES 16
 #endif
@@ -110,6 +129,7 @@ enum
     kvgjs__arc_to, kvgjs__close, kvgjs__rectangle, kvgjs__square, kvgjs__ellipse, kvgjs__circle,
     kvgjs__rect, kvgjs__blur, kvgjs__clip_rect, kvgjs__pop_clip, kvgjs__hit_id, kvgjs__hit_only,
     kvgjs__fill_sweep, kvgjs__stroke_sweep,
+    kvgjs__fill_freeform, kvgjs__stroke_freeform, kvgjs__begin_guide, kvgjs__end_guide,
     // (not ops: helpers)
     kvgjs__srgba, kvgjs__hex,
 };
@@ -125,6 +145,8 @@ static const struct kvgjs__fn { const char * name; int op, args; } kvgjs__fns[] 
     { "setStroke", kvgjs__stroke, -1 }, { "setStrokeColor", kvgjs__stroke_color, -1 },
     { "setStrokeLinearGradient", kvgjs__stroke_linear, -1 }, { "setStrokeRadialGradient", kvgjs__stroke_radial, -1 },
     { "setFillSweepGradient", kvgjs__fill_sweep, -1 }, { "setStrokeSweepGradient", kvgjs__stroke_sweep, -1 },
+    { "setFillFreeformGradient", kvgjs__fill_freeform, -1 }, { "setStrokeFreeformGradient", kvgjs__stroke_freeform, -1 },
+    { "beginGuidePath", kvgjs__begin_guide, 0 }, { "endGuidePath", kvgjs__end_guide, 0 },
     { "beginPath", kvgjs__begin_path, 0 }, { "endPath", kvgjs__end_path, 0 },
     { "moveTo", kvgjs__move_to, 2 }, { "lineTo", kvgjs__line_to, 2 }, { "quadTo", kvgjs__quad_to, 4 },
     { "cubicTo", kvgjs__cubic_to, 6 }, { "arcTo", kvgjs__arc_to, 7 }, { "close", kvgjs__close, 0 },
@@ -144,6 +166,8 @@ static const struct { const char * name; int value; } kvgjs__constants[] = {
     { "EXTEND_PAD", kvg_extend_pad }, { "EXTEND_REPEAT", kvg_extend_repeat }, { "EXTEND_REFLECT", kvg_extend_reflect },
     { "INTERPOLATION_LINEAR", kvg_interpolation_linear }, { "INTERPOLATION_SRGB", kvg_interpolation_srgb },
     { "INTERPOLATION_OKLAB", kvg_interpolation_oklab }, { "INTERPOLATION_OKLCH", kvg_interpolation_oklch },
+    { "FREEFORM_SMOOTH", kvg_freeform_smooth }, { "FREEFORM_SHEPARD", kvg_freeform_shepard },
+    { "ALONG_FRACTION", kvg_stroke_along_fraction }, { "ALONG_DISTANCE", kvg_stroke_along_distance },
 };
 #define KVGJS__CONSTANTS (sizeof(kvgjs__constants) / sizeof(kvgjs__constants[0]))
 
@@ -155,6 +179,8 @@ struct kvgjs
     int indirect, srgb;
     // (a call's ops, before they're recorded or drawn)
     kvgjs_recording call;
+    // (guide paths ended in the recording: the next one's handle)
+    int guides;
 };
 
 static JSClassID kvgjs__class;
@@ -214,6 +240,7 @@ void kvgjs_record(kvgjs * const kvg, kvgjs_recording * const recording)
     if (kvg == NULL) return;
     if (recording != NULL) recording->n = 0;
     kvg->recording = recording;
+    kvg->guides = 0;
 }
 
 void kvgjs_set_srgb(kvgjs * const kvg, const int srgb)
@@ -318,6 +345,66 @@ static int kvgjs__stops(JSContext * const ctx, kvgjs_recording * const r, JSValu
     return ok;
 }
 
+// a freeform gradient's spec: mode interpolation power recorded points_n
+// paths_n (x y r g b a spread)*points_n, then each path: guide along
+// colors_n spreads_n (at r g b a)*colors_n (at spread)*spreads_n (recorded:
+// its guides the recording's own handles)
+static int kvgjs__freeform(JSContext * const ctx, kvgjs_recording * const r, JSValueConst spec, const int recorded)
+{
+    if (!JS_IsObject(spec)) return 0;
+    JSValue points = JS_GetPropertyStr(ctx, spec, "points"), paths = JS_GetPropertyStr(ctx, spec, "paths");
+    int64_t pn = 0, qn = 0;
+    int ok = (JS_IsUndefined(points) || (JS_IsArray(points) && JS_GetLength(ctx, points, &pn) >= 0)) &&
+        (JS_IsUndefined(paths) || (JS_IsArray(paths) && JS_GetLength(ctx, paths, &qn) >= 0)) &&
+        pn + qn > 0 && pn <= KVGJS_MAX_FREEFORM_POINTS && qn <= KVGJS_MAX_FREEFORM_PATHS;
+    ok = ok && kvgjs__push(r, kvgjs__field(ctx, spec, "mode", (float)kvg_freeform_smooth)) &&
+        kvgjs__push(r, kvgjs__field(ctx, spec, "interpolation", (float)kvg_interpolation_linear)) &&
+        kvgjs__push(r, kvgjs__field(ctx, spec, "power", 0.0f)) && kvgjs__push(r, recorded ? 1.0f : 0.0f) &&
+        kvgjs__push(r, (float)pn) && kvgjs__push(r, (float)qn);
+    for (int64_t i = 0; i < pn && ok; i++)
+    {
+        JSValue p = JS_GetPropertyUint32(ctx, points, (uint32_t)i);
+        JSValue at = JS_GetPropertyStr(ctx, p, "at"), color = JS_GetPropertyStr(ctx, p, "color");
+        JSValue x = JS_GetPropertyUint32(ctx, at, 0), y = JS_GetPropertyUint32(ctx, at, 1);
+        float f[7];
+        ok = JS_IsObject(p) && kvgjs__number(ctx, x, &f[0]) && kvgjs__number(ctx, y, &f[1]) && kvgjs__color(ctx, color, &f[2]);
+        f[6] = kvgjs__field(ctx, p, "spread", 0.0f);
+        for (int k = 0; k < 7 && ok; k++) ok = kvgjs__push(r, f[k]);
+        JS_FreeValue(ctx, x), JS_FreeValue(ctx, y), JS_FreeValue(ctx, at), JS_FreeValue(ctx, color), JS_FreeValue(ctx, p);
+    }
+    for (int64_t i = 0; i < qn && ok; i++)
+    {
+        JSValue q = JS_GetPropertyUint32(ctx, paths, (uint32_t)i);
+        JSValue colors = JS_GetPropertyStr(ctx, q, "colors"), spreads = JS_GetPropertyStr(ctx, q, "spreads");
+        int64_t cn = 0, sn = 0;
+        ok = JS_IsObject(q) && JS_IsArray(colors) && JS_GetLength(ctx, colors, &cn) >= 0 && cn >= 1 && cn <= KVGJS_MAX_STOPS &&
+            (JS_IsUndefined(spreads) || (JS_IsArray(spreads) && JS_GetLength(ctx, spreads, &sn) >= 0 && sn <= KVGJS_MAX_STOPS));
+        ok = ok && kvgjs__push(r, kvgjs__field(ctx, q, "guide", -1.0f)) && kvgjs__push(r, kvgjs__field(ctx, q, "along", (float)kvg_stroke_along_fraction)) &&
+            kvgjs__push(r, (float)cn) && kvgjs__push(r, (float)sn);
+        for (int64_t k = 0; k < cn && ok; k++)
+        {
+            JSValue c = JS_GetPropertyUint32(ctx, colors, (uint32_t)k);
+            JSValue at = JS_GetPropertyUint32(ctx, c, 0), color = JS_GetPropertyUint32(ctx, c, 1);
+            float f[5];
+            ok = JS_IsArray(c) && kvgjs__number(ctx, at, &f[0]) && kvgjs__color(ctx, color, &f[1]);
+            for (int m = 0; m < 5 && ok; m++) ok = kvgjs__push(r, f[m]);
+            JS_FreeValue(ctx, at), JS_FreeValue(ctx, color), JS_FreeValue(ctx, c);
+        }
+        for (int64_t k = 0; k < sn && ok; k++)
+        {
+            JSValue c = JS_GetPropertyUint32(ctx, spreads, (uint32_t)k);
+            JSValue at = JS_GetPropertyUint32(ctx, c, 0), w = JS_GetPropertyUint32(ctx, c, 1);
+            float f[2];
+            ok = JS_IsArray(c) && kvgjs__number(ctx, at, &f[0]) && kvgjs__number(ctx, w, &f[1]) && kvgjs__push(r, f[0]) && kvgjs__push(r, f[1]);
+            JS_FreeValue(ctx, at), JS_FreeValue(ctx, w), JS_FreeValue(ctx, c);
+        }
+        JS_FreeValue(ctx, colors), JS_FreeValue(ctx, spreads), JS_FreeValue(ctx, q);
+    }
+    JS_FreeValue(ctx, points);
+    JS_FreeValue(ctx, paths);
+    return ok;
+}
+
 static JSValue kvgjs__call(JSContext * ctx, JSValueConst self, int argc, JSValueConst * argv, int op, JSValueConst * data)
 {
     (void)self;
@@ -387,6 +474,14 @@ static JSValue kvgjs__call(JSContext * ctx, JSValueConst self, int argc, JSValue
             return JS_ThrowTypeError(ctx, "koivg: stops are [[offset, color], ...] (1 to %d)", KVGJS_MAX_STOPS);
         }
     }
+    else if (op == kvgjs__fill_freeform || op == kvgjs__stroke_freeform)
+    {
+        if (!kvgjs__freeform(ctx, r, KVGJS__ARG(0), kvg->recording != NULL))
+        {
+            return JS_ThrowTypeError(ctx, "koivg: a freeform gradient is { mode, interpolation, power, points: [{ at: [x, y], color, spread }], "
+                "paths: [{ guide, along, colors: [[at, color], ...], spreads: [[at, spread], ...] }] } (points or paths)");
+        }
+    }
     else if (op == kvgjs__stroke)
     {
         // width | { width, join, miterLimit, startCap, endCap }
@@ -450,7 +545,18 @@ static JSValue kvgjs__call(JSContext * ctx, JSValueConst self, int argc, JSValue
     if (kvg->recording != NULL)
     {
         for (size_t i = 0; i < r->n; i++) if (!kvgjs__push(kvg->recording, r->ops[i])) return JS_ThrowOutOfMemory(ctx);
+        // (a guide's handle: the recording's own, replays map it to theirs)
+        if (op == kvgjs__end_guide) return kvg->guides < KVGJS_MAX_GUIDES ? JS_NewInt32(ctx, kvg->guides++) : JS_ThrowRangeError(ctx, "koivg: at most %d guide paths a recording", KVGJS_MAX_GUIDES);
         return JS_UNDEFINED;
+    }
+    // (a guide begun and ended at once, not by a replay of its own: a
+    // replay ends what it leaves open)
+    if (op == kvgjs__begin_guide) return JS_NewInt32(ctx, (int32_t)kvg_begin_guide_path());
+    if (op == kvgjs__end_guide)
+    {
+        kvg_guide guide = { 0xffffffffu };
+        const kvg_result result = kvg_end_guide_path(&guide);
+        return result != kvg_ok ? JS_NewInt32(ctx, -(int32_t)result - 1) : JS_NewInt32(ctx, guide.index == 0xffffffffu ? -1 : (int32_t)guide.index);
     }
     return JS_NewInt32(ctx, (int32_t)kvgjs_replay(r));
 }
@@ -465,6 +571,7 @@ static int kvgjs__op_args(const int op)
     case kvgjs__scale: case kvgjs__translate: return 2;
     case kvgjs__fill_color: case kvgjs__stroke_color: return 4;
     case kvgjs__stroke: return -1;
+    case kvgjs__fill_freeform: case kvgjs__stroke_freeform: return -1;
     case kvgjs__blur: return 10;
     default:
         if (kvgjs__gradient_head(op) > 0) return -1;
@@ -479,6 +586,23 @@ static long kvgjs__args(const int op, const float * const o, const size_t i, con
 {
     int args = kvgjs__op_args(op);
     if (args == -2) return -1;
+    if (op == kvgjs__fill_freeform || op == kvgjs__stroke_freeform)
+    {
+        // mode interpolation power recorded points_n paths_n points... paths...
+        if (i + 6u > n) return -1;
+        const size_t points = (size_t)o[i + 4u], paths = (size_t)o[i + 5u];
+        if (points > KVGJS_MAX_FREEFORM_POINTS || paths > KVGJS_MAX_FREEFORM_PATHS) return -1;
+        size_t at = i + 6u + 7u * points;
+        for (size_t p = 0; p < paths; p++)
+        {
+            if (at + 4u > n) return -1;
+            const size_t colors = (size_t)o[at + 2u], spreads = (size_t)o[at + 3u];
+            if (colors < 1u || colors > KVGJS_MAX_STOPS || spreads > KVGJS_MAX_STOPS) return -1;
+            at += 4u + 5u * colors + 2u * spreads;
+        }
+        if (at > n) return -1;
+        return (long)(at - i);
+    }
     if (op == kvgjs__stroke)
     {
         // width join miter start end offset n dashes...
@@ -528,9 +652,12 @@ kvg_result kvgjs_replay_hits(const kvgjs_recording * const recording, const kvg_
     enum { kvgjs__scope, kvgjs__layer, kvgjs__clip };
     unsigned char open[256];
     size_t open_n = 0;
-    int in_path = 0;
+    int in_path = 0, in_guide = 0;
     kvg_result result = kvg_ok;
     kvg_color_stop stops[KVGJS_MAX_STOPS];
+    // (its guide paths' handles, by the recording's own)
+    kvg_u32 guides[KVGJS_MAX_GUIDES];
+    size_t guides_n = 0;
     for (size_t i = 0; i < n;)
     {
         const int op = (int)o[i++];
@@ -619,8 +746,67 @@ kvg_result kvgjs_replay_hits(const kvgjs_recording * const recording, const kvg_
             }
             break;
         }
+        case kvgjs__begin_guide:
+            if (in_path || in_guide) { r = kvg_error; break; }
+            r = kvg_begin_guide_path();
+            in_guide = r == kvg_ok;
+            break;
+        case kvgjs__end_guide:
+        {
+            kvg_guide guide = { 0xffffffffu };
+            if (!in_guide || guides_n == KVGJS_MAX_GUIDES) { r = kvg_error; break; }
+            in_guide = 0;
+            r = kvg_end_guide_path(&guide);
+            guides[guides_n++] = guide.index;
+            break;
+        }
+        case kvgjs__fill_freeform: case kvgjs__stroke_freeform:
+        {
+            const kvg_u32 points_n = (kvg_u32)a[4], paths_n = (kvg_u32)a[5];
+            kvg_freeform_point * const points = points_n > 0u ? (kvg_freeform_point *)malloc(points_n * sizeof(kvg_freeform_point)) : NULL;
+            kvg_freeform_path * const paths = paths_n > 0u ? (kvg_freeform_path *)malloc(paths_n * sizeof(kvg_freeform_path)) : NULL;
+            kvg_freeform_stop * const colors = paths_n > 0u ? (kvg_freeform_stop *)malloc(paths_n * KVGJS_MAX_STOPS * sizeof(kvg_freeform_stop)) : NULL;
+            kvg_freeform_spread * const spreads = paths_n > 0u ? (kvg_freeform_spread *)malloc(paths_n * KVGJS_MAX_STOPS * sizeof(kvg_freeform_spread)) : NULL;
+            if ((points_n > 0u && points == NULL) || (paths_n > 0u && (paths == NULL || colors == NULL || spreads == NULL)))
+            {
+                free(points), free(paths), free(colors), free(spreads);
+                r = kvg_alloc;
+                break;
+            }
+            const float * q = a + 6;
+            for (kvg_u32 k = 0; k < points_n; k++, q += 7)
+            {
+                points[k] = (kvg_freeform_point){ { q[0], q[1] }, kvg_color_rgba(q[2], q[3], q[4], q[5]), q[6] };
+            }
+            for (kvg_u32 k = 0; k < paths_n && r == kvg_ok; k++)
+            {
+                // (a recording's guide: its own handle, this replay's)
+                const float g = q[0];
+                kvg_u32 guide = g >= 0.0f ? (kvg_u32)g : 0xffffffffu;
+                if (a[3] != 0.0f) guide = guide < guides_n ? guides[guide] : 0xffffffffu;
+                const kvg_u32 cn = (kvg_u32)q[2], sn = (kvg_u32)q[3];
+                kvg_freeform_stop * const c = colors + k * KVGJS_MAX_STOPS;
+                kvg_freeform_spread * const w = spreads + k * KVGJS_MAX_STOPS;
+                for (kvg_u32 m = 0; m < cn; m++) c[m] = (kvg_freeform_stop){ q[4 + 5 * m], kvg_color_rgba(q[5 + 5 * m], q[6 + 5 * m], q[7 + 5 * m], q[8 + 5 * m]) };
+                const float * const ws = q + 4 + 5 * cn;
+                for (kvg_u32 m = 0; m < sn; m++) w[m] = (kvg_freeform_spread){ ws[2 * m], ws[2 * m + 1] };
+                paths[k] = (kvg_freeform_path){ .guide = { guide }, .along = (kvg_stroke_along)q[1], .colors = c, .colors_n = cn, .spreads = w, .spreads_n = sn };
+                if (guide == 0xffffffffu) r = kvg_error;
+                q = ws + 2 * sn;
+            }
+            if (r == kvg_ok)
+            {
+                const kvg_freeform_gradient f = {
+                    .mode = (kvg_freeform_mode)a[0], .interpolation = (kvg_interpolation)a[1], .power = a[2],
+                    .points = points, .points_n = points_n, .paths = paths, .paths_n = paths_n,
+                };
+                r = op == kvgjs__fill_freeform ? kvg_set_fill_freeform_gradient(&f) : kvg_set_stroke_freeform_gradient(&f);
+            }
+            free(points), free(paths), free(colors), free(spreads);
+            break;
+        }
         case kvgjs__begin_path:
-            if (in_path) { r = kvg_error; break; }
+            if (in_path || in_guide) { r = kvg_error; break; }
             r = kvg_begin_path();
             in_path = r == kvg_ok;
             break;
@@ -658,6 +844,11 @@ kvg_result kvgjs_replay_hits(const kvgjs_recording * const recording, const kvg_
         if (r != kvg_ok && result == kvg_ok) result = r;
     }
     if (in_path) kvg_end_path();
+    if (in_guide)
+    {
+        kvg_guide left;
+        kvg_end_guide_path(&left);
+    }
     while (open_n > 0)
     {
         const int kind = open[--open_n];

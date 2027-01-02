@@ -774,6 +774,52 @@ static void test_js_dashes_and_sweeps(void)
     kvg_api_deinit_alloc(api, &mems_system_allocator);
 }
 
+// a freeform gradient from a painter: a guide path (its handle the
+// recording's own: 0), its colors along it, a point's; drawn in two frames
+// (each replay's guide its own)
+static void test_js_freeform(void)
+{
+    load(
+        "import { mount } from 'kui';\n"
+        "function App() {\n"
+        "  return <canvas id='c' style={{ width: 64, height: 32 }} paint={({ kvg }) => {\n"
+        "    kvg.beginGuidePath(); kvg.moveTo(4.5, 16.5); kvg.lineTo(60.5, 16.5);\n"
+        "    const guide = kvg.endGuidePath();\n"
+        "    console.log(`guide ${guide}`);\n"
+        "    kvg.setFill(kvg.FILL_NON_ZERO);\n"
+        "    kvg.setFillFreeformGradient({ mode: kvg.FREEFORM_SHEPARD,\n"
+        "      points: [{ at: [32.5, 2.5], color: [0, 1, 0, 1] }],\n"
+        "      paths: [{ guide, along: kvg.ALONG_FRACTION, colors: [[0, [1, 0, 0, 1]], [1, [0, 0, 1, 1]]] }] });\n"
+        "    kvg.drawRect(0, 0, 64, 32);\n"
+        "  }} />;\n"
+        "}\n"
+        "mount(<App />);\n");
+    frame(NULL);
+    TEST_ASSERT_EQUAL_STRING("guide 0\n", printed);
+    const kvg_options options = { .max_dimensions = { .x = 64, .y = 32 }, .backend = kvg_backend_cpu };
+    kvg_api * api = NULL;
+    TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_api_init_alloc(&api, &options, &mems_system_allocator));
+    kvg_set_api(api);
+    for (int f = 0; f < 2; f++)
+    {
+        TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_begin_frame());
+        TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_draw(ui));
+        TEST_ASSERT_EQUAL_UINT32(kvg_ok, api->last_error);
+        TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_end_frame());
+        kvg_pixels p;
+        TEST_ASSERT_EQUAL_UINT32(kvg_ok, kvg_get_target_pixels(&p));
+        #define AT(x, y, k) p.data[(kvg_size)(y) * p.stride + (kvg_size)(x) * 4u + (k)]
+        // (on the guide half way: half each; at the point: green)
+        TEST_ASSERT_FLOAT_WITHIN(1e-3f, 0.5f, AT(32, 16, 0));
+        TEST_ASSERT_FLOAT_WITHIN(1e-3f, 0.0f, AT(32, 16, 1));
+        TEST_ASSERT_FLOAT_WITHIN(1e-3f, 0.5f, AT(32, 16, 2));
+        TEST_ASSERT_FLOAT_WITHIN(1e-3f, 1.0f, AT(32, 2, 1));
+        #undef AT
+    }
+    kvg_set_api(NULL);
+    kvg_api_deinit_alloc(api, &mems_system_allocator);
+}
+
 static void test_js_hits(void)
 {
     const kvg_options options = { .max_dimensions = { .x = 128, .y = 64 }, .backend = kvg_backend_cpu };
@@ -2137,6 +2183,7 @@ int main(void)
     RUN_TEST(test_js_painters);
     RUN_TEST(test_js_dashes_and_sweeps);
     RUN_TEST(test_js_hits);
+    RUN_TEST(test_js_freeform);
     RUN_TEST(test_js_hover_stands);
     RUN_TEST(test_find_app);
     RUN_TEST(test_stack_overflow);
