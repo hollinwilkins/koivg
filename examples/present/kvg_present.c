@@ -38,6 +38,8 @@
 #ifdef __APPLE__
 void * kvg_present__metal_layer(GLFWwindow * window, void * device);
 void kvg_present__metal_scale(void * layer, double scale);
+void * kvg_present__metal_hdr(GLFWwindow * window, void * layer, int hdr);
+void kvg_present__metal_display(GLFWwindow * window, int * wide_gamut, double * headroom, double * potential);
 int kvg_present__metal_frame(void * layer, void * queue, int width, int height, double scale,
     int (* encode)(void * command_buffer, void * texture, void * user), void * user, unsigned char * capture);
 int kvg_present__metal_upload(void * layer, void * queue, int width, int height, double scale, const void * bgra, size_t stride,
@@ -130,8 +132,10 @@ struct kvg_present
     pthread_t main;
     double scale;
     int shown_width, shown_height;
-    // the encoding the window's images take (sRGB for UNORM ones)
+    // the encoding the window's images take (sRGB for UNORM ones; linear
+    // for an HDR layer's halves), and whether it's HDR
     kvg_encoding encoding;
+    kvg_bool hdr;
 #ifdef __APPLE__
     void * layer;
     void * queue;
@@ -1334,6 +1338,37 @@ void kvg_present_cursor(kvg_present * const p, const char * const css)
     // (GLFW's cursors are the main thread's: woken to show it)
     if (pthread_equal(pthread_self(), p->main)) kvg_present_update_cursor(p);
     else glfwPostEmptyEvent();
+}
+
+kvg_result kvg_present_set_hdr(kvg_present * const p, const kvg_bool hdr)
+{
+#if defined(__APPLE__) && defined(KOI_METAL)
+    void * const layer = p->kind == kvg_present_metal && p->layer != NULL ? kvg_present__metal_hdr(p->window, p->layer, hdr ? 1 : 0) : NULL;
+    if (layer != NULL)
+    {
+        p->layer = layer;
+        p->encoding = hdr ? kvg_encoding_linear : kvg_encoding_srgb;
+        p->hdr = hdr;
+        return kvg_ok;
+    }
+#endif
+    return hdr ? kvg_error : kvg_ok;
+}
+
+kvg_bool kvg_present_hdr(const kvg_present * const p) { return p->hdr; }
+
+void kvg_present_display(const kvg_present * const p, kvg_bool * const wide_gamut, float * const headroom, float * const potential)
+{
+    int wide = 0;
+    double now = 1, most = 1;
+#if defined(__APPLE__) && defined(KOI_METAL)
+    kvg_present__metal_display(p->window, &wide, &now, &most);
+#else
+    (void)p;
+#endif
+    if (wide_gamut != NULL) *wide_gamut = wide ? kvg_true : kvg_false;
+    if (headroom != NULL) *headroom = (float)now;
+    if (potential != NULL) *potential = (float)most;
 }
 
 kvg_present_kind kvg_present_kind_of(const kvg_present * const p)

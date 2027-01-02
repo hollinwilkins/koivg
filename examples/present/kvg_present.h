@@ -84,6 +84,17 @@ kvg_result kvg_present_frame(kvg_present * present);
 // (sRGB, top row first) into rgba, if it's that size; *done set when it is
 // (tests, screenshots)
 void kvg_present_capture(kvg_present * present, unsigned char * rgba, int width, int height, int * done);
+// the window shown in extended dynamic range (macOS's Metal: a half-float
+// layer in extended linear sRGB; koivg's target linear into it, past [0, 1]
+// kept: brighter than white up to the display's headroom, past sRGB's gamut
+// where the display shows it); main thread, after create. kvg_error: not on
+// this kind or system (it stays SDR). hdr: whether it is.
+kvg_result kvg_present_set_hdr(kvg_present * present, kvg_bool hdr);
+kvg_bool kvg_present_hdr(const kvg_present * present);
+// the window's display: whether it shows Display P3's gamut, and its EDR
+// headroom (the brightest value it shows now, and can: 1 for SDR) (any NULL
+// skipped; elsewhere than macOS: sRGB, 1)
+void kvg_present_display(const kvg_present * present, kvg_bool * wide_gamut, float * headroom, float * potential);
 // the mouse cursor shown over the window: a CSS cursor's name (text,
 // pointer, crosshair, ew-resize...; NULL or another: the arrow), as GLFW's
 // standard cursors have it. From any thread: on another, the main thread's

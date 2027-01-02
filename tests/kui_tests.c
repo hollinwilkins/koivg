@@ -201,6 +201,30 @@ static void test_cascade(void)
     TEST_ASSERT_EQUAL_FLOAT(1.0f, style_of(el)->background.c[3]);
 }
 
+// CSS's color(): sRGB's and Display P3's, encoded or linear, past [0, 1] kept (P3's as sRGB's primaries)
+static void test_color_function(void)
+{
+    const kui_el el = add(kui_root(ui), "box", NULL);
+    kui_set_style(ui, el, "background: color(srgb-linear 2 0.5 0.25 / 0.75)");
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(2.0f, style_of(el)->background.c[0]);
+    TEST_ASSERT_EQUAL_FLOAT(0.5f, style_of(el)->background.c[1]);
+    TEST_ASSERT_EQUAL_FLOAT(0.25f, style_of(el)->background.c[2]);
+    TEST_ASSERT_EQUAL_FLOAT(0.75f, style_of(el)->background.c[3]);
+    kui_set_style(ui, el, "background: color(srgb 100% 0 0.2)");
+    update(NULL);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, kvg_color_srgba(1, 0, 0.2f, 1).c[2], style_of(el)->background.c[2]);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, style_of(el)->background.c[3]);
+    // (P3's red: past sRGB's, its green and blue below 0)
+    kui_set_style(ui, el, "background: color(display-p3-linear 1 0 0)");
+    update(NULL);
+    TEST_ASSERT_FLOAT_WITHIN(1e-5f, 1.2249402f, style_of(el)->background.c[0]);
+    TEST_ASSERT_TRUE(style_of(el)->background.c[1] < 0 && style_of(el)->background.c[2] < 0);
+    kui_set_style(ui, el, "background: color(display-p3 1 1 1)");
+    update(NULL);
+    for (int i = 0; i < 3; i++) TEST_ASSERT_FLOAT_WITHIN(1e-5f, 1.0f, style_of(el)->background.c[i]);
+}
+
 static void test_selectors_and_inheritance(void)
 {
     TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui,
@@ -3748,6 +3772,7 @@ int main(void)
     RUN_TEST(test_transform_transitions);
     RUN_TEST(test_transformed_text_hit);
     RUN_TEST(test_cascade);
+    RUN_TEST(test_color_function);
     RUN_TEST(test_selectors_and_inheritance);
     RUN_TEST(test_vars_and_c_rules);
     RUN_TEST(test_absolute);

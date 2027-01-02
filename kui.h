@@ -216,6 +216,7 @@ STYLES
             in that), moved as it's drawn (its children with it); not when
             the area's size changes. Input finds it where it's laid out.
     Values: <n>px, <n>%, numbers, #rgb #rrggbb #rrggbbaa, rgb() rgba(),
+    color(srgb | srgb-linear | display-p3 | display-p3-linear r g b [/ a]),
     a few color names, keywords, strings, var(--name).
 */
 
@@ -1610,9 +1611,72 @@ static kvg_color kui__srgb(const kui * const ui, const float r, const float g, c
     return kvg_color_srgba(r, g, b, a);
 }
 
-// a color: #rgb, #rrggbb, #rrggbbaa, rgb(), rgba(), or a name
+// sRGB's encoding, a channel's, both ways (past [0, 1] mirrored and extended)
+static float kui__decode(const float v)
+{
+    const float m = v < 0.0f ? -v : v, l = m <= 0.04045f ? m / 12.92f : KVG_POWF((m + 0.055f) / 1.055f, 2.4f);
+    return v < 0.0f ? -l : l;
+}
+
+static float kui__encode(const float v)
+{
+    const float m = v < 0.0f ? -v : v, e = m <= 0.0031308f ? m * 12.92f : 1.055f * KVG_POWF(m, 1.0f / 2.4f) - 0.055f;
+    return v < 0.0f ? -e : e;
+}
+
+// color(space r g b [/ a]): srgb, srgb-linear, display-p3, display-p3-linear
+// (numbers or percents; P3's as sRGB's primaries, past [0, 1] where it's
+// past sRGB's gamut: HDR targets show it)
+static kvg_bool kui__color_fn(const kui * const ui, const char * s, const kvg_size n, kvg_color * const out)
+{
+    const char * p = s + 6;
+    const char * const end = s + n;
+    while (p < end && kui__space(*p)) p++;
+    static const char * const spaces[] = { "srgb-linear", "srgb", "display-p3-linear", "display-p3" };
+    static const kvg_size lens[] = { 11, 4, 17, 10 };
+    int space = -1;
+    for (int i = 0; i < 4 && space < 0; i++)
+    {
+        const kvg_size k = lens[i];
+        if ((kvg_size)(end - p) > k && kui__strncmp(p, spaces[i], k) == 0 && (kui__space(p[k]) || p[k] == ')')) space = i, p += k;
+    }
+    if (space < 0) return kvg_false;
+    float c[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    for (int i = 0; i < 4; i++)
+    {
+        while (p < end && kui__space(*p)) p++;
+        if (i == 3)
+        {
+            if (p >= end || *p != '/') break;
+            p++;
+            while (p < end && kui__space(*p)) p++;
+        }
+        const char * after;
+        c[i] = kui__number(p, end, &after);
+        if (after == NULL) return kvg_false;
+        p = after;
+        if (p < end && *p == '%') c[i] /= 100.0f, p++;
+    }
+    while (p < end && kui__space(*p)) p++;
+    if (p >= end || *p != ')') return kvg_false;
+    // (linear light, then P3's primaries as sRGB's)
+    if (space == 1 || space == 3) for (int i = 0; i < 3; i++) c[i] = kui__decode(c[i]);
+    if (space >= 2)
+    {
+        const float r = c[0], g = c[1], b = c[2];
+        c[0] = 1.2249401763f * r - 0.2249401763f * g;
+        c[1] = -0.0420569547f * r + 1.0420569547f * g;
+        c[2] = -0.0196375546f * r - 0.0786360456f * g + 1.0982736001f * b;
+    }
+    if (ui->options.colors == kui_colors_srgb) *out = (kvg_color){ .c = { kui__encode(c[0]), kui__encode(c[1]), kui__encode(c[2]), c[3] } };
+    else *out = kvg_color_rgba(c[0], c[1], c[2], c[3]);
+    return kvg_true;
+}
+
+// a color: #rgb, #rrggbb, #rrggbbaa, rgb(), rgba(), color(), or a name
 static kvg_bool kui__color(const kui * const ui, const char * s, const kvg_size n, kvg_color * const out)
 {
+    if (n > 6u && kui__strncmp(s, "color(", 6) == 0) return kui__color_fn(ui, s, n, out);
     if (n > 1u && s[0] == '#')
     {
         int d[8];
