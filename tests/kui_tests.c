@@ -201,6 +201,24 @@ static void test_cascade(void)
     TEST_ASSERT_EQUAL_FLOAT(1.0f, style_of(el)->background.c[3]);
 }
 
+// scrollbar-color inherited, as CSS's is: a scroller's its ancestor's where it sets none, its own over it
+static void test_scrollbar_color_inherits(void)
+{
+    TEST_ASSERT_EQUAL_UINT32(kui_ok, kui_add_rules(ui, ".outer { scrollbar-color: #ff0000; } .own { scrollbar-color: #0000ff; }"));
+    const kui_el outer = add(kui_root(ui), "box", "outer");
+    const kui_el mid = add(outer, "box", NULL);
+    const kui_el inner = add(mid, "box", NULL);
+    const kui_el own = add(mid, "box", "own");
+    const kui_el none = add(kui_root(ui), "box", NULL);
+    update(NULL);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, style_of(inner)->scrollbar_color.c[0]);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, style_of(inner)->scrollbar_color.c[3]);
+    TEST_ASSERT_EQUAL_FLOAT(0.0f, style_of(own)->scrollbar_color.c[0]);
+    TEST_ASSERT_EQUAL_FLOAT(1.0f, style_of(own)->scrollbar_color.c[2]);
+    // (none set above it: the default, dark)
+    TEST_ASSERT_EQUAL_FLOAT(0.35f, style_of(none)->scrollbar_color.c[3]);
+}
+
 // CSS's color(): sRGB's and Display P3's, encoded or linear, past [0, 1] kept (P3's as sRGB's primaries)
 static void test_color_function(void)
 {
@@ -3773,6 +3791,7 @@ int main(void)
     RUN_TEST(test_transformed_text_hit);
     RUN_TEST(test_cascade);
     RUN_TEST(test_color_function);
+    RUN_TEST(test_scrollbar_color_inherits);
     RUN_TEST(test_selectors_and_inheritance);
     RUN_TEST(test_vars_and_c_rules);
     RUN_TEST(test_absolute);

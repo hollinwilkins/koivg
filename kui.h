@@ -181,7 +181,7 @@ STYLES
         and -color; inherited: its text outlined, its color where unset,
         filled unless color is transparent), font-size, font-family, font-weight, font-style (normal |
         italic), text-decoration (none | underline | line-through),
-        text-align (left | center | right), scrollbar-color, caret-color, selection-color
+        text-align (left | center | right), scrollbar-color (inherited), caret-color, selection-color
         (inputs' and texts' selections; inherited), placeholder-color (an
         input's), user-select (text | none | auto: its parent's; inherited;
         none in kui's sheet for buttons, selects and options), cursor (auto
@@ -4475,7 +4475,9 @@ static kui_result kui__restyle(kui * const ui, kui__element * const e)
     s->text_align = v[kui_prop_text_align].unit == kui_unit_keyword ?
         (v[kui_prop_text_align].keyword == kui_keyword_center ? 1u : v[kui_prop_text_align].keyword == kui_keyword_right ? 2u : 0u) :
         up != NULL ? up->text_align : 0u;
-    s->scrollbar_color = v[kui_prop_scrollbar_color].unit == kui_unit_color ? v[kui_prop_scrollbar_color].color : (kvg_color){ .c = { 0, 0, 0, 0.35f } };
+    // (inherited, as CSS's is)
+    s->scrollbar_color = v[kui_prop_scrollbar_color].unit == kui_unit_color ? v[kui_prop_scrollbar_color].color :
+        up != NULL ? up->scrollbar_color : (kvg_color){ .c = { 0, 0, 0, 0.35f } };
     s->caret_color = v[kui_prop_caret_color].unit == kui_unit_color ? v[kui_prop_caret_color].color : s->color;
     s->selection_color = v[kui_prop_selection_color].unit == kui_unit_color ? v[kui_prop_selection_color].color :
         up != NULL ? up->selection_color : kui__srgb(ui, 0.23f, 0.51f, 0.96f, 0.3f);
