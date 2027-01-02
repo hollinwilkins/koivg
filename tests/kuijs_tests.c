@@ -1293,8 +1293,41 @@ static void test_layout_editing(void)
     rmdir(dir);
 }
 
+// clicks bubble: the innermost element's handler first, then those it's
+// in; stopPropagation() keeps it from the ones it's in (a sibling's own
+// click not stopped by it)
+static void test_stop_propagation(void)
+{
+    load(
+        "import { mount } from 'kui';\n"
+        "globalThis.log = [];\n"
+        "function App() {\n"
+        "  return (\n"
+        "    <box id='outer' style={{ width: 200, height: 100 }} onClick={(e) => log.push('outer:' + (e.currentTarget === e.target))}\n"
+        "      onMouseDown={() => log.push('down:outer')}>\n"
+        "      <box id='row' style={{ width: 200, height: 40 }} onClick={() => log.push('row')} onMouseDown={() => log.push('down:row')}>\n"
+        "        <box id='icon' style={{ width: 20, height: 20 }} onClick={(e) => { log.push('icon'); e.stopPropagation(); }} />\n"
+        "        <box id='name' style={{ width: 60, height: 20 }} onClick={() => log.push('name')} />\n"
+        "      </box>\n"
+        "    </box>\n"
+        "  );\n"
+        "}\n"
+        "mount(<App />);\n");
+    frame(NULL);
+    frame(NULL);
+    char out[256];
+    click("name");
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, eval_js("log.join(',')", out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("down:row,down:outer,name,row,outer:true", out);
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, eval_js("log.length = 0, ''", out, sizeof(out)));
+    click("icon");
+    TEST_ASSERT_EQUAL_UINT32(kuijs_ok, eval_js("log.join(',')", out, sizeof(out)));
+    TEST_ASSERT_EQUAL_STRING("down:row,down:outer,icon", out);
+}
+
 // keys: onKeyDown on the focused input and on the box it's in (an input's
-// keys its own too), keys() all of them, modifiers() those held
+// keys its own too; each key the input's, then the box's), keys() all of
+// them, modifiers() those held
 static void test_key_events(void)
 {
     load(
@@ -1322,7 +1355,7 @@ static void test_key_events(void)
     frame(NULL);
     char out[256];
     TEST_ASSERT_EQUAL_UINT32(kuijs_ok, eval_js("log.join(',')", out, sizeof(out)));
-    TEST_ASSERT_EQUAL_STRING("all:up*,all:a*,all:down*,box:up+alt,box:a,box:down+rep,in:up:,in:a:a,in:down:", out);
+    TEST_ASSERT_EQUAL_STRING("all:up*,all:a*,all:down*,in:up:,box:up+alt,in:a:a,box:a,in:down:,box:down+rep", out);
     TEST_ASSERT_EQUAL_STRING("SA", text_of("m"));
     const layz_input none = { .mouse = { -10.0f, -10.0f }, .mods = KUI_MOD_SUPER };
     frame(&none);
@@ -2211,6 +2244,7 @@ int main(void)
     RUN_TEST(test_effect_state);
     RUN_TEST(test_focus);
     RUN_TEST(test_key_events);
+    RUN_TEST(test_stop_propagation);
     RUN_TEST(test_wheel);
     RUN_TEST(test_errors);
     RUN_TEST(test_reload);
